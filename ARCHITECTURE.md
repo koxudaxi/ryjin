@@ -1,15 +1,12 @@
 # `ryjin` Architecture Map
 
-`ryjin` (`R`ust + P`y`thon + Rai`jin`) is a formally verified drop-in `pytest` and `unittest`
+`ryjin` (`R`ust + P`y`thon + Rai`jin`) is a fast drop-in `pytest` and `unittest`
 execution engine written in Rust and Python. It ships via `maturin` with `bindings = "bin"` and
 `python-source = "python"`, combining the native `ryjin` CLI binary and the zero-dependency
 `ryjin.pydantic_ai` companion package in a single wheel.
 
 ## 1. Crate & Directory Layout
 
-- `specs/RyjinSpecs.lean`: Machine-checked **Lean 4.15.0** formal verification suite (`0 errors`,
-  `0 sorry`, 9 theorems) proving observational equivalence and zero-false-green soundness for the
-  pure optimizations implemented in `pure_opt.rs` and `zygote_host.py`.
 - `crates/ryjin/src/`:
   - `lib.rs`: Library exports for unit and integration testing.
   - `main.rs`: Top-level CLI entrypoint wiring all subcommands (`run`, `collect`, `affected`,

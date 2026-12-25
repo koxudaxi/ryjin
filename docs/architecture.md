@@ -1,4 +1,4 @@
-# Architecture & Proofs
+# Architecture
 
 ryjin splits static planning from Python test execution: Rust handles file discovery, AST pruning,
 dependency graphs, coverage aggregation, scheduling, and daemon supervision; Python hosts only the
@@ -8,7 +8,6 @@ runtime test protocol inside isolated workers.
 
 | Path | Responsibility |
 | --- | --- |
-| `specs/RyjinSpecs.lean` | Machine-checked Lean 4.15.0 formal proofs (`0` errors, `0` `sorry`) |
 | `crates/ryjin/src/main.rs` | Top-level CLI dispatching subcommands and omitted-`run` pytest invocations |
 | `crates/ryjin/src/cli.rs` | Argv normalization, pytest-compatible flag parser, sharding, and passthrough detection |
 | `crates/ryjin/src/pure_opt.rs` | 3-valued static `-k`/`-m` filter, zero-`assert` audit, OS-global routing, chunk sizing, and semantic early cutoff |
@@ -111,19 +110,18 @@ explicit defenses:
    fall back automatically to `fork` on `ImportError`. When a multi-phase C extension mutates
    OS-process state internally in C, pass `--backend fork` to enforce full OS-process isolation.
 
-## Formal proofs (`specs/RyjinSpecs.lean`)
+## Soundness invariants
 
-All proofs are checked directly by the Lean 4.15.0 kernel with zero `sorry` and zero unsound
-axioms:
+Each optimization activates only when its runtime or static safety condition holds:
 
-| Proof group | Property |
+| Optimization | Guarantee |
 | --- | --- |
 | Direct call fast path | When no custom hook is registered and all parameters are direct identity projections, the fast path matches the standard pytest protocol identically |
 | Lazy Cartesian parameter slicing | Outer-axis chunked lazy expansion equals eager Cartesian expansion |
 | 3-valued static `-k`/`-m` filter | A static false evaluation implies runtime false, guaranteeing zero missed tests |
 | Zero-`assert` AST bypass | Assertion rewriting is the exact identity function on modules without `assert` |
 | Chunked work queue & fixture-scope grouping | Partitions flatten exactly with zero dropped or duplicated items, and grouped scopes never collide across workers |
-| Semantic early cutoff | Equal semantic AST hashes produce identical runtime effects, and distinct class-field annotations always produce distinct hashes |
+| Semantic early cutoff | Equal semantic AST hashes preserve class-field and signature annotations, guarded docstrings, and source-line introspection APIs |
 
 ## Verification commands
 
@@ -132,7 +130,6 @@ cargo metadata --locked --format-version 1 > /dev/null
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-lean specs/RyjinSpecs.lean
 python3 scripts/release_check.py metadata
 python3 scripts/build_docs.py --check
 python3 scripts/build_llms_txt.py --check

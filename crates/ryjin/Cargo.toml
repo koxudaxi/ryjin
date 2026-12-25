@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository = "https://github.com/koxudaxi/ryjin"
 homepage = "https://ryjin.koxudaxi.dev"
-description = "Formally verified drop-in pytest and unittest execution engine written in Rust"
+description = "Fast drop-in pytest and unittest execution engine written in Rust"
 
 [lints]
 workspace = true
