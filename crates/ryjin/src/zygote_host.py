@@ -2338,6 +2338,14 @@ def _reset_failed_setup_state(sess: Any, it: Any) -> None:
             cr = getattr(fd, "cached_result", None)
             if isinstance(cr, tuple) and len(cr) >= 3 and cr[2] is not None:
                 fd.cached_result = None
+                fins = getattr(fd, "_finalizers", None)
+                if isinstance(fins, list) and fins:
+                    while fins:
+                        fin = fins.pop()
+                        try:
+                            fin()
+                        except Exception:
+                            pass
 
     fi = getattr(it, "_fixtureinfo", None)
     if fi is not None:
