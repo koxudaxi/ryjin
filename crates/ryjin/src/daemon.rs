@@ -78,11 +78,19 @@ pub fn use_tcp_transport() -> bool {
         .unwrap_or(false)
 }
 
+fn has_path_component(p: &Path) -> bool {
+    p.is_absolute() || p.parent().is_some_and(|par| !par.as_os_str().is_empty())
+}
+
 pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
-    // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead.
+    // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
+    // while leaving bare executable names untouched for `PATH` lookup.
     if let Some(p) = explicit {
-        return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        if has_path_component(p) {
+            return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        }
+        return p.to_path_buf();
     }
     #[cfg(windows)]
     let candidates = [
@@ -520,5 +528,23 @@ mod tests {
             assert!(resolved.to_string_lossy().contains(".venv/bin/python"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_python_keeps_bare_binary_names_for_path_lookup() {
+        let root = Path::new("/tmp/nonexistent_ryjin_root");
+        assert_eq!(
+            resolve_python(root, Some(Path::new("python3"))),
+            PathBuf::from("python3")
+        );
+        assert_eq!(
+            resolve_python(root, Some(Path::new("python"))),
+            PathBuf::from("python")
+        );
+        let rel_with_dir = Path::new("sub/python3");
+        assert_eq!(
+            resolve_python(root, Some(rel_with_dir)),
+            std::path::absolute(rel_with_dir).unwrap()
+        );
     }
 }

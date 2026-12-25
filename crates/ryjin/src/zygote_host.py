@@ -3848,11 +3848,19 @@ def _evict_changed_first_party_modules(root: Path, old_manifest: dict[str, tuple
     if not changed_paths:
         return []
 
-    root_str = str(root.resolve())
+    root_str = os.path.normcase(os.path.realpath(str(root)))
     evicted: list[str] = []
     for mname, mobj in list(sys.modules.items()):
         mfile = getattr(mobj, "__file__", None) if mobj is not None else None
-        if mfile and mfile.startswith(root_str) and "/.venv" not in mfile:
+        if not mfile:
+            continue
+        mreal = os.path.normcase(os.path.realpath(mfile))
+        if (
+            mreal.startswith(root_str)
+            and f"{os.sep}.venv" not in mreal
+            and "/.venv" not in mreal
+            and "\\.venv" not in mreal
+        ):
             sys.modules.pop(mname, None)
             evicted.append(mname)
     importlib.invalidate_caches()

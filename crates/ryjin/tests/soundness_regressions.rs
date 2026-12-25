@@ -22,12 +22,19 @@ impl TempRepo {
             std::env::temp_dir().join(format!("ryjin_reg_{prefix}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
-        let dcg_py = Path::new("/Users/koudai/dcg-remote/bench/.venv/bin/python");
-        let python = if dcg_py.exists() {
-            dcg_py.to_string_lossy().to_string()
-        } else {
-            "python3".to_string()
-        };
+        let python = std::env::var("RYJIN_TEST_PYTHON")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let dcg_py = Path::new("/Users/koudai/dcg-remote/bench/.venv/bin/python");
+                if dcg_py.exists() {
+                    dcg_py.to_string_lossy().to_string()
+                } else if cfg!(windows) {
+                    "python".to_string()
+                } else {
+                    "python3".to_string()
+                }
+            });
         Self {
             path,
             python,
