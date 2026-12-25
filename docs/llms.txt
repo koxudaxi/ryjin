@@ -1,6 +1,6 @@
 # ryjin
 
-> Formally verified drop-in pytest and unittest execution engine written in Rust and Python.
+> Fast drop-in pytest and unittest execution engine written in Rust and Python.
 
 ## Quick reference
 
@@ -24,7 +24,7 @@
 
 ## Docs
 
-- [Overview](https://ryjin.koxudaxi.dev/): ryjin (Rust + Python + Raijin) is a formally verified, drop-in pytest and unittest execution engine built on heki (heki_ast, heki_env, heki_semantic)
+- [Overview](https://ryjin.koxudaxi.dev/): ⚡️ ryjin (Rust + Python + Raijin) is a fast drop-in pytest and unittest execution engine built on heki
 
 ## Start
 
@@ -42,4 +42,4 @@
 
 ## Background
 
-- [Architecture & Proofs](https://ryjin.koxudaxi.dev/architecture/): ryjin splits static planning from Python test execution: Rust handles file discovery, AST pruning, dependency graphs, coverage aggregation, scheduling, and daemon supervision; Python hosts only the runtime test protocol inside isolated workers
+- [Architecture](https://ryjin.koxudaxi.dev/architecture/): ryjin splits static planning from Python test execution: Rust handles file discovery, AST pruning, dependency graphs, coverage aggregation, scheduling, and daemon supervision; Python hosts only the runtime test protocol inside isolated workers
