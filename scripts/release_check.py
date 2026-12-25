@@ -147,6 +147,7 @@ def check_metadata(root: Path, expected: str | None) -> None:
             cwd=root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         if meta_proc.returncode != 0:
@@ -254,7 +255,15 @@ def extracted(wheel: zipfile.ZipFile, member: str, tmp: Path) -> Path:
 
 
 def run_cmd(exe: Path, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(exe), *args], cwd=cwd, capture_output=True, text=True, check=False)
+    return subprocess.run(
+        [str(exe), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
 
 
 def _parse_jsonl(stdout: str) -> list[dict]:
@@ -283,6 +292,8 @@ def smoke(wheel_path: Path, install: bool, expected: str, python_exe: str | None
                 [str(venv_py), "-c", "from ryjin.pydantic_ai import RyjinCapability; assert RyjinCapability"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             if cap_check.returncode != 0:
@@ -302,8 +313,8 @@ def smoke(wheel_path: Path, install: bool, expected: str, python_exe: str | None
 
         proj = tmp / "smoke_proj"
         (proj / "tests").mkdir(parents=True)
-        (proj / "pyproject.toml").write_text('[project]\nname = "smoke"\nversion = "0.0.0"\n')
-        (proj / "tests" / "test_sample.py").write_text(PASSING_TEST)
+        (proj / "pyproject.toml").write_text('[project]\nname = "smoke"\nversion = "0.0.0"\n', encoding="utf-8")
+        (proj / "tests" / "test_sample.py").write_text(PASSING_TEST, encoding="utf-8")
 
         # 1. Zero-import Rust AST collection smoke check.
         col = run_cmd(exe, "--root", str(proj), "collect")
@@ -322,7 +333,7 @@ def smoke(wheel_path: Path, install: bool, expected: str, python_exe: str | None
                     f"{ok_run.stdout}{ok_run.stderr}"
                 )
 
-            (proj / "tests" / "test_sample.py").write_text(FAILING_TEST)
+            (proj / "tests" / "test_sample.py").write_text(FAILING_TEST, encoding="utf-8")
             bad_run = run_cmd(
                 exe,
                 "--root",
@@ -341,7 +352,7 @@ def smoke(wheel_path: Path, install: bool, expected: str, python_exe: str | None
             if not fail_events or not fail_events[0].get("locals"):
                 fail(f"`--llm --locals` did not capture failure locals:\n{bad_run.stdout}{bad_run.stderr}")
 
-            (proj / "tests" / "test_sample.py").write_text(PROBE_TEST)
+            (proj / "tests" / "test_sample.py").write_text(PROBE_TEST, encoding="utf-8")
             probe_run = run_cmd(
                 exe,
                 "--root",
@@ -372,7 +383,7 @@ def wheel_version(path: Path) -> str:
         metadata = [m for m in wheel.namelist() if m.endswith(".dist-info/METADATA")]
         if len(metadata) != 1:
             fail(f"{path.name}: expected one `.dist-info/METADATA`, found {metadata}")
-        return email.parser.HeaderParser().parsestr(wheel.read(metadata[0]).decode())["Version"]
+        return email.parser.HeaderParser().parsestr(wheel.read(metadata[0]).decode("utf-8"))["Version"]
 
 
 def sdist_version(path: Path) -> str:
@@ -382,7 +393,7 @@ def sdist_version(path: Path) -> str:
             fail(f"{path.name}: expected one top-level `PKG-INFO`, found {pkg_info}")
         data = sdist.extractfile(pkg_info[0])
         assert data is not None
-        return email.parser.HeaderParser().parsestr(data.read().decode())["Version"]
+        return email.parser.HeaderParser().parsestr(data.read().decode("utf-8"))["Version"]
 
 
 def versions(dist: Path, version: str) -> None:

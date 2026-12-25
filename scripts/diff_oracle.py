@@ -71,6 +71,8 @@ def main() -> int:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     py_ms = (time.perf_counter() - t0) * 1000.0
     if py_res.returncode not in (0, 1, 5):
@@ -108,6 +110,8 @@ def main() -> int:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     ry_ms = (time.perf_counter() - t1) * 1000.0
     if ry_res.returncode not in (0, 1, 5):

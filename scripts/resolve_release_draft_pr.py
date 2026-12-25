@@ -86,7 +86,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], capture_output=True, check=False, text=True)
+    return subprocess.run(
+        ["git", *args],
+        capture_output=True,
+        check=False,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
 
 
 def _parents(commit: str) -> list[str]:
