@@ -1,4 +1,4 @@
-//! Pure AST optimizations verified in `specs/RyjinSpecs.lean`:
+//! Pure semantic and static AST optimizations:
 //! 3-valued static `-k`/`-m` filtering, zero-`assert` checks, chunked queue sizing,
 //! and semantic AST early cutoff.
 

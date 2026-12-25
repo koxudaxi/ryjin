@@ -27,7 +27,8 @@ HOME_PAGE = DOCS / "index.md"
 ZENSICAL_TOML = ROOT / "zensical.toml"
 
 README_BANNER_URL = "https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/"
-README_LINK_LINES = re.compile(r"^\[Documentation\]\(https://ryjin\.koxudaxi\.dev/\).*\n\n\[!\[.*\n", re.MULTILINE)
+README_ASSET_ATTR = re.compile(r'((?:src|srcset)=")docs/assets/')
+README_LINK_LINES = re.compile(r"^📚 \[Documentation\]\(https://ryjin\.koxudaxi\.dev/\).*\n\n\[!\[.*\n", re.MULTILINE)
 HOME_BUTTONS = (
     '<p><a class="md-button md-button--primary" href="getting-started/">Getting Started</a> '
     '<a class="md-button" href="debugging/">Debugging</a> '
@@ -89,7 +90,8 @@ def expected_home_page(readme: str, docs: Path) -> str:
                 return candidate + (match["anchor"] or "")
         return match[0]
 
-    return SITE_PAGE_LINK.sub(page_link, text.replace(README_BANNER_URL, "assets/"))
+    rewritten = README_ASSET_ATTR.sub(r"\1assets/", text.replace(README_BANNER_URL, "assets/"))
+    return SITE_PAGE_LINK.sub(page_link, rewritten)
 
 
 def tracked_files(root: Path) -> list[Path]:
@@ -127,12 +129,23 @@ def check_home_consistency(root: Path) -> list[str]:
         errors.append("README.md must start with `# ryjin`")
     if not home_text.startswith("# ryjin\n"):
         errors.append("docs/index.md must start with `# ryjin`")
-    if f'{README_BANNER_URL}ryjin-banner.png" alt="The ryjin banner' not in readme_text:
-        errors.append("README.md must embed the raw GitHub ryjin-banner.png URL")
+    if 'src="docs/assets/ryjin-banner.png" alt="The ryjin banner' not in readme_text:
+        errors.append("README.md must embed relative docs/assets/ryjin-banner.png")
     if 'width="480"' not in readme_text:
         errors.append('README.md banner must set width="480"')
+    if 'srcset="docs/assets/benchmark-dark.svg"' not in readme_text:
+        errors.append("README.md must embed relative docs/assets/benchmark-dark.svg")
+    if 'src="docs/assets/benchmark-light.svg"' not in readme_text:
+        errors.append("README.md must embed relative docs/assets/benchmark-light.svg")
     if 'src="assets/ryjin-banner.png"' not in home_text or 'width="480"' not in home_text:
         errors.append('docs/index.md must embed relative assets/ryjin-banner.png with width="480"')
+    if 'srcset="assets/benchmark-dark.svg"' not in home_text:
+        errors.append("docs/index.md must embed relative assets/benchmark-dark.svg")
+    if 'src="assets/benchmark-light.svg"' not in home_text:
+        errors.append("docs/index.md must embed relative assets/benchmark-light.svg")
+    for asset in ("ryjin-banner.png", "benchmark-light.svg", "benchmark-dark.svg"):
+        if not (root / "docs" / "assets" / asset).is_file():
+            errors.append(f"docs/assets/{asset} is missing")
     try:
         expected = expected_home_page(readme_text, root / "docs")
     except ValueError as exc:

@@ -1,13 +1,11 @@
 # Rules for working on ryjin
 
-`ryjin` is a formally verified Rust + Python drop-in `pytest` and `unittest` execution engine,
+`ryjin` is a Rust + Python drop-in `pytest` and `unittest` execution engine,
 shipped as a single wheel via `maturin` (`bindings = "bin"` and `python-source = "python"`). Every
 change in this repository keeps the rules and invariants below.
 
 ## 1. Where to read
 - Read [ARCHITECTURE.md](ARCHITECTURE.md) for the crate, Python package, and host map.
-- Read [specs/RyjinSpecs.lean](specs/RyjinSpecs.lean) before modifying any pure optimization in
-  `crates/ryjin/src/pure_opt.rs` or `crates/ryjin/src/zygote_host.py`.
 
 ## 2. Hard architecture & runtime invariants
 1. **Rust safety & dependency boundaries**:
@@ -24,7 +22,7 @@ change in this repository keeps the rules and invariants below.
      to miss `pyvenv.cfg` and lose the virtual environment's `site-packages`.
 3. **One collection per `pytest.Session`**:
    - Never call `perform_collect()` or `pytest_collection` twice on the same `Config` or `Session`.
-4. **Direct call fast path observational equivalence (`specs/RyjinSpecs.lean`)**:
+4. **Direct call fast path observational equivalence**:
    - The direct call fast path and lazy Cartesian parameter grouping may activate only when
      post-collection hook inspection confirms no non-builtin hook (including
      `pytest_runtest_logreport` and other report hooks) is registered and all item parameters
@@ -76,7 +74,6 @@ cargo metadata --locked --format-version 1 > /dev/null
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-lean specs/RyjinSpecs.lean
 python3 scripts/release_check.py metadata
 python3 scripts/build_docs.py --check
 python3 scripts/build_llms_txt.py --check

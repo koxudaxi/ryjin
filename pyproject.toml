@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "ryjin"
 version = "0.1.0"
-description = "Formally verified drop-in pytest and unittest execution engine written in Rust"
+description = "Fast drop-in pytest and unittest execution engine written in Rust"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -68,9 +68,8 @@ manifest-path = "crates/ryjin/Cargo.toml"
 module-name = "ryjin"
 strip = true
 # Files outside crates/ that source distributions (`sdist`) must carry for offline builds,
-# formal verification (`lean specs/RyjinSpecs.lean`), docs checks, and release/oracle checks.
+# docs checks, and release/oracle checks.
 include = [
-    { path = "specs/**/*.lean", format = "sdist" },
     { path = "scripts/*.py", format = "sdist" },
     { path = "scripts/tests/**/*.py", format = "sdist" },
     { path = "python/**/*.py", format = "sdist" },

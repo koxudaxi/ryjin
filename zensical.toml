@@ -1,6 +1,6 @@
 [project]
 site_name = "ryjin"
-site_description = "Formally verified drop-in pytest and unittest execution engine written in Rust and Python."
+site_description = "Fast drop-in pytest and unittest execution engine written in Rust and Python."
 site_url = "https://ryjin.koxudaxi.dev"
 repo_name = "koxudaxi/ryjin"
 repo_url = "https://github.com/koxudaxi/ryjin"
@@ -21,7 +21,7 @@ nav = [
     { "CLI Reference" = "cli-reference.md" },
   ]},
   { "Background" = [
-    { "Architecture & Proofs" = "architecture.md" },
+    { "Architecture" = "architecture.md" },
   ]},
 ]
 
