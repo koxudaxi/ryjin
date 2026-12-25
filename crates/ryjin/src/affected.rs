@@ -10,9 +10,179 @@ use ignore::WalkBuilder;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Instant, UNIX_EPOCH};
+
+const PYTEST_CONFIG_FILENAMES: &[&str] = &[
+    "pyproject.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+];
+
+#[derive(Debug, Clone)]
+pub struct GitDiffOutcome {
+    pub changed_files: Vec<PathBuf>,
+    pub force_full_suite: bool,
+    pub git_available: bool,
+}
+
+pub fn is_config_or_root_conftest_rel(rel_posix: &str) -> bool {
+    if rel_posix == "conftest.py" {
+        return true;
+    }
+    let file_name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+    PYTEST_CONFIG_FILENAMES.contains(&file_name)
+}
+
+fn to_rel_posix(root: &Path, path: &Path) -> String {
+    if path.is_absolute() {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else {
+        path.to_string_lossy().replace('\\', "/")
+    }
+}
+
+pub fn requires_full_suite_fallback(root: &Path, changed_paths: &[PathBuf]) -> bool {
+    for cpath in changed_paths {
+        let rel = to_rel_posix(root, cpath);
+        let abs = if cpath.is_absolute() {
+            cpath.clone()
+        } else {
+            root.join(cpath)
+        };
+        if is_config_or_root_conftest_rel(&rel) || !abs.is_file() || !rel.ends_with(".py") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_git_revision(root: &Path, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if root.join(token).exists() || Path::new(token).exists() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if [".py", ".toml", ".ini", ".cfg", ".json", ".yaml", ".yml"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return false;
+    }
+    let rev = format!("{token}^{{commit}}");
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", &rev])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn run_git_nul_list(root: &Path, args: &[&str]) -> Option<Vec<String>> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let entries = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).replace('\\', "/"))
+        .collect();
+    Some(entries)
+}
+
+pub fn collect_git_affected_files(root: &Path, base_ref: Option<&str>) -> GitDiffOutcome {
+    let inside = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !inside {
+        return GitDiffOutcome {
+            changed_files: Vec::new(),
+            force_full_suite: true,
+            git_available: false,
+        };
+    }
+
+    let mut raw_paths: BTreeSet<String> = BTreeSet::new();
+    if let Some(r) = base_ref {
+        let range_triple = format!("{r}...HEAD");
+        if let Some(items) = run_git_nul_list(root, &["diff", "--name-only", "-z", &range_triple]) {
+            raw_paths.extend(items);
+        } else if let Some(items) =
+            run_git_nul_list(root, &["diff", "--name-only", "-z", r, "HEAD"])
+        {
+            raw_paths.extend(items);
+        }
+        if let Some(items) = run_git_nul_list(root, &["diff", "--name-only", "-z", r]) {
+            raw_paths.extend(items);
+        }
+    } else {
+        if let Some(items) = run_git_nul_list(root, &["diff", "--name-only", "-z", "HEAD"]) {
+            raw_paths.extend(items);
+        } else if let Some(items) = run_git_nul_list(root, &["diff", "--name-only", "-z"]) {
+            raw_paths.extend(items);
+        }
+        if let Some(items) = run_git_nul_list(root, &["diff", "--name-only", "--cached", "-z"]) {
+            raw_paths.extend(items);
+        }
+    }
+    if let Some(items) =
+        run_git_nul_list(root, &["ls-files", "--others", "--exclude-standard", "-z"])
+    {
+        raw_paths.extend(items);
+    }
+
+    let mut changed_files = Vec::new();
+    let mut force_full_suite = false;
+    for rel in raw_paths {
+        if rel.split('/').any(|part| {
+            matches!(
+                part,
+                ".ryjin_cache" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+            )
+        }) || rel.ends_with(".pyc")
+            || rel.ends_with(".pyo")
+            || rel.ends_with(".pyd")
+        {
+            continue;
+        }
+        if is_config_or_root_conftest_rel(&rel) {
+            force_full_suite = true;
+            changed_files.push(PathBuf::from(&rel));
+        } else if rel.ends_with(".py") {
+            if !root.join(&rel).is_file() {
+                force_full_suite = true;
+            }
+            changed_files.push(PathBuf::from(&rel));
+        } else if (rel.starts_with("tests/") || rel.starts_with("testing/"))
+            && !rel.ends_with(".md")
+        {
+            force_full_suite = true;
+            changed_files.push(PathBuf::from(&rel));
+        }
+    }
+
+    GitDiffOutcome {
+        changed_files,
+        force_full_suite,
+        git_available: true,
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AffectedSummary {

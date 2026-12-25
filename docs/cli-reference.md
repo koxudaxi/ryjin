@@ -30,10 +30,12 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | `-k`, `--keyword <EXPR>` | Filter tests by keyword expression (3-valued static filter) |
 | `-m`, `--markexpr <EXPR>` | Filter tests by marker expression (3-valued static filter) |
 | `-n`, `--workers`, `--numprocesses <N\|auto>` | Parallel worker count (`auto` / `logical` resolves CPU count; default: `2`) |
-| `--backend <MODE>` | Execution backend: `auto`, `subinterp`, or `fork` |
+| `--backend <MODE>` | Execution backend: `auto`, `subinterp`, `fork`, or `spawn` |
 | `--subinterp` | Shortcut for `--backend subinterp` |
 | `--cold` | Skip starting or reusing the persistent warm daemon |
-| `--affected [PATH...]` | Run only tests affected by changed files (defaults to `git diff --name-only HEAD` when omitted) |
+| `--affected [REF\|PATH...]` | Run only tests affected by changed files or a Git revision (defaults to working tree/staged/untracked changes when omitted; falls back to full suite on config, root `conftest.py`, deleted `.py`, or test-data edits) |
+| `--snapshot-update` | Record and atomically update built-in `ryjin.snapshot()` expectations via `heki_ast` |
+| `--inline-snapshot <MODE>` | Forward third-party `inline-snapshot` mode (`create`/`fix`/`update` keep file affinity and serialize write-back; `review` forwards to single-process `pytest`) |
 | `--cov[=SRC]` | Enable `sys.monitoring` line coverage (optionally restricting source path) |
 | `--no-cov` | Disable coverage and clear `--cov-report` / `--cov-fail-under` |
 | `--cov-report <SPEC>` | Coverage report format: `term`, `term-missing`, `xml[:PATH]`, `lcov[:PATH]`, `json[:PATH]` |
@@ -58,8 +60,8 @@ Usage: ryjin [OPTIONS] [PATHS]...
 
 Passing `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`, `--collect-only` / `--co`,
 `--lf`, `--ff`, `--nf`, `--sw`, `--fixtures`, `--markers`, `--setup-*`, `--cache-*`, `--junitxml`,
-`-p`, IDE runner scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or any unknown third-party flag
-forwards the command directly to single-process `pytest`.
+`--inline-snapshot=review`, `-p`, IDE runner scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or
+any unknown third-party flag forwards the command directly to single-process `pytest`.
 
 ## `ryjin collect`
 

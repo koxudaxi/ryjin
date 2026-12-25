@@ -395,6 +395,8 @@ pub struct PruneAuditSummary {
     pub zero_assert_files: Vec<String>,
     pub stateful_order_locked_files: Vec<String>,
     pub requires_process_isolation: bool,
+    pub has_empty_snapshot_call: bool,
+    pub uses_inline_snapshot: bool,
 }
 
 pub fn audit_and_prune_test_files(
@@ -518,6 +520,8 @@ pub fn audit_and_prune_test_files_with_ignores(
         zero_assert: bool,
         stateful_order_locked: bool,
         proc_global_hazard: bool,
+        has_empty_snapshot_call: bool,
+        uses_inline_snapshot: bool,
     }
 
     let audits: Vec<FileAudit> = all_py
@@ -629,6 +633,13 @@ pub fn audit_and_prune_test_files_with_ignores(
                         .as_ref()
                         .is_some_and(|m| suite_has_global_stmt(m.suite())));
 
+            let has_empty_snapshot_call = (keep_test || is_conftest)
+                && parsed.as_ref().is_some_and(|m| {
+                    crate::snapshot::stmt_has_empty_inline_snapshot_call(m.suite())
+                });
+            let uses_inline_snapshot = (keep_test || is_conftest)
+                && (src.contains("inline_snapshot") || src.contains("inline-snapshot"));
+
             Some(FileAudit {
                 rel,
                 is_test,
@@ -637,6 +648,8 @@ pub fn audit_and_prune_test_files_with_ignores(
                 zero_assert,
                 stateful_order_locked,
                 proc_global_hazard,
+                has_empty_snapshot_call,
+                uses_inline_snapshot,
             })
         })
         .collect();
@@ -646,6 +659,8 @@ pub fn audit_and_prune_test_files_with_ignores(
     let mut zero_assert_files = Vec::new();
     let mut stateful_order_locked_files = Vec::new();
     let mut requires_process_isolation = false;
+    let mut has_empty_snapshot_call = false;
+    let mut uses_inline_snapshot = false;
 
     for a in audits {
         if a.zero_assert && !has_explicit_node_ids {
@@ -653,6 +668,12 @@ pub fn audit_and_prune_test_files_with_ignores(
         }
         if a.stateful_order_locked {
             stateful_order_locked_files.push(a.rel.clone());
+        }
+        if a.has_empty_snapshot_call {
+            has_empty_snapshot_call = true;
+        }
+        if a.uses_inline_snapshot {
+            uses_inline_snapshot = true;
         }
         if a.is_conftest && a.proc_global_hazard {
             requires_process_isolation = true;
@@ -677,6 +698,8 @@ pub fn audit_and_prune_test_files_with_ignores(
             zero_assert_files: Vec::new(),
             stateful_order_locked_files,
             requires_process_isolation,
+            has_empty_snapshot_call,
+            uses_inline_snapshot,
         };
     }
 
@@ -689,6 +712,8 @@ pub fn audit_and_prune_test_files_with_ignores(
         zero_assert_files,
         stateful_order_locked_files,
         requires_process_isolation,
+        has_empty_snapshot_call,
+        uses_inline_snapshot,
     }
 }
 

@@ -116,6 +116,8 @@ jobs:
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: ${{ runner.os == 'Windows' && 'true' || 'false' }}
         run: uv run --only-group tests --isolated cargo test --workspace --locked
+      - name: Run release script unit tests
+        run: uv run --only-group tests --isolated pytest scripts/tests
       - name: Check repository metadata and invariants
         shell: bash
         run: python scripts/release_check.py metadata

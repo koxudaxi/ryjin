@@ -72,7 +72,8 @@ strip = true
 include = [
     { path = "specs/**/*.lean", format = "sdist" },
     { path = "scripts/*.py", format = "sdist" },
-    { path = "python/ryjin/**/*.py", format = "sdist" },
+    { path = "scripts/tests/**/*.py", format = "sdist" },
+    { path = "python/**/*.py", format = "sdist" },
     { path = "docs/**/*.md", format = "sdist" },
     { path = "zensical.toml", format = "sdist" },
     { path = "ARCHITECTURE.md", format = "sdist" },

@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import re
 import sys
 import tomllib
@@ -24,21 +25,46 @@ from pathlib import Path
 from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent.parent
+
 RELEASE_VERSION = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?"
 )
+PRE_RELEASES = ("alpha", "beta", "rc")
 ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-PYTHON_VERSION_RE = re.compile(r'^(__version__\s*=\s*")([^"]+)(")', re.MULTILINE)
+
+TOML_TABLE_HEADER = re.compile(r"^\[", re.MULTILINE)
+VERSION_LINE = re.compile(r'^version = "(?P<value>[^"]*)"$', re.MULTILINE)
+PYTHON_VERSION_RE = re.compile(r'^(__version__\s*=\s*")(?P<value>[^"]+)(")', re.MULTILINE)
 CARGO_LOCK_RYJIN_RE = re.compile(
-    r'(\[\[package\]\]\nname = "ryjin"\nversion = ")([^"]+)(")', re.MULTILINE
+    r'^\[\[package\]\]\nname = "ryjin"\nversion = "(?P<value>[^"]*)"\n(?!source = )',
+    re.MULTILINE,
 )
+
+UNRELEASED_HEADING = re.compile(r"^## \[(?P<version>[^\]]+)\] - Unreleased$", re.MULTILINE)
+RELEASED_HEADING = re.compile(
+    r"^## \[(?P<version>[^\]]+)\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$", re.MULTILINE
+)
+UNRELEASED_SECTION = re.compile(r"^## \[Unreleased\]", re.MULTILINE | re.IGNORECASE)
+LINK_DEFINITION = re.compile(r"^\[(?P<label>[^\]]+)\]: (?P<url>\S+)$", re.MULTILINE)
+
+WORKSPACE_VERSION = "crates/ryjin/Cargo.toml"
 
 
 def fail(msg: str) -> NoReturn:
     sys.exit(f"cannot set release version: {msg}")
 
 
-def manifest_versions(root: Path) -> dict[str, str]:
+def version_order(version: str, where: str) -> tuple[int, ...]:
+    """Return a sort key matching Cargo (SemVer) and PyPI (PEP 440) release ordering."""
+    match = RELEASE_VERSION.fullmatch(version)
+    if match is None:
+        fail(f"{where}: {version!r} is not a valid SemVer/PEP 440 release version")
+    major, minor, patch, _, kind, number = match.groups()
+    pre = (PRE_RELEASES.index(kind), int(number)) if kind else (len(PRE_RELEASES), 0)
+    return int(major), int(minor), int(patch), *pre
+
+
+def manifest_versions(root: Path = ROOT) -> dict[str, str]:
     """Return the ryjin version declared by each release manifest."""
     cargo_p = root / "crates" / "ryjin" / "Cargo.toml"
     pyproj_p = root / "pyproject.toml"
@@ -56,71 +82,143 @@ def manifest_versions(root: Path) -> dict[str, str]:
     lock_match = CARGO_LOCK_RYJIN_RE.search(lock_p.read_text(encoding="utf-8"))
     if lock_match is None:
         fail("Cargo.lock: package `ryjin` entry not found")
-    versions["Cargo.lock"] = lock_match.group(2)
+    versions["Cargo.lock"] = lock_match.group("value")
 
     if not init_p.is_file():
         fail("python/ryjin/__init__.py not found")
     py_match = PYTHON_VERSION_RE.search(init_p.read_text(encoding="utf-8"))
     if py_match is None:
         fail("python/ryjin/__init__.py: `__version__` assignment not found")
-    versions["python/ryjin/__init__.py"] = py_match.group(2)
+    versions["python/ryjin/__init__.py"] = py_match.group("value")
     return versions
 
 
+def table_span(text: str, header: str, file: str) -> tuple[int, int]:
+    headers = list(re.finditer(rf"^\[{re.escape(header)}\]$", text, re.MULTILINE))
+    if len(headers) != 1:
+        fail(f"{file}: expected one `[{header}]` table, found {len(headers)}")
+    start = headers[0].end()
+    following = TOML_TABLE_HEADER.search(text, start)
+    return start, following.start() if following else len(text)
+
+
+def replace_value(
+    text: str, pattern: re.Pattern[str], value: str, where: str, span: tuple[int, int] | None = None
+) -> str:
+    start, end = span or (0, len(text))
+    matches = list(pattern.finditer(text, start, end))
+    if len(matches) != 1:
+        fail(f"{where}: expected one match for `{pattern.pattern}`, found {len(matches)}")
+    match = matches[0]
+    return text[: match.start("value")] + value + text[match.end("value") :]
+
+
 def update_ryjin_crate_toml(text: str, version: str) -> str:
-    text, n_pkg = re.subn(
-        r'(name\s*=\s*"ryjin"\s+version\s*=\s*")[^"]+(")',
-        rf"\g<1>{version}\2",
-        text,
-        count=1,
-    )
-    if n_pkg != 1:
-        fail("crates/ryjin/Cargo.toml: could not update [package] version")
-    return text
+    span = table_span(text, "package", "crates/ryjin/Cargo.toml")
+    return replace_value(text, VERSION_LINE, version, "crates/ryjin/Cargo.toml `[package]`", span)
 
 
 def update_pyproject_toml(text: str, version: str) -> str:
-    text, n = re.subn(
-        r'(\[project\]\s+name\s*=\s*"ryjin"\s+version\s*=\s*")[^"]+(")',
-        rf"\g<1>{version}\2",
-        text,
-        count=1,
-    )
-    if n != 1:
-        fail("pyproject.toml: could not update [project] version")
-    return text
+    span = table_span(text, "project", "pyproject.toml")
+    return replace_value(text, VERSION_LINE, version, "pyproject.toml `[project]`", span)
 
 
 def update_cargo_lock(text: str, version: str) -> str:
-    text, n = CARGO_LOCK_RYJIN_RE.subn(rf"\g<1>{version}\2", text, count=1)
-    if n != 1:
-        fail("Cargo.lock: package `ryjin` entry not found")
-    return text
+    return replace_value(text, CARGO_LOCK_RYJIN_RE, version, "Cargo.lock `ryjin`")
 
 
 def update_python_init(text: str, version: str) -> str:
-    text, n = PYTHON_VERSION_RE.subn(rf"\g<1>{version}\3", text, count=1)
-    if n != 1:
-        fail("python/ryjin/__init__.py: could not update `__version__`")
+    return replace_value(
+        text, PYTHON_VERSION_RE, version, "python/ryjin/__init__.py `__version__`"
+    )
+
+
+def link_definition(text: str, label: str) -> re.Match[str] | None:
+    named = [m for m in LINK_DEFINITION.finditer(text) if m["label"].lower() == label.lower()]
+    if len(named) > 1:
+        fail(f"CHANGELOG.md: [{label}] is defined {len(named)} times")
+    return named[0] if named else None
+
+
+def with_url(text: str, definition: re.Match[str], url: str) -> str:
+    return text[: definition.start("url")] + url + text[definition.end("url") :]
+
+
+def with_new_link(text: str, label: str, url: str) -> str:
+    definitions = list(LINK_DEFINITION.finditer(text))
+    line = f"[{label}]: {url}\n"
+    before = [m for m in definitions if label == "Unreleased" or m["label"].lower() != "unreleased"]
+    if before:
+        return text[: before[0].start()] + line + text[before[0].start() :]
+    if definitions:
+        end = definitions[-1].end()
+        return text[:end] + "\n" + line.rstrip("\n") + text[end:]
+    return text.rstrip("\n") + "\n\n" + line
+
+
+def released_link(text: str, version: str, heading: re.Match[str], repository: str) -> str:
+    tag = f"v{version}"
+    definition = link_definition(text, version)
+    if definition is None:
+        previous = RELEASED_HEADING.search(text, heading.end())
+        if previous is None:
+            return with_new_link(text, version, f"{repository}/releases/tag/{tag}")
+        return with_new_link(text, version, f"{repository}/compare/v{previous['version']}...{tag}")
+    if definition["url"].endswith("...HEAD"):
+        return with_url(text, definition, definition["url"].removesuffix("HEAD") + tag)
     return text
 
 
-def update_changelog(text: str, version: str, date: str) -> str:
-    heading = f"## [{version}] - Unreleased"
-    dated = f"## [{version}] - {date}"
-    if dated in text:
-        return text
-    if heading not in text:
-        fail(f"CHANGELOG.md: `{heading}` heading not found")
-    return text.replace(heading, dated, 1)
+def dated_changelog(text: str, version: str, date: str, repository: str) -> str:
+    """Date the release heading and update version and `[Unreleased]` comparison links."""
+    released = [m for m in RELEASED_HEADING.finditer(text) if m["version"] == version]
+    if not released:
+        first = UNRELEASED_HEADING.search(text)
+        if first is None:
+            fail(f"CHANGELOG.md: no `## [{version}] - Unreleased` heading to date")
+        if first["version"] != version:
+            found = first["version"]
+            fail(f"CHANGELOG.md: the first unreleased section is [{found}], not [{version}]")
+        text = text[: first.start()] + f"## [{version}] - {date}" + text[first.end() :]
+        released = [m for m in RELEASED_HEADING.finditer(text) if m["version"] == version]
+    text = released_link(text, version, released[0], repository)
+    if UNRELEASED_SECTION.search(text):
+        url = f"{repository}/compare/v{version}...HEAD"
+        unreleased = link_definition(text, "Unreleased")
+        text = (
+            with_new_link(text, "Unreleased", url)
+            if unreleased is None
+            else with_url(text, unreleased, url)
+        )
+    return text
 
 
-def apply_version(root: Path, version: str, changelog_date: str | None) -> None:
-    if not RELEASE_VERSION.fullmatch(version):
-        fail(f"{version!r} is not a valid SemVer/PEP 440 release version")
-    if changelog_date is not None and not ISO_DATE.fullmatch(changelog_date):
-        fail(f"{changelog_date!r} is not YYYY-MM-DD")
+def check_written(
+    cargo_text: str,
+    pyproject_text: str,
+    lock_text: str,
+    init_text: str,
+    version: str,
+) -> None:
+    declared: dict[str, str] = {
+        "crates/ryjin/Cargo.toml": tomllib.loads(cargo_text)["package"]["version"],
+        "pyproject.toml": tomllib.loads(pyproject_text)["project"]["version"],
+    }
+    lock_match = CARGO_LOCK_RYJIN_RE.search(lock_text)
+    if lock_match is None:
+        fail("Cargo.lock: package `ryjin` entry missing after update")
+    declared["Cargo.lock"] = lock_match.group("value")
+    py_match = PYTHON_VERSION_RE.search(init_text)
+    if py_match is None:
+        fail("python/ryjin/__init__.py: `__version__` missing after update")
+    declared["python/ryjin/__init__.py"] = py_match.group("value")
 
+    if wrong := {where: value for where, value in declared.items() if value != version}:
+        listing = "\n".join(f"  {where}: {value}" for where, value in wrong.items())
+        fail(f"these entries do not declare {version}:\n{listing}")
+
+
+def release_files(root: Path, version: str, changelog_date: str | None) -> dict[Path, str]:
     cargo_p = root / "crates" / "ryjin" / "Cargo.toml"
     pyproj_p = root / "pyproject.toml"
     lock_p = root / "Cargo.lock"
@@ -131,30 +229,58 @@ def apply_version(root: Path, version: str, changelog_date: str | None) -> None:
     new_pyproj = update_pyproject_toml(pyproj_p.read_text(encoding="utf-8"), version)
     new_lock = update_cargo_lock(lock_p.read_text(encoding="utf-8"), version)
     new_init = update_python_init(init_p.read_text(encoding="utf-8"), version)
-    new_chg = (
-        update_changelog(chg_p.read_text(encoding="utf-8"), version, changelog_date)
-        if changelog_date
-        else None
-    )
+    check_written(new_cargo, new_pyproj, new_lock, new_init, version)
 
-    assert tomllib.loads(new_cargo)["package"]["version"] == version
-    assert tomllib.loads(new_pyproj)["project"]["version"] == version
+    written: dict[Path, str] = {
+        cargo_p: new_cargo,
+        pyproj_p: new_pyproj,
+        lock_p: new_lock,
+        init_p: new_init,
+    }
+    if changelog_date is not None:
+        repository = tomllib.loads(new_cargo)["package"]["repository"].rstrip("/")
+        changelog = chg_p.read_text(encoding="utf-8")
+        written[chg_p] = dated_changelog(changelog, version, changelog_date, repository)
+    return written
 
-    cargo_p.write_text(new_cargo, encoding="utf-8", newline="\n")
-    pyproj_p.write_text(new_pyproj, encoding="utf-8", newline="\n")
-    lock_p.write_text(new_lock, encoding="utf-8", newline="\n")
-    init_p.write_text(new_init, encoding="utf-8", newline="\n")
-    if new_chg is not None:
-        chg_p.write_text(new_chg, encoding="utf-8", newline="\n")
+
+def release_date(text: str) -> str:
+    try:
+        if ISO_DATE.fullmatch(text):
+            return datetime.date.fromisoformat(text).isoformat()
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(f"not a date in the form YYYY-MM-DD: {text!r}")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("version", help="Release version without leading `v` (e.g. 0.1.0)")
-    parser.add_argument("--changelog", help="UTC publish date YYYY-MM-DD for CHANGELOG.md")
+    parser.add_argument(
+        "--changelog",
+        metavar="DATE",
+        type=release_date,
+        help="UTC publish date YYYY-MM-DD for CHANGELOG.md",
+    )
     parser.add_argument("--root", type=Path, default=ROOT, help="Workspace root directory")
     args = parser.parse_args(argv)
-    apply_version(args.root.resolve(), args.version, args.changelog)
+    if not RELEASE_VERSION.fullmatch(args.version):
+        fail(
+            f"{args.version!r} is not a version in the form MAJOR.MINOR.PATCH, optionally "
+            "followed by -alpha.N, -beta.N, or -rc.N"
+        )
+    root = args.root.resolve()
+    if args.changelog is not None:
+        declared = manifest_versions(root)[WORKSPACE_VERSION]
+        if version_order(declared, WORKSPACE_VERSION) > version_order(args.version, "the release"):
+            print(f"{args.version}: the manifests declare the later {declared}; nothing to change.")
+            return 0
+    changed: list[str] = []
+    for path, text in release_files(root, args.version, args.changelog).items():
+        if path.read_text(encoding="utf-8") != text:
+            path.write_text(text, encoding="utf-8", newline="\n")
+            changed.append(path.name)
+    print(f"{args.version}: {'wrote ' + ', '.join(changed) if changed else 'nothing to change'}.")
     return 0
 
 

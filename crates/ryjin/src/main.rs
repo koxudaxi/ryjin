@@ -3,10 +3,9 @@ use clap::{Parser, Subcommand};
 use rustc_hash::FxHashMap;
 use ryjin::cli::{self, RandomlySeed, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
-use ryjin::{affected, collector, coverage, daemon, dev, doctor, pure_opt, watch};
+use ryjin::{affected, collector, coverage, daemon, dev, doctor, pure_opt, snapshot, watch};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -127,30 +126,13 @@ enum Commands {
 fn resolve_effective_backend(backend: &str, subinterp_flag: bool) -> &'static str {
     if subinterp_flag || backend == "subinterp" {
         "subinterp"
+    } else if backend == "spawn" {
+        "spawn"
     } else if backend == "fork" {
         "fork"
     } else {
         "auto"
     }
-}
-
-fn git_modified_python_files(root: &Path) -> Vec<PathBuf> {
-    let Ok(out) = Command::new("git")
-        .args(["diff", "--name-only", "HEAD"])
-        .current_dir(root)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|ln| ln.ends_with(".py") && root.join(ln).is_file())
-        .map(PathBuf::from)
-        .collect()
 }
 
 fn extract_cov_file_lines(resp: &serde_json::Value) -> FxHashMap<String, Vec<u32>> {
@@ -212,14 +194,87 @@ fn persist_unit_durations(root: &Path, resp: &serde_json::Value) {
     }
 }
 
-fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
+fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> {
     let t_wall = Instant::now();
+    let effective_inline_snapshot = cfg
+        .inline_snapshot
+        .clone()
+        .or_else(|| snapshot::read_configured_inline_snapshot_mode(root, &cfg.override_ini));
+    if effective_inline_snapshot
+        .as_deref()
+        .is_some_and(|mode| mode.split(',').any(|m| m.trim() == "review"))
+    {
+        let (_root_override, python, jb_runner_script, pytest_args) =
+            cli::strip_ryjin_flags_for_passthrough(raw_args);
+        let py = cfg.python.as_deref().or(python.as_deref());
+        let status =
+            daemon::run_passthrough_pytest(root, py, &pytest_args, jb_runner_script.as_deref())?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        return Ok(());
+    }
+
     let effective_backend = resolve_effective_backend(&cfg.backend, cfg.subinterp);
     let user_paths_was_empty = cfg.paths.is_empty();
     let mut targets = cfg.paths.clone();
-    let mut changed_files = cfg.affected.clone();
-    if cfg.affected_from_git && changed_files.is_empty() {
-        changed_files = git_modified_python_files(root);
+    let mut changed_files: Vec<PathBuf> = Vec::new();
+    let mut force_full_suite = false;
+    let affected_active = cfg.affected_from_git || !cfg.affected.is_empty();
+    if affected_active {
+        if cfg.affected_from_git && cfg.affected.is_empty() {
+            let gd = affected::collect_git_affected_files(root, None);
+            if gd.git_available && !gd.force_full_suite && gd.changed_files.is_empty() {
+                let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                if cfg.llm {
+                    println!(
+                        "{}",
+                        json!({
+                            "t": "summary",
+                            "passed": 0,
+                            "failed": 0,
+                            "skipped": 0,
+                            "affected_files": 0,
+                            "wall_ms": (wall_ms * 100.0).round() / 100.0
+                        })
+                    );
+                } else {
+                    println!("ryjin: 0 tests affected (no changed Python or config files)");
+                }
+                return Ok(());
+            }
+            changed_files = gd.changed_files;
+            force_full_suite = gd.force_full_suite;
+        } else if cfg.affected.len() == 1
+            && affected::is_git_revision(root, &cfg.affected[0].to_string_lossy())
+        {
+            let rev = cfg.affected[0].to_string_lossy();
+            let gd = affected::collect_git_affected_files(root, Some(&rev));
+            if gd.git_available && !gd.force_full_suite && gd.changed_files.is_empty() {
+                let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                if cfg.llm {
+                    println!(
+                        "{}",
+                        json!({
+                            "t": "summary",
+                            "passed": 0,
+                            "failed": 0,
+                            "skipped": 0,
+                            "affected_files": 0,
+                            "wall_ms": (wall_ms * 100.0).round() / 100.0
+                        })
+                    );
+                } else {
+                    println!("ryjin: 0 tests affected relative to {rev}");
+                }
+                return Ok(());
+            }
+            changed_files = gd.changed_files;
+            force_full_suite = gd.force_full_suite;
+        } else {
+            changed_files = cfg.affected.clone();
+            force_full_suite = affected::requires_full_suite_fallback(root, &changed_files);
+        }
     }
     let mut graph_ms = 0.0;
     let mut pending_green_hashes: Vec<(String, String)> = Vec::new();
@@ -227,9 +282,10 @@ fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
         && cfg.keyword.is_none()
         && cfg.markexpr.is_none()
         && cfg.ignores.is_empty()
-        && cfg.shard.is_none();
+        && cfg.shard.is_none()
+        && !cfg.snapshot_update;
 
-    if !changed_files.is_empty() {
+    if !force_full_suite && !changed_files.is_empty() {
         match pure_opt::check_semantic_early_cutoff(root, &changed_files) {
             EarlyCutoffOutcome::CutoffHit {
                 elapsed_ms,
@@ -359,6 +415,10 @@ fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
         "warnings": cfg.warnings,
         "zero_assert_files": audit.zero_assert_files,
         "stateful_order_locked_files": audit.stateful_order_locked_files,
+        "inline_snapshot_mode": effective_inline_snapshot,
+        "has_empty_snapshot_call": audit.has_empty_snapshot_call,
+        "uses_inline_snapshot": audit.uses_inline_snapshot,
+        "snapshot_update": cfg.snapshot_update,
         "timeout_sec": cfg.timeout_sec,
         "shard": shard_val,
         "randomly_seed": seed_val,
@@ -407,6 +467,15 @@ fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
         pure_opt::record_green_hashes(root, &pending_green_hashes);
     }
 
+    let mut snap_outcome = snapshot::SnapshotPatchOutcome::default();
+    if cfg.snapshot_update {
+        let observations: Vec<snapshot::SnapshotObservation> = resp
+            .get("snapshot_updates")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        snap_outcome = snapshot::apply_snapshot_updates(root, &observations)?;
+    }
+
     // Rust rayon coverage reporter + `--cov-fail-under` gate
     let mut cov_pct_opt: Option<f64> = None;
     let mut cov_term = String::new();
@@ -445,15 +514,28 @@ fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
                 println!("{ev}");
             }
         }
+        for conflict in &snap_outcome.conflicts {
+            println!(
+                "{}",
+                json!({
+                    "t": "fail",
+                    "id": "<snapshot-conflict>",
+                    "msg": conflict,
+                })
+            );
+        }
         let mut summary = json!({
             "t": "summary",
             "backend": backend_used,
             "passed": passed,
-            "failed": failed,
+            "failed": failed + snap_outcome.conflicts.len() as u64,
             "skipped": skipped,
             "cov_lines_hit": resp["cov_lines_hit"],
             "wall_ms": (wall_ms * 100.0).round() / 100.0,
         });
+        if cfg.snapshot_update {
+            summary["snapshots_updated"] = json!(snap_outcome.snapshots_updated);
+        }
         if let Some(pct) = cov_pct_opt {
             summary["cov_pct"] = json!((pct * 100.0).round() / 100.0);
         }
@@ -484,6 +566,9 @@ fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
                     println!("  locals: {loc}");
                 }
             }
+        }
+        for conflict in &snap_outcome.conflicts {
+            println!("FAIL <snapshot-conflict>\n{conflict}");
         }
         if !cov_term.is_empty() {
             print!("{cov_term}");
@@ -517,6 +602,13 @@ fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
         println!(
             "ryjin: {passed} passed, {failed} failed, {skipped} skipped in {wall_ms:.1} ms{opt_note}{cov_note}"
         );
+        if cfg.snapshot_update {
+            println!(
+                "ryjin: updated {} snapshot(s) across {} file(s)",
+                snap_outcome.snapshots_updated,
+                snap_outcome.files_updated.len()
+            );
+        }
         if cov_fail_under_failed && let Some(th) = cfg.cov_fail_under {
             eprintln!(
                 "FAIL Required test coverage of {th:.1}% not reached. Total coverage: {:.1}%",
@@ -525,7 +617,7 @@ fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
         }
     }
 
-    if failed > 0 {
+    if failed > 0 || !snap_outcome.conflicts.is_empty() {
         std::process::exit(1);
     }
     if cov_fail_under_failed {
@@ -758,7 +850,7 @@ fn main() -> Result<()> {
                     Some(r) => r.canonicalize()?,
                     None => default_root,
                 };
-                execute_run(&root, &cfg)?;
+                execute_run(&root, &cfg, &args)?;
             }
         },
     }
@@ -776,6 +868,7 @@ mod tests {
         assert_eq!(resolve_effective_backend("auto", true), "subinterp");
         assert_eq!(resolve_effective_backend("subinterp", false), "subinterp");
         assert_eq!(resolve_effective_backend("fork", false), "fork");
+        assert_eq!(resolve_effective_backend("spawn", false), "spawn");
         assert_eq!(resolve_effective_backend("fork", true), "subinterp");
     }
 }

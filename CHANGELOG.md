@@ -18,9 +18,19 @@ All notable changes to ryjin are documented here. The format follows
   zero-`assert` AST bypass, fixture-scope grouping and chunked work queues, and semantic early
   cutoff while preserving class-field and signature annotations.
 - Parallel worker host auto-selecting the fork-free sub-interpreter backend (`subinterp`,
-  `PEP 734` `concurrent.interpreters`) on Python 3.14+ and the fork backend (`fork`, copy-on-write
-  `fork` / in-process serial fallback) on Python 3.11-3.13, with static routing for
-  OS-process-global mutations and clean fallback for single-phase C-extensions.
+  `PEP 734` `concurrent.interpreters`) on Python 3.14+, copy-on-write `fork` on POSIX Python
+  3.11-3.13, and an isolated parallel `spawn` subprocess worker pool (`--backend spawn`) on
+  Windows Python 3.11-3.13 or multi-threaded parents, with static routing for OS-process-global
+  mutations and clean fallback for single-phase C-extensions.
+- Git-aware `--affected` (`ryjin --affected` and `ryjin --affected <git_ref>`) with conservative
+  full-suite fallback for pytest config files, root `conftest.py`, deleted Python files, and test
+  fixture data edits, plus source-line introspection guards (`getsource`, `getsourcelines`,
+  `linecache`, `f_lineno`, `co_firstlineno`).
+- Dual snapshot testing support: built-in zero-dependency `from ryjin import snapshot` with
+  parallel-safe `--snapshot-update` atomic reverse-offset patching via `heki_ast` (including
+  loop/parametrize conflict rejection) and smart `inline-snapshot` integration (auto-disable when
+  no empty `snapshot()` exists, file-affinity grouping with serialized `pytest_sessionfinish`
+  write-backs for `create`/`fix`/`update`, and passthrough for `review`).
 - Cross-platform persistent warm daemon (`ryjin daemon`) using Unix Domain Sockets on Linux and
   macOS and authenticated loopback TCP on Windows (`RYJIN_DAEMON_TRANSPORT=tcp`), with `.venv`
   symlink preservation and stat-based freshness eviction.

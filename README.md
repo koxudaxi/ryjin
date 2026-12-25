@@ -20,24 +20,30 @@ capture without editing code, or `ryjin watch --dap` for interactive debugging.
 
 ## Quick start
 
-ryjin ships prebuilt wheels for Linux, macOS, and Windows with no Rust toolchain required. Run it in
-any repository that already has `pytest`:
+ryjin ships prebuilt wheels for Linux, macOS, and Windows with no Rust toolchain required. Install
+or run it directly in any repository that already has `pytest`:
 
 ```console
+$ uv tool install ryjin
+$ pip install ryjin
 $ uvx ryjin
 ```
 
 When no subcommand is given, ryjin runs your suite directly (`ryjin` is equivalent to `ryjin run`).
 On Python 3.14+ it auto-selects the fork-free sub-interpreter backend (`subinterp`,
 `concurrent.interpreters` with isolated heaps across Linux, macOS, and Windows); on Python 3.11-3.13,
-or when static AST analysis detects OS-process-global mutations or single-phase C-extensions, it
-routes transparently to the fork backend (`fork`, copy-on-write `fork` / in-process serial fallback).
+it uses copy-on-write `fork` on POSIX or isolated parallel `spawn` subprocess workers on Windows and
+when parent threads > 1 (`--backend {auto,subinterp,fork,spawn}`). Static AST analysis also routes
+OS-process-global mutations and single-phase C-extensions to process-isolated backends.
 
 ```console
 $ uvx ryjin -n auto --cov --cov-report=term-missing
-$ uvx ryjin --affected src/pkg/orders.py --llm --locals
+$ uvx ryjin --affected
+$ uvx ryjin --affected origin/main
 $ uvx ryjin --cold -n 2 --shard 1/4 --cov
+$ uvx ryjin --llm --locals
 $ uvx ryjin --probe pkg.orders:compute_total --vars amount,discount --llm
+$ uvx ryjin --snapshot-update -n auto
 ```
 
 Unknown third-party flags, `--pdb`, `-s`, and IDE runners (`vscode_pytest`, `_jb_pytest_runner.py`)
@@ -64,6 +70,12 @@ ryjin eliminates repetitive edit-run-add-`print` cycles for both people and codi
 - **No-edit live probing**: `--probe module:qualname` or `--probe file.py:line` uses
   `sys.monitoring` (`PROBE_TOOL_ID = 3`) restricted to the target `CodeType`, disabling itself
   after `--max-hits` so non-target code runs at native speed.
+- **Snapshot testing**: use the zero-dependency built-in `from ryjin import snapshot` with
+  `ryjin --snapshot-update` for parallel-safe updates patched atomically via `heki_ast`
+  (loop/parametrize conflicts are rejected without modifying source files). Repositories using
+  third-party `inline-snapshot` get automatic `--inline-snapshot=disable` optimization when no
+  empty `snapshot()` call is present, file-affinity grouping with serialized write-backs for
+  `create`/`fix`/`update`, and passthrough for `review`.
 - **Interactive watch & DAP**: `ryjin watch --dap --break-on-fail` debounces edits with semantic
   early cutoff and serves an embedded Debug Adapter Protocol endpoint (`DEBUGGER_ID = 0`).
 - **App supervisor & live attach**: `ryjin dev --cmd "python -m app"` runs background affected
@@ -73,6 +85,13 @@ ryjin eliminates repetitive edit-run-add-`print` cycles for both people and codi
 - **Pydantic AI V2 integration**: the wheel bundles `ryjin.pydantic_ai.RyjinCapability` (zero
   required dependencies; `pydantic-ai` is optional) exposing `ryjin_test`, `ryjin_probe`, and a
   post-edit hook.
+
+```python
+from ryjin import snapshot
+
+def test_total() -> None:
+    assert {"total": 42} == snapshot({"total": 42})
+```
 
 ```python
 from pydantic_ai import Agent

@@ -7,9 +7,11 @@ import shutil
 import sys
 from pathlib import Path
 
+from .snapshot import snapshot
+
 __version__ = "0.1.0"
 
-__all__ = ["__version__", "find_ryjin_binary"]
+__all__ = ["__version__", "find_ryjin_binary", "snapshot"]
 
 
 def _candidate_names() -> tuple[str, ...]:

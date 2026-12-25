@@ -77,6 +77,8 @@ pub struct RunConfig {
     pub cold: bool,
     pub affected: Vec<PathBuf>,
     pub affected_from_git: bool,
+    pub inline_snapshot: Option<String>,
+    pub snapshot_update: bool,
     pub timeout_sec: Option<f64>,
     pub shard: Option<(usize, usize)>,
     pub randomly_seed: Option<RandomlySeed>,
@@ -112,6 +114,8 @@ impl Default for RunConfig {
             cold: false,
             affected: Vec::new(),
             affected_from_git: false,
+            inline_snapshot: None,
+            snapshot_update: false,
             timeout_sec: None,
             shard: None,
             randomly_seed: None,
@@ -244,11 +248,11 @@ fn is_ryjin_only_flag_with_value(arg: &str) -> bool {
 fn is_ryjin_only_bool_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--cold" | "--subinterp" | "--llm" | "--llm-full-tb" | "--locals"
+        "--cold" | "--subinterp" | "--llm" | "--llm-full-tb" | "--locals" | "--snapshot-update"
     )
 }
 
-fn strip_ryjin_flags_for_passthrough(
+pub fn strip_ryjin_flags_for_passthrough(
     raw: &[String],
 ) -> (
     Option<PathBuf>,
@@ -419,11 +423,26 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             }
             "--backend" => {
                 let v = next_value(raw, &mut i, arg)?;
-                if !matches!(v, "auto" | "subinterp" | "fork") {
-                    bail!("invalid --backend `{v}`: expected auto, subinterp, or fork");
+                if !matches!(v, "auto" | "subinterp" | "fork" | "spawn") {
+                    bail!("invalid --backend `{v}`: expected auto, subinterp, fork, or spawn");
                 }
                 cfg.backend = v.to_string();
             }
+            "--inline-snapshot" => {
+                let v = next_value(raw, &mut i, arg)?;
+                if v.split(',').any(|m| m.trim() == "review") {
+                    let (root_override, python, jb_runner_script, pytest_args) =
+                        strip_ryjin_flags_for_passthrough(raw);
+                    return Ok(RunMode::Passthrough {
+                        root_override,
+                        python,
+                        pytest_args,
+                        jb_runner_script,
+                    });
+                }
+                cfg.inline_snapshot = Some(v.to_string());
+            }
+            "--snapshot-update" => cfg.snapshot_update = true,
             "--subinterp" => cfg.subinterp = true,
             "--cold" => cfg.cold = true,
             "--cov" => cfg.cov = true,
@@ -541,10 +560,22 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 } else if let Some(v) = arg.strip_prefix("--numprocesses=") {
                     cfg.workers = resolve_worker_count(v)?;
                 } else if let Some(v) = arg.strip_prefix("--backend=") {
-                    if !matches!(v, "auto" | "subinterp" | "fork") {
-                        bail!("invalid --backend `{v}`: expected auto, subinterp, or fork");
+                    if !matches!(v, "auto" | "subinterp" | "fork" | "spawn") {
+                        bail!("invalid --backend `{v}`: expected auto, subinterp, fork, or spawn");
                     }
                     cfg.backend = v.to_string();
+                } else if let Some(v) = arg.strip_prefix("--inline-snapshot=") {
+                    if v.split(',').any(|m| m.trim() == "review") {
+                        let (root_override, python, jb_runner_script, pytest_args) =
+                            strip_ryjin_flags_for_passthrough(raw);
+                        return Ok(RunMode::Passthrough {
+                            root_override,
+                            python,
+                            pytest_args,
+                            jb_runner_script,
+                        });
+                    }
+                    cfg.inline_snapshot = Some(v.to_string());
                 } else if let Some(v) = arg.strip_prefix("--cov=") {
                     cfg.cov = true;
                     if !v.is_empty() {
@@ -667,10 +698,12 @@ pub fn print_run_help() {
            -k, --keyword <EXPR>         Filter tests by keyword expression\n\
            -m, --markexpr <EXPR>        Filter tests by marker expression\n\
            -n, --workers <N|auto>       Parallel workers (default: 2)\n\
-               --backend <MODE>         auto | subinterp | fork\n\
+               --backend <MODE>         auto | subinterp | fork | spawn\n\
                --subinterp              Shortcut for --backend subinterp\n\
                --cold                   Run without starting the warm daemon\n\
-               --affected [PATH...]     Run only tests affected by changed files\n\
+               --affected [REF|PATH...] Run tests affected by Git diff or changed files\n\
+               --snapshot-update        Update built-in ryjin.snapshot() expectations\n\
+               --inline-snapshot <MODE> Forward inline-snapshot mode (review uses passthrough)\n\
                --cov[=SRC]              Enable sys.monitoring coverage\n\
                --cov-report <SPEC>      term | term-missing | xml[:PATH] | lcov[:PATH] | json[:PATH]\n\
                --cov-fail-under <PCT>   Fail when total coverage is below PCT\n\

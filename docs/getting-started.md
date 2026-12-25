@@ -82,13 +82,41 @@ passed, ryjin exits with `2`.
 
 ## Affected tests and semantic early cutoff
 
-Pass modified files to `--affected` (or omit paths to inspect `git diff --name-only HEAD`):
+Pass modified files or a Git revision to `--affected` (or omit arguments to inspect working-tree,
+staged, and untracked changes):
 
 ```console
 $ ryjin --affected src/pkg/pricing.py
+$ ryjin --affected origin/main
 $ ryjin --affected
 $ ryjin affected --changed src/pkg/pricing.py --json
 ```
+
+When `pyproject.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, root `conftest.py`, a
+deleted `.py` file, or a non-Markdown file under `tests/` / `testing/` changes, ryjin skips early
+cutoff and conservatively runs the full suite. Files referencing `getsource`, `getsourcelines`,
+`linecache`, `f_lineno`, or `co_firstlineno` also bypass comment/whitespace hash normalization.
+
+## Snapshot testing
+
+Use the zero-dependency built-in `from ryjin import snapshot` helper:
+
+```python
+from ryjin import snapshot
+
+def test_payload() -> None:
+    assert {"ok": [1, 2]} == snapshot()
+```
+
+Run `ryjin --snapshot-update -n auto` to populate or update expectations atomically via
+`heki_ast` (reverse byte-offset patching). If a loop or `parametrize` records multiple distinct
+values for the same `snapshot()` call in one run, ryjin reports a conflict and leaves the source
+file untouched.
+
+For projects using third-party `inline-snapshot`, ryjin passes `--inline-snapshot=disable`
+automatically when no empty `snapshot()` call is present, groups tests by file with serialized
+`pytest_sessionfinish` write-backs for `create`/`fix`/`update`, and forwards `review` directly to
+single-process `pytest`.
 
 Before running any Python worker, ryjin computes a semantic AST hash for each edited file. If only
 non-runtime elements changed (such as comments, dead `if TYPE_CHECKING:` blocks proven unmutated,

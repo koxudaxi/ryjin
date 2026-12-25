@@ -59,7 +59,8 @@ $ ryjin --help
 - ryjin executes `pytest` and `unittest` suites on CPython 3.11 through 3.15.
 - On Python 3.14 and newer, ryjin auto-selects fork-free `PEP 734` sub-interpreters
   (`concurrent.interpreters`) across Linux, macOS, and Windows.
-- On Python 3.11 through 3.13, ryjin uses Copy-on-Write fork (POSIX) or in-process execution.
+- On Python 3.11 through 3.13, ryjin uses copy-on-write `fork` on POSIX or isolated parallel
+  `spawn` subprocess workers (`--backend spawn`) on Windows and multi-threaded parent processes.
 - `ryjin attach` uses `PEP 768` (`sys.remote_exec`), which requires Python 3.14 or newer.
 - ryjin resolves `.venv/bin/python` without dereferencing symlinks so CPython preserves
   `pyvenv.cfg` and virtual environment `site-packages`. Pass `--python /path/to/python` to target
