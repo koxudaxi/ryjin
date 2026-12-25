@@ -1128,4 +1128,95 @@ fn inline_snapshot_flag_forwarding_and_review_passthrough() {
         String::from_utf8_lossy(&out_create.stderr)
     );
     assert!(repo.path.join("finish_pid.log").is_file());
+
+    // Configured `--inline-snapshot=review` strips ryjin-only flags before pytest passthrough.
+    let _ = fs::remove_file(repo.path.join("plugin_modes.log"));
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0.0.0\"\n[tool.pytest.ini_options]\naddopts = \"-p no:inline_snapshot -p inline_snapshot.pytest_plugin --inline-snapshot=review\"\n",
+    );
+    let out_review = Command::new(TempRepo::bin())
+        .args([
+            "--root",
+            repo.path.to_str().unwrap(),
+            "--cold",
+            "--llm",
+            "--python",
+            &repo.python,
+        ])
+        .env("PYTHONPATH", &repo.path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run ryjin for configured review passthrough");
+    assert!(
+        out_review.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_review.stdout),
+        String::from_utf8_lossy(&out_review.stderr),
+    );
+    let modes_review = fs::read_to_string(repo.path.join("plugin_modes.log")).unwrap();
+    assert!(
+        modes_review.lines().any(|ln| ln == "review"),
+        "got {modes_review:?}"
+    );
+}
+
+#[test]
+fn review_spawn_collection_divergence_and_large_stderr() {
+    let divergent = TempRepo::new("spawn_divergent_ids");
+    divergent.write(
+        "tests/test_div.py",
+        "import os\nimport pytest\n\n@pytest.mark.parametrize('x', [1], ids=[str(os.getpid())])\ndef test_divergent(x):\n    assert False\n",
+    );
+    let out_div = divergent.run(&[
+        "--backend",
+        "spawn",
+        "-n",
+        "1",
+        "--cold",
+        "--python",
+        &divergent.python,
+    ]);
+    assert!(
+        !out_div.status.success(),
+        "divergent spawn collection must fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_div.stdout),
+        String::from_utf8_lossy(&out_div.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&out_div.stderr).contains("collection diverged"),
+        "expected collection diverged error, got: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_div.stdout),
+        String::from_utf8_lossy(&out_div.stderr),
+    );
+
+    let verbose = TempRepo::new("spawn_large_stderr");
+    verbose.write(
+        "conftest.py",
+        "import os\n\ndef pytest_unconfigure(config):\n    chunk = b'E' * 65536\n    for _ in range(16):\n        os.write(2, chunk)\n",
+    );
+    verbose.write("tests/test_ok.py", "def test_pass():\n    assert True\n");
+    let out_verbose = verbose.run(&[
+        "--backend",
+        "spawn",
+        "-n",
+        "1",
+        "--timeout",
+        "15",
+        "--cold",
+        "--llm",
+        "--python",
+        &verbose.python,
+    ]);
+    assert!(
+        out_verbose.status.success(),
+        "large stderr must not block spawn worker: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_verbose.stdout),
+        String::from_utf8_lossy(&out_verbose.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&out_verbose.stdout).contains("\"passed\":1"),
+        "got stdout={}",
+        String::from_utf8_lossy(&out_verbose.stdout),
+    );
 }

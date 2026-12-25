@@ -382,7 +382,7 @@ def smoke(wheel_path: Path, install: bool, expected: str, python_exe: str | None
                 fail(f"`--probe` emitted no JSONL probe event:\n{probe_run.stdout}{probe_run.stderr}")
 
             # 3. Built-in `ryjin.snapshot` uninitialized failure, `--snapshot-update`, and pass.
-            (proj / "tests" / "test_sample.py").write_text(SNAPSHOT_TEST)
+            (proj / "tests" / "test_sample.py").write_text(SNAPSHOT_TEST, encoding="utf-8")
             uninit = run_cmd(exe, "--root", str(proj), "--cold", "-n", "1", "--python", py_bin)
             if uninit.returncode == 0 or "Uninitialized ryjin.snapshot()" not in uninit.stdout:
                 fail(

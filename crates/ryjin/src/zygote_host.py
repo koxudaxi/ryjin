@@ -3343,6 +3343,7 @@ def _execute_plan_spawned(
         "root": str(root),
         "q_port": q_port,
         "q_token": q_token,
+        "expected_nodeids": [it.nodeid for it in all_items],
         "pinned_nodeids": pinned_nodeids,
         "unit_nodeids": unit_nodeids,
         "targets": opts["targets"],
@@ -3382,6 +3383,7 @@ def _execute_plan_spawned(
     )
     procs: list[subprocess.Popen[bytes]] = []
     w_files: list[str] = []
+    err_files: list[str] = []
     merged_cov: dict[str, set[int]] = {}
     merged_dyn_reach: dict[str, set[str]] = {}
     merged_durations: dict[str, float] = {}
@@ -3398,16 +3400,21 @@ def _execute_plan_spawned(
         with spool_env:
             for w in range(actual_workers):
                 wf = os.path.join(tmp_dir, f"w{w}.pkl")
+                ef = os.path.join(tmp_dir, f"w{w}.stderr")
                 w_files.append(wf)
-                procs.append(
-                    subprocess.Popen(
-                        [sys.executable, host_script, "--spawn-worker", spec_path, str(w), wf],
-                        cwd=str(root),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
+                err_files.append(ef)
+                # Redirect stderr to a file instead of a pipe so verbose workers never block
+                # on OS pipe capacity while the coordinator waits for all subprocesses to exit.
+                with open(ef, "wb") as err_fh:
+                    procs.append(
+                        subprocess.Popen(
+                            [sys.executable, host_script, "--spawn-worker", spec_path, str(w), wf],
+                            cwd=str(root),
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=err_fh,
+                        )
                     )
-                )
 
             if timeout_sec is not None:
                 deadline = time.monotonic() + max(0.0, timeout_sec)
@@ -3442,13 +3449,12 @@ def _execute_plan_spawned(
                     p.wait()
 
             if timed_out_resp is None:
-                for w, (proc, wf) in enumerate(zip(procs, w_files)):
+                for w, (proc, wf, ef) in enumerate(zip(procs, w_files, err_files)):
                     err_txt = ""
-                    if proc.stderr is not None:
-                        try:
-                            err_txt = proc.stderr.read().decode("utf-8", "replace").strip()
-                        except Exception:
-                            pass
+                    try:
+                        err_txt = Path(ef).read_bytes()[-8192:].decode("utf-8", "replace").strip()
+                    except OSError:
+                        pass
                     if proc.returncode != 0:
                         detail = f": {err_txt}" if err_txt else ""
                         worker_errors.append(
@@ -3568,11 +3574,35 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
     if tr is not None:
         plan["cfg"].pluginmanager.unregister(tr)
 
-    nodeid_to_idx = {it.nodeid: idx for idx, it in enumerate(plan["all_items"])}
-    pinned_idxs = [nodeid_to_idx[nid] for nid in spec["pinned_nodeids"] if nid in nodeid_to_idx]
+    collected_nodeids = [it.nodeid for it in plan["all_items"]]
+    expected_nodeids = spec.get("expected_nodeids")
+    if expected_nodeids is not None and collected_nodeids != list(expected_nodeids):
+        missing = sorted(set(expected_nodeids) - set(collected_nodeids))[:5]
+        extra = sorted(set(collected_nodeids) - set(expected_nodeids))[:5]
+        raise RuntimeError(
+            f"spawn worker {wid} collection diverged from coordinator "
+            f"(missing={missing}, extra={extra}, expected={len(expected_nodeids)}, "
+            f"actual={len(collected_nodeids)})"
+        )
+    nodeid_to_indices: dict[str, list[int]] = {}
+    for idx, it in enumerate(plan["all_items"]):
+        nodeid_to_indices.setdefault(it.nodeid, []).append(idx)
+    nodeid_cursor: dict[str, int] = {}
+
+    def _resolve_assigned_nodeid(nid: str) -> int:
+        slots = nodeid_to_indices.get(nid)
+        pos = nodeid_cursor.get(nid, 0)
+        if not slots or pos >= len(slots):
+            raise RuntimeError(
+                f"spawn worker {wid} missing assigned node ID {nid!r} during collection"
+            )
+        nodeid_cursor[nid] = pos + 1
+        return slots[pos]
+
+    pinned_idxs = [_resolve_assigned_nodeid(nid) for nid in spec["pinned_nodeids"]]
     rebuilt_units: list[tuple[str, list[int]]] = []
     for nids in spec["unit_nodeids"]:
-        idxs = [nodeid_to_idx[nid] for nid in nids if nid in nodeid_to_idx]
+        idxs = [_resolve_assigned_nodeid(nid) for nid in nids]
         rebuilt_units.append(("std", idxs))
     plan["pinned_w0"] = pinned_idxs
     plan["units"] = rebuilt_units

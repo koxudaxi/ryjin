@@ -252,7 +252,7 @@ fn is_ryjin_only_bool_flag(arg: &str) -> bool {
     )
 }
 
-fn strip_ryjin_flags_for_passthrough(
+pub fn strip_ryjin_flags_for_passthrough(
     raw: &[String],
 ) -> (
     Option<PathBuf>,

@@ -204,7 +204,11 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         .as_deref()
         .is_some_and(|mode| mode.split(',').any(|m| m.trim() == "review"))
     {
-        let status = daemon::run_passthrough_pytest(root, cfg.python.as_deref(), raw_args, None)?;
+        let (_root_override, python, jb_runner_script, pytest_args) =
+            cli::strip_ryjin_flags_for_passthrough(raw_args);
+        let py = cfg.python.as_deref().or(python.as_deref());
+        let status =
+            daemon::run_passthrough_pytest(root, py, &pytest_args, jb_runner_script.as_deref())?;
         if !status.success() {
             std::process::exit(status.code().unwrap_or(1));
         }

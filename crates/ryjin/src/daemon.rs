@@ -389,8 +389,10 @@ pub fn run_cold_once_with_timeout(
     let run_dir = std::env::temp_dir().join(format!("ryjin_cold_{pid}_{nanos}"));
     ensure_private_dir(&run_dir)?;
     let resp_path = run_dir.join("resp.json");
+    let stderr_path = run_dir.join("stderr.log");
 
     let result = (|| -> Result<Value> {
+        let stderr_file = std::fs::File::create(&stderr_path)?;
         let mut child = Command::new(&py)
             .arg(&script)
             .arg("--cold")
@@ -398,7 +400,7 @@ pub fn run_cold_once_with_timeout(
             .arg(&resp_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
             .spawn()
             .with_context(|| format!("failed to spawn cold runner with {}", py.display()))?;
 
@@ -428,11 +430,13 @@ pub fn run_cold_once_with_timeout(
             let bytes = std::fs::read(&resp_path)?;
             return Ok(serde_json::from_slice(&bytes)?);
         }
-        let mut stderr_buf = Vec::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_end(&mut stderr_buf);
-        }
-        let stderr_str = String::from_utf8_lossy(&stderr_buf);
+        let stderr_buf = std::fs::read(&stderr_path).unwrap_or_default();
+        let tail = if stderr_buf.len() > 8192 {
+            &stderr_buf[stderr_buf.len() - 8192..]
+        } else {
+            &stderr_buf[..]
+        };
+        let stderr_str = String::from_utf8_lossy(tail);
         bail!("Cold runner exited with status {status} without response: {stderr_str}");
     })();
     let _ = std::fs::remove_dir_all(&run_dir);
