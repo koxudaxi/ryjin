@@ -38,43 +38,46 @@ def test_updates_ryjin_manifests_and_preserves_heki_crates(tmp_path: Path, capsy
     checkout = _copy_checkout(tmp_path)
     before_changelog = (checkout / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert release.main(["0.2.0", "--root", str(checkout)]) == 0
+    assert release.main(["99.0.0", "--root", str(checkout)]) == 0
 
     declared = release.manifest_versions(checkout)
-    assert set(declared.values()) == {"0.2.0"}
+    assert set(declared.values()) == {"99.0.0"}
     lock = tomllib.loads((checkout / "Cargo.lock").read_text(encoding="utf-8"))
     for pkg in lock["package"]:
         if pkg["name"].startswith("heki_"):
             assert pkg["version"] == "0.38.0"
         elif pkg["name"] == "ryjin" and "source" not in pkg:
-            assert pkg["version"] == "0.2.0"
+            assert pkg["version"] == "99.0.0"
     assert (checkout / "CHANGELOG.md").read_text(encoding="utf-8") == before_changelog
     assert "wrote Cargo.toml, pyproject.toml, Cargo.lock, __init__.py." in capsys.readouterr().out
 
 
 def test_dates_changelog_and_is_idempotent(tmp_path: Path, capsys) -> None:
     checkout = _copy_checkout(tmp_path)
-    assert release.main(["0.1.0", "--changelog", "2026-12-26", "--root", str(checkout)]) == 0
+    (checkout / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [99.0.0] - Unreleased\n\n- Notes.\n", encoding="utf-8"
+    )
+    assert release.main(["99.0.0", "--changelog", "2026-12-26", "--root", str(checkout)]) == 0
     dated = (checkout / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [0.1.0] - 2026-12-26" in dated
-    assert f"[0.1.0]: {REPOSITORY}/releases/tag/v0.1.0" in dated
+    assert "## [99.0.0] - 2026-12-26" in dated
+    assert f"[99.0.0]: {REPOSITORY}/releases/tag/v99.0.0" in dated
     capsys.readouterr()
 
-    assert release.main(["0.1.0", "--changelog", "2026-12-27", "--root", str(checkout)]) == 0
+    assert release.main(["99.0.0", "--changelog", "2026-12-27", "--root", str(checkout)]) == 0
     assert (checkout / "CHANGELOG.md").read_text(encoding="utf-8") == dated
-    assert capsys.readouterr().out == "0.1.0: nothing to change.\n"
+    assert capsys.readouterr().out == "99.0.0: nothing to change.\n"
 
 
 def test_skips_older_release_when_manifests_are_newer(tmp_path: Path, capsys) -> None:
     checkout = _copy_checkout(tmp_path)
-    release.main(["0.2.0", "--root", str(checkout)])
+    release.main(["99.0.0", "--root", str(checkout)])
     (checkout / "CHANGELOG.md").write_text(
-        "## [0.2.1] - Unreleased\n\n## [0.1.2] - 2026-12-25\n", encoding="utf-8"
+        "## [99.0.1] - Unreleased\n\n## [0.1.2] - 2026-12-25\n", encoding="utf-8"
     )
     capsys.readouterr()
     assert release.main(["0.1.2", "--changelog", "2026-12-25", "--root", str(checkout)]) == 0
     assert capsys.readouterr().out == (
-        "0.1.2: the manifests declare the later 0.2.0; nothing to change.\n"
+        "0.1.2: the manifests declare the later 99.0.0; nothing to change.\n"
     )
 
 
