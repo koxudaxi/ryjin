@@ -1,0 +1,150 @@
+name: Release Sync
+
+# After a final release is published, opens a pull request (`release/sync-<version>`) that updates
+# `crates/ryjin/Cargo.toml`, `pyproject.toml`, `Cargo.lock`, `python/ryjin/__init__.py`, and
+# `CHANGELOG.md` to match the published release tag and date, and regenerates `docs/llms*.txt`.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to sync main with (e.g. v0.1.1)"
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release-sync-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  UV_LOCKED: "1"
+
+jobs:
+  patch:
+    name: release metadata patch
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      base: ${{ steps.patch.outputs.base }}
+      changed: ${{ steps.patch.outputs.changed }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.4"
+          enable-cache: false
+      - name: Read the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          release="$(gh api "/repos/$GITHUB_REPOSITORY/releases/tags/$(jq -rn --arg tag "$TAG" '$tag | @uri')")"
+          if [ "$(jq -r '.draft or .prerelease' <<< "$release")" != false ]; then
+            echo "::error::$TAG is not a published final release; main is synced only with those."
+            exit 1
+          fi
+          published_at="$(jq -r .published_at <<< "$release")"
+          {
+            echo "version=${TAG#v}"
+            echo "date=${published_at:0:10}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Write the release version into manifests and CHANGELOG
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          DATE: ${{ steps.release.outputs.date }}
+        run: uv run --no-project --python 3.14 scripts/set_release_versions.py "$VERSION" --changelog "$DATE"
+      - name: Rebuild llms.txt documentation
+        run: uv run --no-project --python 3.14 scripts/build_llms_txt.py
+      - name: Create the patch
+        id: patch
+        env:
+          PATCH_PATH: ${{ runner.temp }}/release-sync.patch
+        run: |
+          set -euo pipefail
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if git diff --quiet; then
+            echo "::notice::main already has this release or a later one; nothing to sync."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --binary > "$PATCH_PATH"
+          git diff --stat
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - if: steps.patch.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sync-patch
+          path: ${{ runner.temp }}/release-sync.patch
+          if-no-files-found: error
+
+  pull-request:
+    name: release metadata pull request
+    needs: patch
+    if: needs.patch.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.patch.outputs.base }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sync-patch
+          path: ${{ runner.temp }}
+      - name: Push the branch and open or update the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATCH_PATH: ${{ runner.temp }}/release-sync.patch
+          VERSION: ${{ needs.patch.outputs.version }}
+        run: |
+          set -euo pipefail
+          branch="release/sync-$VERSION"
+          title="chore: sync release metadata for $VERSION"
+          git apply --index "$PATCH_PATH"
+          git -c user.name="Koudai Aono" -c user.email="630670+koxudaxi@users.noreply.github.com" \
+            commit --quiet --message "$title"
+
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          remote_sha="$(git ls-remote --heads "$remote" "refs/heads/$branch" | cut -f1)"
+          if [ -n "$remote_sha" ]; then
+            git push --quiet --force-with-lease="refs/heads/$branch:$remote_sha" "$remote" "HEAD:refs/heads/$branch"
+          else
+            git push --quiet "$remote" "HEAD:refs/heads/$branch"
+          fi
+
+          body="$RUNNER_TEMP/release-sync-body.md"
+          cat > "$body" <<EOF
+          Brings \`main\` to release v$VERSION: updates \`crates/ryjin/Cargo.toml\`, \`pyproject.toml\`, \`Cargo.lock\`, \`python/ryjin/__init__.py\`, and \`CHANGELOG.md\` (\`scripts/set_release_versions.py\`).
+
+          A workflow opened this pull request with \`GITHUB_TOKEN\`, so GitHub holds its CI runs: close and reopen it to start them, or select **Approve workflows to run** in the merge box.
+          EOF
+          number="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
+          else
+            url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body-file "$body")"
+            number="${url##*/}"
+          fi
+
+          if ! gh api "/repos/$GITHUB_REPOSITORY/labels/maintenance" --silent 2> /dev/null; then
+            gh api --method POST "/repos/$GITHUB_REPOSITORY/labels" --silent \
+              -f name=maintenance -f color=ededed -f description="Left out of the release notes"
+          fi
+          gh api --method POST "/repos/$GITHUB_REPOSITORY/issues/$number/labels" \
+            -f 'labels[]=maintenance' --silent
+          echo "::notice::Pull request #$number: close and reopen it to start CI."

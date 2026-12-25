@@ -1,0 +1,140 @@
+# Architecture & Proofs
+
+ryjin splits static planning from Python test execution: Rust handles file discovery, AST pruning,
+dependency graphs, coverage aggregation, scheduling, and daemon supervision; Python hosts only the
+runtime test protocol inside isolated workers.
+
+## Crate and package layout
+
+| Path | Responsibility |
+| --- | --- |
+| `specs/RyjinSpecs.lean` | Machine-checked Lean 4.15.0 formal proofs (`0` errors, `0` `sorry`) |
+| `crates/ryjin/src/main.rs` | Top-level CLI dispatching subcommands and omitted-`run` pytest invocations |
+| `crates/ryjin/src/cli.rs` | Argv normalization, pytest-compatible flag parser, sharding, and passthrough detection |
+| `crates/ryjin/src/pure_opt.rs` | 3-valued static `-k`/`-m` filter, zero-`assert` audit, OS-global routing, chunk sizing, and semantic early cutoff |
+| `crates/ryjin/src/collector.rs` | Zero-import parallel static AST test, fixture, and Cartesian `parametrize` collector |
+| `crates/ryjin/src/affected.rs` | Transitive reverse-import closure (`src`-layout, flat-layout, `conftest.py`) unioned with dynamic edges |
+| `crates/ryjin/src/coverage.rs` | Parallel `heki_ast` + `rayon` executable-line analysis and report renderers (`term`, `term-missing`, `xml`, `lcov`, `json`) |
+| `crates/ryjin/src/daemon.rs` | Cross-OS warm daemon supervisor (UDS on POSIX, authenticated loopback TCP on Windows), cold runner, and passthrough |
+| `crates/ryjin/src/doctor.rs` | Static repository audit (`ryjin doctor`) and shard visualizer (`ryjin plan`) |
+| `crates/ryjin/src/watch.rs` | `notify`-based file watcher with debounced semantic early cutoff and `--dap` integration |
+| `crates/ryjin/src/dev.rs` | `ryjin dev --cmd` supervisor and `ryjin attach` (`PEP 768` + loopback fallback) |
+| `crates/ryjin/src/` (worker host) | Embedded Python worker host supporting the sub-interpreter backend, fork backend, and in-process serial fallback |
+| `python/ryjin/` | Companion wheel package exposing `find_ryjin_binary()` and `ryjin.pydantic_ai.RyjinCapability` |
+| `crates/heki_ast` | Vendored `heki` parser crate (`0.38.0`); sole crate permitted to depend on `ruff_python_*` |
+| `crates/heki_env` | Vendored `heki` environment and config crate (`0.38.0`) |
+| `crates/heki_semantic` | Vendored `heki` semantic analysis crate (`0.38.0`) |
+
+## Workspace invariants
+
+- `unsafe_code = "forbid"` applies across the entire Cargo workspace.
+- `crates/ryjin` never depends on `heki_effect`.
+- Only `crates/heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or `ruff_text_size`.
+- Vendored `heki_*` crates stay at workspace version `0.38.0`, while `crates/ryjin`,
+  `pyproject.toml`, `Cargo.lock`, and `python/ryjin/__init__.py` carry the ryjin release version.
+- Python interpreter paths are normalized with `std::path::absolute`, never `Path::canonicalize`,
+  so `.venv/bin/python` symlinks stay intact and CPython keeps `pyvenv.cfg`.
+- `perform_collect()` / `pytest_collection` runs at most once per `pytest.Session`.
+
+## Execution backends
+
+1. **Sub-interpreter backend (`subinterp`, `PEP 734` `concurrent.interpreters`)**: Auto-selected
+   on Python 3.14+ (both standard GIL and free-threaded `3.14t`). Each worker runs in an isolated
+   interpreter created with `_interpreters.new_config("isolated", allow_daemon_threads=True)` and
+   `-p no:faulthandler`, with `gc.freeze = lambda: None` guarded, serialized startup imports
+   (`i0` before `i1..i_{W-1}`), CLI filters forwarded to every worker, and custom
+   `pytest_sessionfinish` hooks run sequentially after worker threads join.
+2. **Fork backend (`fork`, copy-on-write `fork` / in-process serial fallback)**: Used on Python
+   3.11-3.13, when a single-phase C-extension raises `ImportError` inside a sub-interpreter, or
+   when `heki_ast` statically detects OS-process-global mutations (`os.umask`, `os.chdir`,
+   `monkeypatch.setenv`, `pytester`). Enforces thread-count guards before `os.fork()`, skips
+   `gc.freeze()` when Hypothesis is present, opens `flock` descriptors after fork, checks every
+   child exit status and result file, pins proper-subset non-autouse session fixtures to Worker 0,
+   preserves session fixtures across scheduling-unit boundaries via lookahead `nextitem` /
+   `teardown_exact(sess)`, and scrubs `PYTEST_XDIST_WORKER` for `pytester` items.
+3. **Single-process passthrough**: Interactive flags (`--pdb`, `-s`, IDE runners) and unknown
+   third-party flags execute directly under single-process `pytest`.
+
+## Semantic early cutoff soundness gates
+
+The semantic AST hash only erases elements proven unobservable at runtime:
+
+1. Class-body field annotations (used by Pydantic and `@dataclass`) and function signature
+   annotations (used by FastAPI and `inspect.signature`) are never erased.
+2. Dead `if TYPE_CHECKING:` blocks are erased only when `TYPE_CHECKING` (or its `typing` alias) is
+   imported at module top level and never rebound or mutated anywhere in the module.
+3. Docstrings are erased only when `doctest` is inactive and `__doc__` / `doctest` is unreferenced.
+4. Files referencing source or line-number introspection (`getsource`, `getsourcelines`, `linecache`,
+   `f_lineno`, or `co_firstlineno`) fall back to raw source-byte hashing so comment or blank-line
+   shifts cannot cause a false early cutoff.
+
+## Soundness guarantees and static analysis boundaries
+
+Standard test runs (`ryjin` and `ryjin -n auto --cov`) do not rely on static purity or side-effect
+inference to skip isolation or execute tests optimistically. `ryjin` intentionally never depends on
+`heki_effect`: Python's dynamic dispatch and C extensions make complete static side-effect
+analysis undecidable, so `ryjin` uses only `heki_ast`, `heki_env`, and `heki_semantic` for syntax
+and module-resolution facts.
+
+- **Heap-isolated workers by default**: Both Python 3.14+ `PEP 734` sub-interpreters (`subinterp`)
+  and Python 3.11-3.13 copy-on-write `fork` workers give each worker an isolated object heap and
+  `sys.modules`, preventing cross-worker memory races when code mutates globals or singletons.
+- **3-valued static `-k` / `-m` filtering (`True` / `False` / `Unknown`)**: Whenever `conftest.py`
+  hooks, dynamic markers, or parametrized IDs could alter selection, the file evaluates to `Unknown`
+  and is imported and filtered by `pytest`. Only files proven `False` are skipped.
+- **Runtime hook inspection before direct calls**: The direct call fast path activates only after
+  post-collection runtime hook inspection confirms no custom hook or wrapper is registered and all
+  item parameters are direct identity projections. Any custom plugin or fixture runs through the
+  standard `pytest_runtest_protocol`.
+
+Three edge cases remain inherent to incremental selection and shared OS processes, each guarded by
+explicit defenses:
+
+1. **Dynamic imports and external data files under `--affected` and `watch`**: Static `import`
+   graphs cannot observe `importlib.import_module(dynamic_name)` or changes to non-Python fixture
+   data (such as `.json` or `.yaml` schemas). `ryjin` unions the static `heki_semantic`
+   reverse-import closure with persisted dynamic reachability edges (`.ryjin_cache/dyn_reach_v1.json`)
+   and falls back to the full test suite on unindexed files or parse errors. For CI merge gates, run
+   the full suite (`ryjin --cold -n auto --cov`) instead of `--affected`.
+2. **Tests that inspect docstrings, annotations, or line numbers under semantic early cutoff**:
+   Grammar-in-docstring parsers (such as PLY), runtime annotations (Pydantic, `@dataclass`,
+   FastAPI), and linter tests asserting line numbers via `inspect.getsourcelines()`,
+   `inspect.getsource()`, `linecache`, `f_lineno`, or `co_firstlineno` can change behavior on
+   comments or whitespace edits. `ryjin` preserves all class-field and function-signature
+   annotations, disables docstring normalization when `doctest` is active or `__doc__` / `doctest`
+   is referenced, and falls back to raw source-byte hashing when source or line-number
+   introspection APIs appear in a file.
+3. **OS-process-global mutations inside C extensions (`chdir`, environment variables, C `static`
+   state)**: `PEP 734` sub-interpreters isolate Python heaps but share the OS process (`PID`,
+   working directory, and environment variables). Python-level mutations (`os.chdir`, `os.umask`,
+   `monkeypatch.setenv`, `pytester`) are statically routed to `fork`, and single-phase C extensions
+   fall back automatically to `fork` on `ImportError`. When a multi-phase C extension mutates
+   OS-process state internally in C, pass `--backend fork` to enforce full OS-process isolation.
+
+## Formal proofs (`specs/RyjinSpecs.lean`)
+
+All proofs are checked directly by the Lean 4.15.0 kernel with zero `sorry` and zero unsound
+axioms:
+
+| Proof group | Property |
+| --- | --- |
+| Direct call fast path | When no custom hook is registered and all parameters are direct identity projections, the fast path matches the standard pytest protocol identically |
+| Lazy Cartesian parameter slicing | Outer-axis chunked lazy expansion equals eager Cartesian expansion |
+| 3-valued static `-k`/`-m` filter | A static false evaluation implies runtime false, guaranteeing zero missed tests |
+| Zero-`assert` AST bypass | Assertion rewriting is the exact identity function on modules without `assert` |
+| Chunked work queue & fixture-scope grouping | Partitions flatten exactly with zero dropped or duplicated items, and grouped scopes never collide across workers |
+| Semantic early cutoff | Equal semantic AST hashes produce identical runtime effects, and distinct class-field annotations always produce distinct hashes |
+
+## Verification commands
+
+```bash
+cargo metadata --locked --format-version 1 > /dev/null
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+lean specs/RyjinSpecs.lean
+python3 scripts/release_check.py metadata
+python3 scripts/build_docs.py --check
+python3 scripts/build_llms_txt.py --check
+python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/target_repo
+```

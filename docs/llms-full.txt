@@ -1,0 +1,905 @@
+# ryjin
+
+> Formally verified drop-in pytest and unittest execution engine written in Rust and Python.
+
+
+---
+
+Source: https://ryjin.koxudaxi.dev/
+
+# ryjin
+
+<p align="center">
+  <img src="assets/ryjin-banner.png" alt="The ryjin banner, a snake encircled by thunder drums and lightning bolts" width="480">
+</p>
+
+ryjin (**R**ust + P**y**thon + **Raijin**) is a formally verified, drop-in `pytest` and `unittest`
+execution engine built on [heki](https://github.com/koxudaxi/heki) (`heki_ast`, `heki_env`,
+`heki_semantic`). It consolidates `pytest` and seven common plugins (`pytest-xdist`, `pytest-cov`,
+`pytest-testmon`, `pytest-split`, `pytest-timeout`, `pytest-randomly`, and CI / `--llm` failure
+annotations) into a single wheel with zero required Python dependencies.
+
+`uvx ryjin` runs your existing test suite with no configuration. Pass `--llm --locals` for
+token-efficient JSONL failures with redacted locals, `--probe` for targeted `sys.monitoring`
+capture without editing code, or `ryjin watch --dap` for interactive debugging.
+
+<p><a class="md-button md-button--primary" href="getting-started/">Getting Started</a> <a class="md-button" href="debugging/">Debugging</a> <a class="md-button" href="coding-agents/">Coding Agents</a> <a class="md-button" href="cli-reference/">CLI Reference</a></p>
+
+## Quick start
+
+ryjin ships prebuilt wheels for Linux, macOS, and Windows with no Rust toolchain required. Run it in
+any repository that already has `pytest`:
+
+```console
+$ uvx ryjin
+```
+
+When no subcommand is given, ryjin runs your suite directly (`ryjin` is equivalent to `ryjin run`).
+On Python 3.14+ it auto-selects the fork-free sub-interpreter backend (`subinterp`,
+`concurrent.interpreters` with isolated heaps across Linux, macOS, and Windows); on Python 3.11-3.13,
+or when static AST analysis detects OS-process-global mutations or single-phase C-extensions, it
+routes transparently to the fork backend (`fork`, copy-on-write `fork` / in-process serial fallback).
+
+```console
+$ uvx ryjin -n auto --cov --cov-report=term-missing
+$ uvx ryjin --affected src/pkg/orders.py --llm --locals
+$ uvx ryjin --cold -n 2 --shard 1/4 --cov
+$ uvx ryjin --probe pkg.orders:compute_total --vars amount,discount --llm
+```
+
+Unknown third-party flags, `--pdb`, `-s`, and IDE runners (`vscode_pytest`, `_jb_pytest_runner.py`)
+pass straight through to single-process `pytest`.
+
+## One binary instead of a plugin stack
+
+| Concern | Separate setup | Built into ryjin |
+| --- | --- | --- |
+| Parallel execution | `pytest-xdist` | `-n N` / `-n auto` with fixture-scope grouping, a chunked work queue, and the sub-interpreter backend |
+| Coverage | `pytest-cov` | `--cov`, `--cov-report` (`term`, `term-missing`, `xml`, `lcov`, `json`), `--cov-fail-under` via `sys.monitoring` |
+| Incremental selection | `pytest-testmon` | `--affected` transitive reverse-import closure plus dynamic edges and semantic early cutoff |
+| CI sharding | `pytest-split` | `--shard M/N` and `--splits N --group M` with duration-weighted sharding |
+| Hard timeouts | `pytest-timeout` | `--timeout SEC` wall-clock enforcement in the Rust supervisor |
+| Order randomization | `pytest-randomly` | `--randomly-seed` preserving stateful module order |
+| Agent & CI output | custom formatters | `--llm`, `--llm-full-tb`, `--locals`, and first-party frame elision with secret redaction |
+
+## Built for coding agents and debugging
+
+ryjin eliminates repetitive edit-run-add-`print` cycles for both people and coding agents:
+
+- **One-shot failures with locals**: `--llm --locals` emits compact JSONL with first-party
+  traceback frames, redacted local variables, and zero re-execution.
+- **No-edit live probing**: `--probe module:qualname` or `--probe file.py:line` uses
+  `sys.monitoring` (`PROBE_TOOL_ID = 3`) restricted to the target `CodeType`, disabling itself
+  after `--max-hits` so non-target code runs at native speed.
+- **Interactive watch & DAP**: `ryjin watch --dap --break-on-fail` debounces edits with semantic
+  early cutoff and serves an embedded Debug Adapter Protocol endpoint (`DEBUGGER_ID = 0`).
+- **App supervisor & live attach**: `ryjin dev --cmd "python -m app"` runs background affected
+  tests alongside your app, and `ryjin attach <pid> --probe ...` inspects running Python 3.14+
+  processes via `PEP 768` (`sys.remote_exec`), with an authenticated `ryjin dev` loopback fallback
+  when OS policy denies task-port access.
+- **Pydantic AI V2 integration**: the wheel bundles `ryjin.pydantic_ai.RyjinCapability` (zero
+  required dependencies; `pydantic-ai` is optional) exposing `ryjin_test`, `ryjin_probe`, and a
+  post-edit hook.
+
+```python
+from pydantic_ai import Agent
+from ryjin.pydantic_ai import RyjinCapability
+
+agent = Agent("anthropic:claude-sonnet-4-5", capabilities=[RyjinCapability()])
+```
+
+## Formal verification
+
+Six pure optimizations are machine-checked in Lean 4.15.0 in
+[specs/RyjinSpecs.lean](https://github.com/koxudaxi/ryjin/blob/main/specs/RyjinSpecs.lean)
+with `0` errors and `0` `sorry`:
+
+| Optimization | Formal guarantee |
+| --- | --- |
+| Direct call fast path | Identical outcome and state as the standard pytest protocol when no custom hook is registered and all parameters are direct identity projections |
+| Lazy Cartesian parameter slicing | Outer-axis chunk expansion equals eager single-core expansion |
+| 3-valued static `-k`/`-m` filter | Zero missed tests (a static false result implies runtime false) |
+| Zero-`assert` AST bypass | Assertion rewriting is the identity function when a module contains no `assert` |
+| Fixture-scope grouping & chunked work queue | Exact flattened item completeness with zero cross-worker fixture collision |
+| Semantic early cutoff | Equal semantic AST hash implies identical runtime effects while preserving class-field and signature annotations |
+
+## Commands
+
+```console
+$ ryjin collect tests/               # zero-import static AST test and fixture discovery
+$ ryjin affected --changed a.py      # transitive affected test files
+$ ryjin doctor                       # static audit for global mutations, C-extensions, and zero-assert files
+$ ryjin plan -n 4 --shard 1/4        # preview backend, static -k/-m pruning, and duration-weighted shards
+$ ryjin daemon status                # inspect the persistent warm daemon
+$ ryjin watch --dap --break-on-fail  # debounced watch loop with embedded DAP server
+$ ryjin dev --cmd "python app.py"    # supervise app alongside background affected tests
+$ ryjin attach 12345 --probe mod:fn  # attach a one-shot PEP 768 probe to a live Python 3.14+ process
+```
+
+## In CI
+
+Run ryjin in cold mode inside CI to skip daemon persistence while keeping parallel workers,
+sharding, coverage, and hard timeouts:
+
+```yaml
+- name: Run tests
+  run: uvx ryjin --cold -n auto --cov --cov-report=xml:coverage.xml --timeout 300
+```
+
+Verify parity against upstream `pytest` with the bundled differential oracle:
+
+```console
+$ python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/repo
+```
+
+## Documentation
+
+The documentation is at [ryjin.koxudaxi.dev](https://ryjin.koxudaxi.dev/), with an index for
+language models at [llms.txt](https://ryjin.koxudaxi.dev/llms.txt).
+
+- [Installation](https://ryjin.koxudaxi.dev/installation/) covers `uv`, `pipx`, `pip`, supported platforms, and building from source.
+- [Getting started](https://ryjin.koxudaxi.dev/getting-started/) runs ryjin on an existing suite, explains warm vs cold modes, and configures coverage, sharding, and `--affected`.
+- [Debugging and live probing](https://ryjin.koxudaxi.dev/debugging/) walks through `--locals`, `--probe`, `ryjin watch --dap`, `ryjin dev`, and `ryjin attach`.
+- [Coding agents](https://ryjin.koxudaxi.dev/coding-agents/) documents `--llm` JSONL output, secret redaction, and `RyjinCapability` for Pydantic AI V2.
+- [CLI reference](https://ryjin.koxudaxi.dev/cli-reference/) lists every subcommand, option, and exit code.
+- [Architecture and proofs](https://ryjin.koxudaxi.dev/architecture/) explains the Rust crate map, execution backends, `sys.monitoring` slot isolation, and Lean 4 proofs.
+
+The [Changelog](https://github.com/koxudaxi/ryjin/blob/main/CHANGELOG.md) lists every release.
+ryjin is licensed under the [MIT license](https://github.com/koxudaxi/ryjin/blob/main/LICENSE).
+
+
+---
+
+Source: https://ryjin.koxudaxi.dev/installation/
+
+# Installation
+
+ryjin ships as a single wheel containing the native `ryjin` executable and the zero-dependency
+`ryjin.pydantic_ai` companion module. It declares no required Python dependencies, so installing it
+does not alter your project's dependency graph. Prebuilt wheels are published on PyPI for the
+platforms below, so `uvx ryjin` and `pip install ryjin` require no Rust toolchain.
+
+## With uv, pipx, or pip
+
+=== "uv"
+
+    ```console
+    $ uv tool install ryjin
+    $ uvx ryjin                 # or run it without installing
+    ```
+
+=== "pipx"
+
+    ```console
+    $ pipx install ryjin
+    ```
+
+=== "pip"
+
+    ```console
+    $ pip install ryjin
+    ```
+
+As a development dependency of a project:
+
+```console
+$ uv add --dev ryjin
+```
+
+For the optional Pydantic AI V2 capability (`ryjin.pydantic_ai.RyjinCapability`), install
+`pydantic-ai` separately in the same environment:
+
+```console
+$ uv add --dev ryjin pydantic-ai
+```
+
+Wheels are published for these platforms:
+
+| OS | Architectures |
+| -- | ------------- |
+| Linux | x86-64, AArch64, x86-64 musl |
+| macOS | Apple silicon, Intel |
+| Windows | x86-64 |
+
+## Check the installation
+
+```console
+$ ryjin --version
+$ ryjin --help
+```
+
+## Supported Python versions
+
+- ryjin executes `pytest` and `unittest` suites on CPython 3.11 through 3.15.
+- On Python 3.14 and newer, ryjin auto-selects fork-free `PEP 734` sub-interpreters
+  (`concurrent.interpreters`) across Linux, macOS, and Windows.
+- On Python 3.11 through 3.13, ryjin uses Copy-on-Write fork (POSIX) or in-process execution.
+- `ryjin attach` uses `PEP 768` (`sys.remote_exec`), which requires Python 3.14 or newer.
+- ryjin resolves `.venv/bin/python` without dereferencing symlinks so CPython preserves
+  `pyvenv.cfg` and virtual environment `site-packages`. Pass `--python /path/to/python` to target
+  a specific interpreter explicitly.
+
+## From source
+
+??? note "Only for a platform without a wheel, or for development on ryjin"
+
+    ryjin requires Rust 1.99 or newer:
+
+    ```console
+    $ git clone https://github.com/koxudaxi/ryjin
+    $ cd ryjin
+    $ cargo build --release --locked --bin ryjin
+    ```
+
+    Installing from the source distribution builds the same binary and bundles the companion
+    `python/ryjin/` package with `maturin`.
+
+
+---
+
+Source: https://ryjin.koxudaxi.dev/getting-started/
+
+# Getting Started
+
+This page runs ryjin on an existing `pytest` or `unittest` repository, explains warm daemon and
+cold CI modes, and shows how to enable coverage, affected-test selection, sharding, and random
+ordering.
+
+## Run your suite
+
+From the root of a project that already has `pytest` installed:
+
+```console
+$ uvx ryjin
+```
+
+When no subcommand is specified, ryjin routes straight to `ryjin run`. You can pass standard
+`pytest` paths and expressions directly:
+
+```console
+$ ryjin tests/
+$ ryjin -k "checkout and not slow" -m "not integration"
+$ ryjin -n auto
+$ ryjin --root /path/to/repo tests/unit
+```
+
+On the first run, ryjin starts a persistent warm daemon for the repository and interpreter pair.
+Subsequent runs stat-check tracked first-party `.py` files (including root `conftest.py` and
+flat-layout modules) and pytest config files, evicting dirty modules and cached plans
+automatically.
+
+## Choose warm or cold mode
+
+| Mode | Command | When to use |
+| --- | --- | --- |
+| Warm (default) | `ryjin -n auto` | Local development and coding-agent loops; reuses pre-imported workers across runs |
+| Cold | `ryjin --cold -n auto` | CI jobs and clean one-shot runs; skips starting or reusing the daemon |
+
+Manage the persistent daemon explicitly with `ryjin daemon`:
+
+```console
+$ ryjin daemon status
+$ ryjin daemon start --python .venv/bin/python
+$ ryjin daemon stop
+```
+
+On Linux and macOS the daemon communicates over a Unix Domain Socket. On Windows (or when
+`RYJIN_DAEMON_TRANSPORT=tcp` is set), it uses authenticated loopback TCP (`127.0.0.1`) with a
+per-daemon secret token.
+
+## Inspect before running
+
+Use `collect`, `doctor`, and `plan` to inspect a repository without executing test code:
+
+```console
+$ ryjin collect tests/
+$ ryjin doctor
+$ ryjin plan -n 4 --shard 1/4
+```
+
+- `ryjin collect` performs zero-import parallel static AST discovery of test definitions, static
+  Cartesian `parametrize` counts, fixtures, and isolation classifications.
+- `ryjin doctor` reports zero-assert test files, module-global mutations, OS-process-global
+  mutations (`os.umask`, `os.chdir`, `monkeypatch.setenv`, `pytester`), single-phase C-extensions,
+  and fixed-port session fixtures, and emits `recommended_backend` (`"subinterp"` or `"fork"`) in
+  `--json` output.
+- `ryjin plan` previews the selected `backend`, 3-valued static `-k`/`-m` filter pruning counts,
+  and duration-weighted shard buckets.
+
+## Coverage
+
+Enable `sys.monitoring` coverage (`COVERAGE_TOOL_ID = 4`) with `--cov`:
+
+```console
+$ ryjin -n auto --cov
+$ ryjin -n auto --cov=src/pkg --cov-report=term-missing --cov-report=xml:coverage.xml
+$ ryjin -n auto --cov --cov-report=lcov:coverage.lcov --cov-report=json:coverage.json
+$ ryjin -n auto --cov --cov-fail-under 85
+```
+
+ryjin computes executable lines in parallel with `heki_ast` and `rayon` and renders `term`,
+`term-missing`, `xml`, `lcov`, and `json` reports. When `--cov-fail-under` is not met and all tests
+passed, ryjin exits with `2`.
+
+## Affected tests and semantic early cutoff
+
+Pass modified files to `--affected` (or omit paths to inspect `git diff --name-only HEAD`):
+
+```console
+$ ryjin --affected src/pkg/pricing.py
+$ ryjin --affected
+$ ryjin affected --changed src/pkg/pricing.py --json
+```
+
+Before running any Python worker, ryjin computes a semantic AST hash for each edited file. If only
+non-runtime elements changed (such as comments, dead `if TYPE_CHECKING:` blocks proven unmutated,
+or docstrings when `doctest` and `__doc__` are unused), ryjin triggers a semantic early cutoff and
+exits immediately with `0` passed and `0` failed. Class-field annotations and function signature
+annotations are never erased.
+
+Otherwise, ryjin computes the transitive reverse-import closure using `heki_semantic` and
+`heki_env` unioned with dynamic edges saved in `.ryjin_cache/dyn_reach_v1.json`.
+
+See [Soundness guarantees and static analysis boundaries](https://ryjin.koxudaxi.dev/architecture/#soundness-guarantees-and-static-analysis-boundaries)
+for how dynamic imports, external data files, line-number introspection, and C-extension process
+state are handled. For CI merge gates, run the full suite with `ryjin --cold -n auto --cov`.
+
+## Sharding, timeouts, and randomization
+
+```console
+$ ryjin --cold -n 2 --shard 1/4
+$ ryjin --cold -n 2 --splits 4 --group 1
+$ ryjin --timeout 30 tests/
+$ ryjin --randomly-seed 42 tests/
+```
+
+- `--shard M/N` (and its `pytest-split` alias `--splits N --group M`) balances test files across CI
+  jobs using fixture-scope grouping and duration-weighted sharding backed by
+  `.ryjin_cache/durations_v1.json`.
+- `--timeout SEC` enforces a hard wall-clock limit in the Rust supervisor.
+- `--randomly-seed` accepts an integer seed, `last`, or `default`, shuffling while keeping stateful
+  module-ordered files intact.
+
+## Compatibility and passthrough
+
+ryjin handles standard `pytest` flags natively (`-k`, `-m`, `-n`, `--ignore`, `-o`, `-W`, `-q`,
+`-v`, `-x`, `--maxfail`, `--tb`, `--color`). When you pass `--pdb`, `--trace`, `-s`, `--capture=*`,
+`--doctest-*`, `--junitxml`, `--collect-only`, `--lf`, `--ff`, `-p`, IDE runners (`vscode_pytest`,
+`_jb_pytest_runner.py`), or any unknown third-party plugin flag, ryjin forwards the invocation
+transparently to single-process `pytest`.
+
+## Verify parity with pytest
+
+Use the bundled differential oracle to confirm exact pass/fail/skip parity against upstream
+`pytest`:
+
+```console
+$ python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/repo
+```
+
+
+---
+
+Source: https://ryjin.koxudaxi.dev/coding-agents/
+
+# Coding Agents
+
+ryjin gives coding agents concise, structured feedback on the first test run so they do not waste
+turns adding temporary `print` statements, re-running entire suites, or parsing verbose terminal
+tracebacks.
+
+## Compact JSONL output with `--llm`
+
+Pass `--llm` to emit one JSON object per line instead of formatted prose:
+
+```console
+$ ryjin --affected --llm --locals
+```
+
+Event types:
+
+| `t` field | Purpose | Key fields |
+| --- | --- | --- |
+| `probe` | Captured `sys.monitoring` probe hit | `at`, `fn`, `stack`, `locals` |
+| `fail` | Failing test case | `id`, `msg`, `locals` (with `--locals`) |
+| `summary` | Run outcome and timings | `backend`, `passed`, `failed`, `skipped`, `cov_lines_hit`, `cov_pct`, `wall_ms`, `early_cutoff`, `timed_out`, `cov_fail_under_failed` |
+
+In `--llm` mode, tracebacks elide third-party frames to focus on first-party code. Pass
+`--llm-full-tb` when you need complete unelided tracebacks.
+
+### Locals and secret redaction
+
+With `--locals`, ryjin captures frame locals directly during failure handling with zero test
+re-execution. Values are bounded in depth and length, and sensitive variable or mapping keys
+matching secret patterns (such as tokens, secrets, passwords, API keys, credentials, and bearer
+headers) are replaced with `[REDACTED]`.
+
+## Recommended agent workflow
+
+1. Run targeted affected tests after edits:
+
+    ```console
+    $ ryjin --affected --llm --locals
+    ```
+
+2. When a failure needs state from an inner function that did not raise directly, attach a one-shot
+   probe without editing any source file:
+
+    ```console
+    $ ryjin --llm --probe pkg.orders:apply_discount --vars price,coupon_rate tests/test_orders.py
+    ```
+
+3. Use `ryjin doctor --json` or `ryjin plan --json` when inspecting repository compatibility or
+   shard layout programmatically.
+
+4. Before finishing, run the relevant suite or full cold verification if requested by the project:
+
+    ```console
+    $ ryjin --cold -n auto --llm
+    ```
+
+See [Debugging & Live Probing](https://ryjin.koxudaxi.dev/debugging/) for `--probe`, `ryjin watch --dap`, `ryjin dev`, and
+`ryjin attach`.
+
+## Pydantic AI V2 (`RyjinCapability`)
+
+The ryjin wheel bundles `ryjin.pydantic_ai.RyjinCapability` with zero required dependencies
+(`pydantic-ai` is an optional dependency you install only when using this integration). It adds:
+
+- `ryjin_test`: runs `ryjin` with `--llm --locals` and returns structured output.
+- `ryjin_probe`: runs targeted `--probe` captures without editing source files.
+- A post-edit `after_tool_execute` hook that tracks edited files for fast feedback.
+- Built-in instructions encouraging agents to use `--locals` and `--probe` instead of inserting
+  temporary `print` statements.
+
+```python
+from pydantic_ai import Agent
+from ryjin.pydantic_ai import RyjinCapability
+
+agent = Agent("anthropic:claude-sonnet-4-5", capabilities=[RyjinCapability()])
+```
+
+## Using ryjin inside `AGENTS.md`
+
+Add a short instruction block to your project's `AGENTS.md` so coding agents prefer ryjin's
+structured feedback loop:
+
+```markdown
+## Testing
+
+- Run affected tests with `ryjin --affected --llm --locals` after edits.
+- Prefer `ryjin --probe module:qualname --vars a,b --llm` over temporary `print` debugging.
+- Run `ryjin --cold -n auto --cov` before finalizing cross-cutting changes.
+```
+
+
+---
+
+Source: https://ryjin.koxudaxi.dev/debugging/
+
+# Debugging & Live Probing
+
+ryjin combines zero-re-execution failure locals, targeted `sys.monitoring` probes, an embedded
+Debug Adapter Protocol (DAP) server, and live process attachment (`PEP 768`) without changing your
+source code.
+
+## Disjoint `sys.monitoring` tool slots
+
+All monitoring features operate on strictly disjoint `sys.monitoring` tool slots so they never
+interfere with one another:
+
+| Feature | `sys.monitoring` slot |
+| --- | --- |
+| `--dap` (interactive debugger) | `DEBUGGER_ID = 0` |
+| `--probe` and `ryjin attach` | `PROBE_TOOL_ID = 3` |
+| `--cov` (line coverage) | `COVERAGE_TOOL_ID = 4` |
+
+For `--probe` and `--dap`, ryjin registers `set_local_events` only on the target `CodeType` objects
+and returns `sys.monitoring.DISABLE` once a probe reaches `--max-hits`, keeping non-target code at
+native execution speed.
+
+## Failure frame locals (`--locals`)
+
+Capture local variables at the failing frame during the initial run with no re-execution:
+
+```console
+$ ryjin --locals tests/test_billing.py
+$ ryjin --llm --locals tests/test_billing.py
+```
+
+Both human-readable and `--llm` JSONL outputs redact secret-looking names and cap container depth
+and string length.
+
+## One-shot probes (`--probe`)
+
+Inspect a function entry or exact source line during a test run without editing the file:
+
+```console
+# Function probe
+$ ryjin --probe pkg.billing:calculate_tax --vars subtotal,region tests/test_billing.py
+
+# Line probe
+$ ryjin --probe src/pkg/billing.py:42 --max-hits 3 --llm tests/test_billing.py
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--probe <TARGET>` | `module:qualname` for function entry or `file.py:line` for a specific line (repeatable) |
+| `--vars <CSV>` | Comma-separated local variable names to capture |
+| `--max-hits <N>` | Stop capturing and disable monitoring after `N` hits per target (default: `1`) |
+
+## Watch mode and embedded DAP (`ryjin watch`)
+
+Watch Python files for edits, apply semantic early cutoff, and re-run only affected tests:
+
+```console
+$ ryjin watch --llm --locals
+$ ryjin watch --dap --break-on-fail
+$ ryjin watch --dap 127.0.0.1:5678 --break-on-fail tests/test_billing.py
+```
+
+When `--dap` is passed without an address, ryjin listens on `127.0.0.1:5678`. Combine it with
+`--break-on-fail` to pause on test failures in any DAP-compatible editor.
+
+## App supervisor (`ryjin dev`)
+
+Run your application command in the foreground while ryjin supervises background affected tests on
+file changes:
+
+```console
+$ ryjin dev --cmd "python -m myapp.server" --llm
+```
+
+`ryjin dev` also prepares an authenticated loopback attach endpoint (`127.0.0.1` with a random
+token and `0600` metadata file) so `ryjin attach` can inspect the running app even when OS security
+policy denies `task_for_pid`.
+
+## Live process attachment (`ryjin attach`)
+
+Attach a one-shot probe to a running Python 3.14+ process via `PEP 768` (`sys.remote_exec`):
+
+```console
+# Capture live thread stacks and running asyncio tasks
+$ ryjin attach 12345
+
+# Probe a specific function or line
+$ ryjin attach 12345 --probe myapp.views:handle_request --vars user_id --max-hits 1 --timeout 5
+```
+
+If OS policy denies task-port access (for example on macOS without elevated entitlements), ryjin
+automatically checks for the authenticated loopback endpoint created by `ryjin dev`. If neither
+channel is available, it exits with `2` and explains how to start the process under `ryjin dev`.
+
+!!! note "Python version requirement"
+
+    `ryjin attach` requires Python 3.14 or newer because `sys.remote_exec` (`PEP 768`) was
+    introduced in Python 3.14. Older interpreters exit with code `2`.
+
+
+---
+
+Source: https://ryjin.koxudaxi.dev/cli-reference/
+
+# CLI Reference
+
+Exit codes: `0` all executed tests passed (or semantic early cutoff / zero matching tests), `1` one
+or more tests failed, timed out, or failed a runtime check (`ryjin attach`), `2` configuration,
+argument, missing interpreter/feature, or `--cov-fail-under` failure.
+
+When the first argument after optional `--root <DIR>` is not a known subcommand (`collect`,
+`affected`, `daemon`, `doctor`, `plan`, `watch`, `dev`, `attach`, `run`, `help`) and not
+`--version` / `--help`, ryjin routes directly to `ryjin run`.
+
+## Global options
+
+| Option | Meaning |
+| --- | --- |
+| `--root <PATH>` | Project root directory (defaults to the current working directory) |
+| `-V`, `--version` | Print the ryjin version (`ryjin 0.1.0`) |
+| `-h`, `--help` | Print top-level or subcommand help |
+
+## `ryjin run`
+
+Execute pytest and unittest suites (also the default when `run` is omitted).
+
+```text
+Usage: ryjin [OPTIONS] [PATHS]...
+       ryjin run [OPTIONS] [PATHS]...
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-k`, `--keyword <EXPR>` | Filter tests by keyword expression (3-valued static filter) |
+| `-m`, `--markexpr <EXPR>` | Filter tests by marker expression (3-valued static filter) |
+| `-n`, `--workers`, `--numprocesses <N\|auto>` | Parallel worker count (`auto` / `logical` resolves CPU count; default: `2`) |
+| `--backend <MODE>` | Execution backend: `auto`, `subinterp`, or `fork` |
+| `--subinterp` | Shortcut for `--backend subinterp` |
+| `--cold` | Skip starting or reusing the persistent warm daemon |
+| `--affected [PATH...]` | Run only tests affected by changed files (defaults to `git diff --name-only HEAD` when omitted) |
+| `--cov[=SRC]` | Enable `sys.monitoring` line coverage (optionally restricting source path) |
+| `--no-cov` | Disable coverage and clear `--cov-report` / `--cov-fail-under` |
+| `--cov-report <SPEC>` | Coverage report format: `term`, `term-missing`, `xml[:PATH]`, `lcov[:PATH]`, `json[:PATH]` |
+| `--cov-fail-under <PCT>` | Exit `2` when total coverage percentage is below `PCT` |
+| `--timeout <SEC>` | Hard wall-clock execution timeout in seconds |
+| `--shard <M/N>` | Run 1-indexed shard `M` of `N` using fixture-scope grouping and duration-weighted sharding |
+| `--splits <N>` `--group <M>` | `pytest-split` compatible alias for `--shard M/N` |
+| `--randomly-seed <SEED>` | Deterministic shuffle (integer seed, `last`, or `default`) preserving stateful module order |
+| `--llm` | Compact JSONL output with first-party frame elision and secret redaction |
+| `--llm-full-tb` | Enable `--llm` with full unelided tracebacks |
+| `--locals` | Capture redacted failure frame locals with zero re-execution |
+| `--probe <TARGET>` | One-shot `sys.monitoring` probe (`module:qualname` or `file.py:line`) |
+| `--vars <CSV>` | Limit `--probe` locals to comma-separated variable names |
+| `--max-hits <N>` | Maximum `--probe` hits per target (default: `1`) |
+| `--ignore <PATH>` | Ignore path during collection |
+| `-o`, `--override-ini <K=V>` | Override a pytest ini option (forwarded to every worker) |
+| `-W`, `--pythonwarnings <FILT>` | Add a Python warning filter (forwarded to every worker) |
+| `--benchmark-disable` / `--benchmark-skip` / `--benchmark-only` | Control the built-in zero-overhead `benchmark` fixture |
+| `--python <PATH>` | Explicit Python interpreter path (symlinks preserved) |
+
+### Transparent pytest passthrough
+
+Passing `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`, `--collect-only` / `--co`,
+`--lf`, `--ff`, `--nf`, `--sw`, `--fixtures`, `--markers`, `--setup-*`, `--cache-*`, `--junitxml`,
+`-p`, IDE runner scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or any unknown third-party flag
+forwards the command directly to single-process `pytest`.
+
+## `ryjin collect`
+
+Zero-import parallel static AST test and fixture discovery.
+
+```text
+Usage: ryjin collect [OPTIONS] [PATHS]...
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-k`, `--keyword <EXPR>` | Filter discovered tests by keyword expression |
+| `--json` | Emit summary (and test entries when combined with `--list`) as JSON |
+| `--list` | List individual test node IDs, static case counts, and isolation modes |
+
+## `ryjin affected`
+
+Compute affected test files from modified Python modules.
+
+```text
+Usage: ryjin affected --changed <PATH>... [--json]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--changed <PATH>...` | One or more changed Python files (required) |
+| `--json` | Emit structured JSON including graph metrics and dynamic edges used |
+
+## `ryjin daemon`
+
+Manage the persistent pre-warmed execution daemon.
+
+```text
+Usage: ryjin daemon <start|stop|status> [--python <PATH>]
+```
+
+Set `RYJIN_DAEMON_TRANSPORT=tcp` to force authenticated loopback TCP instead of Unix Domain Sockets
+on POSIX platforms. Windows always uses authenticated loopback TCP.
+
+## `ryjin doctor`
+
+Run static AST diagnostics for global mutations, OS-process mutations, single-phase C-extensions,
+fixed-port session fixtures, and zero-assert test files. In `--json` mode, reports
+`recommended_backend` (`"subinterp"` or `"fork"`).
+
+```text
+Usage: ryjin doctor [--json]
+```
+
+## `ryjin plan`
+
+Preview execution `backend`, 3-valued static `-k`/`-m` pruning counts, and duration-weighted
+shard assignments without executing tests.
+
+```text
+Usage: ryjin plan [--json] [RUN_OPTIONS...]
+```
+
+## `ryjin watch`
+
+Watch Python files and re-run affected tests with debounced semantic early cutoff and optional DAP
+server mode.
+
+```text
+Usage: ryjin watch [OPTIONS] [PATHS]...
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-k`, `--keyword <EXPR>` | Filter tests by keyword expression |
+| `-m`, `--markexpr <EXPR>` | Filter tests by marker expression |
+| `-n`, `--workers <N>` | Worker count (default: `2`) |
+| `--cov` | Enable line coverage |
+| `--llm` | Emit compact JSONL events |
+| `--locals` | Capture redacted failure locals |
+| `--python <PATH>` | Explicit Python interpreter path |
+| `--dap [HOST:PORT]` | Start embedded DAP server (defaults to `127.0.0.1:5678`) |
+| `--break-on-fail` | Break into DAP on test failures |
+| `--debounce-ms <MS>` | Debounce window in milliseconds (default: `80`) |
+| `--max-cycles <N>` | Stop after `N` watch cycles |
+
+## `ryjin dev`
+
+Supervise an application command alongside background affected testing and prepare an authenticated
+loopback attach endpoint.
+
+```text
+Usage: ryjin dev --cmd <COMMAND> [OPTIONS]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--cmd <COMMAND>` | Shell command to run and supervise |
+| `-n`, `--workers <N>` | Worker count for background tests (default: `2`) |
+| `--llm` | Emit compact JSONL events |
+| `--python <PATH>` | Explicit Python interpreter path |
+| `--debounce-ms <MS>` | Debounce window in milliseconds (default: `80`) |
+| `--max-cycles <N>` | Stop after `N` test cycles |
+
+## `ryjin attach`
+
+Attach a one-shot live probe to a running Python 3.14+ process (`PEP 768` `sys.remote_exec`), with
+authenticated `ryjin dev` loopback fallback when OS policy denies task-port access.
+
+```text
+Usage: ryjin attach <PID> [OPTIONS]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--probe <TARGET>` | Target `module:qualname` or `file.py:line` (defaults to stack + asyncio task dump when omitted) |
+| `--vars <CSV>` | Comma-separated local variable names to capture |
+| `--max-hits <N>` | Maximum probe hits (default: `1`) |
+| `--timeout <SEC>` | Wait timeout in seconds (default: `5.0`) |
+| `--python <PATH>` | Explicit Python 3.14+ interpreter path |
+
+
+---
+
+Source: https://ryjin.koxudaxi.dev/architecture/
+
+# Architecture & Proofs
+
+ryjin splits static planning from Python test execution: Rust handles file discovery, AST pruning,
+dependency graphs, coverage aggregation, scheduling, and daemon supervision; Python hosts only the
+runtime test protocol inside isolated workers.
+
+## Crate and package layout
+
+| Path | Responsibility |
+| --- | --- |
+| `specs/RyjinSpecs.lean` | Machine-checked Lean 4.15.0 formal proofs (`0` errors, `0` `sorry`) |
+| `crates/ryjin/src/main.rs` | Top-level CLI dispatching subcommands and omitted-`run` pytest invocations |
+| `crates/ryjin/src/cli.rs` | Argv normalization, pytest-compatible flag parser, sharding, and passthrough detection |
+| `crates/ryjin/src/pure_opt.rs` | 3-valued static `-k`/`-m` filter, zero-`assert` audit, OS-global routing, chunk sizing, and semantic early cutoff |
+| `crates/ryjin/src/collector.rs` | Zero-import parallel static AST test, fixture, and Cartesian `parametrize` collector |
+| `crates/ryjin/src/affected.rs` | Transitive reverse-import closure (`src`-layout, flat-layout, `conftest.py`) unioned with dynamic edges |
+| `crates/ryjin/src/coverage.rs` | Parallel `heki_ast` + `rayon` executable-line analysis and report renderers (`term`, `term-missing`, `xml`, `lcov`, `json`) |
+| `crates/ryjin/src/daemon.rs` | Cross-OS warm daemon supervisor (UDS on POSIX, authenticated loopback TCP on Windows), cold runner, and passthrough |
+| `crates/ryjin/src/doctor.rs` | Static repository audit (`ryjin doctor`) and shard visualizer (`ryjin plan`) |
+| `crates/ryjin/src/watch.rs` | `notify`-based file watcher with debounced semantic early cutoff and `--dap` integration |
+| `crates/ryjin/src/dev.rs` | `ryjin dev --cmd` supervisor and `ryjin attach` (`PEP 768` + loopback fallback) |
+| `crates/ryjin/src/` (worker host) | Embedded Python worker host supporting the sub-interpreter backend, fork backend, and in-process serial fallback |
+| `python/ryjin/` | Companion wheel package exposing `find_ryjin_binary()` and `ryjin.pydantic_ai.RyjinCapability` |
+| `crates/heki_ast` | Vendored `heki` parser crate (`0.38.0`); sole crate permitted to depend on `ruff_python_*` |
+| `crates/heki_env` | Vendored `heki` environment and config crate (`0.38.0`) |
+| `crates/heki_semantic` | Vendored `heki` semantic analysis crate (`0.38.0`) |
+
+## Workspace invariants
+
+- `unsafe_code = "forbid"` applies across the entire Cargo workspace.
+- `crates/ryjin` never depends on `heki_effect`.
+- Only `crates/heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or `ruff_text_size`.
+- Vendored `heki_*` crates stay at workspace version `0.38.0`, while `crates/ryjin`,
+  `pyproject.toml`, `Cargo.lock`, and `python/ryjin/__init__.py` carry the ryjin release version.
+- Python interpreter paths are normalized with `std::path::absolute`, never `Path::canonicalize`,
+  so `.venv/bin/python` symlinks stay intact and CPython keeps `pyvenv.cfg`.
+- `perform_collect()` / `pytest_collection` runs at most once per `pytest.Session`.
+
+## Execution backends
+
+1. **Sub-interpreter backend (`subinterp`, `PEP 734` `concurrent.interpreters`)**: Auto-selected
+   on Python 3.14+ (both standard GIL and free-threaded `3.14t`). Each worker runs in an isolated
+   interpreter created with `_interpreters.new_config("isolated", allow_daemon_threads=True)` and
+   `-p no:faulthandler`, with `gc.freeze = lambda: None` guarded, serialized startup imports
+   (`i0` before `i1..i_{W-1}`), CLI filters forwarded to every worker, and custom
+   `pytest_sessionfinish` hooks run sequentially after worker threads join.
+2. **Fork backend (`fork`, copy-on-write `fork` / in-process serial fallback)**: Used on Python
+   3.11-3.13, when a single-phase C-extension raises `ImportError` inside a sub-interpreter, or
+   when `heki_ast` statically detects OS-process-global mutations (`os.umask`, `os.chdir`,
+   `monkeypatch.setenv`, `pytester`). Enforces thread-count guards before `os.fork()`, skips
+   `gc.freeze()` when Hypothesis is present, opens `flock` descriptors after fork, checks every
+   child exit status and result file, pins proper-subset non-autouse session fixtures to Worker 0,
+   preserves session fixtures across scheduling-unit boundaries via lookahead `nextitem` /
+   `teardown_exact(sess)`, and scrubs `PYTEST_XDIST_WORKER` for `pytester` items.
+3. **Single-process passthrough**: Interactive flags (`--pdb`, `-s`, IDE runners) and unknown
+   third-party flags execute directly under single-process `pytest`.
+
+## Semantic early cutoff soundness gates
+
+The semantic AST hash only erases elements proven unobservable at runtime:
+
+1. Class-body field annotations (used by Pydantic and `@dataclass`) and function signature
+   annotations (used by FastAPI and `inspect.signature`) are never erased.
+2. Dead `if TYPE_CHECKING:` blocks are erased only when `TYPE_CHECKING` (or its `typing` alias) is
+   imported at module top level and never rebound or mutated anywhere in the module.
+3. Docstrings are erased only when `doctest` is inactive and `__doc__` / `doctest` is unreferenced.
+4. Files referencing source or line-number introspection (`getsource`, `getsourcelines`, `linecache`,
+   `f_lineno`, or `co_firstlineno`) fall back to raw source-byte hashing so comment or blank-line
+   shifts cannot cause a false early cutoff.
+
+## Soundness guarantees and static analysis boundaries
+
+Standard test runs (`ryjin` and `ryjin -n auto --cov`) do not rely on static purity or side-effect
+inference to skip isolation or execute tests optimistically. `ryjin` intentionally never depends on
+`heki_effect`: Python's dynamic dispatch and C extensions make complete static side-effect
+analysis undecidable, so `ryjin` uses only `heki_ast`, `heki_env`, and `heki_semantic` for syntax
+and module-resolution facts.
+
+- **Heap-isolated workers by default**: Both Python 3.14+ `PEP 734` sub-interpreters (`subinterp`)
+  and Python 3.11-3.13 copy-on-write `fork` workers give each worker an isolated object heap and
+  `sys.modules`, preventing cross-worker memory races when code mutates globals or singletons.
+- **3-valued static `-k` / `-m` filtering (`True` / `False` / `Unknown`)**: Whenever `conftest.py`
+  hooks, dynamic markers, or parametrized IDs could alter selection, the file evaluates to `Unknown`
+  and is imported and filtered by `pytest`. Only files proven `False` are skipped.
+- **Runtime hook inspection before direct calls**: The direct call fast path activates only after
+  post-collection runtime hook inspection confirms no custom hook or wrapper is registered and all
+  item parameters are direct identity projections. Any custom plugin or fixture runs through the
+  standard `pytest_runtest_protocol`.
+
+Three edge cases remain inherent to incremental selection and shared OS processes, each guarded by
+explicit defenses:
+
+1. **Dynamic imports and external data files under `--affected` and `watch`**: Static `import`
+   graphs cannot observe `importlib.import_module(dynamic_name)` or changes to non-Python fixture
+   data (such as `.json` or `.yaml` schemas). `ryjin` unions the static `heki_semantic`
+   reverse-import closure with persisted dynamic reachability edges (`.ryjin_cache/dyn_reach_v1.json`)
+   and falls back to the full test suite on unindexed files or parse errors. For CI merge gates, run
+   the full suite (`ryjin --cold -n auto --cov`) instead of `--affected`.
+2. **Tests that inspect docstrings, annotations, or line numbers under semantic early cutoff**:
+   Grammar-in-docstring parsers (such as PLY), runtime annotations (Pydantic, `@dataclass`,
+   FastAPI), and linter tests asserting line numbers via `inspect.getsourcelines()`,
+   `inspect.getsource()`, `linecache`, `f_lineno`, or `co_firstlineno` can change behavior on
+   comments or whitespace edits. `ryjin` preserves all class-field and function-signature
+   annotations, disables docstring normalization when `doctest` is active or `__doc__` / `doctest`
+   is referenced, and falls back to raw source-byte hashing when source or line-number
+   introspection APIs appear in a file.
+3. **OS-process-global mutations inside C extensions (`chdir`, environment variables, C `static`
+   state)**: `PEP 734` sub-interpreters isolate Python heaps but share the OS process (`PID`,
+   working directory, and environment variables). Python-level mutations (`os.chdir`, `os.umask`,
+   `monkeypatch.setenv`, `pytester`) are statically routed to `fork`, and single-phase C extensions
+   fall back automatically to `fork` on `ImportError`. When a multi-phase C extension mutates
+   OS-process state internally in C, pass `--backend fork` to enforce full OS-process isolation.
+
+## Formal proofs (`specs/RyjinSpecs.lean`)
+
+All proofs are checked directly by the Lean 4.15.0 kernel with zero `sorry` and zero unsound
+axioms:
+
+| Proof group | Property |
+| --- | --- |
+| Direct call fast path | When no custom hook is registered and all parameters are direct identity projections, the fast path matches the standard pytest protocol identically |
+| Lazy Cartesian parameter slicing | Outer-axis chunked lazy expansion equals eager Cartesian expansion |
+| 3-valued static `-k`/`-m` filter | A static false evaluation implies runtime false, guaranteeing zero missed tests |
+| Zero-`assert` AST bypass | Assertion rewriting is the exact identity function on modules without `assert` |
+| Chunked work queue & fixture-scope grouping | Partitions flatten exactly with zero dropped or duplicated items, and grouped scopes never collide across workers |
+| Semantic early cutoff | Equal semantic AST hashes produce identical runtime effects, and distinct class-field annotations always produce distinct hashes |
+
+## Verification commands
+
+```bash
+cargo metadata --locked --format-version 1 > /dev/null
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+lean specs/RyjinSpecs.lean
+python3 scripts/release_check.py metadata
+python3 scripts/build_docs.py --check
+python3 scripts/build_llms_txt.py --check
+python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/target_repo
+```

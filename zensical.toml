@@ -1,0 +1,89 @@
+[project]
+site_name = "ryjin"
+site_description = "Formally verified drop-in pytest and unittest execution engine written in Rust and Python."
+site_url = "https://ryjin.koxudaxi.dev"
+repo_name = "koxudaxi/ryjin"
+repo_url = "https://github.com/koxudaxi/ryjin"
+extra_css = ["stylesheets/ryjin.css"]
+exclude_docs = "overrides/"
+
+nav = [
+  { "Overview" = "index.md" },
+  { "Start" = [
+    { "Installation" = "installation.md" },
+    { "Getting Started" = "getting-started.md" },
+    { "Coding Agents" = "coding-agents.md" },
+  ]},
+  { "Guides" = [
+    { "Debugging & Live Probing" = "debugging.md" },
+  ]},
+  { "Reference" = [
+    { "CLI Reference" = "cli-reference.md" },
+  ]},
+  { "Background" = [
+    { "Architecture & Proofs" = "architecture.md" },
+  ]},
+]
+
+[project.theme]
+custom_dir = "docs/overrides"
+logo = "assets/ryjin-icon.png"
+favicon = "assets/favicon.png"
+features = [
+  "content.code.copy",
+  "content.code.annotate",
+  "content.tabs.link",
+  "navigation.instant",
+  "navigation.tracking",
+  "navigation.sections",
+  "navigation.expand",
+  "search.highlight",
+  "search.share",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "custom"
+accent = "custom"
+toggle.icon = "material/brightness-4"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "custom"
+accent = "custom"
+toggle.icon = "material/brightness-7"
+toggle.name = "Switch to dark mode"
+
+[project.markdown_extensions.pymdownx.highlight]
+anchor_linenums = true
+line_spans = "__span"
+pygments_lang_class = true
+
+[project.markdown_extensions.pymdownx.inlinehilite]
+
+[project.markdown_extensions.pymdownx.superfences]
+custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+
+[project.markdown_extensions.pymdownx.tabbed]
+alternate_style = true
+
+[project.markdown_extensions.pymdownx.details]
+
+[project.markdown_extensions.pymdownx.emoji]
+emoji_index = "zensical.extensions.emoji.twemoji"
+emoji_generator = "zensical.extensions.emoji.to_svg"
+
+[project.markdown_extensions.admonition]
+
+[project.markdown_extensions.attr_list]
+
+[project.markdown_extensions.md_in_html]
+
+[project.markdown_extensions.toc]
+permalink = true
+
+[project.plugins.search]

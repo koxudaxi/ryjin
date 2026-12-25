@@ -1,0 +1,781 @@
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use rustc_hash::FxHashMap;
+use ryjin::cli::{self, RandomlySeed, RunConfig, RunMode};
+use ryjin::pure_opt::EarlyCutoffOutcome;
+use ryjin::{affected, collector, coverage, daemon, dev, doctor, pure_opt, watch};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "ryjin",
+    version,
+    about = "Formally verified Rust + Python drop-in pytest execution engine"
+)]
+struct Cli {
+    /// Project root directory (defaults to current working directory)
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Zero-import parallel static AST test and fixture discovery
+    Collect {
+        paths: Vec<PathBuf>,
+        #[arg(short = 'k', long)]
+        keyword: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        list: bool,
+    },
+    /// Compute affected test files from modified Python modules
+    Affected {
+        #[arg(long, required = true, num_args = 1..)]
+        changed: Vec<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the persistent pre-warmed execution daemon
+    Daemon {
+        #[arg(value_parser = ["start", "stop", "status"])]
+        action: String,
+        #[arg(long)]
+        python: Option<PathBuf>,
+    },
+    /// Run static AST diagnostics for global mutations, C-extensions, and zero-assert tests
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview backend selection, static pruning, and shard assignments without running tests
+    Plan {
+        #[arg(long)]
+        json: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Watch Python files and re-run affected tests (with optional DAP server)
+    Watch {
+        paths: Vec<String>,
+        #[arg(short = 'k', long)]
+        keyword: Option<String>,
+        #[arg(short = 'm', long)]
+        markexpr: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 2)]
+        workers: usize,
+        #[arg(long)]
+        cov: bool,
+        #[arg(long)]
+        llm: bool,
+        #[arg(long)]
+        locals: bool,
+        #[arg(long)]
+        python: Option<PathBuf>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "127.0.0.1:5678")]
+        dap: Option<String>,
+        #[arg(long)]
+        break_on_fail: bool,
+        #[arg(long, default_value_t = 80)]
+        debounce_ms: u64,
+        #[arg(long)]
+        max_cycles: Option<usize>,
+    },
+    /// Supervise an application command alongside background affected testing
+    Dev {
+        #[arg(long)]
+        cmd: String,
+        #[arg(short = 'n', long, default_value_t = 2)]
+        workers: usize,
+        #[arg(long)]
+        llm: bool,
+        #[arg(long)]
+        python: Option<PathBuf>,
+        #[arg(long, default_value_t = 80)]
+        debounce_ms: u64,
+        #[arg(long)]
+        max_cycles: Option<usize>,
+    },
+    /// Attach a one-shot live probe to a running Python 3.14+ process (PEP 768)
+    Attach {
+        pid: u32,
+        #[arg(long = "probe")]
+        probes: Vec<String>,
+        #[arg(long = "vars", value_delimiter = ',')]
+        vars: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        max_hits: usize,
+        #[arg(long, default_value_t = 5.0)]
+        timeout: f64,
+        #[arg(long)]
+        python: Option<PathBuf>,
+    },
+    /// Execute pytest suites (also the default when no subcommand is given)
+    Run {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+fn resolve_effective_backend(backend: &str, subinterp_flag: bool) -> &'static str {
+    if subinterp_flag || backend == "subinterp" {
+        "subinterp"
+    } else if backend == "fork" {
+        "fork"
+    } else {
+        "auto"
+    }
+}
+
+fn git_modified_python_files(root: &Path) -> Vec<PathBuf> {
+    let Ok(out) = Command::new("git")
+        .args(["diff", "--name-only", "HEAD"])
+        .current_dir(root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|ln| ln.ends_with(".py") && root.join(ln).is_file())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn extract_cov_file_lines(resp: &serde_json::Value) -> FxHashMap<String, Vec<u32>> {
+    let mut out = FxHashMap::default();
+    if let Some(obj) = resp["cov_file_lines"].as_object() {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                let lines: Vec<u32> = arr
+                    .iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect();
+                out.insert(k.clone(), lines);
+            }
+        }
+    }
+    out
+}
+
+fn extract_dyn_reach(resp: &serde_json::Value) -> FxHashMap<String, Vec<String>> {
+    let mut out = FxHashMap::default();
+    if let Some(obj) = resp["dyn_reach"].as_object() {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                let tests: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                    .collect();
+                if !tests.is_empty() {
+                    out.insert(k.clone(), tests);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn persist_unit_durations(root: &Path, resp: &serde_json::Value) {
+    let Some(obj) = resp["file_durations_ms"].as_object() else {
+        return;
+    };
+    if obj.is_empty() {
+        return;
+    }
+    let path = root.join(".ryjin_cache").join("durations_v1.json");
+    let mut merged: std::collections::BTreeMap<String, f64> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for (k, v) in obj {
+        if let Some(ms) = v.as_f64() {
+            merged.insert(k.clone(), ms);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&merged) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn execute_run(root: &Path, cfg: &RunConfig) -> Result<()> {
+    let t_wall = Instant::now();
+    let effective_backend = resolve_effective_backend(&cfg.backend, cfg.subinterp);
+    let user_paths_was_empty = cfg.paths.is_empty();
+    let mut targets = cfg.paths.clone();
+    let mut changed_files = cfg.affected.clone();
+    if cfg.affected_from_git && changed_files.is_empty() {
+        changed_files = git_modified_python_files(root);
+    }
+    let mut graph_ms = 0.0;
+    let mut pending_green_hashes: Vec<(String, String)> = Vec::new();
+    let can_record_green = user_paths_was_empty
+        && cfg.keyword.is_none()
+        && cfg.markexpr.is_none()
+        && cfg.ignores.is_empty()
+        && cfg.shard.is_none();
+
+    if !changed_files.is_empty() {
+        match pure_opt::check_semantic_early_cutoff(root, &changed_files) {
+            EarlyCutoffOutcome::CutoffHit {
+                elapsed_ms,
+                checked_files,
+            } => {
+                let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                if cfg.llm {
+                    println!(
+                        "{}",
+                        json!({
+                            "t": "summary",
+                            "early_cutoff": true,
+                            "checked_files": checked_files,
+                            "passed": 0,
+                            "failed": 0,
+                            "skipped": 0,
+                            "sem_hash_ms": (elapsed_ms * 100.0).round() / 100.0,
+                            "wall_ms": (wall_ms * 100.0).round() / 100.0
+                        })
+                    );
+                } else {
+                    println!(
+                        "ryjin: Semantic-AST Early Cutoff (0 runtime changes across {checked_files} edited file(s); verified in {wall_ms:.2} ms)"
+                    );
+                }
+                return Ok(());
+            }
+            EarlyCutoffOutcome::NeedsExecution {
+                semantically_changed,
+                computed_hashes,
+                ..
+            } => {
+                pending_green_hashes = computed_hashes;
+                let aff = affected::compute_affected_tests(root, &semantically_changed)?;
+                graph_ms = aff.elapsed_ms;
+                if aff.affected_test_files.is_empty() {
+                    if can_record_green && !aff.fallback_full_suite {
+                        pure_opt::record_green_hashes(root, &pending_green_hashes);
+                    }
+                    let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                    if cfg.llm {
+                        println!(
+                            "{}",
+                            json!({
+                                "t": "summary",
+                                "passed": 0,
+                                "failed": 0,
+                                "skipped": 0,
+                                "affected_files": 0,
+                                "wall_ms": (wall_ms * 100.0).round() / 100.0
+                            })
+                        );
+                    } else {
+                        println!(
+                            "ryjin: 0 tests affected by {:?} (analyzed in {wall_ms:.2} ms)",
+                            semantically_changed
+                        );
+                    }
+                    return Ok(());
+                }
+                targets = aff.affected_test_files;
+            }
+        }
+    }
+
+    let audit = pure_opt::audit_and_prune_test_files_with_ignores(
+        root,
+        &targets,
+        &cfg.ignores,
+        cfg.keyword.as_deref(),
+        cfg.markexpr.as_deref(),
+    );
+    if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
+        let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+        if cfg.llm {
+            println!(
+                "{}",
+                json!({
+                    "t": "summary",
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "kleene_pruned_files": audit.pruned_by_kleene,
+                    "wall_ms": (wall_ms * 100.0).round() / 100.0
+                })
+            );
+        } else {
+            println!(
+                "ryjin: 0 tests matched filter (pruned all {} files in {wall_ms:.2} ms)",
+                audit.total_test_files
+            );
+        }
+        return Ok(());
+    }
+    let effective_targets = if audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty()
+    {
+        audit.surviving_test_files
+    } else {
+        targets
+    };
+
+    let dispatched_backend = if effective_backend == "auto" && audit.requires_process_isolation {
+        "fork-heki"
+    } else {
+        effective_backend
+    };
+
+    let seed_val = cfg.randomly_seed.as_ref().map(|s| match s {
+        RandomlySeed::Seed(v) => json!(v),
+        RandomlySeed::Last => json!("last"),
+        RandomlySeed::Default => json!("default"),
+    });
+    let shard_val = cfg.shard.map(|(m, n)| json!([m, n]));
+    let track_dyn_reach = cfg.cov || !changed_files.is_empty();
+
+    let req_payload = json!({
+        "cmd": "run",
+        "targets": effective_targets,
+        "keyword": cfg.keyword,
+        "markexpr": cfg.markexpr,
+        "workers": cfg.workers,
+        "backend": dispatched_backend,
+        "cov": cfg.cov,
+        "track_dyn_reach": track_dyn_reach,
+        "ignores": cfg.ignores,
+        "override_ini": cfg.override_ini,
+        "warnings": cfg.warnings,
+        "zero_assert_files": audit.zero_assert_files,
+        "stateful_order_locked_files": audit.stateful_order_locked_files,
+        "timeout_sec": cfg.timeout_sec,
+        "shard": shard_val,
+        "randomly_seed": seed_val,
+        "llm": cfg.llm,
+        "llm_full_tb": cfg.llm_full_tb,
+        "locals": cfg.locals,
+        "probes": cfg.probes,
+        "probe_vars": cfg.probe_vars,
+        "max_hits": cfg.max_hits,
+        "benchmark_disable": cfg.benchmark_disable,
+        "benchmark_skip": cfg.benchmark_skip,
+        "benchmark_only": cfg.benchmark_only,
+    });
+
+    let resp = if cfg.cold {
+        daemon::run_cold_once_with_timeout(
+            root,
+            cfg.python.as_deref(),
+            &req_payload,
+            cfg.timeout_sec,
+        )?
+    } else {
+        let (ep, _started, _) = daemon::ensure_daemon(root, cfg.python.as_deref())?;
+        daemon::send_rpc_endpoint(&ep, &req_payload, cfg.timeout_sec)?
+    };
+
+    let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+    if !resp["ok"].as_bool().unwrap_or(false) {
+        bail!("Worker error: {resp}");
+    }
+
+    let passed = resp["passed"].as_u64().unwrap_or(0);
+    let failed = resp["failed"].as_u64().unwrap_or(0);
+    let skipped = resp["skipped"].as_u64().unwrap_or(0);
+    let workers_used = resp["workers_used"].as_u64().unwrap_or(1);
+    let plan_hit = resp["plan_cache_hit"].as_bool().unwrap_or(false);
+    let backend_used = resp["backend_used"].as_str().unwrap_or("fork");
+
+    if cfg.shard.is_none() {
+        persist_unit_durations(root, &resp);
+    }
+    let dyn_reach = extract_dyn_reach(&resp);
+    coverage::merge_and_save_dyn_reach(root, &dyn_reach);
+
+    if failed == 0 && can_record_green && !pending_green_hashes.is_empty() {
+        pure_opt::record_green_hashes(root, &pending_green_hashes);
+    }
+
+    // Rust rayon coverage reporter + `--cov-fail-under` gate
+    let mut cov_pct_opt: Option<f64> = None;
+    let mut cov_term = String::new();
+    let mut cov_fail_under_failed = false;
+    if cfg.cov {
+        let raw_cov = extract_cov_file_lines(&resp);
+        let summary = coverage::build_coverage_summary(root, &raw_cov, &cfg.cov_sources);
+        cov_pct_opt = Some(summary.percent);
+        cov_term = coverage::emit_coverage_reports(root, &summary, &cfg.cov_reports, cfg.llm)?;
+        if let Some(threshold) = cfg.cov_fail_under
+            && summary.percent + f64::EPSILON < threshold
+        {
+            cov_fail_under_failed = true;
+        }
+    }
+
+    let probes = resp["probes"].as_array();
+    if cfg.llm {
+        if let Some(parr) = probes {
+            for p in parr {
+                println!("{p}");
+            }
+        }
+        if let Some(arr) = resp["failures"].as_array() {
+            for fail in arr {
+                let mut ev = json!({
+                    "t": "fail",
+                    "id": fail["node_id"],
+                    "msg": fail["longrepr"],
+                });
+                if let Some(loc) = fail.get("locals")
+                    && !loc.is_null()
+                {
+                    ev["locals"] = loc.clone();
+                }
+                println!("{ev}");
+            }
+        }
+        let mut summary = json!({
+            "t": "summary",
+            "backend": backend_used,
+            "passed": passed,
+            "failed": failed,
+            "skipped": skipped,
+            "cov_lines_hit": resp["cov_lines_hit"],
+            "wall_ms": (wall_ms * 100.0).round() / 100.0,
+        });
+        if let Some(pct) = cov_pct_opt {
+            summary["cov_pct"] = json!((pct * 100.0).round() / 100.0);
+        }
+        if cov_fail_under_failed {
+            summary["cov_fail_under_failed"] = json!(true);
+        }
+        if resp["timed_out"].as_bool().unwrap_or(false) {
+            summary["timed_out"] = json!(true);
+        }
+        println!("{summary}");
+    } else {
+        if let Some(parr) = probes {
+            for p in parr {
+                println!("PROBE {p}");
+            }
+        }
+        if let Some(arr) = resp["failures"].as_array() {
+            for fail in arr {
+                println!(
+                    "FAIL {}\n{}",
+                    fail["node_id"].as_str().unwrap_or(""),
+                    fail["longrepr"].as_str().unwrap_or("")
+                );
+                if cfg.locals
+                    && let Some(loc) = fail.get("locals")
+                    && !loc.is_null()
+                {
+                    println!("  locals: {loc}");
+                }
+            }
+        }
+        if !cov_term.is_empty() {
+            print!("{cov_term}");
+        }
+        let cov_note = if let Some(pct) = cov_pct_opt {
+            format!(
+                " | cov: {pct:.1}% ({} lines, {} files)",
+                resp["cov_lines_hit"].as_u64().unwrap_or(0),
+                resp["cov_files_hit"].as_u64().unwrap_or(0)
+            )
+        } else {
+            String::new()
+        };
+        let opt_note = format!(
+            " [mode={}, backend={}, workers={}{}]",
+            if cfg.cold {
+                "cold"
+            } else if plan_hit {
+                "warm-plan"
+            } else {
+                "warm"
+            },
+            backend_used,
+            workers_used,
+            if graph_ms > 0.0 {
+                format!(", graph={graph_ms:.1}ms")
+            } else {
+                String::new()
+            }
+        );
+        println!(
+            "ryjin: {passed} passed, {failed} failed, {skipped} skipped in {wall_ms:.1} ms{opt_note}{cov_note}"
+        );
+        if cov_fail_under_failed && let Some(th) = cfg.cov_fail_under {
+            eprintln!(
+                "FAIL Required test coverage of {th:.1}% not reached. Total coverage: {:.1}%",
+                cov_pct_opt.unwrap_or(0.0)
+            );
+        }
+    }
+
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    if cov_fail_under_failed {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let raw_argv: Vec<String> = std::env::args().collect();
+    let normalized = cli::normalize_argv(raw_argv);
+    let cli = Cli::parse_from(normalized);
+    let default_root = match cli.root {
+        Some(r) => r.canonicalize()?,
+        None => std::env::current_dir()?.canonicalize()?,
+    };
+
+    match cli.command {
+        Commands::Collect {
+            paths,
+            keyword,
+            json,
+            list,
+        } => {
+            let summary = collector::collect_suite(&default_root, &paths, keyword.as_deref())?;
+            if json {
+                let mut out = serde_json::to_value(&summary)?;
+                if !list && let Some(obj) = out.as_object_mut() {
+                    obj.remove("files");
+                }
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                if list {
+                    for f in &summary.files {
+                        for t in &f.tests {
+                            println!(
+                                "{} (cases={}, {:?}, {:?})",
+                                t.node_id, t.static_cases, t.tier, t.isolation
+                            );
+                        }
+                    }
+                }
+                println!(
+                    "ryjin collect: {} test defs ({} static cases) + {} fixtures across {} test files ({} static, {} dynamic; {} thread-safe, {} fork-isolated) & {} conftests in {:.2} ms",
+                    summary.test_definitions,
+                    summary.expanded_static_cases,
+                    summary.fixtures_discovered,
+                    summary.test_files,
+                    summary.static_files,
+                    summary.dynamic_files,
+                    summary.thread_safe_files,
+                    summary.fork_isolated_files,
+                    summary.conftest_files,
+                    summary.elapsed_ms,
+                );
+            }
+        }
+        Commands::Affected { changed, json } => {
+            let res = affected::compute_affected_tests(&default_root, &changed)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "ryjin affected: {} affected test files (from {} indexed modules, {} transitive modules, {} dynamic edges) in {:.2} ms",
+                    res.affected_test_files.len(),
+                    res.indexed_python_files,
+                    res.transitive_affected_modules,
+                    res.dynamic_edges_used,
+                    res.elapsed_ms,
+                );
+                for tf in &res.affected_test_files {
+                    println!("  {tf}");
+                }
+            }
+        }
+        Commands::Daemon { action, python } => match action.as_str() {
+            "start" => {
+                let t0 = Instant::now();
+                let (ep, started, status) =
+                    daemon::ensure_daemon(&default_root, python.as_deref())?;
+                println!(
+                    "Daemon {} at {} ({:.1} ms): {}",
+                    if started { "started" } else { "already warm" },
+                    ep.display_path().display(),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    status.unwrap_or(json!({}))
+                );
+            }
+            "stop" => {
+                let stopped = daemon::stop_daemon(&default_root, python.as_deref())?;
+                println!("Daemon stopped: {stopped}");
+            }
+            "status" => {
+                let ep = daemon::endpoint_for(&default_root, python.as_deref());
+                if ep.exists()
+                    && let Ok(st) = daemon::send_rpc_endpoint(&ep, &json!({"cmd": "status"}), None)
+                {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Daemon is not running for {}", default_root.display());
+                }
+            }
+            _ => unreachable!(),
+        },
+        Commands::Doctor { json } => {
+            let rep = doctor::run_doctor(&default_root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                doctor::print_doctor_report(&rep);
+            }
+        }
+        Commands::Plan { json, args } => {
+            let json_flag = json || args.iter().any(|a| a == "--json");
+            let filtered_args: Vec<String> = args.into_iter().filter(|a| a != "--json").collect();
+            let cfg = match cli::parse_run_args(&filtered_args)? {
+                RunMode::Native(c) => *c,
+                RunMode::Help => {
+                    cli::print_run_help();
+                    return Ok(());
+                }
+                RunMode::Passthrough { .. } => RunConfig::default(),
+            };
+            let root = match &cfg.root_override {
+                Some(r) => r.canonicalize()?,
+                None => default_root,
+            };
+            let rep = doctor::build_plan_report(&root, &cfg)?;
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                doctor::print_plan_report(&rep);
+            }
+        }
+        Commands::Watch {
+            paths,
+            keyword,
+            markexpr,
+            workers,
+            cov,
+            llm,
+            locals,
+            python,
+            dap,
+            break_on_fail,
+            debounce_ms,
+            max_cycles,
+        } => {
+            let opts = watch::WatchOptions {
+                paths,
+                keyword,
+                markexpr,
+                workers,
+                cov,
+                llm,
+                locals,
+                python,
+                dap_addr: dap,
+                break_on_fail,
+                debounce_ms,
+                max_cycles,
+            };
+            watch::run_watch(&default_root, &opts)?;
+        }
+        Commands::Dev {
+            cmd,
+            workers,
+            llm,
+            python,
+            debounce_ms,
+            max_cycles,
+        } => {
+            dev::run_dev(
+                &default_root,
+                &cmd,
+                python.as_deref(),
+                workers,
+                llm,
+                debounce_ms,
+                max_cycles,
+            )?;
+        }
+        Commands::Attach {
+            pid,
+            probes,
+            vars,
+            max_hits,
+            timeout,
+            python,
+        } => {
+            let code = dev::run_attach(
+                pid,
+                &probes,
+                &vars,
+                max_hits,
+                timeout,
+                python.as_deref(),
+                &default_root,
+            )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Commands::Run { args } => match cli::parse_run_args(&args)? {
+            RunMode::Help => {
+                cli::print_run_help();
+            }
+            RunMode::Passthrough {
+                root_override,
+                python,
+                pytest_args,
+                jb_runner_script,
+            } => {
+                let root = match root_override {
+                    Some(r) => r.canonicalize()?,
+                    None => default_root,
+                };
+                let status = daemon::run_passthrough_pytest(
+                    &root,
+                    python.as_deref(),
+                    &pytest_args,
+                    jb_runner_script.as_deref(),
+                )?;
+                if !status.success() {
+                    std::process::exit(status.code().unwrap_or(1));
+                }
+            }
+            RunMode::Native(cfg) => {
+                let root = match &cfg.root_override {
+                    Some(r) => r.canonicalize()?,
+                    None => default_root,
+                };
+                execute_run(&root, &cfg)?;
+            }
+        },
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_resolution_prioritizes_subinterp_flag_and_explicit_modes() {
+        assert_eq!(resolve_effective_backend("auto", false), "auto");
+        assert_eq!(resolve_effective_backend("auto", true), "subinterp");
+        assert_eq!(resolve_effective_backend("subinterp", false), "subinterp");
+        assert_eq!(resolve_effective_backend("fork", false), "fork");
+        assert_eq!(resolve_effective_backend("fork", true), "subinterp");
+    }
+}

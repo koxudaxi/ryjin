@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://ryjin.koxudaxi.dev/sitemap.xml

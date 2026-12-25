@@ -1,0 +1,91 @@
+[build-system]
+requires = ["maturin>=1.12.6,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "ryjin"
+version = "0.1.0"
+description = "Formally verified drop-in pytest and unittest execution engine written in Rust"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+    { name = "Koudai Aono", email = "koxudaxi@gmail.com" },
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Software Development :: Quality Assurance",
+]
+keywords = [
+    "pytest",
+    "unittest",
+    "test-runner",
+    "testing",
+    "coverage",
+    "xdist",
+    "testmon",
+    "subinterpreters",
+    "pep734",
+    "free-threading",
+    "python",
+    "rust",
+    "static-analysis",
+    "coding-agents",
+]
+
+[project.optional-dependencies]
+pytest = ["pytest>=8.0"]
+pydantic-ai = ["pydantic-ai>=1.0"]
+
+[project.urls]
+Homepage = "https://github.com/koxudaxi/ryjin"
+Documentation = "https://ryjin.koxudaxi.dev"
+Repository = "https://github.com/koxudaxi/ryjin"
+Issues = "https://github.com/koxudaxi/ryjin/issues"
+Changelog = "https://github.com/koxudaxi/ryjin/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+bindings = "bin"
+python-source = "python"
+manifest-path = "crates/ryjin/Cargo.toml"
+module-name = "ryjin"
+strip = true
+# Files outside crates/ that source distributions (`sdist`) must carry for offline builds,
+# formal verification (`lean specs/RyjinSpecs.lean`), docs checks, and release/oracle checks.
+include = [
+    { path = "specs/**/*.lean", format = "sdist" },
+    { path = "scripts/*.py", format = "sdist" },
+    { path = "python/ryjin/**/*.py", format = "sdist" },
+    { path = "docs/**/*.md", format = "sdist" },
+    { path = "zensical.toml", format = "sdist" },
+    { path = "ARCHITECTURE.md", format = "sdist" },
+    { path = "AGENTS.md", format = "sdist" },
+    { path = "CHANGELOG.md", format = "sdist" },
+]
+
+[dependency-groups]
+tests = ["pytest>=9.0"]
+docs = ["zensical>=0.0.40"]
+release = ["twine", "packaging>=24.0"]
+lint-workflows = ["zizmor"]
+
+[tool.uv]
+exclude-newer = "3d"
+package = false
