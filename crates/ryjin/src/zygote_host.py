@@ -51,7 +51,18 @@ _SECRET_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _EXCLUDED_PATH_PARTS = frozenset({".venv", "venv", "site-packages", "_pytest", "pluggy"})
-_HOST_FILE_REAL = os.path.realpath(__file__)
+def _canonical_fs_key(path_str: str) -> str:
+    real = os.path.realpath(path_str)
+    if os.name == "nt":
+        if real.startswith("\\\\?\\UNC\\"):
+            real = "\\\\" + real[8:]
+        elif real.startswith("\\\\?\\"):
+            real = real[4:]
+        real = os.path.normcase(real)
+    return real
+
+
+_HOST_FILE_REAL = _canonical_fs_key(__file__)
 
 
 def _normalize_rel_posix(path_str: str, root_real: str) -> str:
@@ -60,11 +71,12 @@ def _normalize_rel_posix(path_str: str, root_real: str) -> str:
     if not os.path.isabs(path_str):
         norm = path_str.replace("\\", "/").lstrip("./")
         return norm
-    real = os.path.realpath(path_str)
-    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    real = _canonical_fs_key(path_str)
+    root_key = _canonical_fs_key(root_real)
+    prefix = root_key if root_key.endswith(os.sep) else root_key + os.sep
     if real.startswith(prefix):
         return real[len(prefix) :].replace("\\", "/")
-    if real == root_real:
+    if real == root_key:
         return "."
     return path_str.replace("\\", "/")
 
@@ -81,10 +93,11 @@ def _is_excluded_rel_parts(rel_posix: str) -> bool:
 def _is_first_party_file(filename: str | None, root_real: str) -> bool:
     if not filename or filename.startswith("<"):
         return False
-    real = os.path.realpath(filename)
+    real = _canonical_fs_key(filename)
     if real == _HOST_FILE_REAL:
         return False
-    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_key = _canonical_fs_key(root_real)
+    prefix = root_key if root_key.endswith(os.sep) else root_key + os.sep
     if not real.startswith(prefix):
         return False
     rel_posix = real[len(prefix) :].replace("\\", "/")
@@ -436,7 +449,7 @@ def _parse_probe_specs(probes: list[str], root: Path) -> list[dict[str, Any]]:
             specs.append({
                 "key": f"p{idx}",
                 "mode": "line",
-                "file": os.path.realpath(str(p)),
+                "file": _canonical_fs_key(str(p)),
                 "line": int(right),
                 "raw": spec,
             })
@@ -588,7 +601,7 @@ class _RyjinProbeManager:
             return
         mod_name = getattr(mod, "__name__", "")
         mod_file = getattr(mod, "__file__", None)
-        real_file = os.path.realpath(mod_file) if mod_file else ""
+        real_file = _canonical_fs_key(mod_file) if mod_file else ""
         func_specs = self._func_by_mod.get(mod_name)
         line_specs = self._line_by_file.get(real_file) if real_file else None
         if not func_specs and not line_specs:
@@ -4017,6 +4030,14 @@ def _serve_loop(
                 })
             elif cmd == "stop":
                 _send_msg(conn, {"ok": True, "stopped": True})
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
                 _cleanup()
             elif cmd == "run":
                 try:
@@ -4385,7 +4406,7 @@ class DapDebugServer:
         cached = self._rel_cache.get(filename)
         if cached is not None:
             return cached
-        real = os.path.realpath(filename)
+        real = _canonical_fs_key(filename)
         self._rel_cache[filename] = real
         return real
 
@@ -4495,7 +4516,7 @@ class DapDebugServer:
         p = Path(raw_path)
         if not p.is_absolute():
             p = self.root / p
-        real = os.path.realpath(str(p))
+        real = _canonical_fs_key(str(p))
         with self._state_lock:
             old_codes = self._bound_codes.pop(real, set())
             if self._mon is not None:

@@ -229,7 +229,7 @@ fn synthesize_timeout_response(timeout_sec: f64) -> Value {
     })
 }
 
-fn kill_pid(pid: u32) {
+pub fn kill_pid(pid: u32) {
     #[cfg(unix)]
     {
         let _ = Command::new("kill")
@@ -253,7 +253,12 @@ pub fn send_rpc_endpoint(
     payload: &Value,
     timeout_sec: Option<f64>,
 ) -> Result<Value> {
-    let io_timeout = timeout_sec.map(|s| Duration::from_secs_f64((s + 2.0).max(0.5)));
+    let is_ctrl = matches!(payload["cmd"].as_str(), Some("status" | "stop"));
+    let io_timeout = Some(match timeout_sec {
+        Some(s) => Duration::from_secs_f64((s + 2.0).max(0.5)),
+        None if is_ctrl => Duration::from_secs(5),
+        None => Duration::from_secs(60),
+    });
     match endpoint {
         #[cfg(unix)]
         DaemonEndpoint::UnixSocket(sock_path) => {
@@ -376,6 +381,7 @@ pub fn run_cold_once_with_timeout(
                     break st;
                 }
                 if Instant::now() >= deadline {
+                    kill_pid(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return Ok(synthesize_timeout_response(secs));
@@ -416,7 +422,23 @@ pub fn ensure_daemon(
     let script = script_path()?;
 
     let mut cmd = Command::new(&py);
-    cmd.arg(&script);
+    #[cfg(windows)]
+    let launcher_exits_early = {
+        // Use Python's `subprocess.Popen(..., close_fds=True)` so the background daemon never
+        // inherits stdout/stderr pipe handles from `ryjin.exe` (avoiding `Command::output()` hangs).
+        cmd.args([
+            "-c",
+            "import os, subprocess, sys; flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0); subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags, env=os.environ.copy())",
+        ])
+        .arg(&py)
+        .arg(&script);
+        true
+    };
+    #[cfg(not(windows))]
+    let launcher_exits_early = {
+        cmd.arg(&script);
+        false
+    };
     match &ep {
         #[cfg(unix)]
         DaemonEndpoint::UnixSocket(sock) => {
@@ -439,7 +461,9 @@ pub fn ensure_daemon(
 
     let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline {
-        if let Some(exit) = child.try_wait()? {
+        if let Some(exit) = child.try_wait()?
+            && (!launcher_exits_early || !exit.success())
+        {
             bail!("Daemon exited prematurely with status {exit}");
         }
         if ep.exists()
@@ -460,7 +484,18 @@ pub fn stop_daemon(root: &Path, python: Option<&Path>) -> Result<bool> {
     if !ep.exists() {
         return Ok(false);
     }
-    let _ = send_rpc_endpoint(&ep, &json!({"cmd": "stop"}), None);
+    let tcp_pid = match &ep {
+        DaemonEndpoint::LoopbackTcp { endpoint_file } => std::fs::read_to_string(endpoint_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TcpEndpointMeta>(&raw).ok())
+            .map(|m| m.pid),
+        #[cfg(unix)]
+        DaemonEndpoint::UnixSocket(_) => None,
+    };
+    let stop_ok = send_rpc_endpoint(&ep, &json!({"cmd": "stop"}), None).is_ok();
+    if !stop_ok && let Some(pid) = tcp_pid {
+        kill_pid(pid);
+    }
     let _ = std::fs::remove_file(ep.display_path());
     Ok(true)
 }

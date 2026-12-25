@@ -60,7 +60,10 @@ impl TempRepo {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(Self::bin());
-        c.arg("--root").arg(&self.path).args(args);
+        c.arg("--root")
+            .arg(&self.path)
+            .args(args)
+            .stdin(Stdio::null());
         if self.tcp {
             c.env("RYJIN_DAEMON_TRANSPORT", "tcp");
         }
@@ -558,8 +561,16 @@ fn watch_dap_hits_breakpoint_with_coverage_enabled() {
         "def calc(x):\n    y = x + 10\n    return y\n\ndef test_calc():\n    assert calc(5) == 15\n",
     );
 
-    let mut child = repo
-        .cmd(&[
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut guard = ChildGuard(
+        repo.cmd(&[
             "watch",
             "--dap",
             "127.0.0.1:0",
@@ -570,9 +581,10 @@ fn watch_dap_hits_breakpoint_with_coverage_enabled() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to spawn ryjin watch --dap");
+        .expect("failed to spawn ryjin watch --dap"),
+    );
 
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stdout = BufReader::new(guard.0.stdout.take().unwrap());
     let mut first_line = String::new();
     stdout.read_line(&mut first_line).unwrap();
     let addr = first_line
@@ -631,7 +643,7 @@ fn watch_dap_hits_breakpoint_with_coverage_enabled() {
         &serde_json::json!({"seq": 5, "type": "request", "command": "disconnect"}),
     );
 
-    let status = child.wait().unwrap();
+    let status = guard.0.wait().unwrap();
     assert!(status.success(), "DAP watch exited with {status}");
 }
 

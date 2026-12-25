@@ -59,6 +59,7 @@ impl TempRepo {
             .arg("--root")
             .arg(&self.path)
             .args(args)
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("failed to execute ryjin binary")
     }

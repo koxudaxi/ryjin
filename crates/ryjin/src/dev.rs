@@ -216,6 +216,7 @@ pub fn run_dev(
         if let Some(max) = max_cycles
             && cycles >= max
         {
+            daemon::kill_pid(app_child.id());
             let _ = app_child.kill();
             let _ = app_child.wait();
             break Ok(());

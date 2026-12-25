@@ -90,6 +90,7 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -117,7 +118,7 @@ jobs:
         run: uv run --only-group tests --isolated cargo test --workspace --locked
       - name: Check repository metadata and invariants
         shell: bash
-        run: python3 scripts/release_check.py metadata
+        run: python scripts/release_check.py metadata
 
   docs-check:
     name: docs check
