@@ -426,11 +426,12 @@ pub fn ensure_daemon(
     let launcher_exits_early = {
         // Use Python's `subprocess.Popen(..., close_fds=True)` so the background daemon never
         // inherits stdout/stderr pipe handles from `ryjin.exe` (avoiding `Command::output()` hangs).
+        // Launch `sys.executable` instead of `py` because a bare name like `python` makes
+        // `CreateProcessW` search the base interpreter directory before `PATH`, losing venv packages.
         cmd.args([
             "-c",
-            "import os, subprocess, sys; flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0); subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags, env=os.environ.copy())",
+            "import os, subprocess, sys; flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0); subprocess.Popen([sys.executable, *sys.argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags, env=os.environ.copy())",
         ])
-        .arg(&py)
         .arg(&script);
         true
     };
