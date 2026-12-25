@@ -72,22 +72,6 @@ jobs:
             fi
           done
 
-  lean:
-    name: lean proofs
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Lean 4.15.0 and verify proofs
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf \
-            https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-            -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain leanprover/lean4:v4.15.0
-          "$HOME/.elan/bin/lean" specs/RyjinSpecs.lean
-
   test:
     name: test (${{ matrix.os }})
     timeout-minutes: 10

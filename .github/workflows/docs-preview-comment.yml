@@ -40,7 +40,7 @@ jobs:
             // Update subdomain suffix if Cloudflare assigns a disambiguated project hostname.
             const url = `https://pr-${pr.number}.ryjin.pages.dev`;
             const marker = "Docs preview:";
-            const body = `**${marker}** ${url}`;
+            const body = `📚 **${marker}** ${url}`;
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner, repo, issue_number: pr.number,
             });

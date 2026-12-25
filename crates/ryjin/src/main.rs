@@ -12,7 +12,7 @@ use std::time::Instant;
 #[command(
     name = "ryjin",
     version,
-    about = "Formally verified Rust + Python drop-in pytest execution engine"
+    about = "Fast Rust + Python drop-in pytest and unittest execution engine"
 )]
 struct Cli {
     /// Project root directory (defaults to current working directory)
