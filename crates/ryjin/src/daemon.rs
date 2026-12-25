@@ -5,12 +5,13 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const ZYGOTE_HOST_PY: &str = include_str!("zygote_host.py");
@@ -215,7 +216,11 @@ pub fn script_path() -> Result<PathBuf> {
     Ok(p)
 }
 
-fn exchange_framed<S: Read + Write>(stream: &mut S, payload: &Value) -> Result<Value> {
+fn exchange_framed_streaming<S: Read + Write, F: FnMut(&Value)>(
+    stream: &mut S,
+    payload: &Value,
+    on_progress: &mut F,
+) -> Result<Value> {
     let raw = serde_json::to_vec(payload)?;
     if raw.len() > MAX_RPC_BYTES {
         bail!("RPC request exceeds {MAX_RPC_BYTES} bytes ({})", raw.len());
@@ -225,15 +230,22 @@ fn exchange_framed<S: Read + Write>(stream: &mut S, payload: &Value) -> Result<V
     stream.write_all(&raw)?;
     stream.flush()?;
 
-    let mut resp_hdr = [0u8; 4];
-    stream.read_exact(&mut resp_hdr)?;
-    let resp_len = u32::from_be_bytes(resp_hdr) as usize;
-    if resp_len > MAX_RPC_BYTES {
-        bail!("RPC response exceeds {MAX_RPC_BYTES} bytes ({resp_len})");
+    loop {
+        let mut resp_hdr = [0u8; 4];
+        stream.read_exact(&mut resp_hdr)?;
+        let resp_len = u32::from_be_bytes(resp_hdr) as usize;
+        if resp_len > MAX_RPC_BYTES {
+            bail!("RPC response exceeds {MAX_RPC_BYTES} bytes ({resp_len})");
+        }
+        let mut buf = vec![0u8; resp_len];
+        stream.read_exact(&mut buf)?;
+        let msg: Value = serde_json::from_slice(&buf)?;
+        if msg.get("stream").and_then(Value::as_str) == Some("progress") {
+            on_progress(&msg);
+            continue;
+        }
+        return Ok(msg);
     }
-    let mut buf = vec![0u8; resp_len];
-    stream.read_exact(&mut buf)?;
-    Ok(serde_json::from_slice(&buf)?)
 }
 
 fn synthesize_timeout_response(timeout_sec: f64) -> Value {
@@ -280,17 +292,18 @@ pub fn kill_pid(pid: u32) {
     }
 }
 
-pub fn send_rpc_endpoint(
+pub fn send_rpc_endpoint_streaming<F: FnMut(&Value)>(
     endpoint: &DaemonEndpoint,
     payload: &Value,
     timeout_sec: Option<f64>,
+    on_progress: &mut F,
 ) -> Result<Value> {
     let is_ctrl = matches!(payload["cmd"].as_str(), Some("status" | "stop"));
-    let io_timeout = Some(match timeout_sec {
-        Some(s) => Duration::from_secs_f64((s + 2.0).max(0.5)),
-        None if is_ctrl => Duration::from_secs(5),
-        None => Duration::from_secs(60),
-    });
+    let io_timeout = match timeout_sec {
+        Some(s) => Some(Duration::from_secs_f64((s + 2.0).max(0.5))),
+        None if is_ctrl => Some(Duration::from_secs(5)),
+        None => None,
+    };
     match endpoint {
         #[cfg(unix)]
         DaemonEndpoint::UnixSocket(sock_path) => {
@@ -299,7 +312,7 @@ pub fn send_rpc_endpoint(
             })?;
             stream.set_read_timeout(io_timeout)?;
             stream.set_write_timeout(io_timeout)?;
-            match exchange_framed(&mut stream, payload) {
+            match exchange_framed_streaming(&mut stream, payload, on_progress) {
                 Ok(v) => Ok(v),
                 Err(err) => {
                     if let Some(secs) = timeout_sec
@@ -338,7 +351,7 @@ pub fn send_rpc_endpoint(
             if let Some(obj) = authed.as_object_mut() {
                 obj.insert("auth_token".to_string(), Value::String(meta.token));
             }
-            match exchange_framed(&mut stream, &authed) {
+            match exchange_framed_streaming(&mut stream, &authed, on_progress) {
                 Ok(v) => Ok(v),
                 Err(err) => {
                     if let Some(secs) = timeout_sec
@@ -360,6 +373,14 @@ pub fn send_rpc_endpoint(
     }
 }
 
+pub fn send_rpc_endpoint(
+    endpoint: &DaemonEndpoint,
+    payload: &Value,
+    timeout_sec: Option<f64>,
+) -> Result<Value> {
+    send_rpc_endpoint_streaming(endpoint, payload, timeout_sec, &mut |_| {})
+}
+
 #[cfg(unix)]
 pub fn send_rpc(sock_path: &Path, payload: &Value) -> Result<Value> {
     send_rpc_endpoint(
@@ -373,15 +394,17 @@ pub fn run_cold_once(root: &Path, python: Option<&Path>, payload: &Value) -> Res
     run_cold_once_with_timeout(root, python, payload, None)
 }
 
-pub fn run_cold_once_with_timeout(
+pub fn run_cold_once_streaming<F: FnMut(&Value)>(
     root: &Path,
     python: Option<&Path>,
     payload: &Value,
     timeout_sec: Option<f64>,
+    on_progress: &mut F,
 ) -> Result<Value> {
     let py = resolve_python(root, python);
     let script = script_path()?;
     let req_bytes = serde_json::to_vec(payload)?;
+    let want_stream = payload["stream_progress"].as_bool() == Some(true);
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -399,7 +422,11 @@ pub fn run_cold_once_with_timeout(
             .arg(root)
             .arg(&resp_path)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(if want_stream {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::from(stderr_file))
             .spawn()
             .with_context(|| format!("failed to spawn cold runner with {}", py.display()))?;
@@ -408,7 +435,57 @@ pub fn run_cold_once_with_timeout(
             stdin.write_all(&req_bytes)?;
         }
 
-        let status = if let Some(secs) = timeout_sec {
+        let status = if want_stream && let Some(stdout) = child.stdout.take() {
+            let (tx, rx) = mpsc::channel::<Value>();
+            let reader_handle = std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Ok(msg) = serde_json::from_str::<Value>(&line)
+                        && msg.get("stream").and_then(Value::as_str) == Some("progress")
+                        && tx.send(msg).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let deadline = timeout_sec
+                .map(|secs| Instant::now() + Duration::from_secs_f64((secs + 0.5).max(0.2)));
+            let st = loop {
+                while let Ok(ev) = rx.try_recv() {
+                    on_progress(&ev);
+                }
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    kill_pid(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(rx);
+                    return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
+                }
+                if let Ok(ev) = rx.recv_timeout(Duration::from_millis(15)) {
+                    on_progress(&ev);
+                }
+            };
+            // Drain any final progress lines flushed just before process exit without hanging if a grandchild kept stdout open.
+            let drain_deadline = Instant::now() + Duration::from_millis(200);
+            while !reader_handle.is_finished() && Instant::now() < drain_deadline {
+                match rx.recv_timeout(Duration::from_millis(15)) {
+                    Ok(ev) => on_progress(&ev),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            while let Ok(ev) = rx.try_recv() {
+                on_progress(&ev);
+            }
+            if reader_handle.is_finished() {
+                let _ = reader_handle.join();
+            }
+            st
+        } else if let Some(secs) = timeout_sec {
             let deadline = Instant::now() + Duration::from_secs_f64((secs + 0.5).max(0.2));
             loop {
                 if let Some(st) = child.try_wait()? {
@@ -441,6 +518,15 @@ pub fn run_cold_once_with_timeout(
     })();
     let _ = std::fs::remove_dir_all(&run_dir);
     result
+}
+
+pub fn run_cold_once_with_timeout(
+    root: &Path,
+    python: Option<&Path>,
+    payload: &Value,
+    timeout_sec: Option<f64>,
+) -> Result<Value> {
+    run_cold_once_streaming(root, python, payload, timeout_sec, &mut |_| {})
 }
 
 pub fn ensure_daemon(
@@ -618,5 +704,56 @@ mod tests {
             resolve_python(root, Some(rel_with_dir)),
             std::path::absolute(rel_with_dir).unwrap()
         );
+    }
+
+    #[test]
+    fn exchange_framed_streaming_delivers_progress_before_final_response() {
+        struct MockStream {
+            written: Vec<u8>,
+            read_buf: std::io::Cursor<Vec<u8>>,
+        }
+        impl Read for MockStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read_buf.read(buf)
+            }
+        }
+        impl Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let frames = [
+            json!({"stream": "progress", "phase": "collected", "total": 3, "workers": 2}),
+            json!({"stream": "progress", "phase": "step", "passed": 3}),
+            json!({"ok": true, "passed": 3, "failed": 0}),
+        ];
+        let mut encoded = Vec::new();
+        for f in &frames {
+            let bytes = serde_json::to_vec(f).unwrap();
+            encoded.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            encoded.extend_from_slice(&bytes);
+        }
+
+        let mut stream = MockStream {
+            written: Vec::new(),
+            read_buf: std::io::Cursor::new(encoded),
+        };
+        let mut events = Vec::new();
+        let resp = exchange_framed_streaming(&mut stream, &json!({"cmd": "run"}), &mut |ev| {
+            events.push(ev.clone());
+        })
+        .unwrap();
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["phase"], "collected");
+        assert_eq!(events[1]["passed"], 3);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["passed"], 3);
+        assert!(stream.written.len() > 4);
     }
 }

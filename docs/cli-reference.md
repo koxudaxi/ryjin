@@ -13,7 +13,7 @@ When the first argument after optional `--root <DIR>` is not a known subcommand 
 | Option | Meaning |
 | --- | --- |
 | `--root <PATH>` | Project root directory (defaults to the current working directory) |
-| `-V`, `--version` | Print the ryjin version (`ryjin 0.1.0`) |
+| `-V`, `--version` | Print the ryjin version (`ryjin 0.2.0`) |
 | `-h`, `--help` | Print top-level or subcommand help |
 
 ## `ryjin run`
@@ -29,13 +29,23 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | --- | --- |
 | `-k`, `--keyword <EXPR>` | Filter tests by keyword expression (3-valued static filter) |
 | `-m`, `--markexpr <EXPR>` | Filter tests by marker expression (3-valued static filter) |
-| `-n`, `--workers`, `--numprocesses <N\|auto>` | Parallel worker count (`auto` / `logical` resolves CPU count; default: `2`) |
+| `-n`, `--workers`, `--numprocesses <N\|auto>` | Parallel worker count (`auto` / `logical` resolves CPU count; default: `auto`) |
+| `--progress <MODE>` | Live pytest-style progress output: `auto`, `always`, or `never` (default: `auto`; always disabled under `--llm`) |
+| `--no-progress` | Disable live progress output (shortcut for `--progress=never`) |
+| `-q`, `--quiet` | Suppress the `collected N items` progress header |
 | `--backend <MODE>` | Execution backend: `auto`, `subinterp`, `fork`, or `spawn` |
 | `--subinterp` | Shortcut for `--backend subinterp` |
 | `--cold` | Skip starting or reusing the persistent warm daemon |
 | `--affected [REF\|PATH...]` | Run only tests affected by changed files or a Git revision (defaults to working tree/staged/untracked changes when omitted; falls back to full suite on config, root `conftest.py`, deleted `.py`, or test-data edits) |
-| `--snapshot-update` | Record and atomically update built-in `ryjin.snapshot()` expectations via `heki_ast` |
+| `--snapshot-update` | Record and atomically update built-in `ryjin.snapshot()` expectations via `heki_ast` (and forward to `syrupy` when installed) |
+| `--snapshot-warn-unused` | Forward unused-snapshot warnings to `syrupy` (single worker when active) |
+| `--snapshot-details` | Forward detailed snapshot diff output to `syrupy` |
 | `--inline-snapshot <MODE>` | Forward third-party `inline-snapshot` mode (`create`/`fix`/`update` keep file affinity and serialize write-back; `review` forwards to single-process `pytest`) |
+| `--junitxml`, `--junit-xml <PATH>` | Write a single supervisor-aggregated `xunit2` JUnit XML report atomically (supports `-o junit_suite_name=...`) |
+| `--ctrf <PATH>` | Write a single supervisor-aggregated CTRF JSON report atomically |
+| `--reruns <N>` | Retry failed/error tests up to `N` times with fixture teardown and re-setup |
+| `--reruns-delay <SEC>` | Delay in seconds between retry attempts (default: `0`) |
+| `--only-rerun <REGEX>` | Retry only failures matching at least one regex (repeatable) |
 | `--cov[=SRC]` | Enable `sys.monitoring` line coverage (optionally restricting source path) |
 | `--no-cov` | Disable coverage and clear `--cov-report` / `--cov-fail-under` |
 | `--cov-report <SPEC>` | Coverage report format: `term`, `term-missing`, `xml[:PATH]`, `lcov[:PATH]`, `json[:PATH]` |
@@ -59,7 +69,7 @@ Usage: ryjin [OPTIONS] [PATHS]...
 ### Transparent pytest passthrough
 
 Passing `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`, `--collect-only` / `--co`,
-`--lf`, `--ff`, `--nf`, `--sw`, `--fixtures`, `--markers`, `--setup-*`, `--cache-*`, `--junitxml`,
+`--lf`, `--ff`, `--nf`, `--sw`, `--fixtures`, `--markers`, `--setup-*`, `--cache-*`,
 `--inline-snapshot=review`, `-p`, IDE runner scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or
 any unknown third-party flag forwards the command directly to single-process `pytest`.
 

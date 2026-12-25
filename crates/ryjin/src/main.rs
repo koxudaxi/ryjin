@@ -3,7 +3,9 @@ use clap::{Parser, Subcommand};
 use rustc_hash::FxHashMap;
 use ryjin::cli::{self, RandomlySeed, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
-use ryjin::{affected, collector, coverage, daemon, dev, doctor, pure_opt, snapshot, watch};
+use ryjin::{
+    affected, collector, coverage, daemon, dev, doctor, pure_opt, reports, snapshot, watch,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -215,6 +217,45 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         return Ok(());
     }
 
+    let start_epoch_ms = reports::current_epoch_ms();
+    let timestamp_iso = reports::format_iso8601_utc(start_epoch_ms);
+    let report_opts = reports::read_configured_report_options(root, &cfg.override_ini);
+    let resolve_report_path = |p: PathBuf| {
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    let eff_junitxml = cfg
+        .junitxml
+        .clone()
+        .or(report_opts.junitxml)
+        .map(resolve_report_path);
+    let eff_ctrf = cfg
+        .ctrf
+        .clone()
+        .or(report_opts.ctrf)
+        .map(resolve_report_path);
+    let emit_reports = |cases: &[reports::TestCaseRecord], wall_ms: f64| -> Result<()> {
+        if let Some(ref junit_path) = eff_junitxml {
+            reports::write_junit_xml(
+                junit_path,
+                &report_opts.junit_suite_name,
+                cases,
+                wall_ms,
+                &timestamp_iso,
+            )?;
+        }
+        if let Some(ref ctrf_path) = eff_ctrf {
+            let stop_epoch_ms = reports::current_epoch_ms().max(start_epoch_ms);
+            reports::write_ctrf_json(
+                ctrf_path,
+                env!("CARGO_PKG_VERSION"),
+                cases,
+                start_epoch_ms,
+                stop_epoch_ms,
+            )?;
+        }
+        Ok(())
+    };
+
     let effective_backend = resolve_effective_backend(&cfg.backend, cfg.subinterp);
     let user_paths_was_empty = cfg.paths.is_empty();
     let mut targets = cfg.paths.clone();
@@ -226,6 +267,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             let gd = affected::collect_git_affected_files(root, None);
             if gd.git_available && !gd.force_full_suite && gd.changed_files.is_empty() {
                 let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                emit_reports(&[], wall_ms)?;
                 if cfg.llm {
                     println!(
                         "{}",
@@ -252,6 +294,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             let gd = affected::collect_git_affected_files(root, Some(&rev));
             if gd.git_available && !gd.force_full_suite && gd.changed_files.is_empty() {
                 let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                emit_reports(&[], wall_ms)?;
                 if cfg.llm {
                     println!(
                         "{}",
@@ -292,6 +335,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 checked_files,
             } => {
                 let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                emit_reports(&[], wall_ms)?;
                 if cfg.llm {
                     println!(
                         "{}",
@@ -326,6 +370,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                         pure_opt::record_green_hashes(root, &pending_green_hashes);
                     }
                     let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                    emit_reports(&[], wall_ms)?;
                     if cfg.llm {
                         println!(
                             "{}",
@@ -360,6 +405,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     );
     if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
         let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+        emit_reports(&[], wall_ms)?;
         if cfg.llm {
             println!(
                 "{}",
@@ -400,6 +446,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     });
     let shard_val = cfg.shard.map(|(m, n)| json!([m, n]));
     let track_dyn_reach = cfg.cov || !changed_files.is_empty();
+    let progress_enabled = cfg.progress.is_enabled(cfg.llm);
 
     let req_payload = json!({
         "cmd": "run",
@@ -409,6 +456,8 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         "workers": cfg.workers,
         "backend": dispatched_backend,
         "cov": cfg.cov,
+        "cov_sources": cfg.cov_sources,
+        "stream_progress": progress_enabled,
         "track_dyn_reach": track_dyn_reach,
         "ignores": cfg.ignores,
         "override_ini": cfg.override_ini,
@@ -419,6 +468,12 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         "has_empty_snapshot_call": audit.has_empty_snapshot_call,
         "uses_inline_snapshot": audit.uses_inline_snapshot,
         "snapshot_update": cfg.snapshot_update,
+        "snapshot_warn_unused": cfg.snapshot_warn_unused,
+        "snapshot_details": cfg.snapshot_details,
+        "emit_test_cases": eff_junitxml.is_some() || eff_ctrf.is_some(),
+        "reruns": cfg.reruns,
+        "reruns_delay": cfg.reruns_delay,
+        "only_rerun": cfg.only_rerun,
         "timeout_sec": cfg.timeout_sec,
         "shard": shard_val,
         "randomly_seed": seed_val,
@@ -433,17 +488,26 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         "benchmark_only": cfg.benchmark_only,
     });
 
-    let resp = if cfg.cold {
-        daemon::run_cold_once_with_timeout(
+    let starting_daemon = !cfg.cold && !daemon::endpoint_for(root, cfg.python.as_deref()).exists();
+    let mut progress = ryjin::progress::ProgressRenderer::new(cfg.progress, cfg.llm, cfg.quiet);
+    progress.begin_startup(starting_daemon);
+    let resp_res = if cfg.cold {
+        daemon::run_cold_once_streaming(
             root,
             cfg.python.as_deref(),
             &req_payload,
             cfg.timeout_sec,
-        )?
+            &mut |ev| progress.handle_event(ev),
+        )
     } else {
-        let (ep, _started, _) = daemon::ensure_daemon(root, cfg.python.as_deref())?;
-        daemon::send_rpc_endpoint(&ep, &req_payload, cfg.timeout_sec)?
+        daemon::ensure_daemon(root, cfg.python.as_deref()).and_then(|(ep, _started, _)| {
+            daemon::send_rpc_endpoint_streaming(&ep, &req_payload, cfg.timeout_sec, &mut |ev| {
+                progress.handle_event(ev)
+            })
+        })
     };
+    progress.finish();
+    let resp = resp_res?;
 
     let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
     if !resp["ok"].as_bool().unwrap_or(false) {
@@ -453,9 +517,50 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     let passed = resp["passed"].as_u64().unwrap_or(0);
     let failed = resp["failed"].as_u64().unwrap_or(0);
     let skipped = resp["skipped"].as_u64().unwrap_or(0);
+    let reruns_total = resp["reruns"].as_u64().unwrap_or(0);
+    let flaky_total = resp["flaky"].as_u64().unwrap_or(0);
     let workers_used = resp["workers_used"].as_u64().unwrap_or(1);
     let plan_hit = resp["plan_cache_hit"].as_bool().unwrap_or(false);
     let backend_used = resp["backend_used"].as_str().unwrap_or("fork");
+
+    let parsed_cases: Vec<reports::TestCaseRecord> = resp
+        .get("test_cases")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let has_non_empty_failures = resp["failures"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    let report_cases = if parsed_cases.is_empty()
+        && (has_non_empty_failures
+            || resp["timed_out"].as_bool().unwrap_or(false)
+            || resp["collection_error"].as_bool().unwrap_or(false))
+    {
+        reports::synthesize_fallback_cases(&resp)
+    } else if has_non_empty_failures {
+        let mut combined = parsed_cases;
+        let mut remaining_represented: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for case in &combined {
+            if matches!(case.status.as_str(), "failed" | "error") {
+                *remaining_represented
+                    .entry(case.node_id.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+        for fallback in reports::synthesize_fallback_cases(&resp) {
+            if let Some(count) = remaining_represented.get_mut(&fallback.node_id)
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            combined.push(fallback);
+        }
+        combined
+    } else {
+        parsed_cases
+    };
+    emit_reports(&report_cases, wall_ms)?;
 
     if cfg.shard.is_none() {
         persist_unit_durations(root, &resp);
@@ -511,6 +616,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 {
                     ev["locals"] = loc.clone();
                 }
+                let fail_reruns = fail["reruns"].as_u64().unwrap_or(0);
+                if fail_reruns > 0 {
+                    ev["reruns"] = json!(fail_reruns);
+                }
                 println!("{ev}");
             }
         }
@@ -544,6 +653,12 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         }
         if resp["timed_out"].as_bool().unwrap_or(false) {
             summary["timed_out"] = json!(true);
+        }
+        if reruns_total > 0 {
+            summary["reruns"] = json!(reruns_total);
+            if flaky_total > 0 {
+                summary["flaky"] = json!(flaky_total);
+            }
         }
         println!("{summary}");
     } else {
@@ -599,8 +714,13 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 String::new()
             }
         );
+        let reruns_note = if reruns_total > 0 {
+            format!(", {reruns_total} rerun(s)")
+        } else {
+            String::new()
+        };
         println!(
-            "ryjin: {passed} passed, {failed} failed, {skipped} skipped in {wall_ms:.1} ms{opt_note}{cov_note}"
+            "ryjin: {passed} passed, {failed} failed, {skipped} skipped{reruns_note} in {wall_ms:.1} ms{opt_note}{cov_note}"
         );
         if cfg.snapshot_update {
             println!(

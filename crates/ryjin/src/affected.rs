@@ -36,6 +36,8 @@ pub fn is_config_or_root_conftest_rel(rel_posix: &str) -> bool {
     }
     let file_name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
     PYTEST_CONFIG_FILENAMES.contains(&file_name)
+        || file_name == ".env"
+        || file_name.starts_with(".env.")
 }
 
 fn to_rel_posix(root: &Path, path: &Path) -> String {
@@ -577,4 +579,19 @@ fn resolve_import_targets(
         }
     }
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotenv_files_trigger_full_suite_fallback() {
+        assert!(is_config_or_root_conftest_rel(".env"));
+        assert!(is_config_or_root_conftest_rel(".env.local"));
+        assert!(is_config_or_root_conftest_rel("config/.env"));
+        assert!(is_config_or_root_conftest_rel("config/.env.test"));
+        assert!(!is_config_or_root_conftest_rel(".envrc"));
+        assert!(!is_config_or_root_conftest_rel("src/app.py"));
+    }
 }

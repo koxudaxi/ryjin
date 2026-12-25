@@ -12,7 +12,9 @@ From the root of a project that already has `pytest` installed:
 $ uvx ryjin
 ```
 
-When no subcommand is specified, ryjin routes straight to `ryjin run`. You can pass standard
+When no subcommand is specified, ryjin routes straight to `ryjin run`, uses all available CPU cores
+by default (`-n auto`), and streams live `pytest`-style progress (`--progress=auto|always|never`,
+`--no-progress`, `-q`). Progress is automatically suppressed under `--llm`. You can pass standard
 `pytest` paths and expressions directly:
 
 ```console
@@ -116,7 +118,30 @@ file untouched.
 For projects using third-party `inline-snapshot`, ryjin passes `--inline-snapshot=disable`
 automatically when no empty `snapshot()` call is present, groups tests by file with serialized
 `pytest_sessionfinish` write-backs for `create`/`fix`/`update`, and forwards `review` directly to
-single-process `pytest`.
+single-process `pytest`. When `syrupy` is installed, `--snapshot-update`, `--snapshot-warn-unused`,
+and `--snapshot-details` are forwarded alongside built-in `ryjin.snapshot`, grouping tests by
+parent directory with serialized write-backs during updates.
+
+## CI reports, retries, and environment files
+
+Emit parallel-safe CI reports aggregated by the Rust supervisor (including valid empty reports on
+semantic early cutoff):
+
+```console
+$ ryjin --cold -n auto --junitxml=junit.xml --ctrf=ctrf.json -o junit_suite_name=ci
+```
+
+Retry flaky tests without `pytest-rerunfailures` using `--reruns`, `--reruns-delay`,
+`--only-rerun`, or `@pytest.mark.flaky(reruns=2, reruns_delay=0.1, condition=...)`:
+
+```console
+$ ryjin --reruns 2 --reruns-delay 0.1 --only-rerun TimeoutError
+```
+
+`pytest-env` (`env`) and `pytest-dotenv` (`env_files`, `env_override_existing_values`) entries in
+`pyproject.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, or `setup.cfg` are applied in the parent
+host before launching workers. Edits to `.env` or `.env.*` trigger full-suite fallback under
+`--affected` and restore removed keys in the warm daemon.
 
 Before running any Python worker, ryjin computes a semantic AST hash for each edited file. If only
 non-runtime elements changed (such as comments, dead `if TYPE_CHECKING:` blocks proven unmutated,

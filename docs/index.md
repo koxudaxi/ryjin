@@ -16,12 +16,12 @@ common plugins into a single wheel with zero required Python dependencies.
     <img alt="FastAPI test suite benchmark comparing ryjin and pytest wall-clock times" src="assets/benchmark-light.svg" width="720">
   </picture>
 </p>
-<p align="center"><i>Running the FastAPI test suite (3,591 passed, 4 skipped) with line coverage on Python 3.14 (8 workers).</i></p>
+<p align="center"><i>Running the FastAPI test suite (3,591 passed, 4 skipped) with line coverage on Python 3.14 (8 workers). <b>2.7x faster</b> than pytest + xdist + cov (13.07s with <code>--cov-config=/dev/null</code>) and <b>4.6x faster</b> than pytest + cov.</i></p>
 
 - ⚡️ **Fast parallel execution** with fixture-scope grouping, a chunked work queue, and a persistent warm daemon
 - 🐍 **Drop-in `pytest` & `unittest` compatibility** — unknown flags, `--pdb`, `-s`, and IDE runners pass straight through
-- 🧩 **One binary instead of a plugin stack** — `xdist`, `cov`, `testmon`, `split`, `timeout`, and `randomly` built in
-- 📸 **Parallel-safe snapshots** via zero-dependency `ryjin.snapshot` and atomic AST patching (`--snapshot-update`)
+- 🧩 **One binary instead of a plugin stack** — `xdist`, `cov`, `testmon`, `split`, `timeout`, `randomly`, `rerunfailures`, `env`/`dotenv`, `junitxml`, and `ctrf` built in
+- 📸 **Parallel-safe snapshots** via zero-dependency `ryjin.snapshot`, atomic AST patching, and `syrupy` / `inline-snapshot` coexistence
 - 🤖 **Built for coding agents** with compact `--llm --locals` JSONL, secret redaction, and `RyjinCapability`
 - 🔬 **No-edit live probing & DAP** via `sys.monitoring` (`--probe`, `ryjin watch --dap`, `ryjin dev`, `ryjin attach`)
 
@@ -58,6 +58,9 @@ $ ryjin --snapshot-update -n auto
 | CI sharding | `pytest-split` | `--shard M/N` and `--splits N --group M` with duration-weighted buckets |
 | Hard timeouts | `pytest-timeout` | `--timeout SEC` wall-clock enforcement in the Rust supervisor |
 | Order randomization | `pytest-randomly` | `--randomly-seed` preserving stateful module order |
+| Flaky test retries | `pytest-rerunfailures` | `--reruns`, `--reruns-delay`, `--only-rerun`, and `@pytest.mark.flaky` with fixture reset |
+| CI reports | `junitxml` / `pytest-json-ctrf` | Atomic supervisor-aggregated `--junitxml` (`xunit2`) and `--ctrf` JSON |
+| Environment loading | `pytest-env` / `pytest-dotenv` | Parent-host pre-applied `env` (`D:`, `R:`, `{VAR}`) and `env_files` with warm-daemon diff/restore |
 | Agent & CI output | custom formatters | `--llm`, `--llm-full-tb`, `--locals`, first-party elision, and secret redaction |
 
 ## 🤖 Snapshots & coding agents
@@ -87,7 +90,7 @@ coverage, and hard timeouts:
 
 ```yaml
 - name: Run tests
-  run: uvx ryjin --cold -n auto --cov --cov-report=xml:coverage.xml --timeout 300
+  run: uvx ryjin --cold -n auto --cov --cov-report=xml:coverage.xml --junitxml=junit.xml --ctrf=ctrf.json --reruns 1 --timeout 300
 ```
 
 Verify exact pass/fail/skip parity against upstream `pytest` with

@@ -453,6 +453,11 @@ pub fn audit_and_prune_test_files_with_ignores(
     };
 
     let has_explicit_node_ids = targets.iter().any(|t| t.contains("::"));
+    let norm_ignores: Vec<String> = ignores
+        .iter()
+        .map(|ig| ig.trim_end_matches('/').replace('\\', "/"))
+        .filter(|ig| !ig.is_empty())
+        .collect();
     let mut all_py = Vec::new();
     for sroot in search_roots {
         if sroot.is_file() {
@@ -461,6 +466,7 @@ pub fn audit_and_prune_test_files_with_ignores(
         }
         let root_c = root.to_path_buf();
         let norec_c = norecurse.clone();
+        let norm_ignores_c = norm_ignores.clone();
         let walker = WalkBuilder::new(&sroot)
             .hidden(false)
             .git_ignore(true)
@@ -469,13 +475,24 @@ pub fn audit_and_prune_test_files_with_ignores(
                     return true;
                 }
                 let p = entry.path();
-                let rel = p.strip_prefix(&root_c).unwrap_or(p).to_string_lossy();
+                let rel = p
+                    .strip_prefix(&root_c)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 let name = entry.file_name().to_string_lossy();
                 // Skip test fixture data trees like dcg's 18,253 files under tests/data/
                 if name == "data" && rel.starts_with("tests/") {
                     return false;
                 }
-                !(norec_c.is_match(name.as_ref()) || norec_c.is_match(rel.as_ref()))
+                if !has_explicit_node_ids
+                    && norm_ignores_c
+                        .iter()
+                        .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
+                {
+                    return false;
+                }
+                !(norec_c.is_match(name.as_ref()) || norec_c.is_match(&rel))
             })
             .build();
         for entry in walker.flatten() {
@@ -533,10 +550,9 @@ pub fn audit_and_prune_test_files_with_ignores(
                 .to_string_lossy()
                 .replace('\\', "/");
             if !has_explicit_node_ids
-                && ignores.iter().any(|ig| {
-                    let ig_norm = ig.trim_end_matches('/').replace('\\', "/");
-                    rel == ig_norm || rel.starts_with(&format!("{ig_norm}/"))
-                })
+                && norm_ignores
+                    .iter()
+                    .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
             {
                 return None;
             }

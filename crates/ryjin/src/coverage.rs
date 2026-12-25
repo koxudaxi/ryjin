@@ -5,12 +5,13 @@ use crate::affected::discover_all_project_python_files;
 use anyhow::Result;
 use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt};
 use heki_ast::{LineIndex, Ranged, parse_module, read_source};
+use ignore::WalkBuilder;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FileCoverage {
@@ -352,12 +353,77 @@ fn is_source_file_in_scope(rel: &str, cov_sources: &[String]) -> bool {
     })
 }
 
+fn resolve_cov_source_paths(root: &Path, cov_sources: &[String]) -> Option<Vec<PathBuf>> {
+    if cov_sources.is_empty() {
+        return None;
+    }
+    let mut roots = Vec::new();
+    for src in cov_sources {
+        let norm = src.trim_end_matches('/').replace('\\', "/");
+        if norm.is_empty() || norm == "." {
+            return None;
+        }
+        let mod_path = norm.replace('.', "/");
+        let candidates = [
+            root.join(&norm),
+            root.join(format!("{mod_path}.py")),
+            root.join(&mod_path),
+            root.join("src").join(format!("{mod_path}.py")),
+            root.join("src").join(&mod_path),
+        ];
+        let mut matched = false;
+        for cand in candidates {
+            if cand.exists() {
+                roots.push(cand);
+                matched = true;
+            }
+        }
+        if !matched {
+            return None;
+        }
+    }
+    let mut files = Vec::new();
+    for p in roots {
+        if p.is_file() {
+            if p.extension().and_then(|e| e.to_str()) == Some("py") {
+                files.push(p);
+            }
+            continue;
+        }
+        let walker = WalkBuilder::new(&p)
+            .hidden(false)
+            .git_ignore(true)
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    return !matches!(name.as_ref(), "__pycache__" | ".venv" | ".git")
+                        && !name.starts_with('.');
+                }
+                true
+            })
+            .build();
+        for entry in walker.flatten() {
+            let ep = entry.path();
+            if ep.is_file() && ep.extension().and_then(|e| e.to_str()) == Some("py") {
+                files.push(ep.to_path_buf());
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    Some(files)
+}
+
 pub fn build_coverage_summary(
     root: &Path,
     raw_file_lines: &FxHashMap<String, Vec<u32>>,
     cov_sources: &[String],
 ) -> CoverageSummary {
-    let all_py = discover_all_project_python_files(root);
+    let all_py = resolve_cov_source_paths(root, cov_sources)
+        .unwrap_or_else(|| discover_all_project_python_files(root));
     let mut files: Vec<FileCoverage> = all_py
         .par_iter()
         .filter_map(|path| {
@@ -733,5 +799,34 @@ mod tests {
         assert!(render_cobertura_xml(&summary).contains(r#"line number="3" hits="0""#));
         assert!(render_lcov(&summary).contains("DA:3,0"));
         assert!(render_json_report(&summary).unwrap().contains("75.0"));
+    }
+
+    #[test]
+    fn build_coverage_summary_scopes_to_cov_sources() {
+        let dir = std::env::temp_dir().join(format!("ryjin_covsrc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        std::fs::create_dir_all(dir.join("pkg").join("tests")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("pkg").join("mod_a.py"), "x = 1\ny = 2\n").unwrap();
+        std::fs::write(
+            dir.join("pkg").join("tests").join("test_a.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("other").join("unrelated.py"), "z = 3\n").unwrap();
+
+        let mut hits = FxHashMap::default();
+        hits.insert("pkg/mod_a.py".to_string(), vec![1]);
+        let summary = build_coverage_summary(&dir, &hits, &["pkg".to_string()]);
+        assert_eq!(summary.files.len(), 1);
+        assert_eq!(summary.files[0].rel_path, "pkg/mod_a.py");
+        assert_eq!(summary.total_statements, 2);
+        assert_eq!(summary.covered_statements, 1);
+        assert!((summary.percent - 50.0).abs() < 1e-6);
+        assert!(resolve_cov_source_paths(&dir, &[".".to_string()]).is_none());
+        assert!(resolve_cov_source_paths(&dir, &["missing_pkg".to_string()]).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

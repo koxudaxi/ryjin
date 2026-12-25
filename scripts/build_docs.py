@@ -129,14 +129,14 @@ def check_home_consistency(root: Path) -> list[str]:
         errors.append("README.md must start with `# ryjin`")
     if not home_text.startswith("# ryjin\n"):
         errors.append("docs/index.md must start with `# ryjin`")
-    if 'src="docs/assets/ryjin-banner.png" alt="The ryjin banner' not in readme_text:
-        errors.append("README.md must embed relative docs/assets/ryjin-banner.png")
+    if 'src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/ryjin-banner.png" alt="The ryjin banner' not in readme_text:
+        errors.append("README.md must embed absolute raw.githubusercontent.com ryjin-banner.png")
     if 'width="480"' not in readme_text:
         errors.append('README.md banner must set width="480"')
-    if 'srcset="docs/assets/benchmark-dark.svg"' not in readme_text:
-        errors.append("README.md must embed relative docs/assets/benchmark-dark.svg")
-    if 'src="docs/assets/benchmark-light.svg"' not in readme_text:
-        errors.append("README.md must embed relative docs/assets/benchmark-light.svg")
+    if 'srcset="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-dark.svg"' not in readme_text:
+        errors.append("README.md must embed absolute raw.githubusercontent.com benchmark-dark.svg")
+    if 'src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-light.svg"' not in readme_text:
+        errors.append("README.md must embed absolute raw.githubusercontent.com benchmark-light.svg")
     if 'src="assets/ryjin-banner.png"' not in home_text or 'width="480"' not in home_text:
         errors.append('docs/index.md must embed relative assets/ryjin-banner.png with width="480"')
     if 'srcset="assets/benchmark-dark.svg"' not in home_text:
