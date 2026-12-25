@@ -4,7 +4,7 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-25
 
 ### Added
 
@@ -81,5 +81,5 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
-[0.2.0]: https://github.com/koxudaxi/ryjin/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/koxudaxi/ryjin/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/koxudaxi/ryjin/releases/tag/v0.1.0
