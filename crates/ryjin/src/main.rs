@@ -536,6 +536,27 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             || resp["collection_error"].as_bool().unwrap_or(false))
     {
         reports::synthesize_fallback_cases(&resp)
+    } else if has_non_empty_failures {
+        let mut combined = parsed_cases;
+        let mut remaining_represented: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for case in &combined {
+            if matches!(case.status.as_str(), "failed" | "error") {
+                *remaining_represented
+                    .entry(case.node_id.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+        for fallback in reports::synthesize_fallback_cases(&resp) {
+            if let Some(count) = remaining_represented.get_mut(&fallback.node_id)
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            combined.push(fallback);
+        }
+        combined
     } else {
         parsed_cases
     };

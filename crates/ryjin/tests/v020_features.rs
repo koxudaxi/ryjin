@@ -574,3 +574,148 @@ fn scoped_coverage_and_fast_subinterp_cext_abort() {
         );
     }
 }
+
+#[test]
+fn review_fixes_scoped_setup_retry_deferred_teardown_and_unrepresented_failures() {
+    // 1. Transient module-scoped fixture setup failure retries cleanly while preserving next item.
+    let mod_repo = TempRepo::new("rev_mod_setup_retry");
+    mod_repo.write(
+        "tests/test_mod_retry.py",
+        concat!(
+            "from pathlib import Path\n",
+            "import pytest\n\n",
+            "FLAG = Path(__file__).with_name('mod_calls.txt')\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def flaky_mod():\n",
+            "    n = int(FLAG.read_text()) if FLAG.exists() else 0\n",
+            "    FLAG.write_text(str(n + 1))\n",
+            "    if n == 0:\n",
+            "        raise RuntimeError('transient mod setup')\n",
+            "    return 'ready'\n\n",
+            "def test_first(flaky_mod):\n",
+            "    assert flaky_mod == 'ready'\n\n",
+            "def test_second(flaky_mod):\n",
+            "    assert flaky_mod == 'ready'\n",
+        ),
+    );
+    let mod_out = mod_repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--backend",
+        "fork",
+        "--reruns",
+        "1",
+        "--llm",
+        "--python",
+        &mod_repo.python,
+    ]);
+    assert!(
+        mod_out.status.success(),
+        "module setup retry failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mod_out.stdout),
+        String::from_utf8_lossy(&mod_out.stderr)
+    );
+    let mod_sum = parse_jsonl(&mod_out.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(mod_sum["passed"], 2);
+    assert_eq!(mod_sum["failed"], 0);
+    assert_eq!(mod_sum["reruns"], 1);
+    assert_eq!(
+        fs::read_to_string(mod_repo.path.join("tests/mod_calls.txt")).unwrap(),
+        "2"
+    );
+
+    // 2. Failing session finalizer on last item with `--reruns 1` reports teardown error testcase.
+    let td_repo = TempRepo::new("rev_deferred_teardown");
+    td_repo.write(
+        "tests/test_td.py",
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='session')\n",
+            "def bad_sess():\n",
+            "    yield 'ok'\n",
+            "    raise RuntimeError('session teardown boom')\n\n",
+            "def test_only(bad_sess):\n",
+            "    assert bad_sess == 'ok'\n",
+        ),
+    );
+    let td_junit = td_repo.path.join("junit.xml");
+    let td_ctrf = td_repo.path.join("ctrf.json");
+    let td_out = td_repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--backend",
+        "fork",
+        "--reruns",
+        "1",
+        "--junitxml",
+        td_junit.to_str().unwrap(),
+        "--ctrf",
+        td_ctrf.to_str().unwrap(),
+        "--llm",
+        "--python",
+        &td_repo.python,
+    ]);
+    assert_eq!(
+        td_out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&td_out.stdout),
+        String::from_utf8_lossy(&td_out.stderr)
+    );
+    let td_xml = fs::read_to_string(&td_junit).unwrap();
+    assert!(td_xml.contains("session teardown boom"), "td_xml={td_xml}");
+    let td_ctrf_val: Value = serde_json::from_slice(&fs::read(&td_ctrf).unwrap()).unwrap();
+    assert!(
+        td_ctrf_val["results"]["summary"]["failed"]
+            .as_u64()
+            .unwrap_or(0)
+            + td_ctrf_val["results"]["summary"]["other"]
+                .as_u64()
+                .unwrap_or(0)
+            >= 1,
+        "td_ctrf={td_ctrf_val}"
+    );
+
+    // 3. Raising custom `pytest_sessionfinish` hook appears in JUnit/CTRF even with passing tests.
+    let sf_repo = TempRepo::new("rev_sessionfinish_report");
+    sf_repo.write(
+        "tests/conftest.py",
+        "def pytest_sessionfinish(session, exitstatus):\n    raise RuntimeError('finish hook boom')\n",
+    );
+    sf_repo.write("tests/test_ok.py", "def test_pass():\n    assert True\n");
+    let sf_junit = sf_repo.path.join("junit.xml");
+    let sf_ctrf = sf_repo.path.join("ctrf.json");
+    let sf_out = sf_repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--junitxml",
+        sf_junit.to_str().unwrap(),
+        "--ctrf",
+        sf_ctrf.to_str().unwrap(),
+        "--llm",
+        "--python",
+        &sf_repo.python,
+    ]);
+    assert_eq!(sf_out.status.code(), Some(1));
+    if is_python_314_or_newer(&sf_repo.python) {
+        let sf_xml = fs::read_to_string(&sf_junit).unwrap();
+        assert!(
+            sf_xml.contains("sessionfinish") || sf_xml.contains("finish hook boom"),
+            "sf_xml={sf_xml}"
+        );
+        let sf_ctrf_val: Value = serde_json::from_slice(&fs::read(&sf_ctrf).unwrap()).unwrap();
+        assert!(
+            sf_ctrf_val["results"]["summary"]["failed"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "sf_ctrf={sf_ctrf_val}"
+        );
+    }
+}

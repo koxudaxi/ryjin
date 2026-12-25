@@ -2324,6 +2324,36 @@ def _matches_only_rerun(attempt_failures: list[tuple[dict[str, Any], str, str, b
     return False
 
 
+def _reset_failed_setup_state(sess: Any, it: Any) -> None:
+    setupstate = getattr(sess, "_setupstate", None)
+    if setupstate is not None and isinstance(getattr(setupstate, "stack", None), dict):
+        for node, val in list(setupstate.stack.items()):
+            if isinstance(val, tuple) and len(val) >= 2 and val[1] is not None:
+                # Clear the cached failure tuple while keeping the collector registered so
+                # pytest does not lose collector stash entries or skip teardown on later items.
+                setupstate.stack[node] = (val[0], None)
+
+    def _clear_failed_fds(fds: Any) -> None:
+        for fd in fds:
+            cr = getattr(fd, "cached_result", None)
+            if isinstance(cr, tuple) and len(cr) >= 3 and cr[2] is not None:
+                fd.cached_result = None
+
+    fi = getattr(it, "_fixtureinfo", None)
+    if fi is not None:
+        for fds in getattr(fi, "name2fixturedefs", {}).values():
+            _clear_failed_fds(fds)
+    fm = getattr(sess, "_fixturemanager", None)
+    if fm is not None:
+        raw_fmap = getattr(fm, "_arg2node2fixturedefs", getattr(fm, "_arg2fixturedefs", {}))
+        for val in raw_fmap.values():
+            if isinstance(val, dict):
+                for fds in val.values():
+                    _clear_failed_fds(fds)
+            else:
+                _clear_failed_fds(val)
+
+
 def _run_item_with_retry(
     cfg: Any,
     sess: Any,
@@ -2366,12 +2396,35 @@ def _run_item_with_retry(
             or attempt >= item_reruns
             or not _matches_only_rerun(state["attempt_failures"], compiled_only_rerun)
         ):
+            if nxt is None and eff_nxt is not None and sess._setupstate.stack:
+                from _pytest.runner import CallInfo
+
+                t_td0 = time.perf_counter()
+                td_call = CallInfo.from_call(
+                    lambda: sess._setupstate.teardown_exact(None),
+                    when="teardown",
+                )
+                final_wall_ms += (time.perf_counter() - t_td0) * 1000.0
+                final_state["duration_s"] += float(getattr(td_call, "duration", 0.0) or 0.0)
+                if td_call.excinfo is not None:
+                    final_state["teardown_failed"] = True
+                    rep = cfg.hook.pytest_runtest_makereport(item=it, call=td_call)
+                    raw_txt = f"error_teardown: {getattr(rep, 'longreprtext', None) or str(rep.longrepr)}"
+                    entry = rec.build_fail_entry(rep, prefix_txt="error_teardown: ", track_pending=False)
+                    exc_type = td_call.excinfo.type
+                    exc_val = td_call.excinfo.value
+                    exc_str = f"{getattr(exc_type, '__name__', str(exc_type))}: {exc_val}"
+                    final_state["attempt_failures"].append((entry, raw_txt, exc_str, False))
+                    if isinstance(exc_type, type) and issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+                        final_state["non_retryable"] = True
             break
         trace_parts = [raw_txt or exc_str for _e, raw_txt, exc_str, _sub in state["attempt_failures"]]
         rerun_traces.append(f"attempt {attempt + 1}/{item_reruns + 1}:\n" + "\n".join(trace_parts))
         retries_used += 1
         if item_delay > 0.0:
             time.sleep(item_delay)
+        if state["setup_failed"]:
+            _reset_failed_setup_state(sess, it)
         if hasattr(it, "_report_sections"):
             it._report_sections.clear()
         if hasattr(it, "_initrequest"):
@@ -3595,6 +3648,7 @@ def _execute_shard_in_current_subinterp(
     class Rec:
         def __init__(self) -> None:
             self.active: dict[str, Any] | None = None
+            self.build_fail_entry = _build_fail_entry
 
         def begin_attempt(self) -> dict[str, Any]:
             pending_fail_refs.clear()
@@ -5540,6 +5594,7 @@ def _execute_plan_forked(
                         class Rec:
                             def __init__(self) -> None:
                                 self.active: dict[str, Any] | None = None
+                                self.build_fail_entry = _build_fail_entry
 
                             def begin_attempt(self) -> dict[str, Any]:
                                 pending_fail_refs.clear()
