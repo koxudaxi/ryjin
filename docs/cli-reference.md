@@ -1,0 +1,177 @@
+# CLI Reference
+
+Exit codes: `0` all executed tests passed (or semantic early cutoff / zero matching tests), `1` one
+or more tests failed, timed out, or failed a runtime check (`ryjin attach`), `2` configuration,
+argument, missing interpreter/feature, or `--cov-fail-under` failure.
+
+When the first argument after optional `--root <DIR>` is not a known subcommand (`collect`,
+`affected`, `daemon`, `doctor`, `plan`, `watch`, `dev`, `attach`, `run`, `help`) and not
+`--version` / `--help`, ryjin routes directly to `ryjin run`.
+
+## Global options
+
+| Option | Meaning |
+| --- | --- |
+| `--root <PATH>` | Project root directory (defaults to the current working directory) |
+| `-V`, `--version` | Print the ryjin version (`ryjin 0.1.0`) |
+| `-h`, `--help` | Print top-level or subcommand help |
+
+## `ryjin run`
+
+Execute pytest and unittest suites (also the default when `run` is omitted).
+
+```text
+Usage: ryjin [OPTIONS] [PATHS]...
+       ryjin run [OPTIONS] [PATHS]...
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-k`, `--keyword <EXPR>` | Filter tests by keyword expression (3-valued static filter) |
+| `-m`, `--markexpr <EXPR>` | Filter tests by marker expression (3-valued static filter) |
+| `-n`, `--workers`, `--numprocesses <N\|auto>` | Parallel worker count (`auto` / `logical` resolves CPU count; default: `2`) |
+| `--backend <MODE>` | Execution backend: `auto`, `subinterp`, or `fork` |
+| `--subinterp` | Shortcut for `--backend subinterp` |
+| `--cold` | Skip starting or reusing the persistent warm daemon |
+| `--affected [PATH...]` | Run only tests affected by changed files (defaults to `git diff --name-only HEAD` when omitted) |
+| `--cov[=SRC]` | Enable `sys.monitoring` line coverage (optionally restricting source path) |
+| `--no-cov` | Disable coverage and clear `--cov-report` / `--cov-fail-under` |
+| `--cov-report <SPEC>` | Coverage report format: `term`, `term-missing`, `xml[:PATH]`, `lcov[:PATH]`, `json[:PATH]` |
+| `--cov-fail-under <PCT>` | Exit `2` when total coverage percentage is below `PCT` |
+| `--timeout <SEC>` | Hard wall-clock execution timeout in seconds |
+| `--shard <M/N>` | Run 1-indexed shard `M` of `N` using fixture-scope grouping and duration-weighted sharding |
+| `--splits <N>` `--group <M>` | `pytest-split` compatible alias for `--shard M/N` |
+| `--randomly-seed <SEED>` | Deterministic shuffle (integer seed, `last`, or `default`) preserving stateful module order |
+| `--llm` | Compact JSONL output with first-party frame elision and secret redaction |
+| `--llm-full-tb` | Enable `--llm` with full unelided tracebacks |
+| `--locals` | Capture redacted failure frame locals with zero re-execution |
+| `--probe <TARGET>` | One-shot `sys.monitoring` probe (`module:qualname` or `file.py:line`) |
+| `--vars <CSV>` | Limit `--probe` locals to comma-separated variable names |
+| `--max-hits <N>` | Maximum `--probe` hits per target (default: `1`) |
+| `--ignore <PATH>` | Ignore path during collection |
+| `-o`, `--override-ini <K=V>` | Override a pytest ini option (forwarded to every worker) |
+| `-W`, `--pythonwarnings <FILT>` | Add a Python warning filter (forwarded to every worker) |
+| `--benchmark-disable` / `--benchmark-skip` / `--benchmark-only` | Control the built-in zero-overhead `benchmark` fixture |
+| `--python <PATH>` | Explicit Python interpreter path (symlinks preserved) |
+
+### Transparent pytest passthrough
+
+Passing `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`, `--collect-only` / `--co`,
+`--lf`, `--ff`, `--nf`, `--sw`, `--fixtures`, `--markers`, `--setup-*`, `--cache-*`, `--junitxml`,
+`-p`, IDE runner scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or any unknown third-party flag
+forwards the command directly to single-process `pytest`.
+
+## `ryjin collect`
+
+Zero-import parallel static AST test and fixture discovery.
+
+```text
+Usage: ryjin collect [OPTIONS] [PATHS]...
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-k`, `--keyword <EXPR>` | Filter discovered tests by keyword expression |
+| `--json` | Emit summary (and test entries when combined with `--list`) as JSON |
+| `--list` | List individual test node IDs, static case counts, and isolation modes |
+
+## `ryjin affected`
+
+Compute affected test files from modified Python modules.
+
+```text
+Usage: ryjin affected --changed <PATH>... [--json]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--changed <PATH>...` | One or more changed Python files (required) |
+| `--json` | Emit structured JSON including graph metrics and dynamic edges used |
+
+## `ryjin daemon`
+
+Manage the persistent pre-warmed execution daemon.
+
+```text
+Usage: ryjin daemon <start|stop|status> [--python <PATH>]
+```
+
+Set `RYJIN_DAEMON_TRANSPORT=tcp` to force authenticated loopback TCP instead of Unix Domain Sockets
+on POSIX platforms. Windows always uses authenticated loopback TCP.
+
+## `ryjin doctor`
+
+Run static AST diagnostics for global mutations, OS-process mutations, single-phase C-extensions,
+fixed-port session fixtures, and zero-assert test files. In `--json` mode, reports
+`recommended_backend` (`"subinterp"` or `"fork"`).
+
+```text
+Usage: ryjin doctor [--json]
+```
+
+## `ryjin plan`
+
+Preview execution `backend`, 3-valued static `-k`/`-m` pruning counts, and duration-weighted
+shard assignments without executing tests.
+
+```text
+Usage: ryjin plan [--json] [RUN_OPTIONS...]
+```
+
+## `ryjin watch`
+
+Watch Python files and re-run affected tests with debounced semantic early cutoff and optional DAP
+server mode.
+
+```text
+Usage: ryjin watch [OPTIONS] [PATHS]...
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-k`, `--keyword <EXPR>` | Filter tests by keyword expression |
+| `-m`, `--markexpr <EXPR>` | Filter tests by marker expression |
+| `-n`, `--workers <N>` | Worker count (default: `2`) |
+| `--cov` | Enable line coverage |
+| `--llm` | Emit compact JSONL events |
+| `--locals` | Capture redacted failure locals |
+| `--python <PATH>` | Explicit Python interpreter path |
+| `--dap [HOST:PORT]` | Start embedded DAP server (defaults to `127.0.0.1:5678`) |
+| `--break-on-fail` | Break into DAP on test failures |
+| `--debounce-ms <MS>` | Debounce window in milliseconds (default: `80`) |
+| `--max-cycles <N>` | Stop after `N` watch cycles |
+
+## `ryjin dev`
+
+Supervise an application command alongside background affected testing and prepare an authenticated
+loopback attach endpoint.
+
+```text
+Usage: ryjin dev --cmd <COMMAND> [OPTIONS]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--cmd <COMMAND>` | Shell command to run and supervise |
+| `-n`, `--workers <N>` | Worker count for background tests (default: `2`) |
+| `--llm` | Emit compact JSONL events |
+| `--python <PATH>` | Explicit Python interpreter path |
+| `--debounce-ms <MS>` | Debounce window in milliseconds (default: `80`) |
+| `--max-cycles <N>` | Stop after `N` test cycles |
+
+## `ryjin attach`
+
+Attach a one-shot live probe to a running Python 3.14+ process (`PEP 768` `sys.remote_exec`), with
+authenticated `ryjin dev` loopback fallback when OS policy denies task-port access.
+
+```text
+Usage: ryjin attach <PID> [OPTIONS]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--probe <TARGET>` | Target `module:qualname` or `file.py:line` (defaults to stack + asyncio task dump when omitted) |
+| `--vars <CSV>` | Comma-separated local variable names to capture |
+| `--max-hits <N>` | Maximum probe hits (default: `1`) |
+| `--timeout <SEC>` | Wait timeout in seconds (default: `5.0`) |
+| `--python <PATH>` | Explicit Python 3.14+ interpreter path |

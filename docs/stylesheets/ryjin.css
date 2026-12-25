@@ -1,0 +1,37 @@
+/* Theme colors matching the turquoise snake in docs/assets/ryjin-icon.png, aligned with heki. */
+
+:root > * {
+  --ryjin-snake: #91ede1;
+  --ryjin-snake-light: #b9f4ec;
+  --ryjin-snake-dark: #5fd8c8;
+  --ryjin-ink: #33344a;
+  --ryjin-teal-text: #0e766b;
+}
+
+[data-md-color-primary="custom"] {
+  --md-primary-fg-color: var(--ryjin-snake);
+  --md-primary-fg-color--light: var(--ryjin-snake-light);
+  --md-primary-fg-color--dark: var(--ryjin-snake-dark);
+  --md-primary-bg-color: var(--ryjin-ink);
+  --md-primary-bg-color--light: rgb(51 52 74 / 70%);
+}
+
+[data-md-color-accent="custom"] {
+  --md-accent-fg-color: var(--ryjin-teal-text);
+  --md-accent-fg-color--transparent: rgb(14 118 107 / 10%);
+  --md-accent-bg-color: #ffffff;
+  --md-accent-bg-color--light: rgb(255 255 255 / 70%);
+}
+
+[data-md-color-scheme="default"][data-md-color-primary="custom"] {
+  --md-typeset-a-color: var(--ryjin-teal-text);
+}
+
+[data-md-color-scheme="slate"][data-md-color-primary="custom"] {
+  --md-typeset-a-color: var(--ryjin-snake);
+}
+
+[data-md-color-scheme="slate"][data-md-color-accent="custom"] {
+  --md-accent-fg-color: var(--ryjin-snake);
+  --md-accent-fg-color--transparent: rgb(145 237 225 / 10%);
+}

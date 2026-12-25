@@ -1,0 +1,81 @@
+# Installation
+
+ryjin ships as a single wheel containing the native `ryjin` executable and the zero-dependency
+`ryjin.pydantic_ai` companion module. It declares no required Python dependencies, so installing it
+does not alter your project's dependency graph. Prebuilt wheels are published on PyPI for the
+platforms below, so `uvx ryjin` and `pip install ryjin` require no Rust toolchain.
+
+## With uv, pipx, or pip
+
+=== "uv"
+
+    ```console
+    $ uv tool install ryjin
+    $ uvx ryjin                 # or run it without installing
+    ```
+
+=== "pipx"
+
+    ```console
+    $ pipx install ryjin
+    ```
+
+=== "pip"
+
+    ```console
+    $ pip install ryjin
+    ```
+
+As a development dependency of a project:
+
+```console
+$ uv add --dev ryjin
+```
+
+For the optional Pydantic AI V2 capability (`ryjin.pydantic_ai.RyjinCapability`), install
+`pydantic-ai` separately in the same environment:
+
+```console
+$ uv add --dev ryjin pydantic-ai
+```
+
+Wheels are published for these platforms:
+
+| OS | Architectures |
+| -- | ------------- |
+| Linux | x86-64, AArch64, x86-64 musl |
+| macOS | Apple silicon, Intel |
+| Windows | x86-64 |
+
+## Check the installation
+
+```console
+$ ryjin --version
+$ ryjin --help
+```
+
+## Supported Python versions
+
+- ryjin executes `pytest` and `unittest` suites on CPython 3.11 through 3.15.
+- On Python 3.14 and newer, ryjin auto-selects fork-free `PEP 734` sub-interpreters
+  (`concurrent.interpreters`) across Linux, macOS, and Windows.
+- On Python 3.11 through 3.13, ryjin uses Copy-on-Write fork (POSIX) or in-process execution.
+- `ryjin attach` uses `PEP 768` (`sys.remote_exec`), which requires Python 3.14 or newer.
+- ryjin resolves `.venv/bin/python` without dereferencing symlinks so CPython preserves
+  `pyvenv.cfg` and virtual environment `site-packages`. Pass `--python /path/to/python` to target
+  a specific interpreter explicitly.
+
+## From source
+
+??? note "Only for a platform without a wheel, or for development on ryjin"
+
+    ryjin requires Rust 1.99 or newer:
+
+    ```console
+    $ git clone https://github.com/koxudaxi/ryjin
+    $ cd ryjin
+    $ cargo build --release --locked --bin ryjin
+    ```
+
+    Installing from the source distribution builds the same binary and bundles the companion
+    `python/ryjin/` package with `maturin`.

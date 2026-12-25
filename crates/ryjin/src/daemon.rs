@@ -1,0 +1,586 @@
+//! Cross-OS client and lifecycle supervisor for the persistent daemon host
+//! (Unix domain socket on Linux/macOS, authenticated loopback TCP on Windows and when
+//! `RYJIN_DAEMON_TRANSPORT=tcp`), cold runner, hard timeout reaping, and pytest passthrough.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+pub const ZYGOTE_HOST_PY: &str = include_str!("zygote_host.py");
+const MAX_RPC_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonEndpoint {
+    #[cfg(unix)]
+    UnixSocket(PathBuf),
+    LoopbackTcp {
+        endpoint_file: PathBuf,
+    },
+}
+
+impl DaemonEndpoint {
+    pub fn display_path(&self) -> &Path {
+        match self {
+            #[cfg(unix)]
+            Self::UnixSocket(p) => p.as_path(),
+            Self::LoopbackTcp { endpoint_file } => endpoint_file.as_path(),
+        }
+    }
+
+    pub fn exists(&self) -> bool {
+        self.display_path().exists()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TcpEndpointMeta {
+    host: String,
+    port: u16,
+    token: String,
+    pid: u32,
+}
+
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub fn current_scope_tag() -> String {
+    let mut h = blake3::Hasher::new();
+    for key in ["USER", "LOGNAME", "USERNAME"] {
+        if let Ok(v) = std::env::var(key) {
+            h.update(v.as_bytes());
+            h.update(b"\0");
+        }
+    }
+    h.update(std::env::temp_dir().to_string_lossy().as_bytes());
+    h.finalize().to_hex()[..10].to_string()
+}
+
+pub fn use_tcp_transport() -> bool {
+    if cfg!(not(unix)) {
+        return true;
+    }
+    std::env::var("RYJIN_DAEMON_TRANSPORT")
+        .map(|v| v.eq_ignore_ascii_case("tcp"))
+        .unwrap_or(false)
+}
+
+fn has_path_component(p: &Path) -> bool {
+    p.is_absolute() || p.parent().is_some_and(|par| !par.as_os_str().is_empty())
+}
+
+pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
+    // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
+    // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
+    // while leaving bare executable names untouched for `PATH` lookup.
+    if let Some(p) = explicit {
+        if has_path_component(p) {
+            return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        }
+        return p.to_path_buf();
+    }
+    #[cfg(windows)]
+    let candidates = [
+        root.join(".venv").join("Scripts").join("python.exe"),
+        root.join(".venv-314t").join("Scripts").join("python.exe"),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [
+        root.join(".venv/bin/python"),
+        root.join(".venv-314t/bin/python"),
+    ];
+    for cand in candidates {
+        if cand.exists() {
+            return std::path::absolute(&cand).unwrap_or(cand);
+        }
+    }
+    PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
+}
+
+fn daemon_hash(root: &Path, python: Option<&Path>) -> String {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let resolved_py = resolve_python(root, python);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(canonical_root.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(resolved_py.to_string_lossy().as_bytes());
+    hasher.finalize().to_hex()[..12].to_string()
+}
+
+pub fn socket_path_for(root: &Path, python: Option<&Path>) -> PathBuf {
+    let hash = daemon_hash(root, python);
+    std::env::temp_dir().join(format!("ryjin_{hash}.sock"))
+}
+
+pub fn endpoint_for(root: &Path, python: Option<&Path>) -> DaemonEndpoint {
+    if use_tcp_transport() {
+        let hash = daemon_hash(root, python);
+        DaemonEndpoint::LoopbackTcp {
+            endpoint_file: std::env::temp_dir().join(format!("ryjin_{hash}.endpoint.json")),
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            DaemonEndpoint::UnixSocket(socket_path_for(root, python))
+        }
+        #[cfg(not(unix))]
+        {
+            let hash = daemon_hash(root, python);
+            DaemonEndpoint::LoopbackTcp {
+                endpoint_file: std::env::temp_dir().join(format!("ryjin_{hash}.endpoint.json")),
+            }
+        }
+    }
+}
+
+pub fn generate_secret_token() -> String {
+    let mut h = blake3::Hasher::new();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    h.update(&nanos.to_le_bytes());
+    h.update(&std::process::id().to_le_bytes());
+    for var in ["RYJIN_TEST_NONCE", "USER", "HOME", "PATH"] {
+        if let Ok(v) = std::env::var(var) {
+            h.update(v.as_bytes());
+        }
+    }
+    let stack_addr = &nanos as *const u128 as usize;
+    h.update(&stack_addr.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+pub fn script_path() -> Result<PathBuf> {
+    let expected_hash = blake3::hash(ZYGOTE_HOST_PY.as_bytes());
+    let code_hex = expected_hash.to_hex();
+    let scope = current_scope_tag();
+    let dir = std::env::temp_dir().join(format!("ryjin_host_{scope}_{}", &code_hex[..10]));
+    ensure_private_dir(&dir)?;
+    // Must be named `zygote_host.py` so `PEP 734` sub-interpreters can `import zygote_host` cleanly.
+    let p = dir.join("zygote_host.py");
+    let need_write = match std::fs::read(&p) {
+        Ok(existing) => blake3::hash(&existing) != expected_hash,
+        Err(_) => true,
+    };
+    if need_write {
+        let tmp = dir.join(format!("zygote_host.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, ZYGOTE_HOST_PY)?;
+        std::fs::rename(&tmp, &p)?;
+    }
+    Ok(p)
+}
+
+fn exchange_framed<S: Read + Write>(stream: &mut S, payload: &Value) -> Result<Value> {
+    let raw = serde_json::to_vec(payload)?;
+    if raw.len() > MAX_RPC_BYTES {
+        bail!("RPC request exceeds {MAX_RPC_BYTES} bytes ({})", raw.len());
+    }
+    let len_hdr = (raw.len() as u32).to_be_bytes();
+    stream.write_all(&len_hdr)?;
+    stream.write_all(&raw)?;
+    stream.flush()?;
+
+    let mut resp_hdr = [0u8; 4];
+    stream.read_exact(&mut resp_hdr)?;
+    let resp_len = u32::from_be_bytes(resp_hdr) as usize;
+    if resp_len > MAX_RPC_BYTES {
+        bail!("RPC response exceeds {MAX_RPC_BYTES} bytes ({resp_len})");
+    }
+    let mut buf = vec![0u8; resp_len];
+    stream.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+fn synthesize_timeout_response(timeout_sec: f64) -> Value {
+    json!({
+        "ok": true,
+        "timed_out": true,
+        "backend_used": "timeout-reaped",
+        "workers_used": 1,
+        "passed": 0,
+        "failed": 1,
+        "skipped": 0,
+        "failures": [{
+            "node_id": "<timeout>",
+            "duration_ms": (timeout_sec * 1000.0).round(),
+            "longrepr": format!("Execution exceeded hard wall-clock timeout ({timeout_sec:.2}s); hung workers were terminated."),
+            "locals": null,
+        }],
+        "probes": [],
+        "cov_files_hit": 0,
+        "cov_lines_hit": 0,
+        "cov_file_lines": {},
+        "dyn_reach": {},
+        "direct_cases": 0,
+        "plan_cache_hit": false,
+    })
+}
+
+pub fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F", "/T"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn send_rpc_endpoint(
+    endpoint: &DaemonEndpoint,
+    payload: &Value,
+    timeout_sec: Option<f64>,
+) -> Result<Value> {
+    let is_ctrl = matches!(payload["cmd"].as_str(), Some("status" | "stop"));
+    let io_timeout = Some(match timeout_sec {
+        Some(s) => Duration::from_secs_f64((s + 2.0).max(0.5)),
+        None if is_ctrl => Duration::from_secs(5),
+        None => Duration::from_secs(60),
+    });
+    match endpoint {
+        #[cfg(unix)]
+        DaemonEndpoint::UnixSocket(sock_path) => {
+            let mut stream = UnixStream::connect(sock_path).with_context(|| {
+                format!("failed to connect to daemon socket {}", sock_path.display())
+            })?;
+            stream.set_read_timeout(io_timeout)?;
+            stream.set_write_timeout(io_timeout)?;
+            match exchange_framed(&mut stream, payload) {
+                Ok(v) => Ok(v),
+                Err(err) => {
+                    if let Some(secs) = timeout_sec
+                        && err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                            matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            )
+                        })
+                    {
+                        let _ = std::fs::remove_file(sock_path);
+                        return Ok(synthesize_timeout_response(secs));
+                    }
+                    Err(err)
+                }
+            }
+        }
+        DaemonEndpoint::LoopbackTcp { endpoint_file } => {
+            let raw_meta = std::fs::read_to_string(endpoint_file).with_context(|| {
+                format!(
+                    "failed to read TCP daemon endpoint {}",
+                    endpoint_file.display()
+                )
+            })?;
+            let meta: TcpEndpointMeta = serde_json::from_str(&raw_meta)?;
+            let mut stream =
+                TcpStream::connect((meta.host.as_str(), meta.port)).with_context(|| {
+                    format!(
+                        "failed to connect to TCP daemon {}:{}",
+                        meta.host, meta.port
+                    )
+                })?;
+            stream.set_read_timeout(io_timeout)?;
+            stream.set_write_timeout(io_timeout)?;
+            let mut authed = payload.clone();
+            if let Some(obj) = authed.as_object_mut() {
+                obj.insert("auth_token".to_string(), Value::String(meta.token));
+            }
+            match exchange_framed(&mut stream, &authed) {
+                Ok(v) => Ok(v),
+                Err(err) => {
+                    if let Some(secs) = timeout_sec
+                        && err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                            matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            )
+                        })
+                    {
+                        kill_pid(meta.pid);
+                        let _ = std::fs::remove_file(endpoint_file);
+                        return Ok(synthesize_timeout_response(secs));
+                    }
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn send_rpc(sock_path: &Path, payload: &Value) -> Result<Value> {
+    send_rpc_endpoint(
+        &DaemonEndpoint::UnixSocket(sock_path.to_path_buf()),
+        payload,
+        None,
+    )
+}
+
+pub fn run_cold_once(root: &Path, python: Option<&Path>, payload: &Value) -> Result<Value> {
+    run_cold_once_with_timeout(root, python, payload, None)
+}
+
+pub fn run_cold_once_with_timeout(
+    root: &Path,
+    python: Option<&Path>,
+    payload: &Value,
+    timeout_sec: Option<f64>,
+) -> Result<Value> {
+    let py = resolve_python(root, python);
+    let script = script_path()?;
+    let req_bytes = serde_json::to_vec(payload)?;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let run_dir = std::env::temp_dir().join(format!("ryjin_cold_{pid}_{nanos}"));
+    ensure_private_dir(&run_dir)?;
+    let resp_path = run_dir.join("resp.json");
+
+    let result = (|| -> Result<Value> {
+        let mut child = Command::new(&py)
+            .arg(&script)
+            .arg("--cold")
+            .arg(root)
+            .arg(&resp_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("failed to spawn cold runner with {}", py.display()))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&req_bytes)?;
+        }
+
+        let status = if let Some(secs) = timeout_sec {
+            let deadline = Instant::now() + Duration::from_secs_f64((secs + 0.5).max(0.2));
+            loop {
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    kill_pid(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(synthesize_timeout_response(secs));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        } else {
+            child.wait()?
+        };
+
+        if resp_path.exists() {
+            let bytes = std::fs::read(&resp_path)?;
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        let mut stderr_buf = Vec::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_end(&mut stderr_buf);
+        }
+        let stderr_str = String::from_utf8_lossy(&stderr_buf);
+        bail!("Cold runner exited with status {status} without response: {stderr_str}");
+    })();
+    let _ = std::fs::remove_dir_all(&run_dir);
+    result
+}
+
+pub fn ensure_daemon(
+    root: &Path,
+    python: Option<&Path>,
+) -> Result<(DaemonEndpoint, bool, Option<Value>)> {
+    let ep = endpoint_for(root, python);
+    if ep.exists()
+        && let Ok(status) = send_rpc_endpoint(&ep, &json!({"cmd": "status"}), None)
+    {
+        return Ok((ep, false, Some(status)));
+    }
+    let _ = std::fs::remove_file(ep.display_path());
+    let py = resolve_python(root, python);
+    let script = script_path()?;
+
+    let mut cmd = Command::new(&py);
+    #[cfg(windows)]
+    let launcher_exits_early = {
+        // Use Python's `subprocess.Popen(..., close_fds=True)` so the background daemon never
+        // inherits stdout/stderr pipe handles from `ryjin.exe` (avoiding `Command::output()` hangs).
+        // Launch `sys.executable` instead of `py` because a bare name like `python` makes
+        // `CreateProcessW` search the base interpreter directory before `PATH`, losing venv packages.
+        cmd.args([
+            "-c",
+            "import os, subprocess, sys; flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0); subprocess.Popen([sys.executable, *sys.argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags, env=os.environ.copy())",
+        ])
+        .arg(&script);
+        true
+    };
+    #[cfg(not(windows))]
+    let launcher_exits_early = {
+        cmd.arg(&script);
+        false
+    };
+    match &ep {
+        #[cfg(unix)]
+        DaemonEndpoint::UnixSocket(sock) => {
+            cmd.arg(sock).arg(root);
+        }
+        DaemonEndpoint::LoopbackTcp { endpoint_file } => {
+            let token = generate_secret_token();
+            cmd.arg("--tcp")
+                .arg(endpoint_file)
+                .arg(root)
+                .env("RYJIN_RPC_TOKEN", token);
+        }
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to spawn worker host with {}", py.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if let Some(exit) = child.try_wait()?
+            && (!launcher_exits_early || !exit.success())
+        {
+            bail!("Daemon exited prematurely with status {exit}");
+        }
+        if ep.exists()
+            && let Ok(status) = send_rpc_endpoint(&ep, &json!({"cmd": "status"}), None)
+        {
+            return Ok((ep, true, Some(status)));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    bail!(
+        "Timed out waiting for daemon to initialize at {}",
+        ep.display_path().display()
+    );
+}
+
+pub fn stop_daemon(root: &Path, python: Option<&Path>) -> Result<bool> {
+    let ep = endpoint_for(root, python);
+    if !ep.exists() {
+        return Ok(false);
+    }
+    let tcp_pid = match &ep {
+        DaemonEndpoint::LoopbackTcp { endpoint_file } => std::fs::read_to_string(endpoint_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TcpEndpointMeta>(&raw).ok())
+            .map(|m| m.pid),
+        #[cfg(unix)]
+        DaemonEndpoint::UnixSocket(_) => None,
+    };
+    let stop_ok = send_rpc_endpoint(&ep, &json!({"cmd": "stop"}), None).is_ok();
+    if !stop_ok && let Some(pid) = tcp_pid {
+        kill_pid(pid);
+    }
+    let _ = std::fs::remove_file(ep.display_path());
+    Ok(true)
+}
+
+pub fn run_passthrough_pytest(
+    root: &Path,
+    python: Option<&Path>,
+    pytest_args: &[String],
+    jb_runner_script: Option<&Path>,
+) -> Result<ExitStatus> {
+    let py = resolve_python(root, python);
+    let mut cmd = Command::new(&py);
+    cmd.current_dir(root)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(jb) = jb_runner_script {
+        cmd.arg(jb).args(pytest_args);
+    } else {
+        cmd.args(["-m", "pytest"]).args(pytest_args);
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to run passthrough pytest with {}", py.display()))?;
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_path_isolates_distinct_python_runtimes() {
+        let root = Path::new("/tmp");
+        let s313 = socket_path_for(root, Some(Path::new("/usr/bin/python3.13")));
+        let s314t = socket_path_for(root, Some(Path::new("/usr/bin/python3.14t")));
+        assert_ne!(s313, s314t);
+    }
+
+    #[test]
+    fn script_path_materializes_importable_zygote_host_module() {
+        let p = script_path().expect("script_path must succeed");
+        assert_eq!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("zygote_host.py")
+        );
+        assert!(p.exists());
+    }
+
+    #[test]
+    fn resolve_python_preserves_symlink_path_without_canonicalizing() {
+        let dir = std::env::temp_dir().join(format!("ryjin_symtest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let venv_bin = dir.join(".venv").join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let target = dir.join("real_python");
+        std::fs::write(&target, b"").unwrap();
+        let link = venv_bin.join("python");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(unix)]
+        {
+            let resolved = resolve_python(&dir, Some(&link));
+            assert_eq!(resolved, std::path::absolute(&link).unwrap());
+            assert!(resolved.to_string_lossy().contains(".venv/bin/python"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_python_keeps_bare_binary_names_for_path_lookup() {
+        let root = Path::new("/tmp/nonexistent_ryjin_root");
+        assert_eq!(
+            resolve_python(root, Some(Path::new("python3"))),
+            PathBuf::from("python3")
+        );
+        assert_eq!(
+            resolve_python(root, Some(Path::new("python"))),
+            PathBuf::from("python")
+        );
+        let rel_with_dir = Path::new("sub/python3");
+        assert_eq!(
+            resolve_python(root, Some(rel_with_dir)),
+            std::path::absolute(rel_with_dir).unwrap()
+        );
+    }
+}

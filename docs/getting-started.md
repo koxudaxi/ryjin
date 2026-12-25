@@ -1,0 +1,137 @@
+# Getting Started
+
+This page runs ryjin on an existing `pytest` or `unittest` repository, explains warm daemon and
+cold CI modes, and shows how to enable coverage, affected-test selection, sharding, and random
+ordering.
+
+## Run your suite
+
+From the root of a project that already has `pytest` installed:
+
+```console
+$ uvx ryjin
+```
+
+When no subcommand is specified, ryjin routes straight to `ryjin run`. You can pass standard
+`pytest` paths and expressions directly:
+
+```console
+$ ryjin tests/
+$ ryjin -k "checkout and not slow" -m "not integration"
+$ ryjin -n auto
+$ ryjin --root /path/to/repo tests/unit
+```
+
+On the first run, ryjin starts a persistent warm daemon for the repository and interpreter pair.
+Subsequent runs stat-check tracked first-party `.py` files (including root `conftest.py` and
+flat-layout modules) and pytest config files, evicting dirty modules and cached plans
+automatically.
+
+## Choose warm or cold mode
+
+| Mode | Command | When to use |
+| --- | --- | --- |
+| Warm (default) | `ryjin -n auto` | Local development and coding-agent loops; reuses pre-imported workers across runs |
+| Cold | `ryjin --cold -n auto` | CI jobs and clean one-shot runs; skips starting or reusing the daemon |
+
+Manage the persistent daemon explicitly with `ryjin daemon`:
+
+```console
+$ ryjin daemon status
+$ ryjin daemon start --python .venv/bin/python
+$ ryjin daemon stop
+```
+
+On Linux and macOS the daemon communicates over a Unix Domain Socket. On Windows (or when
+`RYJIN_DAEMON_TRANSPORT=tcp` is set), it uses authenticated loopback TCP (`127.0.0.1`) with a
+per-daemon secret token.
+
+## Inspect before running
+
+Use `collect`, `doctor`, and `plan` to inspect a repository without executing test code:
+
+```console
+$ ryjin collect tests/
+$ ryjin doctor
+$ ryjin plan -n 4 --shard 1/4
+```
+
+- `ryjin collect` performs zero-import parallel static AST discovery of test definitions, static
+  Cartesian `parametrize` counts, fixtures, and isolation classifications.
+- `ryjin doctor` reports zero-assert test files, module-global mutations, OS-process-global
+  mutations (`os.umask`, `os.chdir`, `monkeypatch.setenv`, `pytester`), single-phase C-extensions,
+  and fixed-port session fixtures, and emits `recommended_backend` (`"subinterp"` or `"fork"`) in
+  `--json` output.
+- `ryjin plan` previews the selected `backend`, 3-valued static `-k`/`-m` filter pruning counts,
+  and duration-weighted shard buckets.
+
+## Coverage
+
+Enable `sys.monitoring` coverage (`COVERAGE_TOOL_ID = 4`) with `--cov`:
+
+```console
+$ ryjin -n auto --cov
+$ ryjin -n auto --cov=src/pkg --cov-report=term-missing --cov-report=xml:coverage.xml
+$ ryjin -n auto --cov --cov-report=lcov:coverage.lcov --cov-report=json:coverage.json
+$ ryjin -n auto --cov --cov-fail-under 85
+```
+
+ryjin computes executable lines in parallel with `heki_ast` and `rayon` and renders `term`,
+`term-missing`, `xml`, `lcov`, and `json` reports. When `--cov-fail-under` is not met and all tests
+passed, ryjin exits with `2`.
+
+## Affected tests and semantic early cutoff
+
+Pass modified files to `--affected` (or omit paths to inspect `git diff --name-only HEAD`):
+
+```console
+$ ryjin --affected src/pkg/pricing.py
+$ ryjin --affected
+$ ryjin affected --changed src/pkg/pricing.py --json
+```
+
+Before running any Python worker, ryjin computes a semantic AST hash for each edited file. If only
+non-runtime elements changed (such as comments, dead `if TYPE_CHECKING:` blocks proven unmutated,
+or docstrings when `doctest` and `__doc__` are unused), ryjin triggers a semantic early cutoff and
+exits immediately with `0` passed and `0` failed. Class-field annotations and function signature
+annotations are never erased.
+
+Otherwise, ryjin computes the transitive reverse-import closure using `heki_semantic` and
+`heki_env` unioned with dynamic edges saved in `.ryjin_cache/dyn_reach_v1.json`.
+
+See [Soundness guarantees and static analysis boundaries](architecture.md#soundness-guarantees-and-static-analysis-boundaries)
+for how dynamic imports, external data files, line-number introspection, and C-extension process
+state are handled. For CI merge gates, run the full suite with `ryjin --cold -n auto --cov`.
+
+## Sharding, timeouts, and randomization
+
+```console
+$ ryjin --cold -n 2 --shard 1/4
+$ ryjin --cold -n 2 --splits 4 --group 1
+$ ryjin --timeout 30 tests/
+$ ryjin --randomly-seed 42 tests/
+```
+
+- `--shard M/N` (and its `pytest-split` alias `--splits N --group M`) balances test files across CI
+  jobs using fixture-scope grouping and duration-weighted sharding backed by
+  `.ryjin_cache/durations_v1.json`.
+- `--timeout SEC` enforces a hard wall-clock limit in the Rust supervisor.
+- `--randomly-seed` accepts an integer seed, `last`, or `default`, shuffling while keeping stateful
+  module-ordered files intact.
+
+## Compatibility and passthrough
+
+ryjin handles standard `pytest` flags natively (`-k`, `-m`, `-n`, `--ignore`, `-o`, `-W`, `-q`,
+`-v`, `-x`, `--maxfail`, `--tb`, `--color`). When you pass `--pdb`, `--trace`, `-s`, `--capture=*`,
+`--doctest-*`, `--junitxml`, `--collect-only`, `--lf`, `--ff`, `-p`, IDE runners (`vscode_pytest`,
+`_jb_pytest_runner.py`), or any unknown third-party plugin flag, ryjin forwards the invocation
+transparently to single-process `pytest`.
+
+## Verify parity with pytest
+
+Use the bundled differential oracle to confirm exact pass/fail/skip parity against upstream
+`pytest`:
+
+```console
+$ python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/repo
+```
