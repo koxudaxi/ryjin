@@ -54,6 +54,13 @@ def test_compute_probe() -> None:
     assert compute(21) == 42
 """
 
+SNAPSHOT_TEST = """from ryjin import snapshot
+
+
+def test_snap() -> None:
+    assert {"ok": [1, 2]} == snapshot()
+"""
+
 
 def cargo_version() -> str:
     cargo = tomllib.loads((ROOT / "crates" / "ryjin" / "Cargo.toml").read_text(encoding="utf-8"))
@@ -373,6 +380,34 @@ def smoke(wheel_path: Path, install: bool, expected: str, python_exe: str | None
             probe_events = [e for e in _parse_jsonl(probe_run.stdout) if e.get("t") == "probe"]
             if not probe_events:
                 fail(f"`--probe` emitted no JSONL probe event:\n{probe_run.stdout}{probe_run.stderr}")
+
+            # 3. Built-in `ryjin.snapshot` uninitialized failure, `--snapshot-update`, and pass.
+            (proj / "tests" / "test_sample.py").write_text(SNAPSHOT_TEST)
+            uninit = run_cmd(exe, "--root", str(proj), "--cold", "-n", "1", "--python", py_bin)
+            if uninit.returncode == 0 or "Uninitialized ryjin.snapshot()" not in uninit.stdout:
+                fail(
+                    f"uninitialized snapshot() did not fail as expected (exit {uninit.returncode}):\n"
+                    f"{uninit.stdout}{uninit.stderr}"
+                )
+            snap_upd = run_cmd(
+                exe,
+                "--root",
+                str(proj),
+                "--cold",
+                "-n",
+                "1",
+                "--snapshot-update",
+                "--python",
+                py_bin,
+            )
+            if snap_upd.returncode != 0:
+                fail(f"`--snapshot-update` failed (exit {snap_upd.returncode}):\n{snap_upd.stdout}{snap_upd.stderr}")
+            updated_src = (proj / "tests" / "test_sample.py").read_text(encoding="utf-8")
+            if "snapshot({'ok': [1, 2]})" not in updated_src:
+                fail(f"`--snapshot-update` wrote unexpected source:\n{updated_src}")
+            snap_ok = run_cmd(exe, "--root", str(proj), "--cold", "-n", "1", "--python", py_bin)
+            if snap_ok.returncode != 0 or "1 passed" not in snap_ok.stdout:
+                fail(f"updated snapshot did not pass (exit {snap_ok.returncode}):\n{snap_ok.stdout}{snap_ok.stderr}")
 
     mode = "installed" if install else "extracted"
     print(f"{wheel_path.name}: `ryjin {expected}` verified ({mode}).")

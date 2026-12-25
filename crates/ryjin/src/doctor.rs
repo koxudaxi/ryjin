@@ -413,12 +413,14 @@ pub fn build_plan_report(root: &Path, cfg: &RunConfig) -> Result<PlanReport> {
         b.files.sort();
     }
 
-    let backend = if cfg.backend == "fork" || audit.requires_process_isolation {
+    let backend = if cfg.backend == "spawn" {
+        "spawn".to_string()
+    } else if cfg.backend == "fork" || audit.requires_process_isolation {
         "fork".to_string()
     } else if cfg.backend == "subinterp" || cfg.subinterp {
         "subinterp".to_string()
     } else {
-        "auto (subinterp on 3.14+, fork on 3.11-3.13)".to_string()
+        "auto (subinterp on 3.14+, fork/spawn on 3.11-3.13)".to_string()
     };
 
     Ok(PlanReport {

@@ -700,3 +700,432 @@ fn dev_supervises_command_and_attach_rejects_old_python() {
         assert!(String::from_utf8_lossy(&attach_out.stderr).contains("Python 3.14+"));
     }
 }
+
+fn git_cmd(repo_dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo_dir)
+        .output()
+        .expect("git command failed to start");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn affected_git_autodiff_ref_config_fallback_and_line_introspection() {
+    let repo = TempRepo::new("git_affected");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"aff\"\nversion = \"0.0.0\"\n",
+    );
+    repo.write("pkg/__init__.py", "");
+    repo.write("pkg/a.py", "def val_a():\n    return 1\n");
+    repo.write("pkg/b.py", "def val_b():\n    return 2\n");
+    repo.write(
+        "tests/test_a.py",
+        "from pkg.a import val_a\n\ndef test_a():\n    assert val_a() == 1\n",
+    );
+    repo.write(
+        "tests/test_b.py",
+        "from pkg.b import val_b\n\ndef test_b():\n    assert val_b() == 2\n",
+    );
+    repo.write(
+        "tests/test_lines.py",
+        "import inspect\n\ndef sample():\n    return 1\n\ndef test_line_shift():\n    _src, first = inspect.getsourcelines(sample)\n    assert first == 3\n",
+    );
+
+    git_cmd(&repo.path, &["init", "-b", "main"]);
+    git_cmd(&repo.path, &["config", "core.autocrlf", "false"]);
+    git_cmd(&repo.path, &["config", "user.email", "test@example.com"]);
+    git_cmd(&repo.path, &["config", "user.name", "Test"]);
+    git_cmd(&repo.path, &["add", "."]);
+    git_cmd(&repo.path, &["commit", "-m", "init"]);
+
+    // Clean tree -> 0 affected tests.
+    let clean = repo.run(&["--affected", "--cold", "--llm", "--python", &repo.python]);
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let clean_sum = parse_jsonl(&clean.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(clean_sum["affected_files"].as_u64(), Some(0));
+
+    // Record baseline green hash for `tests/test_lines.py`.
+    let line_base = repo.run(&[
+        "--affected",
+        "tests/test_lines.py",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(line_base.status.success());
+
+    // Shift line numbers with a comment in a file using `getsourcelines`; early cutoff must NOT skip it.
+    repo.write(
+        "tests/test_lines.py",
+        "import inspect\n# comment shifts sample to line 4\n\ndef sample():\n    return 1\n\ndef test_line_shift():\n    _src, first = inspect.getsourcelines(sample)\n    assert first == 3\n",
+    );
+    let line_fail = repo.run(&[
+        "--affected",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        !line_fail.status.success(),
+        "comment shift in getsourcelines test must bypass early cutoff and fail"
+    );
+
+    // Restore `tests/test_lines.py`, edit `pkg/a.py` only, verify `ryjin --affected` runs only `test_a`.
+    git_cmd(&repo.path, &["checkout", "--", "tests/test_lines.py"]);
+    repo.write("pkg/a.py", "def val_a():\n    return 99\n");
+    let unstaged = repo.run(&[
+        "--affected",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(!unstaged.status.success());
+    let u_sum = parse_jsonl(&unstaged.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(u_sum["failed"].as_u64(), Some(1));
+    assert_eq!(u_sum["passed"].as_u64(), Some(0));
+
+    // Branch commit diff against `main` via `ryjin --affected main`.
+    git_cmd(&repo.path, &["checkout", "-b", "feat"]);
+    repo.write("pkg/a.py", "def val_a():\n    return 1\n");
+    repo.write("pkg/b.py", "def val_b():\n    return 42\n");
+    git_cmd(&repo.path, &["add", "pkg/a.py", "pkg/b.py"]);
+    git_cmd(&repo.path, &["commit", "-m", "break b"]);
+    let ref_diff = repo.run(&[
+        "--affected",
+        "main",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(!ref_diff.status.success());
+    let r_sum = parse_jsonl(&ref_diff.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(r_sum["failed"].as_u64(), Some(1));
+
+    // Root `conftest.py` or `pyproject.toml` edits trigger conservative full-suite execution.
+    git_cmd(&repo.path, &["checkout", "main"]);
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"aff\"\nversion = \"0.0.1\"\n",
+    );
+    let cfg_full = repo.run(&[
+        "--affected",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        cfg_full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cfg_full.stderr)
+    );
+    let c_sum = parse_jsonl(&cfg_full.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(c_sum["passed"].as_u64(), Some(3));
+
+    git_cmd(&repo.path, &["checkout", "--", "pyproject.toml"]);
+    repo.write("conftest.py", "VALUE = 1\n");
+    let cf_full = repo.run(&[
+        "--affected",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        cf_full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cf_full.stderr)
+    );
+    let cf_sum = parse_jsonl(&cf_full.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(cf_sum["passed"].as_u64(), Some(3));
+}
+
+#[test]
+fn spawn_backend_parallel_workers_coverage_probe_and_timeout() {
+    let repo = TempRepo::new("spawn_backend");
+    repo.write("pkg/__init__.py", "");
+    repo.write(
+        "pkg/work.py",
+        "def double(x):\n    res = x * 2\n    return res\n",
+    );
+    repo.write("pkg/sub.py", "print('subproc ok')\n");
+    for i in 0..4 {
+        repo.write(
+            &format!("tests/test_w{i}.py"),
+            &format!(
+                "import subprocess, sys\nfrom pkg.work import double\n\ndef test_w{i}():\n    assert double({i}) == {}\n    if {i} == 0:\n        r = subprocess.run([sys.executable, 'pkg/sub.py'], check=True, capture_output=True)\n        assert b'subproc ok' in r.stdout\n",
+                i * 2
+            ),
+        );
+    }
+
+    let out = repo.run(&[
+        "--backend",
+        "spawn",
+        "-n",
+        "2",
+        "--cov",
+        "--cov-report=json:spawn_cov.json",
+        "--probe",
+        "pkg.work:double",
+        "--vars",
+        "x",
+        "--max-hits",
+        "1",
+        "--cold",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let evs = parse_jsonl(&out.stdout);
+    let summary = evs.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(summary["backend"].as_str(), Some("spawn"));
+    assert_eq!(summary["passed"].as_u64(), Some(4));
+    assert!(evs.iter().any(|e| e["t"] == "probe"));
+    let cov_json: Value =
+        serde_json::from_str(&fs::read_to_string(repo.path.join("spawn_cov.json")).unwrap())
+            .unwrap();
+    assert!(
+        !cov_json["files"]["pkg/sub.py"]["executed_lines"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "grandchild subprocess coverage must merge under spawn backend"
+    );
+
+    // Timeout enforcement kills hung spawned worker processes cleanly.
+    let hang_repo = TempRepo::new("spawn_timeout");
+    hang_repo.write(
+        "tests/test_hang.py",
+        "import time\n\ndef test_hang():\n    time.sleep(30)\n",
+    );
+    let t0 = std::time::Instant::now();
+    let tout = hang_repo.run(&[
+        "--backend",
+        "spawn",
+        "--timeout",
+        "0.5",
+        "-n",
+        "1",
+        "--cold",
+        "--llm",
+        "--python",
+        &hang_repo.python,
+    ]);
+    assert!(!tout.status.success());
+    assert!(t0.elapsed().as_secs_f64() < 10.0);
+    let tsum = parse_jsonl(&tout.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(tsum["timed_out"].as_bool(), Some(true));
+}
+
+#[test]
+fn native_ryjin_snapshot_create_update_parallel_and_conflict_guard() {
+    let repo = TempRepo::new("ryjin_snap");
+    repo.write(
+        "tests/test_alpha.py",
+        "from ryjin import snapshot\n\ndef test_prim_and_containers():\n    assert {'nums': [1, 2], 'pair': (3,), 'tags': {'b', 'a'}} == snapshot()\n    assert 'line1\\nline2' == snapshot()\n\ndef test_two_same_line():\n    assert 10 == snapshot() and 20 == snapshot()\n",
+    );
+    repo.write(
+        "tests/test_beta.py",
+        "from ryjin import snapshot\n\ndef test_stale():\n    assert {'status': 'new'} == snapshot({'status': 'old'})\n",
+    );
+
+    // Uninitialized snapshot fails loudly pointing users to `--snapshot-update`.
+    let uninit = repo.run(&["--cold", "-n", "2", "--llm", "--python", &repo.python]);
+    assert!(!uninit.status.success());
+    assert!(String::from_utf8_lossy(&uninit.stdout).contains("--snapshot-update"));
+
+    // Parallel `--snapshot-update` populates empty and stale snapshots atomically.
+    let upd = repo.run(&[
+        "--snapshot-update",
+        "--backend",
+        "spawn",
+        "-n",
+        "2",
+        "--cold",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        upd.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&upd.stdout),
+        String::from_utf8_lossy(&upd.stderr),
+    );
+    let upd_sum = parse_jsonl(&upd.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(upd_sum["snapshots_updated"].as_u64(), Some(5));
+
+    let alpha_after = fs::read_to_string(repo.path.join("tests/test_alpha.py")).unwrap();
+    assert!(alpha_after.contains("10 == snapshot(10) and 20 == snapshot(20)"));
+    assert!(alpha_after.contains("{'a', 'b'}"));
+    let beta_after = fs::read_to_string(repo.path.join("tests/test_beta.py")).unwrap();
+    assert!(beta_after.contains("snapshot({'status': 'new'})"));
+
+    // Normal run now passes cleanly with zero wrapper overhead.
+    let ok = repo.run(&["--cold", "-n", "2", "--llm", "--python", &repo.python]);
+    assert!(
+        ok.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr),
+    );
+
+    // Conflict guard rejects distinct values recorded for the same `snapshot()` call site.
+    let conflict_src = "import pytest\nfrom ryjin import snapshot\n\n@pytest.mark.parametrize('x', [1, 2])\ndef test_loop(x):\n    assert x == snapshot(1)\n";
+    repo.write("tests/test_conflict.py", conflict_src);
+    let bad = repo.run(&[
+        "tests/test_conflict.py",
+        "--snapshot-update",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("multiple distinct values"));
+    assert_eq!(
+        fs::read_to_string(repo.path.join("tests/test_conflict.py")).unwrap(),
+        conflict_src
+    );
+}
+
+#[test]
+fn inline_snapshot_flag_forwarding_and_review_passthrough() {
+    use ryjin::cli::{RunMode, parse_run_args};
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+    let review_mode = parse_run_args(&s(&["--inline-snapshot=review", "tests/"])).unwrap();
+    assert!(matches!(review_mode, RunMode::Passthrough { .. }));
+
+    let create_mode = parse_run_args(&s(&["--inline-snapshot=create", "tests/"])).unwrap();
+    let RunMode::Native(cfg) = create_mode else {
+        panic!("expected native mode for create");
+    };
+    assert_eq!(cfg.inline_snapshot.as_deref(), Some("create"));
+
+    // Stub `inline_snapshot.pytest_plugin` on PYTHONPATH to verify auto-disable and serialized create.
+    let repo = TempRepo::new("inline_snap_stub");
+    repo.write(
+        "inline_snapshot/__init__.py",
+        "def snapshot(x=None):\n    return x\n",
+    );
+    repo.write(
+        "inline_snapshot/pytest_plugin.py",
+        "import os\n\ndef pytest_addoption(parser):\n    parser.addoption('--inline-snapshot', default='')\n\ndef pytest_configure(config):\n    mode = config.getoption('--inline-snapshot')\n    with open('plugin_modes.log', 'a') as f:\n        f.write(f'{mode}\\n')\n\ndef pytest_sessionfinish(session, exitstatus):\n    mode = session.config.getoption('--inline-snapshot')\n    if mode == 'create':\n        with open('finish_pid.log', 'a') as f:\n            f.write(f'{os.getpid()}\\n')\n",
+    );
+    repo.write(
+        "tests/test_populated.py",
+        "from inline_snapshot import snapshot\n\ndef test_ok():\n    assert 1 == snapshot(1)\n",
+    );
+    let pop_audit = ryjin::pure_opt::audit_and_prune_test_files(&repo.path, &[], None, None);
+    assert!(pop_audit.uses_inline_snapshot);
+    assert!(!pop_audit.has_empty_snapshot_call);
+
+    let out_pop = repo.run(&["--cold", "-n", "1", "--llm", "--python", &repo.python]);
+    assert!(
+        out_pop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_pop.stderr)
+    );
+    let modes_pop = fs::read_to_string(repo.path.join("plugin_modes.log")).unwrap();
+    assert!(
+        modes_pop.lines().any(|ln| ln == "disable"),
+        "got {modes_pop:?}"
+    );
+
+    // Empty `snapshot()` prevents auto-disabling.
+    let _ = fs::remove_file(repo.path.join("plugin_modes.log"));
+    repo.write(
+        "tests/test_populated.py",
+        "from inline_snapshot import snapshot\n\ndef test_empty():\n    assert snapshot() is None\n",
+    );
+    let empty_audit = ryjin::pure_opt::audit_and_prune_test_files(&repo.path, &[], None, None);
+    assert!(empty_audit.has_empty_snapshot_call);
+    let out_emp = repo.run(&["--cold", "-n", "1", "--llm", "--python", &repo.python]);
+    assert!(out_emp.status.success());
+    let modes_emp = fs::read_to_string(repo.path.join("plugin_modes.log")).unwrap();
+    assert!(
+        !modes_emp.lines().any(|ln| ln == "disable"),
+        "got {modes_emp:?}"
+    );
+
+    // Mutating `--inline-snapshot=create` runs across workers with file affinity & serialized finish.
+    let _ = fs::remove_file(repo.path.join("finish_pid.log"));
+    repo.write(
+        "tests/test_second.py",
+        "from inline_snapshot import snapshot\n\ndef test_second():\n    assert 2 == snapshot(2)\n",
+    );
+    let out_create = repo.run(&[
+        "--inline-snapshot=create",
+        "--backend",
+        "fork",
+        "-n",
+        "2",
+        "--cold",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        out_create.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_create.stderr)
+    );
+    assert!(repo.path.join("finish_pid.log").is_file());
+}

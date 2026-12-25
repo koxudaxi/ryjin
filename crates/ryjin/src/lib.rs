@@ -6,4 +6,5 @@ pub mod daemon;
 pub mod dev;
 pub mod doctor;
 pub mod pure_opt;
+pub mod snapshot;
 pub mod watch;

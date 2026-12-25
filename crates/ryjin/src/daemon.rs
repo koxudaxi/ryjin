@@ -14,6 +14,9 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 pub const ZYGOTE_HOST_PY: &str = include_str!("zygote_host.py");
+pub const RYJIN_INIT_PY: &str = include_str!("../../../python/ryjin/__init__.py");
+pub const RYJIN_SNAPSHOT_PY: &str = include_str!("../../../python/ryjin/snapshot.py");
+pub const RYJIN_PYDANTIC_AI_PY: &str = include_str!("../../../python/ryjin/pydantic_ai.py");
 const MAX_RPC_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,23 +166,52 @@ pub fn generate_secret_token() -> String {
     h.finalize().to_hex().to_string()
 }
 
-pub fn script_path() -> Result<PathBuf> {
-    let expected_hash = blake3::hash(ZYGOTE_HOST_PY.as_bytes());
-    let code_hex = expected_hash.to_hex();
-    let scope = current_scope_tag();
-    let dir = std::env::temp_dir().join(format!("ryjin_host_{scope}_{}", &code_hex[..10]));
-    ensure_private_dir(&dir)?;
-    // Must be named `zygote_host.py` so `PEP 734` sub-interpreters can `import zygote_host` cleanly.
-    let p = dir.join("zygote_host.py");
-    let need_write = match std::fs::read(&p) {
-        Ok(existing) => blake3::hash(&existing) != expected_hash,
+fn write_file_if_changed(dir: &Path, path: &Path, contents: &str) -> Result<()> {
+    let expected = blake3::hash(contents.as_bytes());
+    let need_write = match std::fs::read(path) {
+        Ok(existing) => blake3::hash(&existing) != expected,
         Err(_) => true,
     };
     if need_write {
-        let tmp = dir.join(format!("zygote_host.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, ZYGOTE_HOST_PY)?;
-        std::fs::rename(&tmp, &p)?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module.py");
+        let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, contents)?;
+        std::fs::rename(&tmp, path)?;
     }
+    Ok(())
+}
+
+pub fn script_path() -> Result<PathBuf> {
+    let mut hasher = blake3::Hasher::new();
+    for part in [
+        ZYGOTE_HOST_PY,
+        RYJIN_INIT_PY,
+        RYJIN_SNAPSHOT_PY,
+        RYJIN_PYDANTIC_AI_PY,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\0");
+    }
+    let code_hex = hasher.finalize().to_hex();
+    let scope = current_scope_tag();
+    let dir = std::env::temp_dir().join(format!("ryjin_host_{scope}_{}", &code_hex[..10]));
+    ensure_private_dir(&dir)?;
+    // Keep `zygote_host.py` and the companion `ryjin` package side by side so workers can
+    // import both inside isolated sub-interpreters and standalone binary runs.
+    let pkg_dir = dir.join("ryjin");
+    ensure_private_dir(&pkg_dir)?;
+    let p = dir.join("zygote_host.py");
+    write_file_if_changed(&dir, &p, ZYGOTE_HOST_PY)?;
+    write_file_if_changed(&pkg_dir, &pkg_dir.join("__init__.py"), RYJIN_INIT_PY)?;
+    write_file_if_changed(&pkg_dir, &pkg_dir.join("snapshot.py"), RYJIN_SNAPSHOT_PY)?;
+    write_file_if_changed(
+        &pkg_dir,
+        &pkg_dir.join("pydantic_ai.py"),
+        RYJIN_PYDANTIC_AI_PY,
+    )?;
     Ok(p)
 }
 

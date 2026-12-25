@@ -28,10 +28,12 @@ import os
 import pickle
 import random
 import re
+import secrets
 import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -714,8 +716,9 @@ _src_root = os.environ.get("RYJIN_COV_SRC_ROOT", "")
 _subproc_cov = os.environ.get("RYJIN_SUBPROC_COV", "0") == "1"
 _active_test = os.environ.get("RYJIN_ACTIVE_TEST_FILE", "")
 _excl_parts = {".venv", "venv", "site-packages", "_pytest", "pluggy"}
+_is_ryjin_spawn_worker = len(sys.argv) >= 2 and sys.argv[1] == "--spawn-worker"
 
-if _spool_dir and _src_root:
+if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
     _root_real = os.path.realpath(_src_root)
     _prefix = _root_real if _root_real.endswith(os.sep) else _root_real + os.sep
     _lines = {}
@@ -1338,9 +1341,23 @@ def _configure_sys_path(root: Path) -> None:
                 if loaded_file and not loaded_file.startswith(root_prefix):
                     for k in [m for m in sys.modules if m == pkg_name or m.startswith(f"{pkg_name}.")]:
                         sys.modules.pop(k, None)
+    host_dir = str(Path(__file__).resolve().parent)
+    if host_dir not in sys.path:
+        sys.path.append(host_dir)
 
 
-def _discover_needed_plugins(root: Path) -> list[str]:
+def _is_mutating_inline_snapshot_mode(mode: str | None) -> bool:
+    if not mode:
+        return False
+    return bool({"create", "fix", "update"} & {m.strip() for m in mode.split(",") if m.strip()})
+
+
+def _discover_needed_plugins(
+    root: Path,
+    inline_snapshot_mode: str | None = None,
+    has_empty_snapshot_call: bool = False,
+    uses_inline_snapshot: bool = False,
+) -> list[str]:
     """Load only relevant installed plugins while keeping startup lean (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`)."""
     boot_args: list[str] = []
     pyproject = root / "pyproject.toml"
@@ -1360,10 +1377,17 @@ def _discover_needed_plugins(root: Path) -> list[str]:
                 boot_args.extend(["-p", mod_name])
         except Exception:
             pass
-    if "inline_snapshot" in py_txt or "inline-snapshot" in py_txt:
+    need_inline_snap = uses_inline_snapshot or inline_snapshot_mode is not None or (
+        "inline_snapshot" in py_txt or "inline-snapshot" in py_txt
+    )
+    if need_inline_snap:
         try:
             if importlib.util.find_spec("inline_snapshot.pytest_plugin") is not None:
-                boot_args.extend(["-p", "inline_snapshot.pytest_plugin", "--inline-snapshot=disable"])
+                boot_args.extend(["-p", "inline_snapshot.pytest_plugin"])
+                if inline_snapshot_mode:
+                    boot_args.append(f"--inline-snapshot={inline_snapshot_mode}")
+                elif not has_empty_snapshot_call:
+                    boot_args.append("--inline-snapshot=disable")
         except Exception:
             pass
     # Load self-hosted `[project.entry-points.pytest11]` plugins declared in pyproject.toml.
@@ -1404,11 +1428,17 @@ def _build_session_and_plan(
     benchmark_skip: bool = False,
     benchmark_only: bool = False,
     disable_direct_call: bool = False,
+    allow_symbolic_groups: bool = True,
+    inline_snapshot_mode: str | None = None,
+    has_empty_snapshot_call: bool = False,
+    uses_inline_snapshot: bool = False,
+    snapshot_update: bool = False,
 ) -> dict[str, Any]:
     """Collect once in a fresh Session and build the fixture-scope execution plan."""
     t_col0 = time.perf_counter()
     _configure_sys_path(root)
     os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    mutating_inline_snapshot = _is_mutating_inline_snapshot_mode(inline_snapshot_mode)
 
     # Guard gc.freeze() inside PEP 734 sub-interpreters on Python 3.14t.
     if in_subinterpreter:
@@ -1426,7 +1456,15 @@ def _build_session_and_plan(
     # `faulthandler` refuses initialization inside sub-interpreters.
     if in_subinterpreter:
         cli_args.extend(["-p", "no:faulthandler"])
-    cli_args.extend([*_discover_needed_plugins(root), "-q"])
+    cli_args.extend([
+        *_discover_needed_plugins(
+            root,
+            inline_snapshot_mode=inline_snapshot_mode,
+            has_empty_snapshot_call=has_empty_snapshot_call,
+            uses_inline_snapshot=uses_inline_snapshot,
+        ),
+        "-q",
+    ])
     for ig in (ignores or ()):
         cli_args.extend(["--ignore", ig])
     for ov in (override_ini or ()):
@@ -1562,6 +1600,9 @@ def _build_session_and_plan(
         has_explicit_node_id = any("::" in t for t in targets)
         can_vectorize = (
             pre_collect_direct_ok
+            and allow_symbolic_groups
+            and not mutating_inline_snapshot
+            and not snapshot_update
             and not has_conftest_hooks
             and not (m_b or g_b)
             and not eff_kw
@@ -1914,41 +1955,56 @@ def _build_session_and_plan(
     dominant_thresh = max(24, min(64, max(1, std_total // (3 * w_eff))))
 
     tagged_units: list[tuple[str, Any, bool]] = []
-    for _, idxs in stateful_buckets.items():
-        tagged_units.append(("std", list(idxs), True))
-
-    for _, idxs in stateless_cls_buckets.items():
-        if shard_n == 1 and randomly_seed is None and w_eff > 1 and len(idxs) > dominant_thresh:
-            csz = max(12, min(48, (len(idxs) + 2 * w_eff - 1) // (2 * w_eff)))
-            for p_i in range(0, len(idxs), csz):
-                tagged_units.append(("std", idxs[p_i : p_i + csz], False))
-        else:
-            tagged_units.append(("std", list(idxs), False))
-
-    free_by_file: dict[Any, list[int]] = {}
-    for idx in free_std:
-        free_by_file.setdefault(all_items[idx].path, []).append(idx)
-    if shard_n > 1 or randomly_seed is not None or len(free_by_file) >= 2 * w_eff:
-        for _, f_idxs in free_by_file.items():
-            if shard_n == 1 and randomly_seed is None and w_eff > 1 and len(f_idxs) > dominant_thresh:
-                csz = max(16, min(64, (len(f_idxs) + 2 * w_eff - 1) // (2 * w_eff)))
-                for p_i in range(0, len(f_idxs), csz):
-                    tagged_units.append(("std", f_idxs[p_i : p_i + csz], False))
+    if mutating_inline_snapshot:
+        # Keep every test in a file on one worker so inline-snapshot write-backs never race.
+        pinned_paths = {str(all_items[i].path) for i in pinned_w0}
+        by_file: dict[str, list[int]] = {}
+        new_pinned: list[int] = []
+        for idx, it in enumerate(all_items):
+            pstr = str(it.path)
+            if pstr in pinned_paths:
+                new_pinned.append(idx)
             else:
-                tagged_units.append(("std", list(f_idxs), False))
+                by_file.setdefault(pstr, []).append(idx)
+        pinned_w0 = new_pinned
+        for _, f_idxs in by_file.items():
+            tagged_units.append(("std", f_idxs, True))
     else:
-        pos = 0
-        rem_total = len(free_std)
-        denom = 3 * w_eff
-        while pos < rem_total:
-            left = rem_total - pos
-            csize = max(1, min(32, (left + denom - 1) // denom))
-            tagged_units.append(("std", free_std[pos : pos + csize], False))
-            pos += csize
+        for _, idxs in stateful_buckets.items():
+            tagged_units.append(("std", list(idxs), True))
 
-    tagged_units.sort(key=lambda u: len(u[1]), reverse=True)
-    for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
-        tagged_units.append(("sym", idx, False))
+        for _, idxs in stateless_cls_buckets.items():
+            if shard_n == 1 and randomly_seed is None and w_eff > 1 and len(idxs) > dominant_thresh:
+                csz = max(12, min(48, (len(idxs) + 2 * w_eff - 1) // (2 * w_eff)))
+                for p_i in range(0, len(idxs), csz):
+                    tagged_units.append(("std", idxs[p_i : p_i + csz], False))
+            else:
+                tagged_units.append(("std", list(idxs), False))
+
+        free_by_file: dict[Any, list[int]] = {}
+        for idx in free_std:
+            free_by_file.setdefault(all_items[idx].path, []).append(idx)
+        if shard_n > 1 or randomly_seed is not None or len(free_by_file) >= 2 * w_eff:
+            for _, f_idxs in free_by_file.items():
+                if shard_n == 1 and randomly_seed is None and w_eff > 1 and len(f_idxs) > dominant_thresh:
+                    csz = max(16, min(64, (len(f_idxs) + 2 * w_eff - 1) // (2 * w_eff)))
+                    for p_i in range(0, len(f_idxs), csz):
+                        tagged_units.append(("std", f_idxs[p_i : p_i + csz], False))
+                else:
+                    tagged_units.append(("std", list(f_idxs), False))
+        else:
+            pos = 0
+            rem_total = len(free_std)
+            denom = 3 * w_eff
+            while pos < rem_total:
+                left = rem_total - pos
+                csize = max(1, min(32, (left + denom - 1) // denom))
+                tagged_units.append(("std", free_std[pos : pos + csize], False))
+                pos += csize
+
+        tagged_units.sort(key=lambda u: len(u[1]), reverse=True)
+        for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
+            tagged_units.append(("sym", idx, False))
 
     if shard_n > 1:
         durations = _load_unit_durations(root)
@@ -2026,6 +2082,8 @@ def _build_session_and_plan(
     can_reuse_subinterp_plan = (
         hook_direct_ok
         and not has_custom_sessionfinish
+        and not mutating_inline_snapshot
+        and not snapshot_update
         and not used_custom_session_fixture
         and not pinned_w0
         and shard_n == 1
@@ -2047,7 +2105,8 @@ def _build_session_and_plan(
         "zero_arg_setup": zero_arg_setup,
         "zero_arg_teardown": zero_arg_teardown,
         "has_hypothesis": has_hypothesis,
-        "has_custom_sessionfinish": has_custom_sessionfinish,
+        "has_custom_sessionfinish": has_custom_sessionfinish or mutating_inline_snapshot,
+        "mutating_inline_snapshot": mutating_inline_snapshot,
         "can_reuse_subinterp_plan": can_reuse_subinterp_plan,
         "collect_ms": collect_ms,
         "collect_skipped": collect_skipped_box[0],
@@ -2272,11 +2331,19 @@ def _execute_shard_in_current_subinterp(
     probe_vars: list[str] | None = None,
     max_hits: int = 1,
     on_exception: Any = None,
+    snapshot_update: bool = False,
 ) -> dict[str, Any]:
     """Runs inside a `PEP 734` sub-interpreter (or `inproc-serial` / `--dap`) with isolated
     `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=4`)."""
     from _pytest.outcomes import Skipped, XFailed
     from _pytest.python import Class
+
+    snap_mod = None
+    if snapshot_update:
+        import ryjin.snapshot  # noqa: F401
+        _rsnap = sys.modules["ryjin.snapshot"]
+        _rsnap._reset_update_mode(True)
+        snap_mod = _rsnap
 
     t0 = time.perf_counter()
     root_real = os.path.realpath(str(root))
@@ -2587,6 +2654,10 @@ def _execute_shard_in_current_subinterp(
             cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
             cfg._ensure_unconfigure()
 
+    snapshot_updates = snap_mod._drain_records() if snap_mod is not None else []
+    if snap_mod is not None:
+        snap_mod._set_update_mode(False)
+
     return {
         "ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "passed": counts[0],
@@ -2596,6 +2667,7 @@ def _execute_shard_in_current_subinterp(
         "dyn_reach": dyn_reach if track_dyn_reach else {},
         "file_durations_ms": file_durations_ms,
         "probes": collected_probes,
+        "snapshot_updates": snapshot_updates,
     }
 
 
@@ -2626,6 +2698,10 @@ try:
         benchmark_skip=bool(_ryjin_bench_skip),
         benchmark_only=bool(_ryjin_bench_only),
         disable_direct_call=bool(_ryjin_disable_direct_call),
+        inline_snapshot_mode=_ryjin_inline_snapshot_mode,
+        has_empty_snapshot_call=bool(_ryjin_has_empty_snapshot_call),
+        uses_inline_snapshot=bool(_ryjin_uses_inline_snapshot),
+        snapshot_update=bool(_ryjin_snapshot_update),
     )
     if _RYJIN_PLAN["collection_failed"]:
         _cfg = _RYJIN_PLAN["cfg"]
@@ -2682,6 +2758,7 @@ _res = _zh._execute_shard_in_current_subinterp(
     probes=list(_ryjin_probes),
     probe_vars=list(_ryjin_probe_vars),
     max_hits=int(_ryjin_max_hits),
+    snapshot_update=bool(_ryjin_snapshot_update),
 )
 _ryjin_last_failed = len(_res["failures"])
 _ryjin_res_q.put(_pkl.dumps(_res, protocol=5))
@@ -2756,6 +2833,10 @@ class SubInterpreterPlanPool:
         benchmark_skip: bool = False,
         benchmark_only: bool = False,
         disable_direct_call: bool = False,
+        inline_snapshot_mode: str | None = None,
+        has_empty_snapshot_call: bool = False,
+        uses_inline_snapshot: bool = False,
+        snapshot_update: bool = False,
     ) -> tuple[SubInterpreterPlanPool | None, dict[str, Any] | None, str | None]:
         """Creates and boots `PEP 734` sub-interpreters with serialized `i0` initialization.
         Returns `(pool, collection_error_response, fallback_reason)`."""
@@ -2790,6 +2871,10 @@ class SubInterpreterPlanPool:
             "_ryjin_bench_skip": benchmark_skip,
             "_ryjin_bench_only": benchmark_only,
             "_ryjin_disable_direct_call": disable_direct_call,
+            "_ryjin_inline_snapshot_mode": inline_snapshot_mode,
+            "_ryjin_has_empty_snapshot_call": has_empty_snapshot_call,
+            "_ryjin_uses_inline_snapshot": uses_inline_snapshot,
+            "_ryjin_snapshot_update": snapshot_update,
             "_ryjin_boot_q": boot_q,
         }
 
@@ -2889,6 +2974,7 @@ class SubInterpreterPlanPool:
         probes: list[str] | None = None,
         probe_vars: list[str] | None = None,
         max_hits: int = 1,
+        snapshot_update: bool = False,
     ) -> dict[str, Any]:
         assert _pep734_ci is not None
         active_interps = list(self.interps)
@@ -2930,6 +3016,7 @@ class SubInterpreterPlanPool:
         merged_dyn_reach: dict[str, set[str]] = {}
         merged_durations: dict[str, float] = {}
         all_probes: list[dict[str, Any]] = []
+        all_snapshot_updates: list[dict[str, Any]] = []
         tot_pass = 0
         tot_skip = 0
         all_failures: list[dict[str, Any]] = []
@@ -2954,6 +3041,7 @@ class SubInterpreterPlanPool:
                         _ryjin_probes=tuple(probes or ()),
                         _ryjin_probe_vars=tuple(probe_vars or ()),
                         _ryjin_max_hits=int(max_hits),
+                        _ryjin_snapshot_update=bool(snapshot_update),
                     )
                     interp.exec(_SUBINTERP_RUN_SNIPPET)
                 except BaseException as exc:
@@ -3004,6 +3092,7 @@ class SubInterpreterPlanPool:
                 for frel, ms in (part.get("file_durations_ms") or {}).items():
                     merged_durations[frel] = merged_durations.get(frel, 0.0) + float(ms)
                 all_probes.extend(part.get("probes") or ())
+                all_snapshot_updates.extend(part.get("snapshot_updates") or ())
 
             # Run custom `pytest_sessionfinish` hooks sequentially after worker threads join.
             if finalize_and_close and self.has_custom_sessionfinish:
@@ -3038,6 +3127,7 @@ class SubInterpreterPlanPool:
             "skipped": tot_skip,
             "failures": all_failures,
             "probes": probes_out,
+            "snapshot_updates": all_snapshot_updates,
             "cov_files_hit": len(cov_file_lines),
             "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
             "cov_file_lines": cov_file_lines,
@@ -3062,10 +3152,17 @@ class SubInterpreterPlanPool:
 
 
 def _should_attempt_pep734(requested_backend: str) -> bool:
-    """Use the sub-interpreter backend on Python 3.14+ unless `fork` is explicitly requested."""
-    if requested_backend in ("fork", "fork-heki"):
+    """Use the sub-interpreter backend on Python 3.14+ unless `fork` or `spawn` is requested."""
+    if requested_backend in ("fork", "fork-heki", "spawn"):
         return False
     return _pep734_ci is not None and sys.version_info >= (3, 14)
+
+
+def _needs_spawn_backend(requested_backend: str) -> bool:
+    """Use isolated spawned subprocess workers when requested or when `os.fork` is unsafe/absent."""
+    if requested_backend == "spawn":
+        return True
+    return not hasattr(os, "fork") or fcntl is None or _process_threads_count() > 1
 
 
 def _process_threads_count() -> int:
@@ -3082,6 +3179,470 @@ def _process_threads_count() -> int:
     return count
 
 
+def _execute_plan_spawned(
+    root: Path,
+    plan: dict[str, Any],
+    opts: dict[str, Any],
+    backend_label: str = "spawn",
+) -> dict[str, Any]:
+    """Execute a collected plan across isolated spawned Python worker subprocesses."""
+    t_exec0 = time.perf_counter()
+    root_real = os.path.realpath(str(root))
+    if plan["collection_failed"]:
+        cfg = plan["cfg"]
+        sess = plan["sess"]
+        tr = cfg.pluginmanager.get_plugin("terminalreporter")
+        if tr is not None:
+            cfg.pluginmanager.unregister(tr)
+        cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1)
+        cfg._ensure_unconfigure()
+        return {
+            "ok": True,
+            "collection_error": True,
+            "backend_used": backend_label,
+            "workers_used": 1,
+            "passed": 0,
+            "failed": 1,
+            "skipped": 0,
+            "failures": [{"node_id": "<collection>", "duration_ms": plan["collect_ms"], "longrepr": "Interrupted: errors during collection"}],
+            "probes": [],
+            "snapshot_updates": [],
+            "cov_files_hit": 0,
+            "cov_lines_hit": 0,
+            "cov_file_lines": {},
+            "dyn_reach": {},
+            "file_durations_ms": {},
+            "collect_ms": plan["collect_ms"],
+            "exec_ms": 0.0,
+            "sym_cases": 0,
+            "direct_cases": 0,
+        }
+
+    cfg = plan["cfg"]
+    sess = plan["sess"]
+    all_items = plan["all_items"]
+    units = plan["units"]
+    pinned_w0 = plan["pinned_w0"]
+    tr = cfg.pluginmanager.get_plugin("terminalreporter")
+    if tr is not None:
+        cfg.pluginmanager.unregister(tr)
+    cfg.hook.pytest_sessionfinish(session=sess, exitstatus=0)
+    cfg._ensure_unconfigure()
+
+    if not units and not pinned_w0:
+        return {
+            "ok": True,
+            "backend_used": backend_label,
+            "workers_used": 1,
+            "passed": 0,
+            "failed": 0,
+            "skipped": 0,
+            "failures": [],
+            "probes": [],
+            "snapshot_updates": [],
+            "cov_files_hit": 0,
+            "cov_lines_hit": 0,
+            "cov_file_lines": {},
+            "dyn_reach": {},
+            "file_durations_ms": {},
+            "collect_ms": plan["collect_ms"],
+            "exec_ms": 0.0,
+            "sym_cases": 0,
+            "direct_cases": 0,
+        }
+
+    pinned_nodeids = [all_items[i].nodeid for i in pinned_w0]
+    unit_nodeids = [[all_items[i].nodeid for i in upayload] for (_ukind, upayload) in units]
+    actual_workers = max(1, min(opts["workers"], max(1, len(unit_nodeids) + (1 if pinned_nodeids else 0))))
+    enable_cov = bool(opts["enable_cov"])
+    track_dyn_reach = bool(opts["track_dyn_reach"])
+    timeout_sec = opts["timeout_sec"]
+    max_hits = int(opts["max_hits"])
+
+    q_token = secrets.token_hex(16)
+    q_lock = threading.Lock()
+    finish_lock = threading.Lock()
+    next_unit = [0]
+    stop_srv = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(max(8, actual_workers * 2))
+    srv.settimeout(0.1)
+    q_port = srv.getsockname()[1]
+
+    def _serve_worker(conn: socket.socket) -> None:
+        holds_finish = False
+        try:
+            conn.settimeout(30.0)
+            hdr = b""
+            while b"\n" not in hdr and len(hdr) < 256:
+                chunk = conn.recv(256 - len(hdr))
+                if not chunk:
+                    return
+                hdr += chunk
+            line, rest = hdr.split(b"\n", 1)
+            if not hmac.compare_digest(line.decode("ascii", "ignore"), q_token):
+                return
+            conn.settimeout(None)
+            buf = bytearray(rest)
+            while True:
+                while not buf:
+                    chunk = conn.recv(64)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                op = buf.pop(0)
+                if op == ord("C"):
+                    with q_lock:
+                        idx = next_unit[0]
+                        if idx < len(unit_nodeids):
+                            next_unit[0] = idx + 1
+                        else:
+                            idx = -1
+                    conn.sendall(struct.pack("!i", idx))
+                elif op == ord("F"):
+                    finish_lock.acquire()
+                    holds_finish = True
+                    conn.sendall(b"K")
+                elif op == ord("U"):
+                    if holds_finish:
+                        holds_finish = False
+                        finish_lock.release()
+                    conn.sendall(b"K")
+                else:
+                    return
+        except OSError:
+            pass
+        finally:
+            if holds_finish:
+                try:
+                    finish_lock.release()
+                except RuntimeError:
+                    pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _accept_loop() -> None:
+        while not stop_srv.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_serve_worker, args=(conn,), daemon=True).start()
+
+    acc_thread = threading.Thread(target=_accept_loop, daemon=True)
+    acc_thread.start()
+
+    tmp_dir = tempfile.mkdtemp(prefix="ryjin_spawn_")
+    spec_path = os.path.join(tmp_dir, "spawn_spec.json")
+    spec = {
+        "root": str(root),
+        "q_port": q_port,
+        "q_token": q_token,
+        "pinned_nodeids": pinned_nodeids,
+        "unit_nodeids": unit_nodeids,
+        "targets": opts["targets"],
+        "keyword": opts["keyword"],
+        "markexpr": opts["markexpr"],
+        "zero_assert": opts["zero_assert"],
+        "locked_files": opts["locked_files"],
+        "ignores": opts["ignores"],
+        "override_ini": opts["override_ini"],
+        "warnings_f": opts["warnings_f"],
+        "shard": list(opts["shard"]) if opts["shard"] is not None else None,
+        "resolved_seed": opts["resolved_seed"],
+        "enable_cov": enable_cov,
+        "track_dyn_reach": track_dyn_reach,
+        "llm": opts["llm"],
+        "llm_full_tb": opts["llm_full_tb"],
+        "capture_locals": opts["capture_locals"],
+        "probes": opts["probes"],
+        "probe_vars": opts["probe_vars"],
+        "max_hits": max_hits,
+        "benchmark_disable": opts["benchmark_disable"],
+        "benchmark_skip": opts["benchmark_skip"],
+        "benchmark_only": opts["benchmark_only"],
+        "disable_direct_call": opts["disable_direct_call"],
+        "inline_snapshot_mode": opts["inline_snapshot_mode"],
+        "has_empty_snapshot_call": opts["has_empty_snapshot_call"],
+        "uses_inline_snapshot": opts["uses_inline_snapshot"],
+        "snapshot_update": opts["snapshot_update"],
+        "serialize_sessionfinish": bool(plan.get("has_custom_sessionfinish", False)),
+    }
+    Path(spec_path).write_text(json.dumps(spec), encoding="utf-8")
+
+    spool_env = _SubprocessSpoolEnv(
+        root_real,
+        enable_cov=enable_cov,
+        active=(enable_cov or track_dyn_reach),
+    )
+    procs: list[subprocess.Popen[bytes]] = []
+    w_files: list[str] = []
+    merged_cov: dict[str, set[int]] = {}
+    merged_dyn_reach: dict[str, set[str]] = {}
+    merged_durations: dict[str, float] = {}
+    all_probes: list[dict[str, Any]] = []
+    all_snapshot_updates: list[dict[str, Any]] = []
+    all_failures: list[dict[str, Any]] = []
+    worker_errors: list[str] = []
+    tot_pass = 0
+    tot_skip = 0
+    timed_out_resp: dict[str, Any] | None = None
+    host_script = str(Path(__file__).resolve())
+
+    try:
+        with spool_env:
+            for w in range(actual_workers):
+                wf = os.path.join(tmp_dir, f"w{w}.pkl")
+                w_files.append(wf)
+                procs.append(
+                    subprocess.Popen(
+                        [sys.executable, host_script, "--spawn-worker", spec_path, str(w), wf],
+                        cwd=str(root),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                )
+
+            if timeout_sec is not None:
+                deadline = time.monotonic() + max(0.0, timeout_sec)
+                while True:
+                    if all(p.poll() is not None for p in procs):
+                        break
+                    if time.monotonic() >= deadline:
+                        for p in procs:
+                            if p.poll() is None:
+                                try:
+                                    p.kill()
+                                except OSError:
+                                    pass
+                        for p in procs:
+                            try:
+                                p.wait(timeout=2.0)
+                            except Exception:
+                                pass
+                        timed_out_resp = _make_timeout_response(
+                            backend_label=backend_label,
+                            actual_workers=actual_workers,
+                            timeout_sec=timeout_sec,
+                            collect_ms=plan["collect_ms"],
+                            t_exec0=t_exec0,
+                            sym_cases=plan["sym_cases"],
+                            direct_cases=plan["direct_cases"],
+                        )
+                        break
+                    time.sleep(0.01)
+            else:
+                for p in procs:
+                    p.wait()
+
+            if timed_out_resp is None:
+                for w, (proc, wf) in enumerate(zip(procs, w_files)):
+                    err_txt = ""
+                    if proc.stderr is not None:
+                        try:
+                            err_txt = proc.stderr.read().decode("utf-8", "replace").strip()
+                        except Exception:
+                            pass
+                    if proc.returncode != 0:
+                        detail = f": {err_txt}" if err_txt else ""
+                        worker_errors.append(
+                            f"spawn worker {w} (pid={proc.pid}) exited abnormally (code={proc.returncode}){detail}"
+                        )
+                        continue
+                    p_w = Path(wf)
+                    if not p_w.is_file():
+                        worker_errors.append(
+                            f"spawn worker {w} (pid={proc.pid}) exited without writing result file"
+                        )
+                        continue
+                    try:
+                        part = pickle.loads(p_w.read_bytes())
+                    except Exception as exc:
+                        worker_errors.append(f"spawn worker {w} (pid={proc.pid}) wrote invalid result: {exc}")
+                        continue
+                    tot_pass += int(part["passed"])
+                    tot_skip += int(part["skipped"])
+                    all_failures.extend(part["failures"])
+                    for fn, lines in part["cov"].items():
+                        merged_cov.setdefault(fn, set()).update(lines)
+                    for mod_rel, tset in (part.get("dyn_reach") or {}).items():
+                        merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
+                    for frel, ms in (part.get("file_durations_ms") or {}).items():
+                        merged_durations[frel] = merged_durations.get(frel, 0.0) + float(ms)
+                    all_probes.extend(part.get("probes") or ())
+                    all_snapshot_updates.extend(part.get("snapshot_updates") or ())
+
+                spool_env.merge_into(merged_cov, merged_dyn_reach)
+    finally:
+        stop_srv.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        acc_thread.join(timeout=1.0)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if timed_out_resp is not None:
+        return timed_out_resp
+    if worker_errors:
+        return {
+            "ok": False,
+            "error": "; ".join(worker_errors),
+            "backend_used": backend_label,
+            "workers_used": actual_workers,
+        }
+
+    cov_file_lines = _normalize_cov_hits(merged_cov, root_real) if enable_cov else {}
+    dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
+    probes_out = _finalize_probes(all_probes, max_hits)
+    durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
+    exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
+    return {
+        "ok": True,
+        "backend_used": backend_label,
+        "workers_used": actual_workers,
+        "passed": tot_pass,
+        "failed": len(all_failures),
+        "skipped": tot_skip,
+        "failures": all_failures,
+        "probes": probes_out,
+        "snapshot_updates": all_snapshot_updates,
+        "cov_files_hit": len(cov_file_lines),
+        "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
+        "cov_file_lines": cov_file_lines,
+        "dyn_reach": dyn_reach_out,
+        "file_durations_ms": durations_out,
+        "collect_ms": plan["collect_ms"],
+        "exec_ms": exec_ms,
+        "sym_cases": plan["sym_cases"],
+        "direct_cases": plan["direct_cases"],
+    }
+
+
+def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> None:
+    wid = int(wid_str)
+    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    root = Path(spec["root"]).resolve()
+    snap_mod = None
+    if spec.get("snapshot_update"):
+        _configure_sys_path(root)
+        import ryjin.snapshot  # noqa: F401
+        _rsnap = sys.modules["ryjin.snapshot"]
+        _rsnap._reset_update_mode(True)
+        snap_mod = _rsnap
+
+    plan = _build_session_and_plan(
+        root=root,
+        targets=list(spec["targets"]),
+        keyword=spec["keyword"],
+        markexpr=spec["markexpr"],
+        zero_assert_files=list(spec["zero_assert"]),
+        n_workers=1,
+        in_subinterpreter=False,
+        ignores=list(spec["ignores"]),
+        override_ini=list(spec["override_ini"]),
+        warnings_filters=list(spec["warnings_f"]),
+        shard=tuple(spec["shard"]) if spec.get("shard") is not None else None,
+        randomly_seed=spec["resolved_seed"],
+        stateful_order_locked_files=list(spec["locked_files"]),
+        benchmark_disable=bool(spec["benchmark_disable"]),
+        benchmark_skip=bool(spec["benchmark_skip"]),
+        benchmark_only=bool(spec["benchmark_only"]),
+        disable_direct_call=bool(spec["disable_direct_call"]),
+        allow_symbolic_groups=False,
+        inline_snapshot_mode=spec.get("inline_snapshot_mode"),
+        has_empty_snapshot_call=bool(spec.get("has_empty_snapshot_call", False)),
+        uses_inline_snapshot=bool(spec.get("uses_inline_snapshot", False)),
+        snapshot_update=bool(spec.get("snapshot_update", False)),
+    )
+    if plan["collection_failed"]:
+        raise RuntimeError("collection failed inside spawn worker")
+
+    tr = plan["cfg"].pluginmanager.get_plugin("terminalreporter")
+    if tr is not None:
+        plan["cfg"].pluginmanager.unregister(tr)
+
+    nodeid_to_idx = {it.nodeid: idx for idx, it in enumerate(plan["all_items"])}
+    pinned_idxs = [nodeid_to_idx[nid] for nid in spec["pinned_nodeids"] if nid in nodeid_to_idx]
+    rebuilt_units: list[tuple[str, list[int]]] = []
+    for nids in spec["unit_nodeids"]:
+        idxs = [nodeid_to_idx[nid] for nid in nids if nid in nodeid_to_idx]
+        rebuilt_units.append(("std", idxs))
+    plan["pinned_w0"] = pinned_idxs
+    plan["units"] = rebuilt_units
+
+    conn = socket.create_connection(("127.0.0.1", int(spec["q_port"])))
+    conn.sendall(f"{spec['q_token']}\n".encode("ascii"))
+
+    def _recv_exact(n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            ch = conn.recv(n - len(buf))
+            if not ch:
+                raise EOFError("spawn coordinator disconnected")
+            buf.extend(ch)
+        return bytes(buf)
+
+    class _RemoteQueue:
+        def get(self) -> int:
+            conn.sendall(b"C")
+            return struct.unpack("!i", _recv_exact(4))[0]
+
+    serialize_finish = bool(spec.get("serialize_sessionfinish", False))
+    try:
+        part = _execute_shard_in_current_subinterp(
+            plan=plan,
+            root=root,
+            wid=wid,
+            work_q=_RemoteQueue(),
+            enable_cov=bool(spec["enable_cov"]),
+            finalize_session=False,
+            track_dyn_reach=bool(spec["track_dyn_reach"]),
+            llm=bool(spec["llm"]),
+            llm_full_tb=bool(spec["llm_full_tb"]),
+            capture_locals=bool(spec["capture_locals"]),
+            probes=list(spec.get("probes") or ()),
+            probe_vars=list(spec.get("probe_vars") or ()),
+            max_hits=int(spec.get("max_hits", 1)),
+            snapshot_update=False,
+        )
+        if serialize_finish:
+            conn.sendall(b"F")
+            _recv_exact(1)
+        try:
+            plan["cfg"].hook.pytest_sessionfinish(
+                session=plan["sess"], exitstatus=1 if part["failures"] else 0
+            )
+            plan["cfg"]._ensure_unconfigure()
+        finally:
+            if serialize_finish:
+                try:
+                    conn.sendall(b"U")
+                    _recv_exact(1)
+                except OSError:
+                    pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    if snap_mod is not None:
+        part["snapshot_updates"] = snap_mod._drain_records()
+        snap_mod._set_update_mode(False)
+
+    tmp_out = f"{out_pkl_path}.tmp"
+    Path(tmp_out).write_bytes(pickle.dumps(part, protocol=5))
+    os.replace(tmp_out, out_pkl_path)
+    os._exit(0)
+
+
 def _execute_plan_forked(
     root: Path,
     plan: dict[str, Any],
@@ -3096,6 +3657,7 @@ def _execute_plan_forked(
     probes: list[str] | None = None,
     probe_vars: list[str] | None = None,
     max_hits: int = 1,
+    snapshot_update: bool = False,
 ) -> dict[str, Any]:
     t_exec0 = time.perf_counter()
     root_real = os.path.realpath(str(root))
@@ -3117,6 +3679,7 @@ def _execute_plan_forked(
             "skipped": 0,
             "failures": [{"node_id": "<collection>", "duration_ms": plan["collect_ms"], "longrepr": "Interrupted: errors during collection"}],
             "probes": [],
+            "snapshot_updates": [],
             "cov_files_hit": 0,
             "cov_lines_hit": 0,
             "cov_file_lines": {},
@@ -3153,6 +3716,7 @@ def _execute_plan_forked(
             "skipped": 0,
             "failures": [],
             "probes": [],
+            "snapshot_updates": [],
             "cov_files_hit": 0,
             "cov_lines_hit": 0,
             "cov_file_lines": {},
@@ -3294,6 +3858,9 @@ def _execute_plan_forked(
     tmp_dir = tempfile.mkdtemp(prefix="ryjin_run_")
     lock_path = os.path.join(tmp_dir, "queue.lock")
     open(lock_path, "w").close()
+    finish_lock_path = os.path.join(tmp_dir, "finish.lock")
+    open(finish_lock_path, "w").close()
+    serialize_finish = bool(plan.get("has_custom_sessionfinish", False))
     prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
     update_env_test = enable_cov or track_dyn_reach
 
@@ -3313,6 +3880,7 @@ def _execute_plan_forked(
     merged_dyn_reach: dict[str, set[str]] = {}
     merged_durations: dict[str, float] = {}
     all_probes: list[dict[str, Any]] = []
+    all_snapshot_updates: list[dict[str, Any]] = []
     worker_errors: list[str] = []
     timed_out_resp: dict[str, Any] | None = None
 
@@ -3358,6 +3926,13 @@ def _execute_plan_forked(
                             if probe_specs:
                                 probe_mgr = _RyjinProbeManager(root_real, probe_specs, probe_vars, max_hits)
                                 probe_mgr.install()
+
+                        snap_mod = None
+                        if snapshot_update:
+                            import ryjin.snapshot  # noqa: F401
+                            _rsnap = sys.modules["ryjin.snapshot"]
+                            _rsnap._reset_update_mode(True)
+                            snap_mod = _rsnap
 
                         mon = getattr(sys, "monitoring", None)
                         cov_hits: dict[str, set[int]] = {}
@@ -3641,8 +4216,20 @@ def _execute_plan_forked(
                                 mon.free_tool_id(COVERAGE_TOOL_ID)
                             except Exception:
                                 pass
-                        cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
-                        cfg._ensure_unconfigure()
+                        if serialize_finish:
+                            with open(finish_lock_path, "r+") as flf:
+                                fcntl.flock(flf.fileno(), fcntl.LOCK_EX)
+                                try:
+                                    cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
+                                    cfg._ensure_unconfigure()
+                                finally:
+                                    fcntl.flock(flf.fileno(), fcntl.LOCK_UN)
+                        else:
+                            cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
+                            cfg._ensure_unconfigure()
+                        child_snap_updates = snap_mod._drain_records() if snap_mod is not None else []
+                        if snap_mod is not None:
+                            snap_mod._set_update_mode(False)
                         if lf is not None:
                             lf.close()
                         Path(wf).write_bytes(
@@ -3655,6 +4242,7 @@ def _execute_plan_forked(
                                 dyn_reach,
                                 file_durations_ms,
                                 collected_probes,
+                                child_snap_updates,
                             ))
                         )
                         os._exit(0)
@@ -3730,7 +4318,7 @@ def _execute_plan_forked(
                         )
                         continue
                     try:
-                        p_c, s_c, x_c, f_l, ch, dr, fdurs, cprobes = pickle.loads(p_w.read_bytes())
+                        p_c, s_c, x_c, f_l, ch, dr, fdurs, cprobes, csnaps = pickle.loads(p_w.read_bytes())
                     except Exception as exc:
                         worker_errors.append(f"worker {w} (pid={pid}) wrote invalid result: {exc}")
                         continue
@@ -3744,6 +4332,7 @@ def _execute_plan_forked(
                     for frel, ms in fdurs.items():
                         merged_durations[frel] = merged_durations.get(frel, 0.0) + float(ms)
                     all_probes.extend(cprobes)
+                    all_snapshot_updates.extend(csnaps)
 
                 spool_env.merge_into(merged_cov, merged_dyn_reach)
     finally:
@@ -3755,6 +4344,8 @@ def _execute_plan_forked(
         try:
             if os.path.exists(lock_path):
                 os.unlink(lock_path)
+            if os.path.exists(finish_lock_path):
+                os.unlink(finish_lock_path)
             if os.path.exists(tmp_dir):
                 os.rmdir(tmp_dir)
         except OSError:
@@ -3786,6 +4377,7 @@ def _execute_plan_forked(
         "skipped": tot_skip,
         "failures": all_failures,
         "probes": probes_out,
+        "snapshot_updates": all_snapshot_updates,
         "cov_files_hit": len(cov_file_lines),
         "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
         "cov_file_lines": cov_file_lines,
@@ -3932,6 +4524,11 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
     benchmark_disable = bool(req.get("benchmark_disable", False))
     benchmark_skip = bool(req.get("benchmark_skip", False))
     benchmark_only = bool(req.get("benchmark_only", False))
+    inline_snapshot_mode = req.get("inline_snapshot_mode")
+    has_empty_snapshot_call = bool(req.get("has_empty_snapshot_call", False))
+    uses_inline_snapshot = bool(req.get("uses_inline_snapshot", False))
+    snapshot_update = bool(req.get("snapshot_update", False))
+    mutating_snap = _is_mutating_inline_snapshot_mode(inline_snapshot_mode)
     return {
         "targets": list(req.get("targets") or []),
         "keyword": req.get("keyword"),
@@ -3957,7 +4554,18 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "benchmark_disable": benchmark_disable,
         "benchmark_skip": benchmark_skip,
         "benchmark_only": benchmark_only,
-        "disable_direct_call": llm or capture_locals or bool(probes) or (resolved_seed is not None),
+        "inline_snapshot_mode": inline_snapshot_mode,
+        "has_empty_snapshot_call": has_empty_snapshot_call,
+        "uses_inline_snapshot": uses_inline_snapshot,
+        "snapshot_update": snapshot_update,
+        "disable_direct_call": (
+            llm
+            or capture_locals
+            or bool(probes)
+            or (resolved_seed is not None)
+            or snapshot_update
+            or mutating_snap
+        ),
     }
 
 
@@ -4075,6 +4683,11 @@ def _serve_loop(
                         opts["benchmark_disable"],
                         opts["benchmark_skip"],
                         opts["benchmark_only"],
+                        opts["inline_snapshot_mode"] or "",
+                        opts["has_empty_snapshot_call"],
+                        opts["uses_inline_snapshot"],
+                        opts["snapshot_update"],
+                        opts["requested_backend"] == "spawn",
                     )
                     use_pep734 = (
                         _should_attempt_pep734(opts["requested_backend"])
@@ -4106,6 +4719,10 @@ def _serve_loop(
                                 benchmark_skip=opts["benchmark_skip"],
                                 benchmark_only=opts["benchmark_only"],
                                 disable_direct_call=opts["disable_direct_call"],
+                                inline_snapshot_mode=opts["inline_snapshot_mode"],
+                                has_empty_snapshot_call=opts["has_empty_snapshot_call"],
+                                uses_inline_snapshot=opts["uses_inline_snapshot"],
+                                snapshot_update=opts["snapshot_update"],
                             )
                             if col_err_resp is not None:
                                 res = col_err_resp
@@ -4127,6 +4744,7 @@ def _serve_loop(
                                 probes=opts["probes"],
                                 probe_vars=opts["probe_vars"],
                                 max_hits=opts["max_hits"],
+                                snapshot_update=opts["snapshot_update"],
                             )
                             if res.get("timed_out"):
                                 subinterp_pools.pop(cache_key, None)
@@ -4137,14 +4755,9 @@ def _serve_loop(
 
                     if res is None:
                         requested_backend = opts["requested_backend"]
-                        backend_lbl = (
-                            "cow-fork (pep734-fallback)"
-                            if fallback_reason
-                            else ("cow-fork (heki-isolated)" if requested_backend == "fork-heki" else "cow-fork")
-                        )
-                        plan = plan_cache.get(cache_key)
-                        plan_hit = plan is not None
-                        if plan is None:
+                        use_spawn = _needs_spawn_backend(requested_backend)
+                        mutating_snap = _is_mutating_inline_snapshot_mode(opts["inline_snapshot_mode"])
+                        if use_spawn:
                             plan = _build_session_and_plan(
                                 root=root,
                                 targets=opts["targets"],
@@ -4163,24 +4776,73 @@ def _serve_loop(
                                 benchmark_skip=opts["benchmark_skip"],
                                 benchmark_only=opts["benchmark_only"],
                                 disable_direct_call=opts["disable_direct_call"],
+                                allow_symbolic_groups=False,
+                                inline_snapshot_mode=opts["inline_snapshot_mode"],
+                                has_empty_snapshot_call=opts["has_empty_snapshot_call"],
+                                uses_inline_snapshot=opts["uses_inline_snapshot"],
+                                snapshot_update=opts["snapshot_update"],
                             )
-                            if not plan["collection_failed"] and not opts["probes"]:
-                                plan_cache[cache_key] = plan
-                        res = _execute_plan_forked(
-                            root,
-                            plan,
-                            opts["workers"],
-                            opts["enable_cov"],
-                            backend_label=backend_lbl,
-                            timeout_sec=opts["timeout_sec"],
-                            track_dyn_reach=opts["track_dyn_reach"],
-                            llm=opts["llm"],
-                            llm_full_tb=opts["llm_full_tb"],
-                            capture_locals=opts["capture_locals"],
-                            probes=opts["probes"],
-                            probe_vars=opts["probe_vars"],
-                            max_hits=opts["max_hits"],
-                        )
+                            res = _execute_plan_spawned(
+                                root,
+                                plan,
+                                opts,
+                                backend_label="spawn",
+                            )
+                        else:
+                            backend_lbl = (
+                                "cow-fork (pep734-fallback)"
+                                if fallback_reason
+                                else ("cow-fork (heki-isolated)" if requested_backend == "fork-heki" else "cow-fork")
+                            )
+                            plan = plan_cache.get(cache_key)
+                            plan_hit = plan is not None
+                            if plan is None:
+                                plan = _build_session_and_plan(
+                                    root=root,
+                                    targets=opts["targets"],
+                                    keyword=opts["keyword"],
+                                    markexpr=opts["markexpr"],
+                                    zero_assert_files=opts["zero_assert"],
+                                    n_workers=opts["workers"],
+                                    in_subinterpreter=False,
+                                    ignores=opts["ignores"],
+                                    override_ini=opts["override_ini"],
+                                    warnings_filters=opts["warnings_f"],
+                                    shard=opts["shard"],
+                                    randomly_seed=opts["resolved_seed"],
+                                    stateful_order_locked_files=opts["locked_files"],
+                                    benchmark_disable=opts["benchmark_disable"],
+                                    benchmark_skip=opts["benchmark_skip"],
+                                    benchmark_only=opts["benchmark_only"],
+                                    disable_direct_call=opts["disable_direct_call"],
+                                    inline_snapshot_mode=opts["inline_snapshot_mode"],
+                                    has_empty_snapshot_call=opts["has_empty_snapshot_call"],
+                                    uses_inline_snapshot=opts["uses_inline_snapshot"],
+                                    snapshot_update=opts["snapshot_update"],
+                                )
+                                if (
+                                    not plan["collection_failed"]
+                                    and not opts["probes"]
+                                    and not opts["snapshot_update"]
+                                    and not mutating_snap
+                                ):
+                                    plan_cache[cache_key] = plan
+                            res = _execute_plan_forked(
+                                root,
+                                plan,
+                                opts["workers"],
+                                opts["enable_cov"],
+                                backend_label=backend_lbl,
+                                timeout_sec=opts["timeout_sec"],
+                                track_dyn_reach=opts["track_dyn_reach"],
+                                llm=opts["llm"],
+                                llm_full_tb=opts["llm_full_tb"],
+                                capture_locals=opts["capture_locals"],
+                                probes=opts["probes"],
+                                probe_vars=opts["probe_vars"],
+                                max_hits=opts["max_hits"],
+                                snapshot_update=opts["snapshot_update"],
+                            )
                         if fallback_reason:
                             res["fallback_reason"] = fallback_reason
 
@@ -4271,6 +4933,10 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 benchmark_skip=opts["benchmark_skip"],
                 benchmark_only=opts["benchmark_only"],
                 disable_direct_call=opts["disable_direct_call"],
+                inline_snapshot_mode=opts["inline_snapshot_mode"],
+                has_empty_snapshot_call=opts["has_empty_snapshot_call"],
+                uses_inline_snapshot=opts["uses_inline_snapshot"],
+                snapshot_update=opts["snapshot_update"],
             )
             if col_err_resp is not None:
                 res = col_err_resp
@@ -4287,16 +4953,22 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     probes=opts["probes"],
                     probe_vars=opts["probe_vars"],
                     max_hits=opts["max_hits"],
+                    snapshot_update=opts["snapshot_update"],
                 )
             else:
                 fallback_reason = fb_err
 
         if res is None:
             requested_backend = opts["requested_backend"]
+            use_spawn = _needs_spawn_backend(requested_backend)
             backend_lbl = (
-                "cow-fork (pep734-fallback)"
-                if fallback_reason
-                else ("cow-fork (heki-isolated)" if requested_backend == "fork-heki" else "cow-fork")
+                "spawn"
+                if use_spawn
+                else (
+                    "cow-fork (pep734-fallback)"
+                    if fallback_reason
+                    else ("cow-fork (heki-isolated)" if requested_backend == "fork-heki" else "cow-fork")
+                )
             )
             plan = _build_session_and_plan(
                 root=root,
@@ -4316,22 +4988,31 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 benchmark_skip=opts["benchmark_skip"],
                 benchmark_only=opts["benchmark_only"],
                 disable_direct_call=opts["disable_direct_call"],
+                allow_symbolic_groups=not use_spawn,
+                inline_snapshot_mode=opts["inline_snapshot_mode"],
+                has_empty_snapshot_call=opts["has_empty_snapshot_call"],
+                uses_inline_snapshot=opts["uses_inline_snapshot"],
+                snapshot_update=opts["snapshot_update"],
             )
-            res = _execute_plan_forked(
-                root,
-                plan,
-                opts["workers"],
-                opts["enable_cov"],
-                backend_label=backend_lbl,
-                timeout_sec=opts["timeout_sec"],
-                track_dyn_reach=opts["track_dyn_reach"],
-                llm=opts["llm"],
-                llm_full_tb=opts["llm_full_tb"],
-                capture_locals=opts["capture_locals"],
-                probes=opts["probes"],
-                probe_vars=opts["probe_vars"],
-                max_hits=opts["max_hits"],
-            )
+            if use_spawn:
+                res = _execute_plan_spawned(root, plan, opts, backend_label="spawn")
+            else:
+                res = _execute_plan_forked(
+                    root,
+                    plan,
+                    opts["workers"],
+                    opts["enable_cov"],
+                    backend_label=backend_lbl,
+                    timeout_sec=opts["timeout_sec"],
+                    track_dyn_reach=opts["track_dyn_reach"],
+                    llm=opts["llm"],
+                    llm_full_tb=opts["llm_full_tb"],
+                    capture_locals=opts["capture_locals"],
+                    probes=opts["probes"],
+                    probe_vars=opts["probe_vars"],
+                    max_hits=opts["max_hits"],
+                    snapshot_update=opts["snapshot_update"],
+                )
             if fallback_reason:
                 res["fallback_reason"] = fallback_reason
 
@@ -4902,7 +5583,9 @@ def run_dap_cli(addr: str, root_dir: str) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] == "--cold":
+    if len(sys.argv) >= 5 and sys.argv[1] == "--spawn-worker":
+        run_spawn_worker_cli(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif len(sys.argv) >= 4 and sys.argv[1] == "--cold":
         run_cold_cli(sys.argv[2], sys.argv[3])
     elif len(sys.argv) >= 4 and sys.argv[1] == "--tcp":
         serve_daemon_tcp(sys.argv[2], sys.argv[3])
