@@ -61,6 +61,17 @@ def test_snap() -> None:
     assert {"ok": [1, 2]} == snapshot()
 """
 
+FLAKY_TEST = """from pathlib import Path
+
+STATE = Path(__file__).with_name("attempt.txt")
+
+
+def test_flaky_once() -> None:
+    count = int(STATE.read_text(encoding="utf-8")) if STATE.exists() else 0
+    STATE.write_text(str(count + 1), encoding="utf-8")
+    assert count >= 1
+"""
+
 
 def cargo_version() -> str:
     cargo = tomllib.loads((ROOT / "crates" / "ryjin" / "Cargo.toml").read_text(encoding="utf-8"))
@@ -185,7 +196,10 @@ def check_metadata(root: Path, expected: str | None) -> None:
         errors.append("git ls-files failed")
     else:
         banned_dir = "bench" + "marks/"
+        banned_specs_dir = "sp" + "ecs/"
         banned_doc_prefix = "docs/R" + "FC"
+        banned_lean_file = "Ryjin" + "Specs.lean"
+        banned_lean_re = re.compile(r"\b" + "Lean" + r"\s+4\b")
         jargon_re = re.compile(
             "|".join(
                 (
@@ -204,6 +218,8 @@ def check_metadata(root: Path, expected: str | None) -> None:
                 continue
             if raw.startswith(banned_dir):
                 errors.append(f"forbidden directory tracked: {raw}")
+            if raw.startswith(banned_specs_dir):
+                errors.append(f"forbidden directory tracked: {raw}")
             if raw.startswith(banned_doc_prefix):
                 errors.append(f"forbidden document tracked: {raw}")
             path = root / raw
@@ -217,6 +233,10 @@ def check_metadata(root: Path, expected: str | None) -> None:
                 errors.append(f"{raw}: contains non-English CJK characters")
             if match := jargon_re.search(text):
                 errors.append(f"{raw}: contains internal codename ({match.group(0)!r})")
+            if banned_lean_file in text:
+                errors.append(f"{raw}: contains forbidden spec file reference")
+            if banned_lean_re.search(text):
+                errors.append(f"{raw}: contains forbidden spec language reference")
 
     if errors:
         fail("metadata checks failed:\n  " + "\n  ".join(errors))
@@ -408,6 +428,42 @@ def smoke(wheel_path: Path, install: bool, expected: str, python_exe: str | None
             snap_ok = run_cmd(exe, "--root", str(proj), "--cold", "-n", "1", "--python", py_bin)
             if snap_ok.returncode != 0 or "1 passed" not in snap_ok.stdout:
                 fail(f"updated snapshot did not pass (exit {snap_ok.returncode}):\n{snap_ok.stdout}{snap_ok.stderr}")
+
+            # 4. Flaky `--reruns 1` plus supervisor-aggregated `--junitxml` and `--ctrf`.
+            (proj / "tests" / "test_sample.py").write_text(FLAKY_TEST, encoding="utf-8")
+            junit_path = proj / "junit.xml"
+            ctrf_path = proj / "ctrf.json"
+            flaky_run = run_cmd(
+                exe,
+                "--root",
+                str(proj),
+                "--cold",
+                "-n",
+                "1",
+                "--reruns",
+                "1",
+                "--junitxml",
+                str(junit_path),
+                "--ctrf",
+                str(ctrf_path),
+                "--python",
+                py_bin,
+            )
+            if flaky_run.returncode != 0 or "1 passed" not in flaky_run.stdout:
+                fail(
+                    f"`--reruns 1 --junitxml --ctrf` failed (exit {flaky_run.returncode}):\n"
+                    f"{flaky_run.stdout}{flaky_run.stderr}"
+                )
+            junit_txt = junit_path.read_text(encoding="utf-8")
+            if "<testsuite" not in junit_txt or 'tests="1"' not in junit_txt or 'failures="0"' not in junit_txt:
+                fail(f"unexpected JUnit XML report:\n{junit_txt}")
+            ctrf_data = json.loads(ctrf_path.read_text(encoding="utf-8"))
+            if (
+                ctrf_data.get("results", {}).get("tool", {}).get("version") != expected
+                or ctrf_data.get("results", {}).get("summary", {}).get("flaky") != 1
+                or not ctrf_data.get("results", {}).get("tests", [{}])[0].get("flaky")
+            ):
+                fail(f"unexpected CTRF JSON report:\n{ctrf_data}")
 
     mode = "installed" if install else "extracted"
     print(f"{wheel_path.name}: `ryjin {expected}` verified ({mode}).")

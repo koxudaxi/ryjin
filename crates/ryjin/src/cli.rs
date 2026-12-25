@@ -79,11 +79,20 @@ pub struct RunConfig {
     pub affected_from_git: bool,
     pub inline_snapshot: Option<String>,
     pub snapshot_update: bool,
+    pub snapshot_warn_unused: bool,
+    pub snapshot_details: bool,
+    pub junitxml: Option<PathBuf>,
+    pub ctrf: Option<PathBuf>,
+    pub reruns: usize,
+    pub reruns_delay: f64,
+    pub only_rerun: Vec<String>,
     pub timeout_sec: Option<f64>,
     pub shard: Option<(usize, usize)>,
     pub randomly_seed: Option<RandomlySeed>,
     pub llm: bool,
     pub llm_full_tb: bool,
+    pub quiet: bool,
+    pub progress: crate::progress::ProgressMode,
     pub locals: bool,
     pub probes: Vec<String>,
     pub probe_vars: Vec<String>,
@@ -104,7 +113,10 @@ impl Default for RunConfig {
             paths: Vec::new(),
             keyword: None,
             markexpr: None,
-            workers: 2,
+            workers: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .max(1),
             backend: "auto".to_string(),
             subinterp: false,
             cov: false,
@@ -116,11 +128,20 @@ impl Default for RunConfig {
             affected_from_git: false,
             inline_snapshot: None,
             snapshot_update: false,
+            snapshot_warn_unused: false,
+            snapshot_details: false,
+            junitxml: None,
+            ctrf: None,
+            reruns: 0,
+            reruns_delay: 0.0,
+            only_rerun: Vec::new(),
             timeout_sec: None,
             shard: None,
             randomly_seed: None,
             llm: false,
             llm_full_tb: false,
+            quiet: false,
+            progress: crate::progress::ProgressMode::Auto,
             locals: false,
             probes: Vec::new(),
             probe_vars: Vec::new(),
@@ -224,8 +245,6 @@ fn is_passthrough_exact_flag(arg: &str) -> bool {
             | "--cache-show"
     ) || arg.starts_with("--pdbcls")
         || arg.starts_with("--doctest-")
-        || arg.starts_with("--junitxml")
-        || arg.starts_with("--junit-xml")
         || arg.contains("vscode_pytest")
 }
 
@@ -242,13 +261,21 @@ fn is_ryjin_only_flag_with_value(arg: &str) -> bool {
             | "--probe"
             | "--vars"
             | "--max-hits"
+            | "--ctrf"
+            | "--progress"
     )
 }
 
 fn is_ryjin_only_bool_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--cold" | "--subinterp" | "--llm" | "--llm-full-tb" | "--locals" | "--snapshot-update"
+        "--cold"
+            | "--subinterp"
+            | "--llm"
+            | "--llm-full-tb"
+            | "--locals"
+            | "--snapshot-update"
+            | "--no-progress"
     )
 }
 
@@ -307,6 +334,8 @@ pub fn strip_ryjin_flags_for_passthrough(
             || arg.starts_with("--probe=")
             || arg.starts_with("--vars=")
             || arg.starts_with("--max-hits=")
+            || arg.starts_with("--ctrf=")
+            || arg.starts_with("--progress=")
         {
             i += 1;
             continue;
@@ -443,6 +472,34 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 cfg.inline_snapshot = Some(v.to_string());
             }
             "--snapshot-update" => cfg.snapshot_update = true,
+            "--snapshot-warn-unused" => cfg.snapshot_warn_unused = true,
+            "--snapshot-details" => cfg.snapshot_details = true,
+            "--junitxml" | "--junit-xml" => {
+                cfg.junitxml = Some(PathBuf::from(next_value(raw, &mut i, arg)?));
+            }
+            "--ctrf" => {
+                cfg.ctrf = Some(PathBuf::from(next_value(raw, &mut i, arg)?));
+            }
+            "--reruns" => {
+                let raw_val = next_value(raw, &mut i, arg)?;
+                cfg.reruns = raw_val
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --reruns integer `{raw_val}`"))?;
+            }
+            "--reruns-delay" => {
+                let raw_val = next_value(raw, &mut i, arg)?;
+                let v: f64 = raw_val
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --reruns-delay `{raw_val}`"))?;
+                if !v.is_finite() || v < 0.0 {
+                    bail!("--reruns-delay must be a non-negative finite number of seconds");
+                }
+                cfg.reruns_delay = v;
+            }
+            "--only-rerun" => {
+                cfg.only_rerun
+                    .push(next_value(raw, &mut i, arg)?.to_string());
+            }
             "--subinterp" => cfg.subinterp = true,
             "--cold" => cfg.cold = true,
             "--cov" => cfg.cov = true,
@@ -498,6 +555,11 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             "--llm-full-tb" => {
                 cfg.llm = true;
                 cfg.llm_full_tb = true;
+            }
+            "-q" | "--quiet" => cfg.quiet = true,
+            "--no-progress" => cfg.progress = crate::progress::ProgressMode::Never,
+            "--progress" => {
+                cfg.progress = crate::progress::ProgressMode::parse(next_value(raw, &mut i, arg)?)?;
             }
             "--locals" => cfg.locals = true,
             "--probe" => cfg.probes.push(next_value(raw, &mut i, arg)?.to_string()),
@@ -576,6 +638,27 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                         });
                     }
                     cfg.inline_snapshot = Some(v.to_string());
+                } else if let Some(v) = arg
+                    .strip_prefix("--junitxml=")
+                    .or_else(|| arg.strip_prefix("--junit-xml="))
+                {
+                    cfg.junitxml = Some(PathBuf::from(v));
+                } else if let Some(v) = arg.strip_prefix("--ctrf=") {
+                    cfg.ctrf = Some(PathBuf::from(v));
+                } else if let Some(v) = arg.strip_prefix("--reruns=") {
+                    cfg.reruns = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --reruns `{v}`"))?;
+                } else if let Some(v) = arg.strip_prefix("--reruns-delay=") {
+                    let secs: f64 = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --reruns-delay `{v}`"))?;
+                    if !secs.is_finite() || secs < 0.0 {
+                        bail!("--reruns-delay must be a non-negative finite number of seconds");
+                    }
+                    cfg.reruns_delay = secs;
+                } else if let Some(v) = arg.strip_prefix("--only-rerun=") {
+                    cfg.only_rerun.push(v.to_string());
                 } else if let Some(v) = arg.strip_prefix("--cov=") {
                     cfg.cov = true;
                     if !v.is_empty() {
@@ -649,6 +732,8 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     if !v.is_empty() {
                         cfg.affected.push(PathBuf::from(v));
                     }
+                } else if let Some(v) = arg.strip_prefix("--progress=") {
+                    cfg.progress = crate::progress::ProgressMode::parse(v)?;
                 } else if let Some(v) = arg.strip_prefix("--python=") {
                     cfg.python = Some(PathBuf::from(v));
                 } else if is_benign_pytest_flag(arg) {
@@ -697,13 +782,22 @@ pub fn print_run_help() {
          Options:\n\
            -k, --keyword <EXPR>         Filter tests by keyword expression\n\
            -m, --markexpr <EXPR>        Filter tests by marker expression\n\
-           -n, --workers <N|auto>       Parallel workers (default: 2)\n\
+           -n, --workers <N|auto>       Parallel workers (default: auto)\n\
+               --progress <MODE>        Progress output: auto | always | never\n\
+               --no-progress            Disable live progress output\n\
                --backend <MODE>         auto | subinterp | fork | spawn\n\
                --subinterp              Shortcut for --backend subinterp\n\
                --cold                   Run without starting the warm daemon\n\
                --affected [REF|PATH...] Run tests affected by Git diff or changed files\n\
                --snapshot-update        Update built-in ryjin.snapshot() expectations\n\
+               --snapshot-warn-unused   Warn about unused snapshots\n\
+               --snapshot-details       Show detailed snapshot diff summary\n\
                --inline-snapshot <MODE> Forward inline-snapshot mode (review uses passthrough)\n\
+               --junitxml <PATH>        Write xunit2-compatible JUnit XML report\n\
+               --ctrf <PATH>            Write CTRF JSON report\n\
+               --reruns <N>             Retry failing tests up to N times\n\
+               --reruns-delay <SEC>     Delay between test retries in seconds\n\
+               --only-rerun <EXPR>      Only retry failures matching EXPR (repeatable)\n\
                --cov[=SRC]              Enable sys.monitoring coverage\n\
                --cov-report <SPEC>      term | term-missing | xml[:PATH] | lcov[:PATH] | json[:PATH]\n\
                --cov-fail-under <PCT>   Fail when total coverage is below PCT\n\
@@ -819,5 +913,130 @@ mod tests {
         assert_eq!(cfg.probe_vars, vec!["x", "y"]);
         assert_eq!(cfg.max_hits, 3);
         assert_eq!(cfg.paths, vec!["tests/"]);
+    }
+
+    #[test]
+    fn parse_run_args_handles_report_rerun_and_snapshot_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let mode = parse_run_args(&s(&[
+            "--junitxml",
+            "reports/junit.xml",
+            "--ctrf=reports/ctrf.json",
+            "--reruns",
+            "2",
+            "--reruns-delay=0.25",
+            "--only-rerun",
+            "TimeoutError",
+            "--only-rerun=ConnectionReset",
+            "--snapshot-warn-unused",
+            "--snapshot-details",
+            "tests/",
+        ]))
+        .unwrap();
+        let RunMode::Native(cfg) = mode else {
+            panic!("expected native mode");
+        };
+        assert_eq!(cfg.junitxml, Some(PathBuf::from("reports/junit.xml")));
+        assert_eq!(cfg.ctrf, Some(PathBuf::from("reports/ctrf.json")));
+        assert_eq!(cfg.reruns, 2);
+        assert_eq!(cfg.reruns_delay, 0.25);
+        assert_eq!(cfg.only_rerun, vec!["TimeoutError", "ConnectionReset"]);
+        assert!(cfg.snapshot_warn_unused);
+        assert!(cfg.snapshot_details);
+
+        let eq_mode = parse_run_args(&s(&[
+            "--junit-xml=alt.xml",
+            "--ctrf",
+            "alt.json",
+            "--reruns=3",
+            "--reruns-delay",
+            "0",
+        ]))
+        .unwrap();
+        let RunMode::Native(eq_cfg) = eq_mode else {
+            panic!("expected native mode");
+        };
+        assert_eq!(eq_cfg.junitxml, Some(PathBuf::from("alt.xml")));
+        assert_eq!(eq_cfg.ctrf, Some(PathBuf::from("alt.json")));
+        assert_eq!(eq_cfg.reruns, 3);
+        assert_eq!(eq_cfg.reruns_delay, 0.0);
+    }
+
+    #[test]
+    fn parse_run_args_strips_ctrf_and_keeps_junitxml_on_passthrough() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let mode = parse_run_args(&s(&[
+            "--pdb",
+            "--junitxml=out.xml",
+            "--ctrf",
+            "out.json",
+            "--ctrf=other.json",
+            "tests/",
+        ]))
+        .unwrap();
+        let RunMode::Passthrough { pytest_args, .. } = mode else {
+            panic!("expected passthrough mode");
+        };
+        assert!(pytest_args.contains(&"--junitxml=out.xml".to_string()));
+        assert!(!pytest_args.iter().any(|a| a.starts_with("--ctrf")));
+        assert!(!pytest_args.contains(&"out.json".to_string()));
+    }
+
+    #[test]
+    fn parse_run_args_rejects_invalid_rerun_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        for bad in [
+            vec!["--reruns", "abc"],
+            vec!["--reruns=-1"],
+            vec!["--reruns-delay", "-0.5"],
+            vec!["--reruns-delay=NaN"],
+            vec!["--reruns-delay", "inf"],
+        ] {
+            assert!(
+                parse_run_args(&s(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_run_args_handles_progress_quiet_and_default_workers() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(RunConfig::default().workers >= 1);
+
+        let RunMode::Native(cfg) = parse_run_args(&s(&["-q", "--progress=always"])).unwrap() else {
+            panic!("expected native mode");
+        };
+        assert!(cfg.quiet);
+        assert_eq!(cfg.progress, crate::progress::ProgressMode::Always);
+
+        let RunMode::Native(cfg_no) = parse_run_args(&s(&["--no-progress"])).unwrap() else {
+            panic!("expected native mode");
+        };
+        assert_eq!(cfg_no.progress, crate::progress::ProgressMode::Never);
+
+        let RunMode::Native(cfg_sep) = parse_run_args(&s(&["--progress", "never"])).unwrap() else {
+            panic!("expected native mode");
+        };
+        assert_eq!(cfg_sep.progress, crate::progress::ProgressMode::Never);
+
+        assert!(parse_run_args(&s(&["--progress=bogus"])).is_err());
+
+        let RunMode::Passthrough { pytest_args, .. } = parse_run_args(&s(&[
+            "--pdb",
+            "--progress",
+            "always",
+            "--progress=never",
+            "--no-progress",
+            "-q",
+            "tests/",
+        ]))
+        .unwrap() else {
+            panic!("expected passthrough mode");
+        };
+        assert!(pytest_args.contains(&"-q".to_string()));
+        assert!(!pytest_args.iter().any(|a| a.starts_with("--progress")));
+        assert!(!pytest_args.contains(&"--no-progress".to_string()));
+        assert!(!pytest_args.contains(&"always".to_string()));
     }
 }

@@ -4,19 +4,56 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- Live `pytest`-style streaming progress (`--progress`, `--no-progress`, `-q`) with ANSI in-place
+  status ticks on TTYs and non-ANSI dot rows with percentages on CI logs across warm daemon and
+  `--cold` runs (suppressed automatically under `--llm`).
+- Default `-n auto` parallel workers out of the box, duration-weighted LPT fine-chunk scheduling
+  (including stateless `anyio_backend` splitting so async tests scale across workers),
+  target-scoped `sys.monitoring` local `LINE` coverage (`PY_START` gating), scoped `--cov=<src>`
+  AST discovery, early `--ignore` directory pruning, instant `PEP 734` single-phase C-extension
+  fallback with daemon-wide memoization, and unbounded non-control RPC reads.
+- Parallel-safe supervisor-aggregated CI reports: `--junitxml` / `--junit-xml` (`xunit2` with
+  `junit_suite_name`, `<failure>`, `<error>`, `<skipped>`, `<system-out>` rerun history,
+  `<system-err>`, XML 1.0 control-char sanitization, and valid empty reports on early cutoff) and
+  `--ctrf` (CTRF JSON with `results.tool`, `results.summary` including `flaky`, and
+  `results.tests[]`).
+- Built-in flaky test auto-retry replacing `pytest-rerunfailures`: `--reruns`, `--reruns-delay`,
+  repeatable `--only-rerun <regex>`, and `@pytest.mark.flaky(reruns=..., reruns_delay=..., condition=...)`
+  with full function-scoped fixture teardown/re-setup while preserving `scope="session"` fixtures,
+  uninflated top-level counts, and compact `"reruns"` / `"flaky"` JSONL fields under `--llm`.
+- Built-in `pytest-env` (`env`, `D:`/`R:` prefixes, `{VAR}` expansion) and `pytest-dotenv`
+  (`env_files`, `env_override_existing_values`) applied in the parent coordinator before
+  sub-interpreter creation, `fork`, or `spawn`, with baseline restoration and pool eviction on warm
+  daemon edits plus conservative `--affected` fallback for `.env` / `.env.*` changes.
+- Coexistence with `syrupy`: `--snapshot-update`, `--snapshot-warn-unused`, and
+  `--snapshot-details` forward to `syrupy` alongside built-in `ryjin.snapshot`, grouping tests by
+  parent directory with serialized write-backs during updates and capping workers to `1` for
+  `--snapshot-warn-unused`.
+
+### Changed
+
+- Removed the legacy proof artifact file and the CI job for it so the repository uses pure `cargo`
+  + `uv` tooling.
+- Condensed `README.md` with FastAPI benchmark bar charts and absolute `raw.githubusercontent.com`
+  asset URLs for PyPI rendering.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added
 
-- Initial release of ryjin, a formally verified Rust + Python drop-in `pytest` and `unittest`
-  execution engine consolidating `pytest` with parallel execution (`-n`), coverage (`--cov`),
-  affected-test selection (`--affected`), duration-weighted sharding (`--shard`,
-  `--splits`/`--group`), hard timeouts (`--timeout`), deterministic shuffling (`--randomly-seed`),
-  and `--llm` JSONL failure reporting in a single wheel with zero required Python dependencies.
-- Machine-checked Lean 4.15.0 proofs (`specs/RyjinSpecs.lean`, `0` `sorry`) covering the direct
-  call fast path, lazy Cartesian parameter slicing, the 3-valued static `-k`/`-m` filter,
-  zero-`assert` AST bypass, fixture-scope grouping and chunked work queues, and semantic early
-  cutoff while preserving class-field and signature annotations.
+- Initial release of ryjin, a Rust + Python drop-in `pytest` and `unittest` execution engine
+  consolidating `pytest` with parallel execution (`-n`), coverage (`--cov`), affected-test selection
+  (`--affected`), duration-weighted sharding (`--shard`, `--splits`/`--group`), hard timeouts
+  (`--timeout`), deterministic shuffling (`--randomly-seed`), and `--llm` JSONL failure reporting
+  in a single wheel with zero required Python dependencies.
+- Parallel execution optimizations covering the direct call fast path, lazy Cartesian parameter
+  slicing, the 3-valued static `-k`/`-m` filter, zero-`assert` AST bypass, fixture-scope grouping
+  and chunked work queues, and semantic early cutoff while preserving class-field and signature
+  annotations.
 - Parallel worker host auto-selecting the fork-free sub-interpreter backend (`subinterp`,
   `PEP 734` `concurrent.interpreters`) on Python 3.14+, copy-on-write `fork` on POSIX Python
   3.11-3.13, and an isolated parallel `spawn` subprocess worker pool (`--backend spawn`) on
@@ -44,4 +81,5 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.2.0]: https://github.com/koxudaxi/ryjin/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/koxudaxi/ryjin/releases/tag/v0.1.0
