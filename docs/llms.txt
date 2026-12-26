@@ -9,8 +9,9 @@
 | `ryjin run` | Execute pytest and unittest suites (also the default when run is omitted) |
 | `ryjin collect` | Zero-import parallel static AST test and fixture discovery |
 | `ryjin affected` | Compute affected test files from modified Python modules |
-| `ryjin daemon` | Manage the persistent pre-warmed execution daemon |
+| `ryjin daemon` | Manage persistent pre-warmed execution daemons across repositories and parallel git worktree checkouts |
 | `ryjin doctor` | Run static AST diagnostics for global mutations, OS-process mutations, single-phase C-extensions, fixed-port session fixtures, and zero-assert test files |
+| `ryjin init` | Initialize starter ryjin configuration and coding-agent workflow instructions (such as AGENTS.md TDD snippets) for a repository |
 | `ryjin plan` | Preview execution backend, 3-valued static -k/-m pruning counts, and duration-weighted shard assignments without executing tests |
 | `ryjin watch` | Watch Python files and re-run affected tests with debounced semantic early cutoff and optional DAP server mode |
 | `ryjin dev` | Supervise an application command alongside background affected testing and prepare an authenticated loopback attach endpoint |
@@ -28,7 +29,7 @@
 
 ## Start
 
-- [Installation](https://ryjin.koxudaxi.dev/installation/): ryjin ships as a single wheel containing the native ryjin executable and the zero-dependency ryjin.pydantic_ai companion module
+- [Installation](https://ryjin.koxudaxi.dev/installation/): ryjin ships as a standalone native wheel containing the ryjin executable and the zero-dependency ryjin.pydantic_ai companion module
 - [Getting Started](https://ryjin.koxudaxi.dev/getting-started/): This page runs ryjin on an existing pytest or unittest repository, explains warm daemon and cold CI modes, and shows how to enable coverage, affected-test selection, sharding, and random ordering
 - [Coding Agents](https://ryjin.koxudaxi.dev/coding-agents/): ryjin gives coding agents concise, structured feedback on the first test run so they do not waste turns adding temporary print statements, re-running entire suites, or parsing verbose terminal tracebacks
 

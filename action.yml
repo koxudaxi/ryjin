@@ -430,7 +430,7 @@ runs:
             return tokens
 
 
-        def _extract_python_override(raw_args: str, runner_os: str | None = None) -> str | None:
+        def _extract_option_value(raw_args: str, flag: str, runner_os: str | None = None) -> str | None:
             if not raw_args.strip():
                 return None
             eff_os = (os.environ.get("RUNNER_OS", "") if runner_os is None else runner_os).strip()
@@ -439,14 +439,23 @@ runs:
                 toks = _split_windows_args(raw_args) if use_win else shlex.split(raw_args)
             except ValueError:
                 return None
+            prefix = f"{flag}="
             for i, tok in enumerate(toks):
                 if tok == "--":
                     break
-                if tok == "--python" and i + 1 < len(toks):
+                if tok == flag and i + 1 < len(toks):
                     return toks[i + 1].strip("\"'")
-                if tok.startswith("--python="):
-                    return tok[9:].strip("\"'")
+                if tok.startswith(prefix):
+                    return tok[len(prefix):].strip("\"'")
             return None
+
+
+        def _extract_python_override(raw_args: str, runner_os: str | None = None) -> str | None:
+            return _extract_option_value(raw_args, "--python", runner_os=runner_os)
+
+
+        def _extract_root_override(raw_args: str, runner_os: str | None = None) -> str | None:
+            return _extract_option_value(raw_args, "--root", runner_os=runner_os)
 
 
         def _has_uv_workspace(pyproject: Path) -> bool:
@@ -479,6 +488,11 @@ runs:
 
         def _is_inside_dir(candidate: Path, base: Path) -> bool:
             try:
+                Path(os.path.abspath(str(candidate))).relative_to(Path(os.path.abspath(str(base))))
+                return True
+            except ValueError:
+                pass
+            try:
                 Path(os.path.realpath(str(candidate))).relative_to(Path(os.path.realpath(str(base))))
                 return True
             except ValueError:
@@ -488,6 +502,14 @@ runs:
         def _candidate_python(raw_args: str = "") -> str | None:
             run_tests = bool(raw_args.strip())
             cwd = Path.cwd()
+            root_override = _extract_root_override(raw_args)
+            if root_override:
+                root_path = Path(root_override)
+                base_dir = Path(os.path.abspath(str(root_path if root_path.is_absolute() else cwd / root_path)))
+            else:
+                base_dir = cwd
+            workspace = os.environ.get("GITHUB_WORKSPACE", "").strip()
+            checkout_roots = (cwd, Path(os.path.abspath(workspace))) if workspace else (cwd,)
             explicit = _extract_python_override(raw_args)
             if explicit:
                 p = Path(explicit)
@@ -496,7 +518,7 @@ runs:
                 found = shutil.which(explicit)
                 return os.path.abspath(found) if found else explicit
             if run_tests:
-                for cand in _venv_candidates(cwd):
+                for cand in _venv_candidates(base_dir):
                     if cand.is_file() and os.access(cand, os.X_OK):
                         return os.path.abspath(str(cand))
             venv = os.environ.get("VIRTUAL_ENV")
@@ -504,11 +526,11 @@ runs:
                 for rel in ("bin/python", "Scripts/python.exe"):
                     cand = Path(venv) / rel
                     if cand.is_file() and os.access(cand, os.X_OK):
-                        if not run_tests and _is_inside_dir(cand, cwd):
+                        if not run_tests and any(_is_inside_dir(cand, root) for root in checkout_roots):
                             continue
                         return os.path.abspath(str(cand))
             if run_tests:
-                for anc in list(cwd.parents):
+                for anc in list(base_dir.parents):
                     pp = anc / "pyproject.toml"
                     if pp.is_file() and _has_uv_workspace(pp):
                         for cand in _venv_candidates(anc):
@@ -518,7 +540,7 @@ runs:
             for name in ("python3", "python"):
                 found = shutil.which(name)
                 if found and not _is_pre_commit_env(found):
-                    if not run_tests and _is_inside_dir(Path(found), cwd):
+                    if not run_tests and any(_is_inside_dir(Path(found), root) for root in checkout_roots):
                         continue
                     return os.path.abspath(found)
             return None

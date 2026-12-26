@@ -5,7 +5,7 @@ or more tests failed, timed out, or failed a runtime check (`ryjin attach`), `2`
 argument, missing interpreter/feature, `--cov-fail-under`, or `--diff-cov-fail-under` failure.
 
 When the first argument after optional `--root <DIR>` is not a known subcommand (`collect`,
-`affected`, `daemon`, `doctor`, `plan`, `watch`, `dev`, `attach`, `run`, `help`) and not
+`affected`, `daemon`, `doctor`, `init`, `plan`, `watch`, `dev`, `attach`, `run`, `help`) and not
 `--version` / `--help`, ryjin routes directly to `ryjin run`.
 
 ## Global options
@@ -42,6 +42,8 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | `--backend <MODE>` | Execution backend: `auto`, `subinterp`, `fork`, or `spawn` |
 | `--subinterp` | Shortcut for `--backend subinterp` |
 | `--cold` | Skip starting or reusing the persistent warm daemon |
+| `--require-tests` | Exit non-zero when zero tests are collected or executed (prevents silent empty runs) |
+| `--no-fast-asgi` | Disable the fast ASGI direct execution path and run ASGI tests through the standard `pytest` protocol |
 | `--affected [REF\|PATH...]` | Run only tests affected by changed files or a Git revision (defaults to working tree/staged/untracked changes when omitted; falls back to full suite on config, root `conftest.py`, deleted `.py`, or test-data edits) |
 | `--snapshot-update` | Record and atomically update built-in `ryjin.snapshot()` expectations via `heki_ast` (and forward to `syrupy` when installed) |
 | `--snapshot-warn-unused` | Forward unused-snapshot warnings to `syrupy` (single worker when active) |
@@ -113,11 +115,19 @@ Usage: ryjin affected --changed <PATH>... [--json]
 
 ## `ryjin daemon`
 
-Manage the persistent pre-warmed execution daemon.
+Manage persistent pre-warmed execution daemons across repositories and parallel `git worktree`
+checkouts.
 
 ```text
-Usage: ryjin daemon <start|stop|status> [--python <PATH>]
+Usage: ryjin daemon <start|stop|status|list> [--python <PATH>] [--all]
 ```
+
+| Action / flag | Meaning |
+| --- | --- |
+| `start` | Start or verify the warm daemon for the current repository and interpreter |
+| `stop` | Stop the warm daemon for the current repository (pass `--all` to stop every active daemon) |
+| `status` | Report whether the warm daemon for the current repository is running |
+| `list` | List all active warm daemons across repositories and `git worktree` checkouts |
 
 Set `RYJIN_DAEMON_TRANSPORT=tcp` to force authenticated loopback TCP instead of Unix Domain Sockets
 on POSIX platforms. Windows always uses authenticated loopback TCP.
@@ -126,10 +136,20 @@ on POSIX platforms. Windows always uses authenticated loopback TCP.
 
 Run static AST diagnostics for global mutations, OS-process mutations, single-phase C-extensions,
 fixed-port session fixtures, and zero-assert test files. In `--json` mode, reports
-`recommended_backend` (`"subinterp"` or `"fork"`).
+`recommended_backend` (`"subinterp"` or `"fork"`). Pass `--compat` to audit installed `pytest`
+plugins, hooks, and configuration items for execution compatibility.
 
 ```text
-Usage: ryjin doctor [--json]
+Usage: ryjin doctor [--json] [--compat]
+```
+
+## `ryjin init`
+
+Initialize starter `ryjin` configuration and coding-agent workflow instructions (such as
+`AGENTS.md` TDD snippets) for a repository.
+
+```text
+Usage: ryjin init [OPTIONS]
 ```
 
 ## `ryjin plan`
