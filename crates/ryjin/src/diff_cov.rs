@@ -51,6 +51,78 @@ fn parse_hunk_new_range(header: &str) -> Option<(u32, u32)> {
     Some((start, count))
 }
 
+fn unquote_git_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return raw.to_string();
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            let nxt = inner[i + 1];
+            match nxt {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                }
+                b'0'..=b'7'
+                    if i + 3 < inner.len()
+                        && (b'0'..=b'7').contains(&inner[i + 2])
+                        && (b'0'..=b'7').contains(&inner[i + 3]) =>
+                {
+                    let val = ((nxt - b'0') << 6)
+                        | ((inner[i + 2] - b'0') << 3)
+                        | (inner[i + 3] - b'0');
+                    out.push(val);
+                    i += 4;
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(inner[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn parse_unified_diff_lines(diff_text: &str) -> FxHashMap<String, FxHashSet<u32>> {
     let mut out: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
     let mut current_file: Option<String> = None;
@@ -61,9 +133,10 @@ pub fn parse_unified_diff_lines(diff_text: &str) -> FxHashMap<String, FxHashSet<
             if trimmed == "/dev/null" {
                 current_file = None;
             } else {
-                let rel = trimmed
+                let unquoted = unquote_git_path(trimmed);
+                let rel = unquoted
                     .strip_prefix("b/")
-                    .unwrap_or(trimmed)
+                    .unwrap_or(&unquoted)
                     .replace('\\', "/");
                 current_file = rel.ends_with(".py").then_some(rel);
             }
@@ -83,27 +156,43 @@ pub fn parse_unified_diff_lines(diff_text: &str) -> FxHashMap<String, FxHashSet<
     out
 }
 
-fn run_git_text(root: &Path, args: &[&str]) -> Option<String> {
+fn run_git_checked(root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
+        .args(["-c", "core.quotepath=false"])
         .args(args)
         .current_dir(root)
         .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "failed to execute `git {}` in {}: {err}",
+                args.join(" "),
+                root.display()
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "`git {}` failed in {}: {}",
+            args.join(" "),
+            root.display(),
+            stderr.trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn git_show_prefix(root: &Path) -> String {
-    let Some(raw) = run_git_text(root, &["rev-parse", "--show-prefix"]) else {
-        return String::new();
-    };
+fn run_git_text(root: &Path, args: &[&str]) -> Option<String> {
+    run_git_checked(root, args).ok()
+}
+
+fn git_show_prefix(root: &Path) -> Result<String> {
+    let raw = run_git_checked(root, &["rev-parse", "--show-prefix"])?;
     let norm = raw.trim().replace('\\', "/");
-    if norm.is_empty() || norm.ends_with('/') {
+    Ok(if norm.is_empty() || norm.ends_with('/') {
         norm
     } else {
         format!("{norm}/")
-    }
+    })
 }
 
 fn strip_repo_prefix(rel: String, prefix: &str) -> Option<String> {
@@ -122,9 +211,28 @@ fn diff_lines_for_prefix(diff_txt: &str, prefix: &str) -> FxHashMap<String, Chan
         .collect()
 }
 
-fn list_untracked_python_files(root: &Path, prefix: &str) -> Vec<String> {
-    let Some(out) = Command::new("git")
+fn merge_changed_lines(
+    dst: &mut FxHashMap<String, ChangedLines>,
+    src: FxHashMap<String, ChangedLines>,
+) {
+    for (k, v) in src {
+        match (dst.get_mut(&k), v) {
+            (Some(ChangedLines::Lines(existing)), ChangedLines::Lines(add)) => {
+                existing.extend(add);
+            }
+            (Some(ChangedLines::All), _) => {}
+            (_, new_val) => {
+                dst.insert(k, new_val);
+            }
+        }
+    }
+}
+
+fn list_untracked_python_files(root: &Path, prefix: &str) -> Result<Vec<String>> {
+    let out = Command::new("git")
         .args([
+            "-c",
+            "core.quotepath=false",
             "ls-files",
             "-z",
             "--full-name",
@@ -133,32 +241,28 @@ fn list_untracked_python_files(root: &Path, prefix: &str) -> Vec<String> {
         ])
         .current_dir(root)
         .output()
-        .ok()
-    else {
-        return Vec::new();
-    };
+        .map_err(|err| anyhow::anyhow!("failed to execute `git ls-files`: {err}"))?;
     if !out.status.success() {
-        return Vec::new();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("`git ls-files` failed in {}: {}", root.display(), stderr.trim());
     }
-    String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out.stdout)
         .split('\0')
         .filter(|s| !s.is_empty() && s.ends_with(".py"))
         .filter_map(|s| strip_repo_prefix(s.replace('\\', "/"), prefix))
-        .collect()
+        .collect())
 }
 
 pub fn collect_changed_lines(
     root: &Path,
     base_ref: Option<&str>,
 ) -> Result<(String, FxHashMap<String, ChangedLines>)> {
-    let prefix = git_show_prefix(root);
+    let prefix = git_show_prefix(root)?;
     if let Some(ref_str) = base_ref {
-        let Some(diff_txt) = run_git_text(
+        let diff_txt = run_git_checked(
             root,
             &["diff", "-U0", "--no-color", "--no-ext-diff", ref_str, "--"],
-        ) else {
-            bail!("failed to run `git diff {ref_str}` in {}", root.display());
-        };
+        )?;
         return Ok((
             ref_str.to_string(),
             diff_lines_for_prefix(&diff_txt, &prefix),
@@ -176,39 +280,54 @@ pub fn collect_changed_lines(
     } else {
         "working tree".to_string()
     };
-    let diff_txt = if has_head {
-        run_git_text(
+    let mut map = if has_head {
+        let diff_txt = run_git_checked(
             root,
             &["diff", "-U0", "--no-color", "--no-ext-diff", "HEAD", "--"],
-        )
-        .unwrap_or_default()
+        )?;
+        diff_lines_for_prefix(&diff_txt, &prefix)
     } else {
-        run_git_text(root, &["diff", "-U0", "--no-color", "--no-ext-diff", "--"])
-            .unwrap_or_default()
+        let wt_diff = run_git_checked(root, &["diff", "-U0", "--no-color", "--no-ext-diff", "--"])?;
+        let staged_diff = run_git_checked(
+            root,
+            &[
+                "diff",
+                "--cached",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--",
+            ],
+        )?;
+        let mut combined = diff_lines_for_prefix(&wt_diff, &prefix);
+        merge_changed_lines(&mut combined, diff_lines_for_prefix(&staged_diff, &prefix));
+        combined
     };
-    let mut map = diff_lines_for_prefix(&diff_txt, &prefix);
 
-    for rel in list_untracked_python_files(root, &prefix) {
+    for rel in list_untracked_python_files(root, &prefix)? {
         map.insert(rel, ChangedLines::All);
     }
 
-    // If working tree and index match HEAD, compare against the default branch merge-base.
-    if has_head && map.is_empty() {
+    // Only fall back to the default branch merge-base when the working tree is genuinely clean.
+    if has_head
+        && map.is_empty()
+        && run_git_checked(root, &["status", "--porcelain", "--untracked-files=normal"])?
+            .trim()
+            .is_empty()
+    {
         for cand in ["origin/main", "main"] {
             if let Some(mb_out) = run_git_text(root, &["merge-base", cand, "HEAD"]) {
                 let mb = mb_out.trim();
-                let head_sha = run_git_text(root, &["rev-parse", "HEAD"])
-                    .unwrap_or_default()
+                let head_sha = run_git_checked(root, &["rev-parse", "HEAD"])?
                     .trim()
                     .to_string();
                 if !mb.is_empty() && mb != head_sha {
-                    if let Some(mb_diff) = run_git_text(
+                    let mb_diff = run_git_checked(
                         root,
                         &["diff", "-U0", "--no-color", "--no-ext-diff", mb, "--"],
-                    ) {
-                        map = diff_lines_for_prefix(&mb_diff, &prefix);
-                        label = format!("{cand}...HEAD");
-                    }
+                    )?;
+                    map = diff_lines_for_prefix(&mb_diff, &prefix);
+                    label = format!("{cand}...HEAD");
                     break;
                 }
             }
@@ -500,5 +619,41 @@ diff --git a/src/pkg/old.py b/src/pkg/old.py
         assert!(!changed.contains_key("other/skip.py"));
         assert!(!changed.contains_key("packages/alpha/pkg/mod.py"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unquotes_git_paths_handles_unborn_staged_files_and_errors_outside_git() {
+        let quoted_diff = "+++ \"b/caf\\303\\251.py\"\n@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n";
+        let parsed = parse_unified_diff_lines(quoted_diff);
+        assert!(parsed.contains_key("café.py"), "got keys: {:?}", parsed.keys());
+
+        let non_git = std::env::temp_dir().join(format!("ryjin_diff_nongit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&non_git);
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert!(collect_changed_lines(&non_git, None).is_err());
+        let _ = std::fs::remove_dir_all(&non_git);
+
+        let unborn = std::env::temp_dir().join(format!("ryjin_diff_unborn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&unborn);
+        std::fs::create_dir_all(&unborn).unwrap();
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&unborn)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::write(unborn.join("staged.py"), "x = 1\n").unwrap();
+        let st2 = Command::new("git")
+            .args(["add", "staged.py"])
+            .current_dir(&unborn)
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        let (_lbl, changed) = collect_changed_lines(&unborn, None).unwrap();
+        assert!(matches!(
+            changed.get("staged.py"),
+            Some(ChangedLines::Lines(s)) if s.contains(&1)
+        ));
+        let _ = std::fs::remove_dir_all(&unborn);
     }
 }
