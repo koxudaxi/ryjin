@@ -156,9 +156,43 @@ pub fn read_norecursedirs(root: &Path) -> GlobSet {
 }
 
 pub fn discover_candidate_files(root: &Path, targets: &[PathBuf]) -> Vec<PathBuf> {
+    let settings =
+        crate::pytest_config::resolve_active_settings_with_env(root, None, &[], None, true, &[]);
+    discover_candidate_files_with_config(
+        root,
+        targets,
+        Some(&settings.python_files),
+        settings.testpaths.as_deref(),
+    )
+}
+
+pub fn discover_candidate_files_with_config(
+    root: &Path,
+    targets: &[PathBuf],
+    python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
+) -> Vec<PathBuf> {
     let norecurse = read_norecursedirs(root);
+    let py_pats: Vec<String> = match python_files {
+        Some(pats) if !pats.is_empty() => pats.to_vec(),
+        _ => crate::lastfailed::read_active_python_files(root)
+            .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
+    };
     let search_roots: Vec<PathBuf> = if targets.is_empty() {
-        vec![root.to_path_buf()]
+        if let Some(tps) = testpaths.filter(|v| !v.is_empty()) {
+            tps.iter()
+                .map(|tp| {
+                    let p = Path::new(tp);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        root.join(p)
+                    }
+                })
+                .collect()
+        } else {
+            vec![root.to_path_buf()]
+        }
     } else {
         targets
             .iter()
@@ -212,10 +246,17 @@ pub fn discover_candidate_files(root: &Path, targets: &[PathBuf]) -> Vec<PathBuf
             if !path.is_file() {
                 continue;
             }
+            let rel_posix = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && (name == "conftest.py"
-                    || (name.starts_with("test_") && name.ends_with(".py"))
-                    || (name.ends_with("_test.py")))
+                    || crate::affected::is_explicit_testpath_file(&rel_posix, testpaths)
+                    || crate::lastfailed::matches_pytest_python_files_path(
+                        path, &rel_posix, name, &py_pats,
+                    ))
             {
                 out.push(path.to_path_buf());
             }
@@ -231,8 +272,26 @@ pub fn collect_suite(
     targets: &[PathBuf],
     keyword: Option<&str>,
 ) -> Result<CollectionSummary> {
+    let settings =
+        crate::pytest_config::resolve_active_settings_with_env(root, None, &[], None, true, &[]);
+    collect_suite_with_config(
+        root,
+        targets,
+        keyword,
+        Some(&settings.python_files),
+        settings.testpaths.as_deref(),
+    )
+}
+
+pub fn collect_suite_with_config(
+    root: &Path,
+    targets: &[PathBuf],
+    keyword: Option<&str>,
+    python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
+) -> Result<CollectionSummary> {
     let t0 = Instant::now();
-    let files = discover_candidate_files(root, targets);
+    let files = discover_candidate_files_with_config(root, targets, python_files, testpaths);
 
     let mut parsed_files: Vec<FileCollection> = files
         .par_iter()

@@ -1,8 +1,10 @@
 pub mod affected;
+pub mod cache_dir;
 pub mod cli;
 pub mod cli_flags;
 pub mod collector;
 pub mod cov_config;
+pub mod cov_exclude;
 pub mod cov_passthrough;
 pub mod coverage;
 pub mod daemon;
@@ -10,6 +12,7 @@ pub mod dev;
 pub mod diff_cov;
 pub mod doctor;
 pub mod durations;
+pub mod init_cmd;
 pub mod lastfailed;
 pub mod prefetch;
 pub mod progress;
