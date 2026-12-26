@@ -405,4 +405,19 @@ fn parse_run_args_handles_diff_cov_and_durations() {
             "expected error rejecting --expect-red with passthrough: {bad:?}"
         );
     }
+
+    let tmp_root = std::env::temp_dir().join(format!("ryjin_cli_root_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(tmp_root.join("tests")).unwrap();
+    let root_str = tmp_root.to_string_lossy().into_owned();
+    let (parsed_root, _, _, stripped) = strip_ryjin_flags_for_passthrough(&s(&[
+        "--pdb",
+        "--diff-cov",
+        "tests",
+        "--root",
+        &root_str,
+    ]));
+    assert_eq!(parsed_root, Some(tmp_root.clone()));
+    assert_eq!(stripped, s(&["--pdb", "tests"]));
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

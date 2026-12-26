@@ -171,7 +171,8 @@ fn venv_candidates(base: &Path) -> Vec<PathBuf> {
 pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
     // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
-    // resolving bare executable names via PATH before child env scrubbing.
+    // leaving bare executable names untouched for PATH lookup (checked before child env scrubbing
+    // in `configure_python_child_env`).
     if let Some(p) = explicit {
         if has_path_component(p) {
             return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());

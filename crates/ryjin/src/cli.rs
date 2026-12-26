@@ -321,7 +321,23 @@ pub fn strip_ryjin_flags_for_passthrough(
     Option<PathBuf>,
     Vec<String>,
 ) {
-    let mut root_override = None;
+    let mut root_override: Option<PathBuf> = None;
+    let mut scan = 0usize;
+    while scan < raw.len() {
+        let tok = &raw[scan];
+        if tok == "--" {
+            break;
+        }
+        if tok == "--root" && scan + 1 < raw.len() {
+            root_override = Some(PathBuf::from(&raw[scan + 1]));
+            scan += 2;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--root=") {
+            root_override = Some(PathBuf::from(v));
+        }
+        scan += 1;
+    }
     let mut python = None;
     let mut jb_runner_script = None;
     let mut out = Vec::with_capacity(raw.len());

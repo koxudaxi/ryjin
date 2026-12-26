@@ -314,9 +314,18 @@ pub fn collect_changed_lines(
     // Only fall back to the default branch merge-base when the working tree is genuinely clean.
     if has_head
         && map.is_empty()
-        && run_git_checked(root, &["status", "--porcelain", "--untracked-files=normal"])?
-            .trim()
-            .is_empty()
+        && run_git_checked(
+            root,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--",
+                ".",
+            ],
+        )?
+        .trim()
+        .is_empty()
     {
         for cand in ["origin/main", "main"] {
             if let Some(mb_out) = run_git_text(root, &["merge-base", cand, "HEAD"]) {
