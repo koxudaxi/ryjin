@@ -268,17 +268,19 @@ fn render_json_inner(
     let mut files_map = BTreeMap::new();
     for f in &summary.files {
         if let Some(b) = branch {
-            let (nb, cb, mb_list) = b
+            let (nb, cb, pb, eb_list, mb_list) = b
                 .file_branches
                 .get(&f.rel_path)
                 .map(|x| {
                     (
                         x.total_branches,
                         x.covered_branches,
+                        x.partial_branches,
+                        x.executed_branches.clone(),
                         x.missing_branches.clone(),
                     )
                 })
-                .unwrap_or((0, 0, Vec::new()));
+                .unwrap_or((0, 0, 0, Vec::new(), Vec::new()));
             let denom = f.executable_lines.len() + nb;
             let pct = if denom == 0 {
                 100.0
@@ -290,13 +292,17 @@ fn render_json_inner(
                 serde_json::json!({
                     "executed_lines": f.hit_lines,
                     "missing_lines": f.missing_lines,
+                    "excluded_lines": f.excluded_lines,
+                    "executed_branches": eb_list,
                     "missing_branches": mb_list,
                     "summary": {
                         "num_statements": f.executable_lines.len(),
                         "covered_lines": f.hit_lines.len(),
                         "missing_lines": f.missing_lines.len(),
+                        "excluded_lines": f.excluded_lines.len(),
                         "num_branches": nb,
                         "covered_branches": cb,
+                        "num_partial_branches": pb,
                         "missing_branches": nb.saturating_sub(cb),
                         "percent_covered": (pct * 100.0).round() / 100.0,
                     }
@@ -308,10 +314,12 @@ fn render_json_inner(
                 serde_json::json!({
                     "executed_lines": f.hit_lines,
                     "missing_lines": f.missing_lines,
+                    "excluded_lines": f.excluded_lines,
                     "summary": {
                         "num_statements": f.executable_lines.len(),
                         "covered_lines": f.hit_lines.len(),
                         "missing_lines": f.missing_lines.len(),
+                        "excluded_lines": f.excluded_lines.len(),
                         "percent_covered": (f.percent * 100.0).round() / 100.0,
                     }
                 }),
@@ -325,8 +333,10 @@ fn render_json_inner(
                 "num_statements": summary.total_statements,
                 "covered_lines": summary.covered_statements,
                 "missing_lines": summary.total_statements.saturating_sub(summary.covered_statements),
+                "excluded_lines": summary.total_excluded,
                 "num_branches": b.total_branches,
                 "covered_branches": b.covered_branches,
+                "num_partial_branches": b.total_partial_branches,
                 "missing_branches": b.total_branches.saturating_sub(b.covered_branches),
                 "percent_covered": (b.combined_percent * 100.0).round() / 100.0,
             },
@@ -339,6 +349,7 @@ fn render_json_inner(
                 "num_statements": summary.total_statements,
                 "covered_lines": summary.covered_statements,
                 "missing_lines": summary.total_statements.saturating_sub(summary.covered_statements),
+                "excluded_lines": summary.total_excluded,
                 "percent_covered": (summary.percent * 100.0).round() / 100.0,
             },
             "files": files_map,

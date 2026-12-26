@@ -1,6 +1,7 @@
 pub mod affected;
 pub mod cache_dir;
 pub mod cli;
+pub mod cli_custom_opts;
 pub mod cli_flags;
 pub mod collector;
 pub mod cov_config;
@@ -23,6 +24,7 @@ pub mod progress;
 pub mod pure_opt;
 pub mod pytest_config;
 pub mod red_green;
+pub mod replay_cache;
 pub mod reports;
 pub mod runner;
 pub mod snapshot;

@@ -707,6 +707,12 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
         if let Some(dr) = c.durations_report {
             durations::attach_llm_durations(&mut summary, dr);
         }
+        if let Some(hits) = c.resp.get("replay_hits") {
+            summary["replay_hits"] = hits.clone();
+            if let Some(misses) = c.resp.get("replay_misses") {
+                summary["replay_misses"] = misses.clone();
+            }
+        }
         if c.workspace_mode
             && let Some(ws_mems) = c.resp.get("workspace_members")
         {

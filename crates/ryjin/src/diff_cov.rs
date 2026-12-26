@@ -560,12 +560,14 @@ diff --git a/src/pkg/old.py b/src/pkg/old.py
         let cov = CoverageSummary {
             total_statements: 4,
             covered_statements: 2,
+            total_excluded: 0,
             percent: 50.0,
             files: vec![FileCoverage {
                 rel_path: "src/app.py".to_string(),
                 executable_lines: vec![1, 3, 4, 8],
                 hit_lines: vec![1, 3],
                 missing_lines: vec![4, 8],
+                excluded_lines: vec![],
                 percent: 50.0,
             }],
         };
@@ -597,6 +599,7 @@ diff --git a/src/pkg/old.py b/src/pkg/old.py
         let cov = CoverageSummary {
             total_statements: 0,
             covered_statements: 0,
+            total_excluded: 0,
             percent: 100.0,
             files: Vec::new(),
         };

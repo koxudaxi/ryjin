@@ -107,6 +107,8 @@ def union_numbits(a, b):
 
 
 def compute_file_records(path, hit_lines, raw_lines, raw_arcs, branch):
+    if not hit_lines and not raw_lines:
+        return set(), set()
     all_lines = set(hit_lines) | set(raw_lines)
     if PythonParser is not None and os.path.isfile(path):
         try:

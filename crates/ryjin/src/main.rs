@@ -5,7 +5,7 @@ use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
     affected, cli_flags, collector, cov_config, cov_datafile, cov_passthrough, coverage, daemon,
     dev, diff_cov, doctor, durations, init_cmd, lastfailed, pure_opt, pytest_config, red_green,
-    reports, runner, snapshot, uv_workspace, watch,
+    replay_cache, reports, runner, snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -573,64 +573,108 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             }
         }
 
-        match runner::execute_single_suite(&runner::SuiteRunInput {
-            root,
-            lf_root,
-            cfg,
-            targets: &targets,
-            targets_are_explicit: !affected_active && !cfg.paths.is_empty(),
-            extra_ignores: &[],
-            cov_sources: &eff_cov_sources_cfg,
-            cov_paths: &cov_resolved.paths,
-            effective_backend,
-            effective_inline_snapshot: effective_inline_snapshot.as_deref(),
-            eff_maxfail,
-            eff_lf,
-            eff_ff,
-            eff_lfnf: &eff_lfnf,
-            emit_test_cases: eff_junitxml.is_some() || eff_ctrf.is_some(),
-            track_dyn_reach: cfg.cov || !changed_files.is_empty(),
-            cache_dir: &lf_opts.cache_dir,
-            allow_pytest_cache,
-            python_files: Some(&active_py_files),
-            testpaths: settings.testpaths.as_deref(),
-            norecursedirs_patterns: Some(&settings.norecursedirs_patterns),
-            configured_ignores: &settings.configured_ignores,
-            configured_ignore_globs: &settings.configured_ignore_globs,
-            doctest_modules: settings.doctest_modules,
-            allow_static_pruning: !settings.has_active_external_plugins,
-            default_markexpr: settings.default_markexpr.as_deref(),
-            force_rootdir: None,
-            prev_lastfailed: &prev_lastfailed,
-            error_context: "Worker error",
-        })? {
-            runner::SuiteRunOutcome::DeselectedByLastFailed => {
-                return emit_zero_tests(
-                    "no_matching_tests",
-                    "ryjin: 0 tests ran (no previously failed tests; --lfnf=none)",
-                    None,
-                    false,
-                );
+        let emit_tc = eff_junitxml.is_some() || eff_ctrf.is_some();
+        let replay_plan = (!affected_active
+            && !eff_lf
+            && !eff_ff
+            && eff_maxfail.is_none()
+            && effective_inline_snapshot.is_none())
+        .then(|| {
+            replay_cache::maybe_prepare_replay_plan(
+                root,
+                cfg,
+                &settings,
+                &resolved_py,
+                &targets,
+                &eff_cov_sources_cfg,
+                &cov_resolved.paths,
+                emit_tc,
+                &active_py_files,
+            )
+        })
+        .flatten();
+        if let Some(ref rp) = replay_plan
+            && rp.dirty_test_files.is_empty()
+        {
+            (replay_cache::synthesize_full_replay_response(rp), true)
+        } else {
+            let eff_targets_ref: &[String] = replay_plan
+                .as_ref()
+                .map_or(&targets[..], |rp| &rp.dirty_test_files[..]);
+            let eff_explicit = replay_plan.is_some() || (!affected_active && !cfg.paths.is_empty());
+            match runner::execute_single_suite(&runner::SuiteRunInput {
+                root,
+                lf_root,
+                cfg,
+                targets: eff_targets_ref,
+                targets_are_explicit: eff_explicit,
+                extra_ignores: &[],
+                cov_sources: &eff_cov_sources_cfg,
+                cov_paths: &cov_resolved.paths,
+                effective_backend,
+                effective_inline_snapshot: effective_inline_snapshot.as_deref(),
+                eff_maxfail,
+                eff_lf,
+                eff_ff,
+                eff_lfnf: &eff_lfnf,
+                emit_test_cases: emit_tc,
+                track_dyn_reach: !changed_files.is_empty(),
+                replay_record: replay_plan.is_some(),
+                cache_dir: &lf_opts.cache_dir,
+                allow_pytest_cache,
+                python_files: Some(&active_py_files),
+                testpaths: settings.testpaths.as_deref(),
+                norecursedirs_patterns: Some(&settings.norecursedirs_patterns),
+                configured_ignores: &settings.configured_ignores,
+                configured_ignore_globs: &settings.configured_ignore_globs,
+                doctest_modules: settings.doctest_modules,
+                allow_static_pruning: !settings.has_active_external_plugins,
+                default_markexpr: settings.default_markexpr.as_deref(),
+                force_rootdir: None,
+                prev_lastfailed: &prev_lastfailed,
+                error_context: "Worker error",
+            })? {
+                runner::SuiteRunOutcome::DeselectedByLastFailed => {
+                    return emit_zero_tests(
+                        "no_matching_tests",
+                        "ryjin: 0 tests ran (no previously failed tests; --lfnf=none)",
+                        None,
+                        false,
+                    );
+                }
+                runner::SuiteRunOutcome::PrunedAll {
+                    total_test_files,
+                    pruned_by_kleene,
+                } => {
+                    if let Some(rp) = replay_plan
+                        && !rp.replayed_capsules.is_empty()
+                    {
+                        let mut resp = replay_cache::synthesize_full_replay_response(&rp);
+                        replay_cache::merge_and_persist_replay_response(root, rp, &mut resp);
+                        (resp, true)
+                    } else {
+                        return emit_zero_tests(
+                            "no_matching_tests",
+                            &format!(
+                                "ryjin: 0 tests matched filter (pruned all {} files in {:.2} ms)",
+                                total_test_files,
+                                t_wall.elapsed().as_secs_f64() * 1000.0
+                            ),
+                            Some(("kleene_pruned_files", json!(pruned_by_kleene as u64))),
+                            true,
+                        );
+                    }
+                }
+                runner::SuiteRunOutcome::Executed {
+                    mut resp,
+                    plan_cache_hit,
+                } => {
+                    if let Some(rp) = replay_plan {
+                        replay_cache::merge_and_persist_replay_response(root, rp, &mut resp);
+                    }
+                    (resp, plan_cache_hit)
+                }
             }
-            runner::SuiteRunOutcome::PrunedAll {
-                total_test_files,
-                pruned_by_kleene,
-            } => {
-                return emit_zero_tests(
-                    "no_matching_tests",
-                    &format!(
-                        "ryjin: 0 tests matched filter (pruned all {} files in {:.2} ms)",
-                        total_test_files,
-                        t_wall.elapsed().as_secs_f64() * 1000.0
-                    ),
-                    Some(("kleene_pruned_files", json!(pruned_by_kleene as u64))),
-                    true,
-                );
-            }
-            runner::SuiteRunOutcome::Executed {
-                resp,
-                plan_cache_hit,
-            } => (resp, plan_cache_hit),
         }
     };
 

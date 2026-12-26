@@ -23,6 +23,7 @@ pub struct FileCoverage {
     pub executable_lines: Vec<u32>,
     pub hit_lines: Vec<u32>,
     pub missing_lines: Vec<u32>,
+    pub excluded_lines: Vec<u32>,
     pub percent: f64,
 }
 
@@ -30,6 +31,7 @@ pub struct FileCoverage {
 pub struct CoverageSummary {
     pub total_statements: usize,
     pub covered_statements: usize,
+    pub total_excluded: usize,
     pub percent: f64,
     pub files: Vec<FileCoverage>,
 }
@@ -40,6 +42,7 @@ pub struct BranchCoverageSummary {
     pub branch_enabled: bool,
     pub total_branches: usize,
     pub covered_branches: usize,
+    pub total_partial_branches: usize,
     pub branch_percent: f64,
     pub combined_percent: f64,
     pub file_branches: BTreeMap<String, FileBranchCoverage>,
@@ -201,6 +204,7 @@ struct StmtCollectCtx<'a> {
     covered_hit_lines: &'a FxHashSet<u32>,
     out_stmts: Vec<u32>,
     out_hits: FxHashSet<u32>,
+    out_excluded: Vec<u32>,
 }
 
 fn find_def_keyword_line(line_idx: &LineIndex, source: &str, after_line: u32, h_end: u32) -> u32 {
@@ -222,9 +226,10 @@ impl StmtCollectCtx<'_> {
         start_line: u32,
         h_start: u32,
         h_end: u32,
+        in_excluded: bool,
     ) {
         if decorators.is_empty() {
-            self.record(start_line, h_start, h_end);
+            self.record(start_line, h_start, h_end, in_excluded);
             return;
         }
         let mut last_de = start_line;
@@ -232,27 +237,30 @@ impl StmtCollectCtx<'_> {
             let ds = self.line_idx.line(dec.range().start().to_u32());
             let de = self.line_idx.line(dec.range().end().to_u32());
             last_de = last_de.max(de);
-            if !self.excluded(ds, de) {
-                self.record(ds, ds, de);
-            }
+            let dec_excl = in_excluded || self.excluded(ds, de);
+            self.record(ds, ds, de, dec_excl);
         }
         let kw_line = find_def_keyword_line(self.line_idx, self.source, last_de, h_end);
-        self.record(kw_line, kw_line, h_end);
+        self.record(kw_line, kw_line, h_end, in_excluded);
     }
 
     fn excluded(&self, start: u32, end: u32) -> bool {
-        (start..=end).all(|ln| self.dead_tc_lines.contains(&ln))
+        (!self.dead_tc_lines.is_empty() && (start..=end).all(|ln| self.dead_tc_lines.contains(&ln)))
             || range_is_excluded(self.line_idx, self.source, start, end, self.matcher)
     }
 
-    fn record(&mut self, stmt_line: u32, hit_start: u32, hit_end: u32) {
-        self.out_stmts.push(stmt_line);
-        if any_line_hit(self.covered_hit_lines, hit_start, hit_end) {
-            self.out_hits.insert(stmt_line);
+    fn record(&mut self, stmt_line: u32, hit_start: u32, hit_end: u32, in_excluded: bool) {
+        if in_excluded {
+            self.out_excluded.push(stmt_line);
+        } else {
+            self.out_stmts.push(stmt_line);
+            if any_line_hit(self.covered_hit_lines, hit_start, hit_end) {
+                self.out_hits.insert(stmt_line);
+            }
         }
     }
 
-    fn collect(&mut self, stmts: &[Stmt], skip_docstring: bool) {
+    fn collect(&mut self, stmts: &[Stmt], skip_docstring: bool, in_excluded: bool) {
         for (idx, stmt) in stmts.iter().enumerate() {
             if idx == 0
                 && skip_docstring
@@ -270,39 +278,39 @@ impl StmtCollectCtx<'_> {
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
-                    if !self.excluded(h_start, h_end) {
-                        self.record_decorated_header(&f.decorator_list, start_line, h_start, h_end);
-                        self.collect(&f.body, true);
-                    }
+                    let blk_excl = in_excluded || self.excluded(h_start, h_end);
+                    self.record_decorated_header(
+                        &f.decorator_list,
+                        start_line,
+                        h_start,
+                        h_end,
+                        blk_excl,
+                    );
+                    self.collect(&f.body, true, blk_excl);
                 }
                 Stmt::ClassDef(c) => {
                     let (h_start, h_end) = self
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
-                    if !self.excluded(h_start, h_end) {
-                        self.record_decorated_header(&c.decorator_list, start_line, h_start, h_end);
-                        self.collect(&c.body, true);
-                    }
+                    let blk_excl = in_excluded || self.excluded(h_start, h_end);
+                    self.record_decorated_header(
+                        &c.decorator_list,
+                        start_line,
+                        h_start,
+                        h_end,
+                        blk_excl,
+                    );
+                    self.collect(&c.body, true, blk_excl);
                 }
                 Stmt::If(i) => {
                     let (h_start, h_end) = self
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
-                    let is_tc = matches!(&*i.test, Expr::Name(n) if n.id.as_str() == "TYPE_CHECKING")
-                        || matches!(&*i.test, Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING")
-                        || self.dead_tc_lines.contains(&h_start);
-                    if self.excluded(h_start, h_end) {
-                        if is_tc {
-                            for clause in &i.elif_else_clauses {
-                                self.collect(&clause.body, false);
-                            }
-                        }
-                        continue;
-                    }
-                    self.record(start_line, h_start, h_end);
-                    self.collect(&i.body, false);
+                    let if_excl = in_excluded || self.excluded(h_start, h_end);
+                    self.record(start_line, h_start, h_end, if_excl);
+                    self.collect(&i.body, false, if_excl);
                     for clause in &i.elif_else_clauses {
                         let (cl_start, cl_hdr_end) = self
                             .parsed
@@ -311,14 +319,13 @@ impl StmtCollectCtx<'_> {
                                 let cs = self.line_idx.line(clause.range().start().to_u32());
                                 (cs, cs)
                             });
-                        if self.excluded(cl_start, cl_hdr_end) {
-                            continue;
-                        }
+                        // Evaluate each `elif`/`else` against outer `in_excluded` so an excluded `if` never hides siblings.
+                        let cl_excl = in_excluded || self.excluded(cl_start, cl_hdr_end);
                         // Only `elif` introduces an executable header statement; bare `else:` does not.
                         if clause.test.is_some() {
-                            self.record(cl_start, cl_start, cl_hdr_end);
+                            self.record(cl_start, cl_start, cl_hdr_end, cl_excl);
                         }
-                        self.collect(&clause.body, false);
+                        self.collect(&clause.body, false, cl_excl);
                     }
                 }
                 Stmt::For(f) => {
@@ -326,43 +333,38 @@ impl StmtCollectCtx<'_> {
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
-                    if !self.excluded(h_start, h_end) {
-                        self.record(start_line, h_start, h_end);
-                        self.collect(&f.body, false);
-                        self.collect(&f.orelse, false);
-                    }
+                    let blk_excl = in_excluded || self.excluded(h_start, h_end);
+                    self.record(start_line, h_start, h_end, blk_excl);
+                    self.collect(&f.body, false, blk_excl);
+                    self.collect(&f.orelse, false, blk_excl);
                 }
                 Stmt::While(w) => {
                     let (h_start, h_end) = self
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
-                    if !self.excluded(h_start, h_end) {
-                        self.record(start_line, h_start, h_end);
-                        self.collect(&w.body, false);
-                        self.collect(&w.orelse, false);
-                    }
+                    let blk_excl = in_excluded || self.excluded(h_start, h_end);
+                    self.record(start_line, h_start, h_end, blk_excl);
+                    self.collect(&w.body, false, blk_excl);
+                    self.collect(&w.orelse, false, blk_excl);
                 }
                 Stmt::With(w) => {
                     let (h_start, h_end) = self
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
-                    if !self.excluded(h_start, h_end) {
-                        self.record(start_line, h_start, h_end);
-                        self.collect(&w.body, false);
-                    }
+                    let blk_excl = in_excluded || self.excluded(h_start, h_end);
+                    self.record(start_line, h_start, h_end, blk_excl);
+                    self.collect(&w.body, false, blk_excl);
                 }
                 Stmt::Try(t) => {
                     let (h_start, h_end) = self
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
-                    if self.excluded(h_start, h_end) {
-                        continue;
-                    }
-                    self.record(start_line, h_start, h_end);
-                    self.collect(&t.body, false);
+                    let blk_excl = in_excluded || self.excluded(h_start, h_end);
+                    self.record(start_line, h_start, h_end, blk_excl);
+                    self.collect(&t.body, false, blk_excl);
                     for h in &t.handlers {
                         let (eh_start, eh_hdr_end) = self
                             .parsed
@@ -372,23 +374,20 @@ impl StmtCollectCtx<'_> {
                                 (hs, hs)
                             });
                         let ExceptHandler::ExceptHandler(eh) = h;
-                        if !self.excluded(eh_start, eh_hdr_end) {
-                            self.record(eh_start, eh_start, eh_hdr_end);
-                            self.collect(&eh.body, false);
-                        }
+                        let eh_excl = blk_excl || self.excluded(eh_start, eh_hdr_end);
+                        self.record(eh_start, eh_start, eh_hdr_end, eh_excl);
+                        self.collect(&eh.body, false, eh_excl);
                     }
-                    self.collect(&t.orelse, false);
-                    self.collect(&t.finalbody, false);
+                    self.collect(&t.orelse, false, blk_excl);
+                    self.collect(&t.finalbody, false, blk_excl);
                 }
                 Stmt::Match(m) => {
                     let (h_start, h_end) = self
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
-                    if self.excluded(h_start, h_end) {
-                        continue;
-                    }
-                    self.record(start_line, h_start, h_end);
+                    let blk_excl = in_excluded || self.excluded(h_start, h_end);
+                    self.record(start_line, h_start, h_end, blk_excl);
                     for case in &m.cases {
                         let (cs, ch) = self
                             .parsed
@@ -397,16 +396,14 @@ impl StmtCollectCtx<'_> {
                                 let s = self.line_idx.line(case.range().start().to_u32());
                                 (s, s)
                             });
-                        if !self.excluded(cs, ch) {
-                            self.record(cs, cs, ch);
-                            self.collect(&case.body, false);
-                        }
+                        let case_excl = blk_excl || self.excluded(cs, ch);
+                        self.record(cs, cs, ch, case_excl);
+                        self.collect(&case.body, false, case_excl);
                     }
                 }
                 _ => {
-                    if !self.excluded(start_line, end_line) {
-                        self.record(start_line, start_line, end_line);
-                    }
+                    let s_excl = in_excluded || self.excluded(start_line, end_line);
+                    self.record(start_line, start_line, end_line, s_excl);
                 }
             }
         }
@@ -522,17 +519,51 @@ fn resolve_cov_source_paths(root: &Path, cov_sources: &[String]) -> Option<Vec<P
             }
             continue;
         }
+        // Disable ignore filters so gitignored generated modules (e.g. `_version.py`) are discovered like `coverage.py`.
         let walker = WalkBuilder::new(&p)
+            .standard_filters(false)
             .hidden(false)
-            .git_ignore(true)
             .filter_entry(|entry| {
                 if entry.depth() == 0 {
                     return true;
                 }
                 let name = entry.file_name().to_string_lossy();
                 if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    return !matches!(name.as_ref(), "__pycache__" | ".venv" | ".git")
-                        && !name.starts_with('.');
+                    return !name.starts_with('.')
+                        && !matches!(
+                            name.as_ref(),
+                            "__pycache__"
+                                | "venv"
+                                | "env"
+                                | "node_modules"
+                                | "target"
+                                | "build"
+                                | "dist"
+                        )
+                        && entry.path().join("__init__.py").is_file();
+                }
+                if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    let is_py = entry.path().extension().and_then(|e| e.to_str()) == Some("py");
+                    return is_py
+                        && !name.starts_with('.')
+                        && !name.chars().any(|c| {
+                            matches!(
+                                c,
+                                '#' | '~'
+                                    | '!'
+                                    | '$'
+                                    | '@'
+                                    | '%'
+                                    | '^'
+                                    | '&'
+                                    | '*'
+                                    | '('
+                                    | ')'
+                                    | '+'
+                                    | '='
+                                    | ','
+                            )
+                        });
                 }
                 true
             })
@@ -634,8 +665,16 @@ pub fn analyze_coverage_with_branches(
     let matcher = ExcludeMatcher::new(&cfg.exclude_patterns);
     let partial_matcher = ExcludeMatcher::new(&cfg.partial_branch_patterns);
     let run_inc = cfg.effective_run_include();
-    let all_py = resolve_cov_source_paths(root, &cfg.sources)
+    let mut all_py = resolve_cov_source_paths(root, &cfg.sources)
         .unwrap_or_else(|| discover_all_project_python_files(root));
+    for rel in raw_file_lines.keys() {
+        let p = root.join(rel);
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py") {
+            all_py.push(p);
+        }
+    }
+    all_py.sort();
+    all_py.dedup();
     let mut analyzed: Vec<(FileCoverage, Option<FileBranchCoverage>)> = all_py
         .par_iter()
         .filter_map(|path| {
@@ -673,12 +712,18 @@ pub fn analyze_coverage_with_branches(
                 covered_hit_lines: &hit_set,
                 out_stmts: Vec::new(),
                 out_hits: FxHashSet::default(),
+                out_excluded: Vec::new(),
             };
-            ctx.collect(parsed.suite(), true);
+            ctx.collect(parsed.suite(), true, false);
             let mut exec_stmts = ctx.out_stmts;
             let hit_stmts = ctx.out_hits;
             exec_stmts.sort_unstable();
             exec_stmts.dedup();
+            let exec_set: FxHashSet<u32> = exec_stmts.iter().copied().collect();
+            let mut excluded_lines = ctx.out_excluded;
+            excluded_lines.sort_unstable();
+            excluded_lines.dedup();
+            excluded_lines.retain(|ln| !exec_set.contains(ln));
 
             let mut hit_lines: Vec<u32> = exec_stmts
                 .iter()
@@ -717,6 +762,7 @@ pub fn analyze_coverage_with_branches(
                     executable_lines: exec_stmts,
                     hit_lines,
                     missing_lines,
+                    excluded_lines,
                     percent,
                 },
                 branch_cov,
@@ -729,16 +775,19 @@ pub fn analyze_coverage_with_branches(
     let mut file_branches = BTreeMap::new();
     let mut total_branches = 0usize;
     let mut covered_branches = 0usize;
+    let mut total_partial_branches = 0usize;
     for (fc, bc) in analyzed {
         if let Some(b) = bc {
             total_branches += b.total_branches;
             covered_branches += b.covered_branches;
+            total_partial_branches += b.partial_branches;
             file_branches.insert(fc.rel_path.clone(), b);
         }
         files.push(fc);
     }
     let total_statements: usize = files.iter().map(|f| f.executable_lines.len()).sum();
     let covered_statements: usize = files.iter().map(|f| f.hit_lines.len()).sum();
+    let total_excluded: usize = files.iter().map(|f| f.excluded_lines.len()).sum();
     let percent = if total_statements == 0 {
         100.0
     } else {
@@ -762,12 +811,14 @@ pub fn analyze_coverage_with_branches(
         summary: CoverageSummary {
             total_statements,
             covered_statements,
+            total_excluded,
             percent,
             files,
         },
         branch_enabled: cfg.branch_enabled,
         total_branches,
         covered_branches,
+        total_partial_branches,
         branch_percent,
         combined_percent,
         file_branches,

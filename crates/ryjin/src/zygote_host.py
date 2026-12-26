@@ -727,6 +727,27 @@ def _is_rel_in_cov_scope(rel: str, cov_sources: list[str] | None) -> bool:
     return False
 
 
+def _frame_matches_pkg_sources(
+    filename: str,
+    f_globals: Any,
+    pkg_sources: tuple[str, ...],
+) -> bool:
+    if not pkg_sources:
+        return False
+    dunder_name = f_globals.get("__name__") if isinstance(f_globals, dict) else None
+    if isinstance(dunder_name, str) and dunder_name and dunder_name != "__main__":
+        mod_name = dunder_name
+    else:
+        spec = f_globals.get("__spec__") if isinstance(f_globals, dict) else None
+        spec_name = getattr(spec, "name", None)
+        if isinstance(spec_name, str) and spec_name and spec_name != "__main__":
+            mod_name = spec_name
+        else:
+            base = os.path.basename(filename)
+            mod_name = base[:-3] if base.endswith(".py") else (dunder_name if isinstance(dunder_name, str) else "")
+    return any(mod_name == p or mod_name.startswith(p + ".") for p in pkg_sources)
+
+
 class _SettraceHub:
     """Composes multiple `sys.settrace` subscribers (coverage + probes) safely across any uninstall order."""
 
@@ -802,8 +823,9 @@ class _SettraceHub:
 _SETTRACE_HUB = _SettraceHub()
 
 
-def _code_offset_to_line_map(code: types.CodeType, cache: dict[types.CodeType, dict[int, int]]) -> dict[int, int]:
-    m = cache.get(code)
+def _code_offset_to_line_map(code: types.CodeType, cache: dict[int, dict[int, int]]) -> dict[int, int]:
+    cid = id(code)
+    m = cache.get(cid)
     if m is not None:
         return m
     m = {}
@@ -811,8 +833,107 @@ def _code_offset_to_line_map(code: types.CodeType, cache: dict[types.CodeType, d
         if line is not None:
             for off in range(start, end, 2):
                 m[off] = line
-    cache[code] = m
+    cache[cid] = m
     return m
+
+
+_BRANCH_FOR_OPCODES = frozenset(
+    dis.opmap[n] for n in ("FOR_ITER", "SEND") if n in dis.opmap
+)
+_BRANCH_ALWAYS_JUMP_OPCODES = frozenset(
+    dis.opmap[n]
+    for n in ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+    if n in dis.opmap
+)
+_BRANCH_PLUMBING_OPCODES = frozenset(
+    dis.opmap[n]
+    for n in ("NOP", "NOT_TAKEN", "END_FOR", "POP_ITER", "END_ASYNC_FOR")
+    if n in dis.opmap
+)
+_BRANCH_RETURN_OPCODES = frozenset(
+    dis.opmap[n]
+    for n in ("RETURN_VALUE", "RETURN_CONST", "RETURN_GENERATOR")
+    if n in dis.opmap
+)
+_BRANCH_JUMP_OPCODES = frozenset(dis.hasjrel) | frozenset(dis.hasjabs)
+
+
+def _code_inst_map(
+    code: types.CodeType,
+    trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]],
+) -> dict[int, tuple[int, int | None, int | None]]:
+    cid = id(code)
+    im = trail_cache.get(cid)
+    if im is not None:
+        return im
+    raw_insts = list(dis.get_instructions(code))
+    im = {}
+    for idx_i, inst in enumerate(raw_insts):
+        nxt = raw_insts[idx_i + 1].offset if idx_i + 1 < len(raw_insts) else None
+        jt_raw = getattr(inst, "jump_target", None)
+        jt = (
+            jt_raw
+            if isinstance(jt_raw, int)
+            else (inst.argval if (inst.opcode in _BRANCH_JUMP_OPCODES and isinstance(inst.argval, int)) else None)
+        )
+        im[inst.offset] = (inst.opcode, jt, nxt)
+    trail_cache[cid] = im
+    return im
+
+
+def _resolve_branch_arc(
+    code: types.CodeType,
+    src_off: int,
+    dst_off: int,
+    off_cache: dict[int, dict[int, int]],
+    trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]],
+) -> tuple[int, int] | None:
+    omap = _code_offset_to_line_map(code, off_cache)
+    fl = omap.get(src_off)
+    tl = omap.get(dst_off)
+    if fl is None or tl is None:
+        return None
+    im = _code_inst_map(code, trail_cache)
+    src_info = im.get(src_off)
+    dst_info = im.get(dst_off)
+    if dst_info is None:
+        return (fl, tl)
+    walk = False
+    if tl == fl:
+        if (
+            (
+                src_info is not None
+                and (src_info[0] in _BRANCH_FOR_OPCODES or src_info[1] == dst_off)
+            )
+            or dst_info[0] in _BRANCH_ALWAYS_JUMP_OPCODES
+            or dst_info[0] in _BRANCH_PLUMBING_OPCODES
+        ):
+            walk = True
+    elif dst_info[0] in _BRANCH_ALWAYS_JUMP_OPCODES:
+        walk = True
+    if walk:
+        cur: int | None = dst_off
+        seen: set[int] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            info = im.get(cur)
+            if info is None:
+                break
+            l2 = omap.get(cur)
+            if l2 is not None and l2 != fl:
+                tl = l2
+                break
+            op, jt, nxt = info
+            if op in _BRANCH_ALWAYS_JUMP_OPCODES and jt is not None:
+                cur = jt
+                continue
+            if op in _BRANCH_RETURN_OPCODES:
+                tl = -(code.co_firstlineno or 1)
+                break
+            if jt is not None:
+                break
+            cur = nxt
+    return (fl, tl)
 
 
 class _ScopedCoverageController:
@@ -832,6 +953,8 @@ class _ScopedCoverageController:
         cov_branch: bool = False,
         branch_arcs: dict[str, set[tuple[int, int]]] | None = None,
         cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
+        replay_record: bool = False,
+        basetemp: str | None = None,
     ) -> None:
         self.root_real = root_real
         self.root_key = _canonical_fs_key(root_real)
@@ -842,6 +965,9 @@ class _ScopedCoverageController:
         self.cov_branch = bool(enable_cov and cov_branch)
         self.track_dyn_reach = bool(track_dyn_reach)
         self.track_project_hit = bool(track_project_hit)
+        self.replay_record = bool(replay_record)
+        self._replay_observer: Any = None
+        self.py_start_calls = 0
         self.item_hit_project = item_hit_project
         self.active_test_rel = active_test_rel
         self.cov_hits = cov_hits
@@ -852,23 +978,106 @@ class _ScopedCoverageController:
         self._prev_profile: Any = None
         self._profile_active = False
         self._settrace_cb: Any = None
-        self._bound_codes: set[types.CodeType] = set()
-        self._code_hit_sets: dict[types.CodeType, set[int]] = {}
-        self._code_arc_sets: dict[types.CodeType, set[tuple[int, int]]] = {}
-        self._off_to_line_cache: dict[types.CodeType, dict[int, int]] = {}
-        self._cls_cache: dict[str, tuple[bool, bool, str]] = {}
+        # Key CodeType maps by id(code) with pinned refs because CPython's CodeType.__eq__/__hash__ ignores co_filename.
+        self._bound_code_ids: set[int] = set()
+        self._bound_code_refs: list[types.CodeType] = []
+        self._code_hit_sets: dict[int, set[int]] = {}
+        self._code_arc_sets: dict[int, set[tuple[int, int]]] = {}
+        self._off_to_line_cache: dict[int, dict[int, int]] = {}
+        self._branch_trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]] = {}
+        self._cls_cache_full: dict[str, tuple[bool, bool, bool, str]] = {}
+        cov_all_first_party = not self.cov_sources
+        cov_dir_sources: list[str] = []
+        cov_pkg_sources: list[str] = []
+        for cs in self.cov_sources:
+            norm = cs.replace("\\", "/").rstrip("/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if norm in ("", "."):
+                cov_all_first_party = True
+                continue
+            cand_abs = cs if os.path.isabs(cs) else os.path.join(self.root_real, norm)
+            if os.path.exists(cand_abs):
+                cand_rel = _normalize_rel_posix(cand_abs, self.root_real).rstrip("/")
+                if cand_rel in ("", "."):
+                    cov_all_first_party = True
+                elif cand_rel not in cov_dir_sources:
+                    cov_dir_sources.append(cand_rel)
+            else:
+                pkg = norm.replace("/", ".")
+                if pkg and pkg not in cov_pkg_sources:
+                    cov_pkg_sources.append(pkg)
+        self._cov_all_first_party = cov_all_first_party
+        self._cov_dir_sources = tuple(cov_dir_sources)
+        self._cov_pkg_sources = tuple(cov_pkg_sources)
         self._used_branch_split = False
+        self._fast_reject_prefixes: tuple[str, ...] = ()
+        if not self._compiled_cov_paths:
+            cov_source_keys: list[str] = []
+            for cs in self.cov_sources:
+                if not cs:
+                    continue
+                cs_abs = cs if os.path.isabs(cs) else os.path.join(self.root_real, cs)
+                if os.path.exists(cs_abs):
+                    try:
+                        csk = _canonical_fs_key(cs_abs)
+                        cov_source_keys.append(csk if csk.endswith(os.sep) else csk + os.sep)
+                    except Exception:
+                        pass
 
-    def _classify(self, fn: str | None) -> tuple[bool, bool, str]:
+            def _overlaps(a_dir: str, b_dir: str) -> bool:
+                return a_dir == b_dir or a_dir.startswith(b_dir) or b_dir.startswith(a_dir)
+
+            rej: list[str] = []
+            root_venv_cands = {
+                _canonical_fs_key(os.path.join(self.root_key, ".venv")),
+                _canonical_fs_key(os.path.join(self.root_key, "venv")),
+            }
+            for raw_cand in (
+                sys.prefix,
+                sys.base_prefix,
+                tempfile.gettempdir(),
+                basetemp,
+                os.path.join(self.root_key, ".venv"),
+                os.path.join(self.root_key, "venv"),
+            ):
+                if not raw_cand:
+                    continue
+                try:
+                    rk = _canonical_fs_key(raw_cand)
+                except Exception:
+                    continue
+                rp = rk if rk.endswith(os.sep) else rk + os.sep
+                is_root_venv = rk in root_venv_cands
+                if not is_root_venv and _overlaps(rp, self.prefix):
+                    continue
+                if any(_overlaps(rp, csk) for csk in cov_source_keys):
+                    continue
+                if rp not in rej:
+                    rej.append(rp)
+                raw_norm = os.path.normcase(raw_cand) if os.name == "nt" else raw_cand
+                raw_p = raw_norm if raw_norm.endswith(os.sep) else raw_norm + os.sep
+                if raw_p != rp and not (not is_root_venv and _overlaps(raw_p, self.prefix)):
+                    if not any(_overlaps(raw_p, csk) for csk in cov_source_keys) and raw_p not in rej:
+                        rej.append(raw_p)
+            self._fast_reject_prefixes = tuple(rej)
+
+    def _classify_full(self, fn: str | None) -> tuple[bool, bool, bool, str]:
         if not fn or fn.startswith("<"):
-            return (False, False, "")
-        cached = self._cls_cache.get(fn)
+            return (False, False, False, "")
+        cached = self._cls_cache_full.get(fn)
         if cached is not None:
             return cached
+        if self._fast_reject_prefixes and os.path.isabs(fn):
+            fn_cmp = os.path.normcase(fn) if os.name == "nt" else fn
+            if fn_cmp.startswith(self._fast_reject_prefixes):
+                res = (False, False, False, "")
+                self._cls_cache_full[fn] = res
+                return res
         real = _canonical_fs_key(fn)
         if real == _HOST_FILE_REAL:
-            res = (False, False, "")
-            self._cls_cache[fn] = res
+            res = (False, False, False, "")
+            self._cls_cache_full[fn] = res
             return res
         remapped = False
         if real.startswith(self.prefix):
@@ -881,29 +1090,75 @@ class _ScopedCoverageController:
         elif self._compiled_cov_paths:
             alt = _remap_cov_path_to_rel(real, self.root_real, self._compiled_cov_paths)
             if not alt:
-                res = (False, False, "")
-                self._cls_cache[fn] = res
+                res = (False, False, False, "")
+                self._cls_cache_full[fn] = res
                 return res
             rel = alt
             remapped = True
         else:
-            res = (False, False, "")
-            self._cls_cache[fn] = res
+            res = (False, False, False, "")
+            self._cls_cache_full[fn] = res
             return res
         if not remapped and _is_excluded_rel_parts(rel):
-            res = (False, False, "")
-            self._cls_cache[fn] = res
+            res = (False, False, False, "")
+            self._cls_cache_full[fn] = res
             return res
-        in_cov = self.enable_cov and _is_rel_in_cov_scope(rel, self.cov_sources)
-        in_proj = (self.track_dyn_reach or self.track_project_hit) and not _is_test_rel_path(rel)
-        res = (in_cov, in_proj, rel)
-        self._cls_cache[fn] = res
+        is_test = _is_test_rel_path(rel)
+        in_dir_cov = False
+        in_pkg_cov = False
+        if self.enable_cov:
+            if (self._cov_all_first_party and not is_test) or (
+                remapped and _is_rel_in_cov_scope(rel, self.cov_sources)
+            ):
+                in_dir_cov = True
+            elif self._cov_dir_sources:
+                for d in self._cov_dir_sources:
+                    if (not is_test or _is_explicit_test_cov_source(d)) and (
+                        rel == d or rel.startswith(d + "/")
+                    ):
+                        in_dir_cov = True
+                        break
+            if not in_dir_cov and self._cov_pkg_sources:
+                for p in self._cov_pkg_sources:
+                    if is_test and not _is_explicit_test_cov_source(p):
+                        continue
+                    mp = p.replace(".", "/")
+                    if (
+                        rel == f"src/{mp}.py"
+                        or rel.startswith(f"src/{mp}/")
+                        or rel == f"{mp}.py"
+                        or rel.startswith(f"{mp}/")
+                    ):
+                        in_pkg_cov = True
+                        break
+        in_proj = (self.track_dyn_reach or self.track_project_hit) and not is_test
+        res = (in_dir_cov, in_pkg_cov, in_proj, rel)
+        self._cls_cache_full[fn] = res
         return res
 
+    def _classify(self, fn: str | None) -> tuple[bool, bool, str]:
+        in_dir_cov, in_pkg_cov, in_proj, rel = self._classify_full(fn)
+        return (in_dir_cov or in_pkg_cov, in_proj, rel)
+
+    def reset_item_project_hit(self) -> None:
+        if self.item_hit_project is not None:
+            self.item_hit_project[0] = False
+        if (
+            self._active
+            and self._mon is not None
+            and self.track_project_hit
+            and not self.enable_cov
+            and not self.track_dyn_reach
+            and not self.replay_record
+        ):
+            try:
+                self._mon.set_events(COVERAGE_TOOL_ID, self._mon.events.PY_START)
+            except Exception:
+                pass
+
     def _install_settrace(self) -> bool:
-        classify = self._classify
-        cov_hits = self.cov_hits
-        branch_arcs = self.branch_arcs
+        classify_full = self._classify_full
+        pkg_sources = self._cov_pkg_sources
         cov_branch = self.cov_branch
         dyn_reach = self.dyn_reach
         track_dyn_reach = self.track_dyn_reach
@@ -913,7 +1168,10 @@ class _ScopedCoverageController:
         def _global_trace(frame: Any, event: str, _arg: Any) -> Any:
             if event != "call":
                 return None
-            in_cov, in_proj, rel = classify(frame.f_code.co_filename)
+            in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(frame.f_code.co_filename)
+            obs = self._replay_observer
+            if obs is not None and rel:
+                obs(frame.f_code, rel)
             if in_proj:
                 if item_hit_project is not None:
                     item_hit_project[0] = True
@@ -925,17 +1183,20 @@ class _ScopedCoverageController:
                             ds = set()
                             dyn_reach[rel] = ds
                         ds.add(t)
+            in_cov = in_dir_cov or (
+                in_pkg_cov and _frame_matches_pkg_sources(frame.f_code.co_filename, frame.f_globals, pkg_sources)
+            )
             if not in_cov:
                 return None
-            hit_set = cov_hits.get(rel)
+            hit_set = self.cov_hits.get(rel)
             if hit_set is None:
                 hit_set = set()
-                cov_hits[rel] = hit_set
+                self.cov_hits[rel] = hit_set
             if cov_branch:
-                arc_set = branch_arcs.get(rel)
+                arc_set = self.branch_arcs.get(rel)
                 if arc_set is None:
                     arc_set = set()
-                    branch_arcs[rel] = arc_set
+                    self.branch_arcs[rel] = arc_set
                 prev_line = [None]
 
                 def _trace_lines_and_arcs(fr: Any, ev: str, _a: Any) -> Any:
@@ -966,12 +1227,12 @@ class _ScopedCoverageController:
         return True
 
     def install(self) -> bool:
-        if not self.enable_cov and not self.track_dyn_reach and not self.track_project_hit:
+        if not self.enable_cov and not self.track_dyn_reach and not self.track_project_hit and not self.replay_record:
             return False
         force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE") == "1"
         mon = None if force_settrace else getattr(sys, "monitoring", None)
         if mon is None:
-            if self.enable_cov or self.track_dyn_reach:
+            if self.enable_cov or self.track_dyn_reach or self.replay_record:
                 return self._install_settrace()
             if self.track_project_hit and self.item_hit_project is not None:
                 item_hit_project = self.item_hit_project
@@ -1012,44 +1273,59 @@ class _ScopedCoverageController:
                 local_mask |= mon.events.BRANCH_LEFT | mon.events.BRANCH_RIGHT
             elif hasattr(mon.events, "BRANCH"):
                 local_mask |= mon.events.BRANCH
-        bound_codes = self._bound_codes
-        code_hit_sets = self._code_hit_sets
-        code_arc_sets = self._code_arc_sets
         off_cache = self._off_to_line_cache
-        cov_hits = self.cov_hits
-        branch_arcs = self.branch_arcs
+        trail_cache = self._branch_trail_cache
         dyn_reach = self.dyn_reach
         track_dyn_reach = self.track_dyn_reach
         item_hit_project = self.item_hit_project
         active_test_rel = self.active_test_rel
-        classify = self._classify
+        classify_full = self._classify_full
+        pkg_sources = self._cov_pkg_sources
         enable_cov = self.enable_cov
 
         def _bind_code(code: types.CodeType, rel: str) -> None:
-            if code in bound_codes:
+            cid = id(code)
+            if cid in self._bound_code_ids:
                 return
             try:
                 mon.set_local_events(COVERAGE_TOOL_ID, code, local_mask)
             except Exception:
                 return
-            bound_codes.add(code)
-            s = cov_hits.get(rel)
+            self._bound_code_ids.add(cid)
+            self._bound_code_refs.append(code)
+            s = self.cov_hits.get(rel)
             if s is None:
                 s = set()
-                cov_hits[rel] = s
-            code_hit_sets[code] = s
+                self.cov_hits[rel] = s
+            self._code_hit_sets[cid] = s
             if cov_branch:
-                a = branch_arcs.get(rel)
+                a = self.branch_arcs.get(rel)
                 if a is None:
                     a = set()
-                    branch_arcs[rel] = a
-                code_arc_sets[code] = a
+                    self.branch_arcs[rel] = a
+                self._code_arc_sets[cid] = a
 
         def _on_py_start(code: types.CodeType, _offset: int) -> Any:
-            in_cov, in_proj, rel = classify(code.co_filename)
+            self.py_start_calls += 1
+            in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
+            obs = self._replay_observer
+            if obs is not None and rel:
+                obs(code, rel)
+            in_cov = in_dir_cov
+            cid = id(code)
+            if not in_cov and in_pkg_cov and cid not in self._bound_code_ids:
+                try:
+                    fr = sys._getframe(1)
+                except ValueError:
+                    fr = None
+                in_cov = _frame_matches_pkg_sources(
+                    code.co_filename,
+                    fr.f_globals if fr is not None else None,
+                    pkg_sources,
+                )
             if not in_cov and not in_proj:
                 return disable
-            if in_cov and code not in bound_codes:
+            if in_cov and cid not in self._bound_code_ids:
                 _bind_code(code, rel)
             if in_proj:
                 if item_hit_project is not None:
@@ -1062,33 +1338,37 @@ class _ScopedCoverageController:
                             ds = set()
                             dyn_reach[rel] = ds
                         ds.add(t)
-                return None
+                    return None
+                if self.track_project_hit:
+                    if not enable_cov and self._replay_observer is None:
+                        try:
+                            mon.set_events(COVERAGE_TOOL_ID, 0)
+                        except Exception:
+                            pass
+                    return None
+                return disable
             return disable
 
         def _on_line(code: types.CodeType, line: int) -> Any:
-            s = code_hit_sets.get(code)
+            s = self._code_hit_sets.get(id(code))
             if s is not None:
                 s.add(line)
             return disable
 
         def _on_branch_split(code: types.CodeType, src_off: int, dst_off: int) -> Any:
-            a = code_arc_sets.get(code)
+            a = self._code_arc_sets.get(id(code))
             if a is not None:
-                omap = _code_offset_to_line_map(code, off_cache)
-                fl = omap.get(src_off)
-                tl = omap.get(dst_off)
-                if fl is not None and tl is not None:
-                    a.add((fl, tl))
+                arc = _resolve_branch_arc(code, src_off, dst_off, off_cache, trail_cache)
+                if arc is not None:
+                    a.add(arc)
             return disable
 
         def _on_branch_legacy(code: types.CodeType, src_off: int, dst_off: int) -> Any:
-            a = code_arc_sets.get(code)
+            a = self._code_arc_sets.get(id(code))
             if a is not None:
-                omap = _code_offset_to_line_map(code, off_cache)
-                fl = omap.get(src_off)
-                tl = omap.get(dst_off)
-                if fl is not None and tl is not None:
-                    a.add((fl, tl))
+                arc = _resolve_branch_arc(code, src_off, dst_off, off_cache, trail_cache)
+                if arc is not None:
+                    a.add(arc)
             # On Python 3.12-3.13, `BRANCH` covers both directions so returning `DISABLE` would mask the other side.
             return None
 
@@ -1106,12 +1386,16 @@ class _ScopedCoverageController:
                     mfile = getattr(mod, "__file__", None)
                     if not mfile:
                         continue
-                    in_cov, _, _ = classify(mfile)
-                    if not in_cov:
-                        continue
+                    in_dir_cov, in_pkg_cov, _, _ = classify_full(mfile)
+                    mod_dict = getattr(mod, "__dict__", None)
+                    if not in_dir_cov:
+                        if not in_pkg_cov or not _frame_matches_pkg_sources(mfile, mod_dict, pkg_sources):
+                            continue
                     for co in _iter_module_codes(mod):
-                        co_in_cov, _, co_rel = classify(co.co_filename)
-                        if co_in_cov:
+                        co_in_dir, co_in_pkg, _, co_rel = classify_full(co.co_filename)
+                        if co_in_dir or (
+                            co_in_pkg and _frame_matches_pkg_sources(co.co_filename, mod_dict, pkg_sources)
+                        ):
                             _bind_code(co, co_rel)
             mon.set_events(COVERAGE_TOOL_ID, mon.events.PY_START)
         except Exception:
@@ -1130,15 +1414,17 @@ class _ScopedCoverageController:
         if not self._active or self._mon is None:
             return
         mon = self._mon
-        for co in list(self._bound_codes):
+        for co in self._bound_code_refs:
             try:
                 mon.set_local_events(COVERAGE_TOOL_ID, co, 0)
             except Exception:
                 pass
-        self._bound_codes.clear()
+        self._bound_code_ids.clear()
+        self._bound_code_refs.clear()
         self._code_hit_sets.clear()
         self._code_arc_sets.clear()
         self._off_to_line_cache.clear()
+        self._branch_trail_cache.clear()
         try:
             mon.set_events(COVERAGE_TOOL_ID, 0)
             mon.register_callback(COVERAGE_TOOL_ID, mon.events.PY_START, None)
@@ -2048,6 +2334,26 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
     _reached = set()
     _rel_cache = {}
     _off_cache = {}
+    _trail_cache = {}
+    _code_refs = []
+    import dis as _dis
+    _for_ops = frozenset(_dis.opmap[n] for n in ("FOR_ITER", "SEND") if n in _dis.opmap)
+    _jmp_ops = frozenset(
+        _dis.opmap[n]
+        for n in ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+        if n in _dis.opmap
+    )
+    _plumb_ops = frozenset(
+        _dis.opmap[n]
+        for n in ("NOP", "NOT_TAKEN", "END_FOR", "POP_ITER", "END_ASYNC_FOR")
+        if n in _dis.opmap
+    )
+    _ret_ops = frozenset(
+        _dis.opmap[n]
+        for n in ("RETURN_VALUE", "RETURN_CONST", "RETURN_GENERATOR")
+        if n in _dis.opmap
+    )
+    _jump_ops = frozenset(_dis.hasjrel) | frozenset(_dis.hasjabs)
     _mon = None if _force_settrace else getattr(sys, "monitoring", None)
     _tool_id = getattr(_mon, "COVERAGE_ID", 1) if _mon is not None else 1
     _mon_ok = False
@@ -2091,7 +2397,8 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         return rel
 
     def _o2l(co):
-        m = _off_cache.get(co)
+        cid = id(co)
+        m = _off_cache.get(cid)
         if m is not None:
             return m
         m = {}
@@ -2099,7 +2406,8 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
             if l is not None:
                 for o in range(s, e, 2):
                     m[o] = l
-        _off_cache[co] = m
+        _off_cache[cid] = m
+        _code_refs.append(co)
         return m
 
     if _mon is not None:
@@ -2122,6 +2430,29 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                 _ev_mask = _mon.events.LINE
                 if _subproc_branch:
                     _has_split = hasattr(_mon.events, "BRANCH_LEFT") and hasattr(_mon.events, "BRANCH_RIGHT")
+                    def _inst_map(co):
+                        cid = id(co)
+                        im = _trail_cache.get(cid)
+                        if im is not None:
+                            return im
+                        raw_i = list(_dis.get_instructions(co))
+                        im = {}
+                        for idx_i, inst in enumerate(raw_i):
+                            jt_raw = getattr(inst, "jump_target", None)
+                            jt = (
+                                jt_raw
+                                if isinstance(jt_raw, int)
+                                else (inst.argval if (inst.opcode in _jump_ops and isinstance(inst.argval, int)) else None)
+                            )
+                            im[inst.offset] = (
+                                inst.opcode,
+                                jt,
+                                raw_i[idx_i + 1].offset if idx_i + 1 < len(raw_i) else None,
+                            )
+                        _trail_cache[cid] = im
+                        _code_refs.append(co)
+                        return im
+
                     def _on_br(code, src_off, dst_off):
                         rel = _to_rel(code.co_filename)
                         if rel:
@@ -2129,11 +2460,42 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                             fl = m.get(src_off)
                             tl = m.get(dst_off)
                             if fl is not None and tl is not None:
-                                b = _branches.get(rel)
-                                if b is None:
-                                    b = set()
-                                    _branches[rel] = b
-                                b.add((fl, tl))
+                                im = _inst_map(code)
+                                s_info = im.get(src_off)
+                                d_info = im.get(dst_off)
+                                if d_info is not None:
+                                    walk = (
+                                        (
+                                            (s_info is not None and (s_info[0] in _for_ops or s_info[1] == dst_off))
+                                            or d_info[0] in _jmp_ops
+                                            or d_info[0] in _plumb_ops
+                                        )
+                                        if tl == fl
+                                        else (d_info[0] in _jmp_ops)
+                                    )
+                                    if walk:
+                                        cur = dst_off
+                                        seen = set()
+                                        while cur is not None and cur not in seen:
+                                            seen.add(cur)
+                                            info = im.get(cur)
+                                            if info is None:
+                                                break
+                                            l2 = m.get(cur)
+                                            if l2 is not None and l2 != fl:
+                                                tl = l2
+                                                break
+                                            op, jt, nxt = info
+                                            if op in _jmp_ops and jt is not None:
+                                                cur = jt
+                                                continue
+                                            if op in _ret_ops:
+                                                tl = -(code.co_firstlineno or 1)
+                                                break
+                                            if jt is not None:
+                                                break
+                                            cur = nxt
+                                _branches.setdefault(rel, set()).add((fl, tl))
                         return _disable if _has_split else None
 
                     if _has_split:
@@ -2740,6 +3102,54 @@ def _collect_terminal_summary_lines(
     return shim.get_lines()
 
 
+def _xdist_group_name(it: Any) -> str | None:
+    get_mk = getattr(it, "get_closest_marker", None)
+    if get_mk is None:
+        return None
+    xg_mk = get_mk("xdist_group")
+    if xg_mk is None:
+        return None
+    xg_raw = xg_mk.kwargs.get("name")
+    if xg_raw is None and xg_mk.args:
+        xg_raw = xg_mk.args[0]
+    return str(xg_raw) if xg_raw is not None else "default"
+
+
+def _extract_param_id(nodeid: str) -> str | None:
+    if not nodeid.endswith("]"):
+        return None
+    pos = nodeid.rfind("[")
+    if pos == -1:
+        return None
+    return nodeid[pos + 1 : -1]
+
+
+def _base_fn_key(rel_it: str, nodeid: str) -> str:
+    after_file = nodeid.split("::", 1)[1] if "::" in nodeid else nodeid
+    base = after_file.split("[", 1)[0]
+    return f"fn::{rel_it}::{base}"
+
+
+def _coalesce_param_affinity(idxs: list[int], item_nodeids: list[str] | None) -> list[int]:
+    if not item_nodeids or len(idxs) <= 2:
+        return list(idxs)
+    by_pid: dict[str, list[int]] = {}
+    untagged: list[int] = []
+    for i in idxs:
+        pid = _extract_param_id(item_nodeids[i])
+        if pid is not None:
+            by_pid.setdefault(pid, []).append(i)
+        else:
+            untagged.append(i)
+    if len(by_pid) <= 1 or len(by_pid) == len(idxs):
+        return list(idxs)
+    out: list[int] = []
+    for grp in by_pid.values():
+        out.extend(grp)
+    out.extend(untagged)
+    return out
+
+
 def _partition_fine_lpt_units(
     root: Path,
     item_paths_rel: list[str],
@@ -2753,6 +3163,8 @@ def _partition_fine_lpt_units(
     w_eff: int,
     dominant_thresh: int,
     front_units: list[tuple[str, Any]] | None = None,
+    item_nodeids: list[str] | None = None,
+    item_xgroups: list[str | None] | None = None,
 ) -> tuple[list[tuple[str, Any]], int]:
     durations, dur_mtime_ns = _load_unit_durations_with_mtime(root)
     std_total = (
@@ -2760,9 +3172,24 @@ def _partition_fine_lpt_units(
         + sum(len(v) for v in stateless_cls_list)
         + sum(len(v) for v in free_by_file_list)
     )
+    target_chunks = max(16, min(128, 8 * w_eff))
 
     def _est_item_ms(idx_i: int) -> float:
         rel_it = item_paths_rel[idx_i]
+        if item_nodeids is not None:
+            nid = item_nodeids[idx_i]
+            n_dur = durations.get(f"node::{nid}")
+            if n_dur is not None and n_dur > 0.0:
+                return n_dur
+            f_dur = durations.get(_base_fn_key(rel_it, nid))
+            if f_dur is not None and f_dur > 0.0:
+                return f_dur
+        if item_xgroups is not None:
+            xg = item_xgroups[idx_i]
+            if xg:
+                x_dur = durations.get(f"xgroup::{xg}")
+                if x_dur is not None and x_dur > 0.0:
+                    return x_dur
         dur = durations.get(rel_it)
         if dur is not None and dur > 0.0:
             return dur / max(1, file_counts.get(rel_it, 1))
@@ -2773,43 +3200,93 @@ def _partition_fine_lpt_units(
         )
 
     def _has_measured_duration(idx_i: int) -> bool:
-        dur = durations.get(item_paths_rel[idx_i])
+        rel_it = item_paths_rel[idx_i]
+        if item_nodeids is not None:
+            nid = item_nodeids[idx_i]
+            if (durations.get(f"node::{nid}") or 0.0) > 0.0:
+                return True
+            if (durations.get(_base_fn_key(rel_it, nid)) or 0.0) > 0.0:
+                return True
+        dur = durations.get(rel_it)
         return dur is not None and dur > 0.0
 
-    def _split_stateless_bucket(idxs: list[int]) -> list[list[int]]:
+    def _split_stateless_bucket(idxs: list[int], coalesce_params: bool = False) -> list[list[int]]:
         if w_eff <= 1 or len(idxs) <= 1 or any(item_paths_rel[i] in locked_rel_set for i in idxs):
             return [list(idxs)]
-        est_ms = sum(_est_item_ms(i) for i in idxs)
-        has_async = any(item_is_async[i] for i in idxs)
-        has_measured = any(_has_measured_duration(i) for i in idxs)
-        if (est_ms >= 150.0 and est_ms / len(idxs) >= 80.0) or has_async:
+        solo_chunks: list[list[int]] = []
+        rem: list[int] = []
+        for i in idxs:
+            if item_is_async[i] or _est_item_ms(i) >= 250.0:
+                solo_chunks.append([i])
+            else:
+                rem.append(i)
+        if not rem:
+            return solo_chunks
+        if len(rem) == 1:
+            return solo_chunks + [rem]
+
+        est_ms = sum(_est_item_ms(i) for i in rem)
+        mean_ms = est_ms / len(rem)
+        has_measured = any(_has_measured_duration(i) for i in rem)
+        if est_ms >= 150.0 and mean_ms >= 80.0:
             csz = 1
         elif not has_measured:
-            unmeasured_cap = max(1, min(16, std_total // (8 * w_eff)))
-            if len(idxs) <= 16:
+            unmeasured_cap = max(1, min(16, max(1, std_total // target_chunks)))
+            if len(rem) <= 16:
                 csz = 1
-            elif len(idxs) <= 32:
+            elif len(rem) <= 32:
                 csz = max(1, min(2, unmeasured_cap))
-            elif len(idxs) <= 128:
+            elif len(rem) <= 128:
                 csz = max(1, min(4, unmeasured_cap))
             else:
                 csz = max(1, min(16, unmeasured_cap))
         elif est_ms >= 150.0:
-            csz = max(1, min(4, len(idxs) // max(2, w_eff)))
-        elif len(idxs) > dominant_thresh:
-            csz = max(4, min(16, (len(idxs) + 4 * w_eff - 1) // (4 * w_eff)))
+            csz = max(1, min(4, len(rem) // max(2, w_eff)))
+        elif len(rem) > dominant_thresh:
+            csz = max(4, min(16, (len(rem) + target_chunks - 1) // target_chunks))
         else:
-            return [list(idxs)]
-        return [idxs[p : p + csz] for p in range(0, len(idxs), csz)]
+            csz = len(rem)
+
+        chunks: list[list[int]] = list(solo_chunks)
+        if coalesce_params and item_nodeids is not None:
+            by_pid: dict[str, list[int]] = {}
+            untagged: list[int] = []
+            for i in rem:
+                pid = _extract_param_id(item_nodeids[i])
+                if pid is not None:
+                    by_pid.setdefault(pid, []).append(i)
+                else:
+                    untagged.append(i)
+            if 1 < len(by_pid) < len(rem):
+                pack_cap = max(2, csz)
+                cur: list[int] = []
+                for grp in by_pid.values():
+                    if len(grp) > pack_cap:
+                        if cur:
+                            chunks.append(cur)
+                            cur = []
+                        chunks.extend(grp[p : p + pack_cap] for p in range(0, len(grp), pack_cap))
+                        continue
+                    if cur and len(cur) + len(grp) > pack_cap:
+                        chunks.append(cur)
+                        cur = []
+                    cur.extend(grp)
+                if cur:
+                    chunks.append(cur)
+                if untagged:
+                    chunks.extend(untagged[p : p + max(1, csz)] for p in range(0, len(untagged), max(1, csz)))
+                return chunks
+        chunks.extend(rem[p : p + max(1, csz)] for p in range(0, len(rem), max(1, csz)))
+        return chunks
 
     std_units: list[tuple[str, list[int]]] = []
     for idxs in stateful_buckets_list:
         std_units.append(("std", list(idxs)))
     for idxs in stateless_cls_list:
-        for chunk in _split_stateless_bucket(idxs):
+        for chunk in _split_stateless_bucket(idxs, coalesce_params=False):
             std_units.append(("std", chunk))
     for f_idxs in free_by_file_list:
-        for chunk in _split_stateless_bucket(f_idxs):
+        for chunk in _split_stateless_bucket(f_idxs, coalesce_params=True):
             std_units.append(("std", chunk))
 
     std_units.sort(key=lambda u: (-sum(_est_item_ms(i) for i in u[1]), -len(u[1])))
@@ -6913,6 +7390,7 @@ def _build_session_and_plan(
     cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
     no_fast_asgi: bool = False,
     extra_cli_args: list[str] | None = None,
+    replay_record: bool = False,
 ) -> dict[str, Any]:
     """Collect once in a fresh Session and build the fixture-scope execution plan."""
     t_col0 = time.perf_counter()
@@ -6929,6 +7407,8 @@ def _build_session_and_plan(
 
     if not _check_pytest_direct_compat():
         disable_direct_call = True
+        allow_symbolic_groups = False
+    if replay_record:
         allow_symbolic_groups = False
 
     _install_fast_asgi_hook(no_fast_asgi=no_fast_asgi)
@@ -7112,12 +7592,13 @@ def _build_session_and_plan(
 
     import_cov: dict[str, set[int]] = {}
     import_branches: dict[str, set[tuple[int, int]]] = {}
+    collection_symbols: set[tuple[str, str]] = set()
     import_cov_ctrl: _ScopedCoverageController | None = None
-    if enable_cov:
+    if enable_cov or replay_record:
         import_cov_ctrl = _ScopedCoverageController(
             root_real=root_real,
             cov_sources=cov_sources,
-            enable_cov=True,
+            enable_cov=enable_cov,
             track_dyn_reach=False,
             active_test_rel=[""],
             cov_hits=import_cov,
@@ -7126,7 +7607,22 @@ def _build_session_and_plan(
             cov_branch=cov_branch,
             branch_arcs=import_branches,
             cov_paths=cov_paths,
+            replay_record=replay_record,
         )
+        if replay_record:
+            def _rec_col_sym(code: types.CodeType, rel: str) -> None:
+                if not rel:
+                    return
+                collection_symbols.add((rel, "<module>"))
+                qn = getattr(code, "co_qualname", None) or getattr(code, "co_name", "")
+                if not qn or qn == "<module>":
+                    return
+                if ".<locals>." in qn:
+                    qn = qn.split(".<locals>.", 1)[0]
+                if qn and not qn.startswith("<"):
+                    collection_symbols.add((rel, qn))
+
+            import_cov_ctrl._replay_observer = _rec_col_sym
         import_cov_ctrl.install()
 
     collection_data_files: dict[str, tuple[int, int]] = {}
@@ -7664,6 +8160,12 @@ def _build_session_and_plan(
         builtins.open = orig_builtin_open  # type: ignore[assignment]
         io.open = orig_io_open  # type: ignore[assignment]
         if import_cov_ctrl is not None:
+            if replay_record:
+                for _mod in list(sys.modules.values()):
+                    if isinstance(_mf := getattr(_mod, "__file__", None), str) and _mf:
+                        _, _, _mrel = import_cov_ctrl._classify(_mf)
+                        if _mrel:
+                            collection_symbols.add((_mrel, "<module>"))
             import_cov_ctrl.uninstall()
         if cfg is not None and detector_plugin is not None:
             try:
@@ -7853,15 +8355,6 @@ def _build_session_and_plan(
         cls_stateful_cache[cache_key] = stateful
         return stateful
 
-    def _xdist_group_name(it: Any) -> str | None:
-        xg_mk = it.get_closest_marker("xdist_group")
-        if xg_mk is None:
-            return None
-        xg_raw = xg_mk.kwargs.get("name")
-        if xg_raw is None and xg_mk.args:
-            xg_raw = xg_mk.args[0]
-        return str(xg_raw) if xg_raw is not None else "default"
-
     has_hypothesis = False
     used_custom_session_fixture = autouse_custom_session
     direct_single = [False] * len(all_items)
@@ -8029,6 +8522,8 @@ def _build_session_and_plan(
     file_counts: dict[str, int] = {}
     item_paths_rel: list[str] = []
     item_is_async: list[bool] = []
+    item_nodeids: list[str] = []
+    item_xgroups: list[str | None] = []
     locked_rel_set: set[str] = {
         _normalize_rel_posix(p, root_real)
         for p in (stateful_order_locked_files or ())
@@ -8037,6 +8532,8 @@ def _build_session_and_plan(
         durations = _load_unit_durations(root)
         item_paths_rel = [_normalize_rel_posix(str(it.path), root_real) for it in all_items]
         item_is_async = [inspect.iscoroutinefunction(getattr(it, "obj", None)) for it in all_items]
+        item_nodeids = [it.nodeid for it in all_items]
+        item_xgroups = [_xdist_group_name(it) for it in all_items]
         for rel_it in item_paths_rel:
             file_counts[rel_it] = file_counts.get(rel_it, 0) + 1
 
@@ -8158,8 +8655,8 @@ def _build_session_and_plan(
             dir_items.sort(key=lambda idxs: 0 if any(_item_in_lf(all_items[i]) for i in idxs) else 1)
         for d_idxs in dir_items:
             tagged_units.append(("std", d_idxs, True))
-    elif mutating_inline_snapshot or eff_dist == "loadfile":
-        # Keep every test in a file on one worker for inline-snapshot safety or `--dist=loadfile`.
+    elif replay_record or mutating_inline_snapshot or eff_dist == "loadfile":
+        # Keep every test in a file on one worker for replay capsules, inline-snapshot safety, or `--dist=loadfile`.
         pinned_paths = {str(all_items[i].path) for i in pinned_w0}
         by_file: dict[str, list[int]] = {}
         new_pinned = []
@@ -8194,6 +8691,8 @@ def _build_session_and_plan(
             "w_eff": w_eff,
             "dominant_thresh": dominant_thresh,
             "front_units": ff_front_units,
+            "item_nodeids": item_nodeids,
+            "item_xgroups": item_xgroups,
         }
         units, durations_mtime_ns = _partition_fine_lpt_units(
             root=root,
@@ -8208,6 +8707,8 @@ def _build_session_and_plan(
             w_eff=w_eff,
             dominant_thresh=dominant_thresh,
             front_units=ff_front_units,
+            item_nodeids=item_nodeids,
+            item_xgroups=item_xgroups,
         )
     else:
         for _, idxs in stateful_buckets.items():
@@ -8360,6 +8861,7 @@ def _build_session_and_plan(
         "collected_test_files": sorted(_COLLECTED_TEST_RELS),
         "import_cov": {k: set(v) for k, v in import_cov.items()},
         "import_branches": {k: set(v) for k, v in import_branches.items()},
+        "collection_symbols": sorted([a, b] for (a, b) in collection_symbols),
         "collection_data_files": dict(collection_data_files),
         "_lpt_repartition_ctx": lpt_repartition_ctx,
         "_durations_mtime_ns": durations_mtime_ns,
@@ -8933,6 +9435,94 @@ def _make_native_timeout_plugin(cfg: Any) -> Any:
     return _RyjinNativeTimeoutPlugin()
 
 
+def _record_item_duration(
+    file_durations_ms: dict[str, float],
+    rel_it: str,
+    it: Any,
+    dt_ms: float,
+) -> None:
+    file_durations_ms[rel_it] = file_durations_ms.get(rel_it, 0.0) + dt_ms
+    nid = getattr(it, "nodeid", "") or ""
+    if nid:
+        fk = _base_fn_key(rel_it, nid)
+        file_durations_ms[fk] = file_durations_ms.get(fk, 0.0) + dt_ms
+        if dt_ms >= 50.0:
+            nk = f"node::{nid}"
+            file_durations_ms[nk] = max(file_durations_ms.get(nk, 0.0), dt_ms)
+    xg = _xdist_group_name(it)
+    if xg:
+        xk = f"xgroup::{xg}"
+        file_durations_ms[xk] = file_durations_ms.get(xk, 0.0) + dt_ms
+
+
+def _clear_item_memory(it: Any) -> None:
+    fa = getattr(it, "funcargs", None)
+    if isinstance(fa, dict) and fa:
+        fa.clear()
+
+
+def _clear_module_requests(items: list[Any], stack_empty: bool) -> None:
+    if not stack_empty:
+        return
+    for done_it in items:
+        try:
+            if getattr(done_it, "_request", None) is not None:
+                done_it._request = None
+        except Exception:
+            pass
+
+
+def _is_env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _make_subproc_zygote_mgr(root: Path, disabled: bool) -> Any:
+    if disabled or _is_env_truthy("RYJIN_NO_SUBPROC_ZYGOTE"):
+        return None
+    try:
+        from ryjin import _subproc_zygote as _sz
+    except Exception:
+        return None
+    if not _sz.is_supported():
+        return None
+    return _sz.SubprocZygoteManager(root, enabled=True)
+
+
+def _install_subproc_zygote_hook(cfg: dict[str, Any] | None) -> Any:
+    if not cfg or not cfg.get("enabled"):
+        return None
+    try:
+        from ryjin import _subproc_zygote as _sz
+    except Exception:
+        return None
+    _sz.install_popen_hook(cfg)
+    return _sz
+
+
+def _new_replay_recorder(
+    root_real: str,
+    test_file: str,
+    cov_ctrl: Any,
+    enable_cov: bool,
+    cov_branch: bool,
+    parent_base: Any,
+    plan: dict[str, Any],
+) -> Any:
+    from ryjin._replay_capsule import CapsuleReplayRecorder
+
+    bt_real = str(parent_base) if parent_base is not None else None
+    return CapsuleReplayRecorder(
+        root_real=root_real,
+        test_file=test_file,
+        cov_ctrl=cov_ctrl,
+        enable_cov=enable_cov,
+        cov_branch=cov_branch,
+        basetemp_real=bt_real,
+        import_cov=plan.get("import_cov") or {},
+        import_branches=plan.get("import_branches") or {},
+    )
+
+
 def _execute_shard_in_current_subinterp(
     plan: dict[str, Any],
     root: Path,
@@ -8970,6 +9560,8 @@ def _execute_shard_in_current_subinterp(
     requested_workers: int = 1,
     cov_branch: bool = False,
     no_fast_asgi: bool = False,
+    subproc_zygote_cfg: dict[str, Any] | None = None,
+    replay_record: bool = False,
 ) -> dict[str, Any]:
     """Runs inside a `PEP 734` sub-interpreter (or `inproc-serial` / `--dap`) with isolated
     `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=1`)."""
@@ -9063,8 +9655,12 @@ def _execute_shard_in_current_subinterp(
         cov_branch=cov_branch,
         branch_arcs=branch_arcs,
         cov_paths=cov_paths,
+        replay_record=replay_record,
+        basetemp=str(parent_base) if parent_base is not None else None,
     )
     cov_ctrl.install()
+    sz_mod = _install_subproc_zygote_hook(subproc_zygote_cfg)
+    replay_capsules: list[dict[str, Any]] = []
     fast_asgi_enabled = (not no_fast_asgi) and os.environ.get("RYJIN_NO_FAST_ASGI") != "1"
     if fast_asgi_enabled:
         _install_fast_asgi_hook(no_fast_asgi=False)
@@ -9307,7 +9903,7 @@ def _execute_shard_in_current_subinterp(
             t_it0 = time.perf_counter()
             prev_fail_len = len(failures)
             prev_ok_total = counts[0] + counts[1] + counts[2]
-            item_hit_project[0] = False
+            cov_ctrl.reset_item_project_hit()
             try:
                 if _can_direct(k):
                     cls_p = it.getparent(Class)
@@ -9406,13 +10002,52 @@ def _execute_shard_in_current_subinterp(
                             os.environ["PYTEST_XDIST_WORKER"] = worker_id_label
             finally:
                 dt_ms = (time.perf_counter() - t_it0) * 1000.0
-                file_durations_ms[rel_it] = file_durations_ms.get(rel_it, 0.0) + dt_ms
+                _record_item_duration(file_durations_ms, rel_it, it, dt_ms)
+                _clear_item_memory(it)
                 if prev_lf_set:
                     if rel_it in prev_lf_set:
                         cleared_lastfailed.add(rel_it)
                     if len(failures) == prev_fail_len and (counts[0] + counts[1] + counts[2]) > prev_ok_total:
                         if it.nodeid in prev_lf_set:
                             cleared_lastfailed.add(it.nodeid)
+
+    def _run_file_unit(indices: list[int], next_after_unit: Any = None) -> None:
+        if not indices:
+            return
+        if not replay_record:
+            run_std_indices(indices, next_after_unit)
+            _clear_module_requests([all_items[idx_m] for idx_m in indices], not sess._setupstate.stack)
+            return
+        groups_by_rel: list[tuple[str, list[int]]] = []
+        for idx_r in indices:
+            r_rel = _normalize_rel_posix(str(all_items[idx_r].path), root_real)
+            if groups_by_rel and groups_by_rel[-1][0] == r_rel:
+                groups_by_rel[-1][1].append(idx_r)
+            else:
+                groups_by_rel.append((r_rel, [idx_r]))
+        for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
+            nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else next_after_unit
+            rec_cap = _new_replay_recorder(root_real, g_rel, cov_ctrl, enable_cov, cov_branch, parent_base, plan)
+            p0, s0, x0, f0 = counts[0], counts[1], counts[2], len(failures)
+            r0, fl0, tc0, pd0 = reruns_total, flaky_total, len(test_cases), len(phase_durations)
+            cl0 = set(cleared_lastfailed)
+            t_cap0 = time.perf_counter()
+            with rec_cap:
+                run_std_indices(g_idxs, nxt_after)
+            replay_capsules.append(
+                rec_cap.build_record(
+                    passed=counts[0] - p0,
+                    failed=len(failures) - f0,
+                    skipped=(counts[1] - s0) + (counts[2] - x0),
+                    reruns=reruns_total - r0,
+                    flaky=flaky_total - fl0,
+                    duration_ms=(time.perf_counter() - t_cap0) * 1000.0,
+                    test_cases=test_cases[tc0:],
+                    cleared_lastfailed=sorted(cleared_lastfailed - cl0),
+                    phase_durations=[[ms, w_s, nid] for ms, w_s, nid in phase_durations[pd0:]],
+                )
+            )
+            _clear_module_requests([all_items[idx_m] for idx_m in g_idxs], not sess._setupstate.stack)
 
     def _next_after_unit(next_u_idx: int) -> Any:
         if next_u_idx < 0 or next_u_idx >= n_units:
@@ -9427,7 +10062,7 @@ def _execute_shard_in_current_subinterp(
         pending_u_idx: int | None = None
         if wid == 0 and pinned_w0 and not _check_abort():
             pending_u_idx = work_q.get()
-            run_std_indices(pinned_w0, _next_after_unit(pending_u_idx))
+            _run_file_unit(pinned_w0, _next_after_unit(pending_u_idx))
             if prog_batcher is not None:
                 prog_batcher.flush(force=True)
 
@@ -9493,7 +10128,7 @@ def _execute_shard_in_current_subinterp(
                             file=rel_vc,
                         )
                 else:
-                    run_std_indices(upayload, _next_after_unit(next_u_idx))
+                    _run_file_unit(upayload, _next_after_unit(next_u_idx))
                 if prog_batcher is not None:
                     prog_batcher.flush(force=True)
                 if devnull_out.tell():
@@ -9523,6 +10158,8 @@ def _execute_shard_in_current_subinterp(
         cfg.pluginmanager.unregister(timeout_plug)
         cfg.pluginmanager.unregister(rec)
         cov_ctrl.uninstall()
+        if sz_mod is not None:
+            sz_mod.install_popen_hook(None)
         if probe_mgr is not None:
             collected_probes = probe_mgr.results()
             probe_mgr.uninstall()
@@ -9578,6 +10215,7 @@ def _execute_shard_in_current_subinterp(
         "cleared_lastfailed": sorted(cleared_lastfailed),
         "phase_durations": [[ms, w_s, nid] for ms, w_s, nid in phase_durations],
         "hidden_durations": hidden_durations[0],
+        "replay_capsules": replay_capsules,
     }
 
 
@@ -9660,6 +10298,7 @@ else:
             cov_paths=[list(g) for g in _ryjin_cov_paths],
             no_fast_asgi=bool(_ryjin_no_fast_asgi),
             extra_cli_args=list(_ryjin_extra_cli_args),
+            replay_record=bool(_ryjin_replay_record),
         )
         _has_tm = ("time_machine" in sys.modules or "_time_machine" in sys.modules)
         _has_django = ("pytest_django" in sys.modules)
@@ -9738,6 +10377,7 @@ else:
                 "collect_skipped_cases": list(_RYJIN_PLAN.get("collect_skipped_cases") or ()),
                 "import_cov": _imp_cov,
                 "import_branches": _imp_br,
+                "collection_symbols": list(_RYJIN_PLAN.get("collection_symbols") or ()),
                 "collection_data_files": _col_data,
             }))
     except BaseException as _exc:
@@ -9788,6 +10428,8 @@ try:
         requested_workers=int(_ryjin_req_workers),
         cov_branch=bool(_ryjin_cov_branch),
         no_fast_asgi=bool(_ryjin_no_fast_asgi),
+        subproc_zygote_cfg=(json.loads(_ryjin_subproc_zygote_cfg_json) if _ryjin_subproc_zygote_cfg_json else None),
+        replay_record=bool(_ryjin_replay_record),
     )
     _ryjin_last_failed = len(_res["failures"])
     _ryjin_res_q.put(_pkl.dumps(_res, protocol=5))
@@ -9872,6 +10514,7 @@ class SubInterpreterPlanPool:
         collected_test_files: list[str] | None = None,
         import_cov: dict[str, set[int]] | None = None,
         import_branches: dict[str, set[tuple[int, int]]] | None = None,
+        collection_symbols: list[list[str]] | None = None,
         collection_data_files: dict[str, tuple[int, int]] | None = None,
         collect_skipped_cases: list[dict[str, Any]] | None = None,
         has_conftest_report_header: bool = False,
@@ -9900,6 +10543,7 @@ class SubInterpreterPlanPool:
         self.import_branches: dict[str, set[tuple[int, int]]] = {
             k: set(v) for k, v in (import_branches or {}).items()
         }
+        self.collection_symbols: list[list[str]] = [list(p) for p in (collection_symbols or ())]
         self.collection_data_files: dict[str, tuple[int, int]] = dict(collection_data_files or {})
         self._retain_interps: set[int] = set()
         self.closed = False
@@ -9956,6 +10600,7 @@ class SubInterpreterPlanPool:
         cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
         no_fast_asgi: bool = False,
         extra_cli_args: list[str] | None = None,
+        replay_record: bool = False,
     ) -> tuple[SubInterpreterPlanPool | None, dict[str, Any] | None, str | None]:
         """Creates and boots `PEP 734` sub-interpreters with serialized `i0` initialization.
         Returns `(pool, collection_error_response, fallback_reason)`."""
@@ -10051,6 +10696,7 @@ class SubInterpreterPlanPool:
             "_ryjin_cov_paths": tuple(tuple(g) for g in (cov_paths or ())),
             "_ryjin_no_fast_asgi": bool(no_fast_asgi),
             "_ryjin_extra_cli_args": tuple(extra_cli_args or ()),
+            "_ryjin_replay_record": bool(replay_record),
             "_ryjin_boot_q": boot_q,
         }
 
@@ -10171,6 +10817,7 @@ class SubInterpreterPlanPool:
                 collected_test_files=list(meta0.get("collected_test_files") or ()),
                 import_cov=imp_cov_0,
                 import_branches=imp_br_0,
+                collection_symbols=list(meta0.get("collection_symbols") or ()),
                 collection_data_files=col_data_0,
                 collect_skipped_cases=list(meta0.get("collect_skipped_cases") or ()),
                 has_conftest_report_header=bool(meta0.get("has_conftest_report_header", False)),
@@ -10217,6 +10864,9 @@ class SubInterpreterPlanPool:
         durations_min: float = 0.005,
         cov_branch: bool = False,
         no_fast_asgi: bool = False,
+        subproc_zygote_cfg: dict[str, Any] | None = None,
+        replay_record: bool = False,
+        subproc_zygote_mgr: Any = None,
     ) -> dict[str, Any]:
         assert _pep734_ci is not None
         active_interps = list(self.interps)
@@ -10291,6 +10941,10 @@ class SubInterpreterPlanPool:
                 "direct_cases": 0,
                 "maxfail_reached": False,
                 "cleared_lastfailed": [],
+                "phase_durations": [],
+                "hidden_durations": 0,
+                "replay_capsules": [],
+                "replay_collection_symbols": list(self.collection_symbols),
                 "report_header_lines": header_lines_0,
                 "terminal_summary_lines": summary_lines_0,
             }
@@ -10359,6 +11013,7 @@ class SubInterpreterPlanPool:
         all_snapshot_updates: list[dict[str, Any]] = []
         all_test_cases: list[dict[str, Any]] = []
         all_phase_durs: list[list[Any]] = []
+        all_replay_capsules: list[dict[str, Any]] = []
         tot_hidden_durs = 0
         tot_pass = 0
         tot_skip = 0
@@ -10384,6 +11039,8 @@ class SubInterpreterPlanPool:
         run_uid = uuid.uuid4().hex
         timed_out_flag = False
         try:
+            if subproc_zygote_mgr is not None:
+                subproc_zygote_mgr.start_control_loop()
             with spool_env:
                 def _drive(interp: Any, wid: int) -> None:
                     try:
@@ -10396,6 +11053,10 @@ class SubInterpreterPlanPool:
                             _ryjin_use_cov=enable_cov,
                             _ryjin_cov_branch=bool(cov_branch),
                             _ryjin_no_fast_asgi=bool(no_fast_asgi),
+                            _ryjin_subproc_zygote_cfg_json=(
+                                json.dumps(subproc_zygote_cfg) if subproc_zygote_cfg is not None else ""
+                            ),
+                            _ryjin_replay_record=bool(replay_record),
                             _ryjin_track_dyn_reach=track_dyn_reach,
                             _ryjin_llm=llm,
                             _ryjin_llm_full_tb=llm_full_tb,
@@ -10478,6 +11139,7 @@ class SubInterpreterPlanPool:
                     all_snapshot_updates.extend(part.get("snapshot_updates") or ())
                     all_test_cases.extend(part.get("test_cases") or ())
                     all_phase_durs.extend(part.get("phase_durations") or ())
+                    all_replay_capsules.extend(part.get("replay_capsules") or ())
                     tot_hidden_durs += int(part.get("hidden_durations", 0))
 
                 # Run custom `pytest_sessionfinish` hooks sequentially after worker threads join.
@@ -10547,6 +11209,8 @@ class SubInterpreterPlanPool:
                     pass
             if prog_thread is not None:
                 prog_thread.join(timeout=5.0)
+            if subproc_zygote_mgr is not None:
+                subproc_zygote_mgr.stop_control_loop()
 
         if finalize_and_close and not process_exiting:
             self.close()
@@ -10590,6 +11254,8 @@ class SubInterpreterPlanPool:
             "collected_test_files": list(self.collected_test_files),
             "phase_durations": all_phase_durs,
             "hidden_durations": tot_hidden_durs,
+            "replay_capsules": all_replay_capsules,
+            "replay_collection_symbols": list(self.collection_symbols),
             "report_header_lines": header_lines,
             "terminal_summary_lines": summary_lines,
         }
@@ -10925,6 +11591,8 @@ def _execute_plan_spawned(
         "enable_cov": enable_cov,
         "cov_branch": cov_branch,
         "no_fast_asgi": no_fast_asgi,
+        "subproc_zygote_cfg": opts.get("subproc_zygote_cfg"),
+        "replay_record": bool(opts.get("replay_record", False)),
         "extra_cli_args": list(opts.get("extra_cli_args") or ()),
         "cov_sources": list(opts.get("cov_sources") or ()),
         "cov_paths": [list(g) for g in (opts.get("cov_paths") or ())],
@@ -10981,6 +11649,7 @@ def _execute_plan_spawned(
     all_snapshot_updates: list[dict[str, Any]] = []
     all_test_cases: list[dict[str, Any]] = []
     all_phase_durs: list[list[Any]] = []
+    all_replay_capsules: list[dict[str, Any]] = []
     tot_hidden_durs = 0
     all_failures: list[dict[str, Any]] = []
     worker_errors: list[str] = []
@@ -10993,7 +11662,10 @@ def _execute_plan_spawned(
     timed_out_resp: dict[str, Any] | None = None
     host_script = str(Path(__file__).resolve())
 
+    subproc_zygote_mgr = opts.get("subproc_zygote_mgr")
     try:
+        if subproc_zygote_mgr is not None:
+            subproc_zygote_mgr.start_control_loop()
         with spool_env:
             for w in range(actual_workers):
                 wf = os.path.join(tmp_dir, f"w{w}.pkl")
@@ -11088,10 +11760,13 @@ def _execute_plan_spawned(
                     all_snapshot_updates.extend(part.get("snapshot_updates") or ())
                     all_test_cases.extend(part.get("test_cases") or ())
                     all_phase_durs.extend(part.get("phase_durations") or ())
+                    all_replay_capsules.extend(part.get("replay_capsules") or ())
                     tot_hidden_durs += int(part.get("hidden_durations", 0))
 
                 spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
     finally:
+        if subproc_zygote_mgr is not None:
+            subproc_zygote_mgr.stop_control_loop()
         stop_srv.set()
         try:
             srv.close()
@@ -11162,6 +11837,8 @@ def _execute_plan_spawned(
         "collected_test_files": list(plan.get("collected_test_files") or ()),
         "phase_durations": all_phase_durs,
         "hidden_durations": tot_hidden_durs,
+        "replay_capsules": all_replay_capsules,
+        "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
         "report_header_lines": report_header_lines,
         "terminal_summary_lines": terminal_summary_lines,
     }
@@ -11256,6 +11933,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         cov_paths=list(spec.get("cov_paths") or ()),
         no_fast_asgi=bool(spec.get("no_fast_asgi", False)),
         extra_cli_args=list(spec.get("extra_cli_args") or ()),
+        replay_record=bool(spec.get("replay_record", False)),
     )
     if plan["collection_failed"]:
         raise RuntimeError("collection failed inside spawn worker")
@@ -11383,6 +12061,8 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             requested_workers=requested_workers,
             cov_branch=bool(spec.get("cov_branch", False)),
             no_fast_asgi=bool(spec.get("no_fast_asgi", False)),
+            subproc_zygote_cfg=spec.get("subproc_zygote_cfg"),
+            replay_record=bool(spec.get("replay_record", False)),
         )
         if spec.get("enable_cov"):
             for fn, lines in (plan.get("import_cov") or {}).items():
@@ -11454,6 +12134,9 @@ def _execute_plan_forked(
     durations_min: float = 0.005,
     cov_branch: bool = False,
     no_fast_asgi: bool = False,
+    subproc_zygote_cfg: dict[str, Any] | None = None,
+    replay_record: bool = False,
+    subproc_zygote_mgr: Any = None,
 ) -> dict[str, Any]:
     t_exec0 = time.perf_counter()
     root_real = os.path.realpath(str(root))
@@ -11581,6 +12264,8 @@ def _execute_plan_forked(
             cov_paths=cov_paths,
         )
         with spool_env:
+            if subproc_zygote_mgr is not None:
+                subproc_zygote_mgr.start_control_loop()
             if timeout_sec is not None:
                 result_box: list[dict[str, Any]] = []
                 err_box: list[BaseException] = []
@@ -11619,6 +12304,8 @@ def _execute_plan_forked(
                                 requested_workers=requested_workers,
                                 cov_branch=cov_branch,
                                 no_fast_asgi=no_fast_asgi,
+                                subproc_zygote_cfg=subproc_zygote_cfg,
+                                replay_record=replay_record,
                             )
                         )
                     except BaseException as exc:
@@ -11673,6 +12360,8 @@ def _execute_plan_forked(
                     requested_workers=requested_workers,
                     cov_branch=cov_branch,
                     no_fast_asgi=no_fast_asgi,
+                    subproc_zygote_cfg=subproc_zygote_cfg,
+                    replay_record=replay_record,
                 )
 
             merged_cov_s: dict[str, set[int]] = (
@@ -11691,6 +12380,8 @@ def _execute_plan_forked(
                 k: set(v) for k, v in (part.get("dyn_reach") or {}).items()
             }
             spool_env.merge_into(merged_cov_s, merged_reach_s, merged_branches_s if cov_branch else None)
+            if subproc_zygote_mgr is not None:
+                subproc_zygote_mgr.stop_control_loop()
 
         cov_file_lines_s = _normalize_cov_hits(merged_cov_s, root_real) if enable_cov else {}
         branch_arcs_s = (
@@ -11729,6 +12420,8 @@ def _execute_plan_forked(
             "collected_test_files": list(plan.get("collected_test_files") or ()),
             "phase_durations": list(part.get("phase_durations") or ()),
             "hidden_durations": int(part.get("hidden_durations", 0)),
+            "replay_capsules": list(part.get("replay_capsules") or ()),
+            "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
             "report_header_lines": list(plan.get("report_header_lines") or ()),
             "terminal_summary_lines": list(part.get("terminal_summary_lines") or ()),
         }
@@ -11804,6 +12497,7 @@ def _execute_plan_forked(
     all_snapshot_updates: list[dict[str, Any]] = []
     all_test_cases: list[dict[str, Any]] = []
     all_phase_durs: list[list[Any]] = []
+    all_replay_capsules: list[dict[str, Any]] = []
     tot_hidden_durs = 0
     worker_errors: list[str] = []
     timed_out_resp: dict[str, Any] | None = None
@@ -11825,12 +12519,18 @@ def _execute_plan_forked(
 
             sys.stdout.flush()
             sys.stderr.flush()
+            sz_ctrl_fd = subproc_zygote_mgr.ctrl_fileno() if subproc_zygote_mgr is not None else None
 
             for w in range(actual_workers):
                 wf = os.path.join(tmp_dir, f"w{w}.pkl")
                 w_files.append(wf)
                 pid = os.fork()
                 if pid == 0:
+                    if sz_ctrl_fd is not None:
+                        try:
+                            os.close(sz_ctrl_fd)
+                        except OSError:
+                            pass
                     lf = None
                     probe_mgr: _RyjinProbeManager | None = None
                     cov_ctrl: _ScopedCoverageController | None = None
@@ -11907,8 +12607,12 @@ def _execute_plan_forked(
                             cov_branch=cov_branch,
                             branch_arcs=branch_arcs,
                             cov_paths=cov_paths,
+                            replay_record=replay_record,
+                            basetemp=str(parent_base) if parent_base is not None else None,
                         )
                         cov_ctrl.install()
+                        sz_mod = _install_subproc_zygote_hook(subproc_zygote_cfg)
+                        replay_capsules: list[dict[str, Any]] = []
                         fast_asgi_enabled = (not no_fast_asgi) and os.environ.get("RYJIN_NO_FAST_ASGI") != "1"
                         if fast_asgi_enabled:
                             _install_fast_asgi_hook(no_fast_asgi=False)
@@ -12157,7 +12861,7 @@ def _execute_plan_forked(
                                 t_it0 = time.perf_counter()
                                 prev_fail_len = len(failures)
                                 prev_ok_total = counts[0] + counts[1] + counts[2]
-                                item_hit_project[0] = False
+                                cov_ctrl.reset_item_project_hit()
                                 try:
                                     if _can_direct(k):
                                         cls_p = it.getparent(Class)
@@ -12261,7 +12965,8 @@ def _execute_plan_forked(
                                                 os.environ["PYTEST_XDIST_WORKER"] = wid_label
                                 finally:
                                     dt_ms = (time.perf_counter() - t_it0) * 1000.0
-                                    file_durations_ms[rel_it] = file_durations_ms.get(rel_it, 0.0) + dt_ms
+                                    _record_item_duration(file_durations_ms, rel_it, it, dt_ms)
+                                    _clear_item_memory(it)
                                     if prev_lf_set:
                                         if rel_it in prev_lf_set:
                                             cleared_lastfailed.add(rel_it)
@@ -12269,10 +12974,48 @@ def _execute_plan_forked(
                                             if it.nodeid in prev_lf_set:
                                                 cleared_lastfailed.add(it.nodeid)
 
+                        def _run_file_unit_f(indices: list[int], unit_next: Any = None) -> None:
+                            if not indices:
+                                return
+                            if not replay_record:
+                                run_std_indices(indices, unit_next)
+                                _clear_module_requests([all_items[idx_m] for idx_m in indices], not sess._setupstate.stack)
+                                return
+                            groups_by_rel: list[tuple[str, list[int]]] = []
+                            for idx_r in indices:
+                                r_rel = _normalize_rel_posix(str(all_items[idx_r].path), root_real)
+                                if groups_by_rel and groups_by_rel[-1][0] == r_rel:
+                                    groups_by_rel[-1][1].append(idx_r)
+                                else:
+                                    groups_by_rel.append((r_rel, [idx_r]))
+                            for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
+                                nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else unit_next
+                                rec_cap = _new_replay_recorder(root_real, g_rel, cov_ctrl, enable_cov, cov_branch, parent_base, plan)
+                                p0, s0, x0, f0 = counts[0], counts[1], counts[2], len(failures)
+                                r0, fl0, tc0, pd0 = reruns_total, flaky_total, len(test_cases), len(phase_durations)
+                                cl0 = set(cleared_lastfailed)
+                                t_cap0 = time.perf_counter()
+                                with rec_cap:
+                                    run_std_indices(g_idxs, nxt_after)
+                                replay_capsules.append(
+                                    rec_cap.build_record(
+                                        passed=counts[0] - p0,
+                                        failed=len(failures) - f0,
+                                        skipped=(counts[1] - s0) + (counts[2] - x0),
+                                        reruns=reruns_total - r0,
+                                        flaky=flaky_total - fl0,
+                                        duration_ms=(time.perf_counter() - t_cap0) * 1000.0,
+                                        test_cases=test_cases[tc0:],
+                                        cleared_lastfailed=sorted(cleared_lastfailed - cl0),
+                                        phase_durations=[[ms, w_s, nid] for ms, w_s, nid in phase_durations[pd0:]],
+                                    )
+                                )
+                                _clear_module_requests([all_items[idx_m] for idx_m in g_idxs], not sess._setupstate.stack)
+
                         pending_u: int | None = None
                         if w == 0 and pinned_w0 and not _check_abort():
                             pending_u = claim_unit()
-                            run_std_indices(pinned_w0, next_after_unit(pending_u))
+                            _run_file_unit_f(pinned_w0, next_after_unit(pending_u))
                             if prog_batcher is not None:
                                 prog_batcher.flush(force=True)
 
@@ -12337,7 +13080,7 @@ def _execute_plan_forked(
                                         devnull_err.seek(0)
                                         devnull_err.truncate(0)
                             else:
-                                run_std_indices(upayload, next_after_unit(next_u))
+                                _run_file_unit_f(upayload, next_after_unit(next_u))
                             if prog_batcher is not None:
                                 prog_batcher.flush(force=True)
                             if _check_abort():
@@ -12360,6 +13103,8 @@ def _execute_plan_forked(
                         if cov_ctrl is not None:
                             cov_ctrl.uninstall()
                             cov_ctrl = None
+                        if sz_mod is not None:
+                            sz_mod.install_popen_hook(None)
                         if probe_mgr is not None:
                             collected_probes = probe_mgr.results()
                             probe_mgr.uninstall()
@@ -12419,6 +13164,7 @@ def _execute_plan_forked(
                                 sorted(cleared_lastfailed),
                                 [[ms, w_s, nid] for ms, w_s, nid in phase_durations],
                                 hidden_durations[0],
+                                replay_capsules,
                             ))
                         )
                         os._exit(0)
@@ -12462,7 +13208,9 @@ def _execute_plan_forked(
             if prog_w_fd >= 0:
                 os.close(prog_w_fd)
                 prog_w_fd = -1
-            # Start the reader thread only after every `os.fork()` completes so workers fork single-threaded.
+            # Start background threads only after every `os.fork()` completes so workers fork single-threaded.
+            if subproc_zygote_mgr is not None:
+                subproc_zygote_mgr.start_control_loop()
             if prog_r_fd >= 0:
                 read_fd = prog_r_fd
                 prog_r_fd = -1
@@ -12565,6 +13313,7 @@ def _execute_plan_forked(
                             c_cleared_lf,
                             c_phase_durs,
                             c_hidden_durs,
+                            c_replay_caps,
                         ) = pickle.loads(p_w.read_bytes())
                     except Exception as exc:
                         worker_errors.append(f"worker {w} (pid={pid}) wrote invalid result: {exc}")
@@ -12589,9 +13338,12 @@ def _execute_plan_forked(
                     all_test_cases.extend(ctcs)
                     all_phase_durs.extend(c_phase_durs or ())
                     tot_hidden_durs += int(c_hidden_durs or 0)
+                    all_replay_capsules.extend(c_replay_caps or ())
 
                 spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
     finally:
+        if subproc_zygote_mgr is not None:
+            subproc_zygote_mgr.stop_control_loop()
         if prog_w_fd >= 0:
             try:
                 os.close(prog_w_fd)
@@ -12678,6 +13430,8 @@ def _execute_plan_forked(
         "collected_test_files": list(plan.get("collected_test_files") or ()),
         "phase_durations": all_phase_durs,
         "hidden_durations": tot_hidden_durs,
+        "replay_capsules": all_replay_capsules,
+        "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
         "report_header_lines": report_header_lines,
         "terminal_summary_lines": terminal_summary_lines,
     }
@@ -13007,6 +13761,8 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "enable_cov": bool(req.get("cov", False)),
         "cov_branch": bool(req.get("cov_branch", False)),
         "no_fast_asgi": bool(req.get("no_fast_asgi", False)),
+        "no_subproc_zygote": bool(req.get("no_subproc_zygote", False)) or _is_env_truthy("RYJIN_NO_SUBPROC_ZYGOTE"),
+        "replay_record": bool(req.get("replay_record", False)),
         "extra_cli_args": extra_cli_args,
         "cov_sources": list(req.get("cov_sources") or []),
         "cov_paths": [list(g) for g in (req.get("cov_paths") or []) if isinstance(g, list)],
@@ -13100,6 +13856,35 @@ def _serve_loop(
         k: v for k, v in os.environ.items() if k not in _DAEMON_INTERNAL_ENV_KEYS
     }
     last_caller_env: dict[str, str] | None = None
+    subproc_zygote_mgr: list[Any] = [None]
+
+    def _ensure_sz_mgr_and_cfg(disabled: bool) -> tuple[Any, dict[str, Any] | None]:
+        if disabled or _is_env_truthy("RYJIN_NO_SUBPROC_ZYGOTE"):
+            return None, None
+        mgr = subproc_zygote_mgr[0]
+        if mgr is None:
+            mgr = _make_subproc_zygote_mgr(root, disabled=False)
+            subproc_zygote_mgr[0] = mgr
+        if mgr is None:
+            return None, None
+        return mgr, mgr.prepare_config()
+
+    def _restart_sz_project() -> None:
+        mgr = subproc_zygote_mgr[0]
+        if mgr is not None:
+            try:
+                mgr.restart_project_server()
+            except Exception:
+                pass
+
+    def _close_sz_mgr() -> None:
+        mgr = subproc_zygote_mgr[0]
+        if mgr is not None:
+            subproc_zygote_mgr[0] = None
+            try:
+                mgr.close()
+            except Exception:
+                pass
     try:
         idle_ttl_sec = float(os.environ.get("RYJIN_DAEMON_IDLE_TTL", "900"))
     except ValueError:
@@ -13277,6 +14062,7 @@ def _serve_loop(
                 cov_paths=spec_opts["cov_paths"],
                 no_fast_asgi=spec_opts["no_fast_asgi"],
                 extra_cli_args=spec_opts["extra_cli_args"],
+                replay_record=spec_opts["replay_record"],
             )
             if col_err_resp is not None or pool is None:
                 if pool is not None:
@@ -13314,6 +14100,7 @@ def _serve_loop(
     def _cleanup(*_: Any) -> None:
         _harvest_bg_prewarm(install_if_match=False)
         _close_all_subinterp_pools()
+        _close_sz_mgr()
         try:
             srv.close()
         except Exception:
@@ -13489,11 +14276,15 @@ def _serve_loop(
                         evicted = _evict_changed_first_party_modules(root, manifest, new_manifest)
                         plan_cache.clear()
                         _close_all_subinterp_pools()
+                        _restart_sz_project()
                         pep734_incompatible_keys.clear()
                         manifest = new_manifest
                         manifest_gen += 1
 
                     opts = _extract_run_options(root, req)
+                    _sz_mgr, _sz_cfg = _ensure_sz_mgr_and_cfg(opts["no_subproc_zygote"])
+                    opts["subproc_zygote_mgr"] = _sz_mgr
+                    opts["subproc_zygote_cfg"] = _sz_cfg
                     raw_caller_env = req.get("caller_env")
                     caller_env_changed = False
                     if isinstance(raw_caller_env, dict):
@@ -13537,6 +14328,7 @@ def _serve_loop(
                             evicted = _evict_all_first_party_modules(root)
                         plan_cache.clear()
                         _close_all_subinterp_pools()
+                        _restart_sz_project()
                         pep734_incompatible_keys.clear()
                         manifest_gen += 1
                     cache_key = (
@@ -13593,6 +14385,7 @@ def _serve_loop(
                         opts["capture_durations"],
                         opts["requested_backend"],
                         tuple(opts["extra_cli_args"]),
+                        opts["replay_record"],
                     )
                     # Check whether any non-`.py` data files read during prior collection changed.
                     cached_fork_plan = plan_cache.get(cache_key)
@@ -13687,6 +14480,7 @@ def _serve_loop(
                                 cov_paths=opts["cov_paths"],
                                 no_fast_asgi=opts["no_fast_asgi"],
                                 extra_cli_args=opts["extra_cli_args"],
+                                replay_record=opts["replay_record"],
                             )
                             if col_err_resp is not None:
                                 if opts["llm"] and not opts["llm_full_tb"]:
@@ -13737,6 +14531,9 @@ def _serve_loop(
                                 durations_min=opts["durations_min"],
                                 cov_branch=opts["cov_branch"],
                                 no_fast_asgi=opts["no_fast_asgi"],
+                                subproc_zygote_cfg=opts["subproc_zygote_cfg"],
+                                replay_record=opts["replay_record"],
+                                subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                             )
                             if not res.get("timed_out") and can_prewarm_standby:
                                 last_pep734_opts = dict(opts)
@@ -13812,6 +14609,7 @@ def _serve_loop(
                                 cov_paths=opts["cov_paths"],
                                 no_fast_asgi=opts["no_fast_asgi"],
                                 extra_cli_args=opts["extra_cli_args"],
+                                replay_record=opts["replay_record"],
                             )
                             res = _execute_plan_spawned(
                                 root,
@@ -13896,6 +14694,7 @@ def _serve_loop(
                                     cov_paths=opts["cov_paths"],
                                     no_fast_asgi=opts["no_fast_asgi"],
                                     extra_cli_args=opts["extra_cli_args"],
+                                    replay_record=opts["replay_record"],
                                 )
                                 if (
                                     not plan["collection_failed"]
@@ -13944,6 +14743,9 @@ def _serve_loop(
                                     durations_min=opts["durations_min"],
                                     cov_branch=opts["cov_branch"],
                                     no_fast_asgi=opts["no_fast_asgi"],
+                                    subproc_zygote_cfg=opts["subproc_zygote_cfg"],
+                                    replay_record=opts["replay_record"],
+                                    subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                                 )
                         if fallback_reason:
                             res["fallback_reason"] = fallback_reason
@@ -14018,8 +14820,12 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
     orig_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
     root = Path(root_dir).resolve()
     req = json.loads(sys.stdin.read())
+    cold_sz_mgr: Any = None
     try:
         opts = _extract_run_options(root, req)
+        cold_sz_mgr = _make_subproc_zygote_mgr(root, opts["no_subproc_zygote"])
+        opts["subproc_zygote_mgr"] = cold_sz_mgr
+        opts["subproc_zygote_cfg"] = cold_sz_mgr.prepare_config() if cold_sz_mgr is not None else None
         emit_progress: Any = None
         if opts["stream_progress"]:
             send_lock = threading.Lock()
@@ -14102,6 +14908,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 cov_paths=opts["cov_paths"],
                 no_fast_asgi=opts["no_fast_asgi"],
                 extra_cli_args=opts["extra_cli_args"],
+                replay_record=opts["replay_record"],
             )
             if col_err_resp is not None:
                 if opts["llm"] and not opts["llm_full_tb"]:
@@ -14140,6 +14947,9 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     durations_min=opts["durations_min"],
                     cov_branch=opts["cov_branch"],
                     no_fast_asgi=opts["no_fast_asgi"],
+                    subproc_zygote_cfg=opts["subproc_zygote_cfg"],
+                    replay_record=opts["replay_record"],
+                    subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                 )
             else:
                 fallback_reason = fb_err
@@ -14209,6 +15019,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 cov_paths=opts["cov_paths"],
                 no_fast_asgi=opts["no_fast_asgi"],
                 extra_cli_args=opts["extra_cli_args"],
+                replay_record=opts["replay_record"],
             )
             if use_spawn or _torch_cuda_initialized():
                 res = _execute_plan_spawned(
@@ -14249,6 +15060,9 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     durations_min=opts["durations_min"],
                     cov_branch=opts["cov_branch"],
                     no_fast_asgi=opts["no_fast_asgi"],
+                    subproc_zygote_cfg=opts["subproc_zygote_cfg"],
+                    replay_record=opts["replay_record"],
+                    subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                 )
             if fallback_reason:
                 res["fallback_reason"] = fallback_reason
@@ -14258,6 +15072,12 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
         res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     except Exception as exc:
         res = {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"}
+    finally:
+        if cold_sz_mgr is not None:
+            try:
+                cold_sz_mgr.close()
+            except Exception:
+                pass
     Path(resp_path).write_text(json.dumps(res, ensure_ascii=False))
     try:
         orig_stdout.flush()

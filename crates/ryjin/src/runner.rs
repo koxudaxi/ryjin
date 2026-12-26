@@ -86,7 +86,11 @@ pub fn persist_unit_durations(root: &Path, resp: &Value) {
         .unwrap_or_default();
     for (k, v) in obj {
         if let Some(ms) = v.as_f64() {
-            merged.insert(k.clone(), ms);
+            if ms.is_finite() && ms > 0.0 {
+                merged.insert(k.clone(), ms);
+            } else {
+                merged.remove(k);
+            }
         }
     }
     if let Some(parent) = path.parent() {
@@ -153,6 +157,7 @@ pub struct SuiteRunInput<'a> {
     pub eff_lfnf: &'a str,
     pub emit_test_cases: bool,
     pub track_dyn_reach: bool,
+    pub replay_record: bool,
     pub cache_dir: &'a str,
     pub allow_pytest_cache: bool,
     pub python_files: Option<&'a [String]>,
@@ -409,7 +414,18 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     if let Some(ref fp) = dist_info_fp {
         req_payload["dist_info_fingerprint"] = json!(fp);
     }
+    let no_subproc_zygote = cfg.no_subproc_zygote
+        || std::env::var("RYJIN_NO_SUBPROC_ZYGOTE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
     req_payload["no_fast_asgi"] = json!(no_fast_asgi);
+    req_payload["no_subproc_zygote"] = json!(no_subproc_zygote);
+    req_payload["replay_record"] = json!(input.replay_record);
     req_payload["idle_ttl_sec"] = json!(cfg.daemon_ttl_sec);
     let run_cold = daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
     let starting_daemon = !run_cold && !daemon::endpoint_for(input.root, py_override).exists();
