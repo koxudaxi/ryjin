@@ -87,6 +87,11 @@ pub struct RunConfig {
     pub reruns_delay: f64,
     pub only_rerun: Vec<String>,
     pub timeout_sec: Option<f64>,
+    pub maxfail: Option<usize>,
+    pub last_failed: bool,
+    pub failed_first: bool,
+    pub last_failed_no_failures: Option<String>,
+    pub cache_clear: bool,
     pub shard: Option<(usize, usize)>,
     pub randomly_seed: Option<RandomlySeed>,
     pub llm: bool,
@@ -136,6 +141,11 @@ impl Default for RunConfig {
             reruns_delay: 0.0,
             only_rerun: Vec::new(),
             timeout_sec: None,
+            maxfail: None,
+            last_failed: false,
+            failed_first: false,
+            last_failed_no_failures: None,
+            cache_clear: false,
             shard: None,
             randomly_seed: None,
             llm: false,
@@ -215,6 +225,21 @@ fn parse_randomly_seed(raw: &str) -> Result<RandomlySeed> {
     }
 }
 
+fn parse_maxfail(raw: &str) -> Result<usize> {
+    raw.trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --maxfail integer `{raw}`"))
+}
+
+fn parse_lfnf(raw: &str) -> Result<String> {
+    let v = raw.trim();
+    if matches!(v, "all" | "none") {
+        Ok(v.to_string())
+    } else {
+        bail!("invalid --last-failed-no-failures `{v}`: expected all or none");
+    }
+}
+
 fn is_passthrough_exact_flag(arg: &str) -> bool {
     matches!(
         arg,
@@ -228,10 +253,6 @@ fn is_passthrough_exact_flag(arg: &str) -> bool {
             | "--doctest-modules"
             | "--collect-only"
             | "--co"
-            | "--lf"
-            | "--last-failed"
-            | "--ff"
-            | "--failed-first"
             | "--nf"
             | "--new-first"
             | "--sw"
@@ -241,7 +262,6 @@ fn is_passthrough_exact_flag(arg: &str) -> bool {
             | "--setup-show"
             | "--setup-plan"
             | "--setup-only"
-            | "--cache-clear"
             | "--cache-show"
     ) || arg.starts_with("--pdbcls")
         || arg.starts_with("--doctest-")
@@ -380,12 +400,9 @@ fn is_benign_pytest_flag(arg: &str) -> bool {
             | "--verbose"
             | "--strict-markers"
             | "--strict-config"
-            | "-x"
-            | "--exitfirst"
             | "--no-header"
             | "--no-summary"
     ) || arg.starts_with("--color=")
-        || arg.starts_with("--maxfail=")
         || arg.starts_with("--tb=")
         || arg.starts_with("--durations=")
         || arg.starts_with("--durations-min=")
@@ -529,6 +546,14 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 }
                 cfg.timeout_sec = Some(v);
             }
+            "-x" | "--exitfirst" => cfg.maxfail = Some(1),
+            "--maxfail" => cfg.maxfail = Some(parse_maxfail(next_value(raw, &mut i, arg)?)?),
+            "--lf" | "--last-failed" => cfg.last_failed = true,
+            "--ff" | "--failed-first" => cfg.failed_first = true,
+            "--lfnf" | "--last-failed-no-failures" => {
+                cfg.last_failed_no_failures = Some(parse_lfnf(next_value(raw, &mut i, arg)?)?);
+            }
+            "--cache-clear" => cfg.cache_clear = true,
             "--shard" => cfg.shard = Some(parse_shard(next_value(raw, &mut i, arg)?)?),
             "--splits" => {
                 let n: usize = next_value(raw, &mut i, arg)?
@@ -681,6 +706,13 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                         bail!("--timeout must be a positive finite number of seconds");
                     }
                     cfg.timeout_sec = Some(secs);
+                } else if let Some(v) = arg.strip_prefix("--maxfail=") {
+                    cfg.maxfail = Some(parse_maxfail(v)?);
+                } else if let Some(v) = arg
+                    .strip_prefix("--lfnf=")
+                    .or_else(|| arg.strip_prefix("--last-failed-no-failures="))
+                {
+                    cfg.last_failed_no_failures = Some(parse_lfnf(v)?);
                 } else if let Some(v) = arg.strip_prefix("--shard=") {
                     cfg.shard = Some(parse_shard(v)?);
                 } else if let Some(v) = arg.strip_prefix("--splits=") {
@@ -802,6 +834,12 @@ pub fn print_run_help() {
                --cov-report <SPEC>      term | term-missing | xml[:PATH] | lcov[:PATH] | json[:PATH]\n\
                --cov-fail-under <PCT>   Fail when total coverage is below PCT\n\
                --timeout <SEC>          Hard wall-clock execution timeout\n\
+           -x, --exitfirst              Exit instantly on first error or failed test\n\
+               --maxfail <N>            Exit after first N failures or errors (0 disables)\n\
+               --lf, --last-failed      Rerun only the tests that failed at the last run\n\
+               --ff, --failed-first     Run failed tests first, then the remaining tests\n\
+               --lfnf <all|none>        Action when no tests failed previously (alias: --last-failed-no-failures)\n\
+               --cache-clear            Remove all cache contents at start of test run\n\
                --shard <M/N>            Run 1-indexed shard M of N (duration-weighted)\n\
                --splits <N> --group <M> pytest-split compatible alias for --shard M/N\n\
                --randomly-seed <SEED>   Deterministic shuffle preserving stateful module order\n\
@@ -1038,5 +1076,92 @@ mod tests {
         assert!(!pytest_args.iter().any(|a| a.starts_with("--progress")));
         assert!(!pytest_args.contains(&"--no-progress".to_string()));
         assert!(!pytest_args.contains(&"always".to_string()));
+    }
+
+    #[test]
+    fn parse_run_args_handles_maxfail_lastfailed_and_cache_clear() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let RunMode::Native(c1) = parse_run_args(&s(&[
+            "-x",
+            "--lf",
+            "--ff",
+            "--lfnf=none",
+            "--cache-clear",
+            "tests/",
+        ]))
+        .unwrap() else {
+            panic!("expected native");
+        };
+        assert_eq!(c1.maxfail, Some(1));
+        assert!(c1.last_failed && c1.failed_first && c1.cache_clear);
+        assert_eq!(c1.last_failed_no_failures.as_deref(), Some("none"));
+
+        let RunMode::Native(c2) = parse_run_args(&s(&[
+            "--exitfirst",
+            "--maxfail=0",
+            "--last-failed",
+            "--failed-first",
+            "--lfnf",
+            "all",
+        ]))
+        .unwrap() else {
+            panic!("expected native");
+        };
+        assert_eq!(c2.maxfail, Some(0));
+        assert!(c2.last_failed && c2.failed_first);
+        assert_eq!(c2.last_failed_no_failures.as_deref(), Some("all"));
+
+        let RunMode::Native(c3) =
+            parse_run_args(&s(&["--maxfail", "2", "--last-failed-no-failures=none"])).unwrap()
+        else {
+            panic!("expected native");
+        };
+        assert_eq!(c3.maxfail, Some(2));
+        assert_eq!(c3.last_failed_no_failures.as_deref(), Some("none"));
+
+        for bad in [
+            vec!["--maxfail", "-1"],
+            vec!["--maxfail=abc"],
+            vec!["--maxfail=1.5"],
+            vec!["--maxfail"],
+            vec!["--lfnf=maybe"],
+            vec!["--last-failed-no-failures", "skip"],
+            vec!["--lfnf"],
+        ] {
+            assert!(
+                parse_run_args(&s(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        let RunMode::Passthrough { pytest_args, .. } = parse_run_args(&s(&[
+            "--pdb",
+            "-x",
+            "--exitfirst",
+            "--maxfail=3",
+            "--lf",
+            "--ff",
+            "--lfnf=none",
+            "--last-failed-no-failures",
+            "all",
+            "--cache-clear",
+            "tests/",
+        ]))
+        .unwrap() else {
+            panic!("expected passthrough");
+        };
+        for kept in [
+            "-x",
+            "--exitfirst",
+            "--maxfail=3",
+            "--lf",
+            "--ff",
+            "--lfnf=none",
+            "--last-failed-no-failures",
+            "all",
+            "--cache-clear",
+        ] {
+            assert!(pytest_args.contains(&kept.to_string()), "missing {kept}");
+        }
     }
 }

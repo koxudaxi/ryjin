@@ -5,6 +5,8 @@ pub mod coverage;
 pub mod daemon;
 pub mod dev;
 pub mod doctor;
+pub mod lastfailed;
+pub mod prefetch;
 pub mod progress;
 pub mod pure_opt;
 pub mod reports;

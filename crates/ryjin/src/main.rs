@@ -4,7 +4,8 @@ use rustc_hash::FxHashMap;
 use ryjin::cli::{self, RandomlySeed, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, collector, coverage, daemon, dev, doctor, pure_opt, reports, snapshot, watch,
+    affected, collector, coverage, daemon, dev, doctor, lastfailed, prefetch, pure_opt, reports,
+    snapshot, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -256,6 +257,19 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         Ok(())
     };
 
+    let lf_opts = lastfailed::read_config(root, &cfg.override_ini);
+    let eff_maxfail = cfg.maxfail.or(lf_opts.maxfail);
+    let eff_lf = cfg.last_failed || lf_opts.last_failed;
+    let eff_ff = cfg.failed_first || lf_opts.failed_first;
+    let eff_lfnf = cfg
+        .last_failed_no_failures
+        .clone()
+        .unwrap_or(lf_opts.last_failed_no_failures);
+    if cfg.cache_clear || lf_opts.cache_clear {
+        lastfailed::clear_caches(root, &lf_opts.cache_dir);
+    }
+    let prev_lastfailed = lastfailed::load_lastfailed(root, &lf_opts.cache_dir);
+
     let effective_backend = resolve_effective_backend(&cfg.backend, cfg.subinterp);
     let user_paths_was_empty = cfg.paths.is_empty();
     let mut targets = cfg.paths.clone();
@@ -326,7 +340,8 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         && cfg.markexpr.is_none()
         && cfg.ignores.is_empty()
         && cfg.shard.is_none()
-        && !cfg.snapshot_update;
+        && !cfg.snapshot_update
+        && eff_maxfail.is_none();
 
     if !force_full_suite && !changed_files.is_empty() {
         match pure_opt::check_semantic_early_cutoff(root, &changed_files) {
@@ -396,6 +411,37 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         }
     }
 
+    let mut lf_active = false;
+    let mut lf_nodeids: Vec<String> = Vec::new();
+    if eff_lf {
+        match lastfailed::plan_last_failed(root, &targets, &prev_lastfailed, &eff_lfnf) {
+            lastfailed::LastFailedPlan::DeselectAll => {
+                let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                emit_reports(&[], wall_ms)?;
+                if cfg.llm {
+                    println!(
+                        "{}",
+                        json!({"t": "summary", "passed": 0, "failed": 0, "skipped": 0, "wall_ms": (wall_ms * 100.0).round() / 100.0})
+                    );
+                } else {
+                    println!("ryjin: 0 tests ran (no previously failed tests; --lfnf=none)");
+                }
+                return Ok(());
+            }
+            lastfailed::LastFailedPlan::Selected {
+                target_files,
+                nodeids,
+            } => {
+                targets = target_files;
+                lf_nodeids = nodeids;
+                lf_active = true;
+            }
+            lastfailed::LastFailedPlan::RunAll => {}
+        }
+    } else if eff_ff {
+        lf_nodeids = prev_lastfailed.iter().cloned().collect();
+    }
+
     let audit = pure_opt::audit_and_prune_test_files_with_ignores(
         root,
         &targets,
@@ -448,7 +494,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     let track_dyn_reach = cfg.cov || !changed_files.is_empty();
     let progress_enabled = cfg.progress.is_enabled(cfg.llm);
 
-    let req_payload = json!({
+    let mut req_payload = json!({
         "cmd": "run",
         "targets": effective_targets,
         "keyword": cfg.keyword,
@@ -487,8 +533,16 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         "benchmark_skip": cfg.benchmark_skip,
         "benchmark_only": cfg.benchmark_only,
     });
+    req_payload["maxfail"] = json!(eff_maxfail);
+    req_payload["lf_active"] = json!(lf_active);
+    req_payload["ff_active"] = json!(eff_ff && !lf_active);
+    req_payload["lf_nodeids"] = json!(lf_nodeids);
+    req_payload["prev_lastfailed"] = json!(prev_lastfailed.iter().cloned().collect::<Vec<_>>());
 
     let starting_daemon = !cfg.cold && !daemon::endpoint_for(root, cfg.python.as_deref()).exists();
+    let _prefetch = (cfg.cold || starting_daemon).then(|| {
+        prefetch::spawn_cold_page_cache_prefetch(root, cfg.python.as_deref(), &effective_targets)
+    });
     let mut progress = ryjin::progress::ProgressRenderer::new(cfg.progress, cfg.llm, cfg.quiet);
     progress.begin_startup(starting_daemon);
     let resp_res = if cfg.cold {
@@ -507,12 +561,22 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         })
     };
     progress.finish();
+    drop(_prefetch);
     let resp = resp_res?;
 
     let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
     if !resp["ok"].as_bool().unwrap_or(false) {
         bail!("Worker error: {resp}");
     }
+    if !resp["timed_out"].as_bool().unwrap_or(false) {
+        lastfailed::save_lastfailed_from_response(
+            root,
+            &lf_opts.cache_dir,
+            &prev_lastfailed,
+            &resp,
+        )?;
+    }
+    let maxfail_reached = resp["maxfail_reached"].as_bool().unwrap_or(false);
 
     let passed = resp["passed"].as_u64().unwrap_or(0);
     let failed = resp["failed"].as_u64().unwrap_or(0);
@@ -568,7 +632,12 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     let dyn_reach = extract_dyn_reach(&resp);
     coverage::merge_and_save_dyn_reach(root, &dyn_reach);
 
-    if failed == 0 && can_record_green && !pending_green_hashes.is_empty() {
+    if failed == 0
+        && can_record_green
+        && !lf_active
+        && !maxfail_reached
+        && !pending_green_hashes.is_empty()
+    {
         pure_opt::record_green_hashes(root, &pending_green_hashes);
     }
 
@@ -654,6 +723,9 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         if resp["timed_out"].as_bool().unwrap_or(false) {
             summary["timed_out"] = json!(true);
         }
+        if maxfail_reached {
+            summary["maxfail_reached"] = json!(true);
+        }
         if reruns_total > 0 {
             summary["reruns"] = json!(reruns_total);
             if flaky_total > 0 {
@@ -719,8 +791,13 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         } else {
             String::new()
         };
+        let maxfail_note = if maxfail_reached {
+            " (stopped after maxfail)"
+        } else {
+            ""
+        };
         println!(
-            "ryjin: {passed} passed, {failed} failed, {skipped} skipped{reruns_note} in {wall_ms:.1} ms{opt_note}{cov_note}"
+            "ryjin: {passed} passed, {failed} failed, {skipped} skipped{reruns_note} in {wall_ms:.1} ms{maxfail_note}{opt_note}{cov_note}"
         );
         if cfg.snapshot_update {
             println!(
