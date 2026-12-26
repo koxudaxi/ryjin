@@ -8,7 +8,7 @@ use serde::Serialize;
 
 /// Default `coverage.py`-compatible exclusion patterns applied unless replaced by `exclude_lines`.
 pub const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
-    r"pragma: no\s*cover",
+    r"(?i)pragma: no\s*cover",
     r"if (?:typing\.|t\.)?TYPE_CHECKING:",
     r"@(?:typing\.|t\.)?overload",
     r"raise NotImplementedError",
@@ -1058,7 +1058,12 @@ pub fn evaluate_file_branches(
                             excl_start,
                             excl_end,
                             ..
-                        } => to < 0 || to < excl_start as i32 || to > excl_end as i32,
+                        } => {
+                            let inside_header =
+                                to >= pt.from_start as i32 && to <= pt.from_end as i32;
+                            !inside_header
+                                && (to < 0 || to < excl_start as i32 || to > excl_end as i32)
+                        }
                     }
             });
             if hit {
@@ -1096,6 +1101,7 @@ mod tests {
     fn default_exclude_matcher_handles_standard_coverage_patterns() {
         let m = ExcludeMatcher::default();
         assert!(m.is_excluded("    x = 1  # pragma: no cover"));
+        assert!(m.is_excluded("    x = 1  # pragma: NO COVER"));
         assert!(m.is_excluded("    x = 1  # pragma: nocover"));
         assert!(m.is_excluded("if TYPE_CHECKING:"));
         assert!(m.is_excluded("if typing.TYPE_CHECKING:"));
@@ -1125,5 +1131,25 @@ mod tests {
         assert!(m.is_excluded("if DEBUG_ONLY42:"));
         assert!(m.is_excluded("if 2 == 1:"));
         assert!(!m.is_excluded("if 0 == 1:"));
+    }
+
+    #[test]
+    fn multiline_if_internal_header_arc_does_not_cover_false_branch() {
+        let src = "def f(x):\n    if (\n        x > 0\n        and x < 3\n    ):\n        return 1\n    return 2\n";
+        let parsed = heki_ast::parse_module(src).unwrap();
+        let li = LineIndex::from_source(src);
+        let matcher = ExcludeMatcher::default();
+        let cov = evaluate_file_branches(
+            "m.py".into(),
+            parsed.suite(),
+            &li,
+            src,
+            &matcher,
+            &[(3, 4), (4, 6)],
+        );
+        assert_eq!(cov.total_branches, 2);
+        assert_eq!(cov.covered_branches, 1);
+        assert_eq!(cov.partial_branches, 1);
+        assert_eq!(cov.missing_branches, vec![(2, 7)]);
     }
 }
