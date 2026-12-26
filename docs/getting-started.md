@@ -122,6 +122,20 @@ single-process `pytest`. When `syrupy` is installed, `--snapshot-update`, `--sna
 and `--snapshot-details` are forwarded alongside built-in `ryjin.snapshot`, grouping tests by
 parent directory with serialized write-backs during updates.
 
+## Fail-fast and last-failed reruns
+
+Stop early on broken builds with `-x` / `--maxfail`, and iterate quickly on failures using
+`pytest`-compatible `.pytest_cache/v/cache/lastfailed` state:
+
+```console
+$ ryjin -x
+$ ryjin --maxfail 3
+$ ryjin --lf
+$ ryjin --ff
+$ ryjin --lf --lfnf none
+$ ryjin --cache-clear
+```
+
 ## CI reports, retries, and environment files
 
 Emit parallel-safe CI reports aggregated by the Rust supervisor (including valid empty reports on
@@ -175,10 +189,11 @@ $ ryjin --randomly-seed 42 tests/
 ## Compatibility and passthrough
 
 ryjin handles standard `pytest` flags natively (`-k`, `-m`, `-n`, `--ignore`, `-o`, `-W`, `-q`,
-`-v`, `-x`, `--maxfail`, `--tb`, `--color`). When you pass `--pdb`, `--trace`, `-s`, `--capture=*`,
-`--doctest-*`, `--junitxml`, `--collect-only`, `--lf`, `--ff`, `-p`, IDE runners (`vscode_pytest`,
-`_jb_pytest_runner.py`), or any unknown third-party plugin flag, ryjin forwards the invocation
-transparently to single-process `pytest`.
+`-v`, `-x`, `--exitfirst`, `--maxfail`, `--lf`, `--ff`, `--lfnf`, `--cache-clear`, `--junitxml`,
+`--tb`, `--color`). When you pass `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`,
+`--collect-only`, `--nf`, `--sw`, `-p`, IDE runners (`vscode_pytest`, `_jb_pytest_runner.py`), or
+any unknown third-party plugin flag, ryjin forwards the invocation transparently to single-process
+`pytest`.
 
 ## Verify parity with pytest
 

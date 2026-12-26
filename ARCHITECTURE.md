@@ -11,9 +11,13 @@ execution engine written in Rust and Python. It ships via `maturin` with `bindin
   - `lib.rs`: Library exports for unit and integration testing.
   - `main.rs`: Top-level CLI entrypoint wiring all subcommands (`run`, `collect`, `affected`,
     `daemon`, `doctor`, `plan`, `watch`, `dev`, `attach`) and drop-in pytest argv routing.
-  - `cli.rs`: Omitted-`run` argv normalization, pytest-compatible flag parser, `-n auto` resolution,
-    `--shard` / `--splits`+`--group` parsing, and passthrough detection for `--pdb`, `-s`, IDE
-    runners (`vscode_pytest`, `_jb_pytest_runner.py`), and unknown third-party flags.
+  - `cli.rs`: Omitted-`run` argv normalization, pytest-compatible flag parser (`-x`/`--maxfail`,
+    `--lf`/`--ff`/`--lfnf`/`--cache-clear`), `-n auto` resolution, `--shard` / `--splits`+`--group`
+    parsing, and passthrough detection for `--pdb`, `-s`, IDE runners (`vscode_pytest`,
+    `_jb_pytest_runner.py`), and unknown third-party flags.
+  - `lastfailed.rs`: `.pytest_cache/v/cache/lastfailed` interoperability for `--lf`, `--ff`,
+    `--lfnf`, and `--cache-clear`.
+  - `prefetch.rs`: Cold `.pyc` page-cache prefetching ahead of worker imports.
   - `pure_opt.rs`: Rust implementation (`heki_ast` + `rayon` + `blake3`) of 3-valued static
     `-k`/`-m` pruning, zero-`assert` AST checks, OS-global mutation routing, stateful order lock
     detection, chunked queue sizing, and semantic AST early cutoff.
@@ -64,5 +68,9 @@ execution engine written in Rust and Python. It ships via `maturin` with `bindin
     `update_release_draft.py`, `report_release_analysis_failure.py`: Automated release draft
     breaking-change analysis helpers.
 - `docs/` & `zensical.toml`: Product documentation site, theme overrides, and visual assets.
-- `.github/workflows/`: CI, documentation deploy/preview, release publishing, release sync, and
-  draft release analysis workflows.
+- `action.yml`: Official composite GitHub Action installing prebuilt `ryjin` wheels (with
+  `sha256` verification and `uv`/`pip` fallback), caching `.ryjin_cache`, and executing configured
+  CLI arguments.
+- `.github/workflows/`: CI (`ci.yml`), weekly ecosystem conformance (`conformance.yml`),
+  documentation deploy/preview, release publishing (including GitHub Release asset uploads),
+  release sync, and draft release analysis workflows.

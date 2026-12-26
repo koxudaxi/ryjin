@@ -13,7 +13,7 @@ When the first argument after optional `--root <DIR>` is not a known subcommand 
 | Option | Meaning |
 | --- | --- |
 | `--root <PATH>` | Project root directory (defaults to the current working directory) |
-| `-V`, `--version` | Print the ryjin version (`ryjin 0.2.0`) |
+| `-V`, `--version` | Print the ryjin version (`ryjin 0.3.0`) |
 | `-h`, `--help` | Print top-level or subcommand help |
 
 ## `ryjin run`
@@ -29,6 +29,12 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | --- | --- |
 | `-k`, `--keyword <EXPR>` | Filter tests by keyword expression (3-valued static filter) |
 | `-m`, `--markexpr <EXPR>` | Filter tests by marker expression (3-valued static filter) |
+| `-x`, `--exitfirst` | Exit immediately on the first failure or error (equivalent to `--maxfail=1`) |
+| `--maxfail <N>` | Stop test execution after `N` failures or errors |
+| `--lf`, `--last-failed` | Re-run only tests recorded in `.pytest_cache/v/cache/lastfailed` |
+| `--ff`, `--failed-first` | Run previously failed tests first, then the remaining tests |
+| `--lfnf`, `--last-failed-no-failures <MODE>` | Behavior when `--lf` finds no recorded failures: `all` or `none` |
+| `--cache-clear` | Clear `.pytest_cache` entries before executing tests |
 | `-n`, `--workers`, `--numprocesses <N\|auto>` | Parallel worker count (`auto` / `logical` resolves CPU count; default: `auto`) |
 | `--progress <MODE>` | Live pytest-style progress output: `auto`, `always`, or `never` (default: `auto`; always disabled under `--llm`) |
 | `--no-progress` | Disable live progress output (shortcut for `--progress=never`) |
@@ -68,10 +74,10 @@ Usage: ryjin [OPTIONS] [PATHS]...
 
 ### Transparent pytest passthrough
 
-Passing `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`, `--collect-only` / `--co`,
-`--lf`, `--ff`, `--nf`, `--sw`, `--fixtures`, `--markers`, `--setup-*`, `--cache-*`,
-`--inline-snapshot=review`, `-p`, IDE runner scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or
-any unknown third-party flag forwards the command directly to single-process `pytest`.
+Passing `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`, `--collect-only` / `--co`, `--nf`,
+`--sw`, `--fixtures`, `--markers`, `--setup-*`, `--inline-snapshot=review`, `-p`, IDE runner
+scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or any unknown third-party flag forwards the
+command directly to single-process `pytest`.
 
 ## `ryjin collect`
 

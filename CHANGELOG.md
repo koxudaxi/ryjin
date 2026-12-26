@@ -4,6 +4,34 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- Fail-fast execution with `-x` / `--exitfirst` and `--maxfail <N>` across serial and parallel
+  runs (stopping workers promptly once the failure limit is reached).
+- `pytest`-compatible `.pytest_cache` interop via `lastfailed.rs`: `--lf` / `--last-failed`,
+  `--ff` / `--failed-first`, `--lfnf` / `--last-failed-no-failures <all|none>`, and `--cache-clear`
+  sharing `.pytest_cache/v/cache/lastfailed` with upstream `pytest`.
+- Cold `.pyc` page-cache prefetch (`prefetch.rs`) to warm bytecode files concurrently on cold runs
+  before worker imports begin.
+- Official composite GitHub Action (`./action.yml`) that installs prebuilt `ryjin` wheels from
+  GitHub Releases or PyPI (with `sha256` verification and `uv`/`pip` fallback), caches
+  `.ryjin_cache`, and runs configured arguments cleanly across Linux, macOS, and Windows.
+- Weekly ecosystem conformance workflow (`.github/workflows/conformance.yml`) verifying `DIFFS = 0`
+  parity via `scripts/diff_oracle.py` against pinned commits of `iniconfig`, `tomli`, `pluggy`,
+  `packaging`, `click`, `dirty-equals`, and `httpx`.
+
+### Changed
+
+- Extended the direct call fast path to cover pure `scope="function"` fixtures and `tmp_path`
+  when post-collection hook inspection confirms no non-builtin hook is registered and all item
+  parameters resolve to direct identity projections.
+- Updated `.github/workflows/release.yml` to upload all built wheel and sdist artifacts directly
+  to the published GitHub Release (`github-release` job).
+- Updated `.github/workflows/ci.yml` to lint `action.yml` alongside `.github/workflows` with
+  `zizmor --offline`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
@@ -81,5 +109,6 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.3.0]: https://github.com/koxudaxi/ryjin/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/koxudaxi/ryjin/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/koxudaxi/ryjin/releases/tag/v0.1.0
