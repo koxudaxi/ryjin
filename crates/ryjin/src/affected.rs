@@ -1,7 +1,14 @@
 //! Cross-file static affected-test selection engine powered by `heki_ast` & `heki_semantic`
 //! with an incremental `(mtime_ns, size)` disk cache (`.ryjin_cache/dep_graph_v1.json`).
 
+#[path = "affected_hints.rs"]
+mod affected_hints;
+
 use crate::collector::read_norecursedirs;
+use affected_hints::{
+    CachedLoadHint, CachedLoadKind, effective_test_files, extract_load_hints,
+    hint_matches_data_rel, resolve_import_hint_targets,
+};
 use anyhow::Result;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use heki_ast::{parse_module, read_source};
@@ -431,6 +438,8 @@ struct ModuleNode {
     is_conftest: bool,
     conftest_dir: Option<String>,
     runtime_imports: Vec<RawImport>,
+    #[serde(default)]
+    load_hints: Vec<CachedLoadHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -565,7 +574,7 @@ pub fn compute_affected_tests_scoped(
     let tp_owned: Option<Vec<String>> = testpaths.filter(|v| !v.is_empty()).map(|v| v.to_vec());
     let profile = RuntimeProfile::from(PythonVersion::PY313);
 
-    let cache_path = root.join(".ryjin_cache").join("dep_graph_v1.json");
+    let cache_path = root.join(".ryjin_cache").join("dep_graph_v2.json");
     let cached_map: FxHashMap<String, ModuleNode> = std::fs::read(&cache_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<DepGraphCache>(&bytes).ok())
@@ -661,6 +670,15 @@ pub fn compute_affected_tests_scoped(
                 }
             }
         }
+        for hint in &node.load_hints {
+            for target_idx in
+                resolve_import_hint_targets(&node.module_name, node.is_package, hint, &mod_to_idx)
+            {
+                if target_idx != idx {
+                    reverse_deps[target_idx].push(idx);
+                }
+            }
+        }
     }
 
     let mut queue = VecDeque::new();
@@ -668,6 +686,8 @@ pub fn compute_affected_tests_scoped(
     let mut changed_modules = Vec::new();
     let mut unindexed_change = false;
     let mut has_package_resource = false;
+    let mut static_data_matched = false;
+    let dyn_reach = crate::coverage::load_dyn_reach(root);
     let tool_cfg = read_affected_tool_config(root);
 
     for cpath in changed_paths {
@@ -688,17 +708,55 @@ pub fn compute_affected_tests_scoped(
             }
             continue;
         }
+        // Check static load_hints (`open`, `Path`, `importlib.resources`) and dynamic reachability.
+        let mut matched_hint_owners = false;
+        if !rel.ends_with(".py") {
+            let fname = rel.rsplit('/').next().unwrap_or(&rel);
+            let is_hard_fallback = tool_cfg.always_run_on.is_match(&rel)
+                || tool_cfg.always_run_on.is_match(fname)
+                || is_config_or_root_conftest_rel(&rel)
+                || is_lockfile_or_native_rel(&rel);
+            let is_ignored = tool_cfg.ignore.is_match(&rel)
+                || tool_cfg.ignore.is_match(fname)
+                || is_known_non_runtime_meta_rel(root, &rel);
+            if !is_hard_fallback && !is_ignored {
+                for (idx, n) in nodes.iter().enumerate() {
+                    if n.load_hints.iter().any(|h| {
+                        matches!(h.kind, CachedLoadKind::File | CachedLoadKind::Resource)
+                            && hint_matches_data_rel(root, h, &rel, &n.rel_path)
+                    }) {
+                        matched_hint_owners = true;
+                        static_data_matched = true;
+                        if visited.insert(idx) {
+                            changed_modules.push(n.module_name.clone());
+                            queue.push_back(idx);
+                        }
+                    }
+                }
+                if dyn_reach.get(&rel).is_some_and(|v| !v.is_empty()) {
+                    matched_hint_owners = true;
+                    has_package_resource = true;
+                }
+            }
+        }
+        if matched_hint_owners {
+            continue;
+        }
         match classify_changed_path(root, &rel, None, &tool_cfg) {
             AffectedPathKind::Ignore => {}
             AffectedPathKind::PackageResource { init_rel } => {
-                has_package_resource = true;
-                if let Some(&idx) = path_to_idx.get(&init_rel) {
-                    if visited.insert(idx) {
+                // Soundness: an unreferenced non-Python file with neither static load_hints nor
+                // dynamic reachability must fall back to the full suite.
+                if dyn_reach.get(&rel).is_none_or(Vec::is_empty) {
+                    unindexed_change = true;
+                } else {
+                    has_package_resource = true;
+                    if let Some(&idx) = path_to_idx.get(&init_rel)
+                        && visited.insert(idx)
+                    {
                         changed_modules.push(nodes[idx].module_name.clone());
                         queue.push_back(idx);
                     }
-                } else {
-                    unindexed_change = true;
                 }
             }
             AffectedPathKind::ForceFullSuite | AffectedPathKind::PythonFile => {
@@ -709,7 +767,7 @@ pub fn compute_affected_tests_scoped(
 
     let mut selected_set: FxHashSet<String> = FxHashSet::default();
     let mut dynamic_edges_used = 0usize;
-    let dyn_reach = crate::coverage::load_dyn_reach(root);
+    let _ = static_data_matched;
 
     let mut fallback_full_suite = parse_failures > 0 || unindexed_change;
     let affected_test_files = if fallback_full_suite {
@@ -881,13 +939,14 @@ fn parse_module_node(
     let (module_name, is_package) = module_name_from_rel_path(&rel_path);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_conftest = file_name == "conftest.py";
+    let test_files = effective_test_files(_root, Some(py_pats), testpaths);
     let is_test_file = !is_conftest
-        && rel_in_testpaths(&rel_path, testpaths)
         && (is_explicit_testpath_file(&rel_path, testpaths)
-            || crate::lastfailed::matches_pytest_python_files_path(
-                path, &rel_path, file_name, py_pats,
-            )
-            || (doctest_modules && file_name != "setup.py" && file_name != "__main__.py"));
+            || test_files.contains(&rel_path)
+            || (rel_in_testpaths(&rel_path, testpaths)
+                && doctest_modules
+                && file_name != "setup.py"
+                && file_name != "__main__.py"));
     let conftest_dir = is_conftest.then(|| {
         Path::new(&rel_path)
             .parent()
@@ -904,6 +963,7 @@ fn parse_module_node(
         root_is_package: false,
     };
     let sem = analyze_module_as(&parsed, &source, profile, Some(identity));
+    let load_hints = extract_load_hints(&sem, &parsed);
 
     let runtime_imports = sem
         .imports
@@ -927,7 +987,63 @@ fn parse_module_node(
         is_conftest,
         conftest_dir,
         runtime_imports,
+        load_hints,
     })
+}
+
+/// Collect static top-level and dotted module imports across the repository for
+/// early negative filtering of confirmed single-phase C-extensions.
+pub fn collect_static_imported_modules(root: &Path) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let cache_path = root.join(".ryjin_cache").join("dep_graph_v2.json");
+    if let Ok(bytes) = std::fs::read(&cache_path)
+        && let Ok(cache) = serde_json::from_slice::<DepGraphCache>(&bytes)
+    {
+        for node in &cache.nodes {
+            for imp in &node.runtime_imports {
+                if imp.level == 0 {
+                    if let Some(ref m) = imp.module {
+                        out.insert(m.clone());
+                        if let Some(top) = m.split('.').next() {
+                            out.insert(top.to_string());
+                        }
+                    } else if !imp.imported_name.is_empty() {
+                        out.insert(imp.imported_name.clone());
+                        if let Some(top) = imp.imported_name.split('.').next() {
+                            out.insert(top.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        return out.into_iter().collect();
+    }
+    let profile = RuntimeProfile::from(PythonVersion::PY315);
+    for p in discover_all_project_python_files(root).into_iter().take(64) {
+        let Ok(src) = read_source(&p) else { continue };
+        let Ok(parsed) = parse_module(&src) else {
+            continue;
+        };
+        let sem = analyze_module_as(&parsed, &src, profile, None);
+        for imp in sem
+            .imports
+            .iter()
+            .filter(|i| i.level == 0 && !i.in_type_checking)
+        {
+            if let Some(ref m) = imp.module {
+                out.insert(m.clone());
+                if let Some(top) = m.split('.').next() {
+                    out.insert(top.to_string());
+                }
+            } else {
+                out.insert(imp.imported_name.clone());
+                if let Some(top) = imp.imported_name.split('.').next() {
+                    out.insert(top.to_string());
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn module_name_from_rel_path(rel_path: &str) -> (String, bool) {

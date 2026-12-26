@@ -90,26 +90,10 @@ pub enum WorkspaceOutcome {
 }
 
 pub fn normalize_pkg_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_sep = false;
-    for ch in raw.trim().chars() {
-        if matches!(ch, '-' | '_' | '.') {
-            if !prev_sep && !out.is_empty() {
-                out.push('-');
-                prev_sep = true;
-            }
-        } else {
-            out.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
+    heki_env::normalize_distribution(raw)
 }
 
-fn compile_glob_set(patterns: &[String]) -> Result<GlobSet> {
+fn compile_exclude_glob_set(patterns: &[String]) -> Result<GlobSet> {
     let mut b = GlobSetBuilder::new();
     for p in patterns {
         let norm = p.trim().trim_end_matches('/').replace('\\', "/");
@@ -119,29 +103,6 @@ fn compile_glob_set(patterns: &[String]) -> Result<GlobSet> {
         b.add(Glob::new(&norm)?);
     }
     Ok(b.build()?)
-}
-
-fn collect_candidate_dirs(root: &Path, dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
-    if max_depth == 0 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if WORKSPACE_SKIP_DIRS.contains(&name.as_str()) {
-            continue;
-        }
-        if path != root && path.join("pyproject.toml").is_file() {
-            out.push(path.clone());
-        }
-        collect_candidate_dirs(root, &path, max_depth - 1, out);
-    }
 }
 
 pub fn discover_uv_workspace(root: &Path) -> Result<Option<Vec<WorkspaceMember>>> {
@@ -194,63 +155,59 @@ fn discover_uv_workspace_internal(
     override_ini: &[String],
     python: Option<&Path>,
 ) -> Result<Option<DiscoveredWorkspace>> {
-    let pyproject_path = root.join("pyproject.toml");
-    if !pyproject_path.is_file() {
+    let Ok(Some(ws)) = heki_env::uv_workspace::discover(root) else {
         return Ok(None);
+    };
+    let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let ws_abs = std::path::absolute(&ws.root).unwrap_or_else(|_| ws.root.clone());
+    if ws_abs != abs_root {
+        let same = std::fs::canonicalize(&ws_abs)
+            .ok()
+            .zip(std::fs::canonicalize(&abs_root).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same {
+            return Ok(None);
+        }
     }
-    let Ok(txt) = std::fs::read_to_string(&pyproject_path) else {
-        return Ok(None);
-    };
-    let Ok(doc) = toml::from_str::<toml::Value>(&txt) else {
-        return Ok(None);
-    };
-    let Some(ws_tbl) = doc
-        .get("tool")
-        .and_then(|t| t.get("uv"))
-        .and_then(|u| u.get("workspace"))
-        .and_then(|w| w.as_table())
-    else {
-        return Ok(None);
-    };
 
-    let read_arr = |k: &str| -> Vec<String> {
-        ws_tbl
-            .get(k)
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let member_pats = read_arr("members");
-    if member_pats.is_empty() {
-        return Ok(None);
-    }
-    let exclude_pats = read_arr("exclude");
-
-    let inc_set = compile_glob_set(&member_pats)?;
-    let exc_set = compile_glob_set(&exclude_pats)?;
-    let mut dirs = Vec::new();
-    collect_candidate_dirs(root, root, 64, &mut dirs);
-    dirs.sort();
-    dirs.dedup();
+    let exclude_pats: Vec<String> = std::fs::read_to_string(root.join("pyproject.toml"))
+        .ok()
+        .and_then(|txt| toml::from_str::<toml::Value>(&txt).ok())
+        .and_then(|doc| {
+            doc.get("tool")
+                .and_then(|t| t.get("uv"))
+                .and_then(|u| u.get("workspace"))
+                .and_then(|w| w.get("exclude"))
+                .and_then(toml::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    let exc_set = compile_exclude_glob_set(&exclude_pats)?;
 
     let mut members = Vec::new();
-    for d in dirs {
-        let Ok(rel) = d.strip_prefix(root) else {
+    for m in ws.members {
+        let m_abs = std::path::absolute(&m.root).unwrap_or_else(|_| m.root.clone());
+        let rel = m_abs
+            .strip_prefix(&ws_abs)
+            .ok()
+            .or_else(|| m.root.strip_prefix(root).ok());
+        let Some(rel) = rel else {
             continue;
         };
         let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if rel_posix.is_empty() || !inc_set.is_match(&rel_posix) || exc_set.is_match(&rel_posix) {
+        if rel_posix.is_empty() || rel_posix == "." {
             continue;
         }
-        let (name, deps) = parse_member_metadata(&d);
+        let member_dir = root.join(&rel_posix);
+        let (name, deps) = parse_member_metadata(&member_dir);
         members.push(WorkspaceMember {
-            name,
+            name: name.or(Some(m.name)),
             rel_path: rel_posix,
-            root: d,
+            root: member_dir,
             deps,
             extra_ignores: Vec::new(),
         });

@@ -388,10 +388,27 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["cov_branch"] = json!(cfg.cov_branch);
     req_payload["cli_args"] = json!(cfg.extra_cli_args);
     req_payload["log_cli_level"] = json!(cfg.log_cli_level);
+    let py_override = cfg.python.as_deref();
+    let dist_info_fp = prefetch::compute_dist_info_fingerprint(input.root, py_override);
+    let single_phase_exts = if dispatched_backend == "auto" {
+        let exts = prefetch::find_single_phase_extensions(input.root, py_override);
+        if !exts.is_empty() {
+            let dep_imports = crate::affected::collect_static_imported_modules(input.root);
+            prefetch::matches_single_phase_import(&dep_imports, &exts)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    if !single_phase_exts.is_empty() {
+        req_payload["backend"] = json!("fork-heki");
+    }
+    if let Some(ref fp) = dist_info_fp {
+        req_payload["dist_info_fingerprint"] = json!(fp);
+    }
     req_payload["no_fast_asgi"] = json!(no_fast_asgi);
     req_payload["idle_ttl_sec"] = json!(cfg.daemon_ttl_sec);
-
-    let py_override = cfg.python.as_deref();
     let run_cold = daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
     let starting_daemon = !run_cold && !daemon::endpoint_for(input.root, py_override).exists();
     let _prefetch = (run_cold || starting_daemon).then(|| {

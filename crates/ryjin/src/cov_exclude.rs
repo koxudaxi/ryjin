@@ -720,12 +720,14 @@ struct BranchCtx<'a> {
     line_idx: &'a LineIndex,
     source: &'a str,
     matcher: &'a ExcludeMatcher,
+    dead_tc_lines: &'a FxHashSet<u32>,
     out: Vec<DecisionPoint>,
 }
 
 impl BranchCtx<'_> {
     fn excluded(&self, s: u32, e: u32) -> bool {
-        range_is_excluded(self.line_idx, self.source, s, e, self.matcher)
+        (!self.dead_tc_lines.is_empty() && (s..=e).all(|ln| self.dead_tc_lines.contains(&ln)))
+            || range_is_excluded(self.line_idx, self.source, s, e, self.matcher)
     }
 
     fn hdr_end(&self, first: Option<&Stmt>, start: u32, end: u32) -> u32 {
@@ -1025,10 +1027,32 @@ pub fn evaluate_file_branches(
     matcher: &ExcludeMatcher,
     observed_arcs: &[(u32, i32)],
 ) -> FileBranchCoverage {
+    let empty = FxHashSet::default();
+    evaluate_file_branches_with_dead_lines(
+        rel_path,
+        stmts,
+        line_idx,
+        source,
+        matcher,
+        &empty,
+        observed_arcs,
+    )
+}
+
+pub fn evaluate_file_branches_with_dead_lines(
+    rel_path: String,
+    stmts: &[Stmt],
+    line_idx: &LineIndex,
+    source: &str,
+    matcher: &ExcludeMatcher,
+    dead_tc_lines: &FxHashSet<u32>,
+    observed_arcs: &[(u32, i32)],
+) -> FileBranchCoverage {
     let mut ctx = BranchCtx {
         line_idx,
         source,
         matcher,
+        dead_tc_lines,
         out: Vec::new(),
     };
     ctx.collect(stmts);
