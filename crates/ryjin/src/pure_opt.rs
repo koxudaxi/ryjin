@@ -7,7 +7,7 @@ use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt};
 use heki_ast::{parse_module, read_source};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -617,6 +617,10 @@ pub struct PruneAuditSummary {
     pub uses_inline_snapshot: bool,
     pub has_async_tests: bool,
     pub uses_hypothesis: bool,
+    pub async_io_test_count: usize,
+    pub sync_io_test_count: usize,
+    pub non_hermetic_async_io_test_count: usize,
+    pub hermetic_async_files: Vec<String>,
 }
 
 pub fn audit_and_prune_test_files(
@@ -1024,6 +1028,8 @@ pub fn audit_and_prune_test_files_scoped(
     let mut uses_inline_snapshot = false;
     let mut has_async_tests = false;
     let mut uses_hypothesis = false;
+    let mut existing_file_flags: FxHashMap<String, crate::io_lanes::ExistingFileFlags> =
+        FxHashMap::default();
 
     for a in audits {
         let active = a.is_conftest || (a.is_test && (a.keep_test || conftest_alters_collection));
@@ -1052,11 +1058,31 @@ pub fn audit_and_prune_test_files_scoped(
         }
         if a.is_test {
             total_test_files += 1;
+            if a.keep_test || conftest_alters_collection || has_explicit_node_ids {
+                existing_file_flags.insert(
+                    a.rel.clone(),
+                    crate::io_lanes::ExistingFileFlags {
+                        proc_global_hazard: a.proc_global_hazard,
+                        stateful_order_locked: a.stateful_order_locked,
+                        uses_inline_snapshot: a.uses_inline_snapshot,
+                    },
+                );
+            }
             if a.keep_test || conftest_alters_collection {
                 surviving_test_files.push(a.rel);
             }
         }
     }
+
+    let io_lanes = if has_explicit_node_ids {
+        crate::io_lanes::classify_surviving_test_files(root, targets, &existing_file_flags)
+    } else {
+        crate::io_lanes::classify_surviving_test_files(
+            root,
+            &surviving_test_files,
+            &existing_file_flags,
+        )
+    };
 
     if has_explicit_node_ids {
         return PruneAuditSummary {
@@ -1071,6 +1097,10 @@ pub fn audit_and_prune_test_files_scoped(
             uses_inline_snapshot,
             has_async_tests,
             uses_hypothesis,
+            async_io_test_count: io_lanes.async_io_test_count,
+            sync_io_test_count: io_lanes.sync_io_test_count,
+            non_hermetic_async_io_test_count: io_lanes.non_hermetic_async_io_test_count,
+            hermetic_async_files: io_lanes.hermetic_async_files,
         };
     }
 
@@ -1087,6 +1117,10 @@ pub fn audit_and_prune_test_files_scoped(
         uses_inline_snapshot,
         has_async_tests,
         uses_hypothesis,
+        async_io_test_count: io_lanes.async_io_test_count,
+        sync_io_test_count: io_lanes.sync_io_test_count,
+        non_hermetic_async_io_test_count: io_lanes.non_hermetic_async_io_test_count,
+        hermetic_async_files: io_lanes.hermetic_async_files,
     }
 }
 

@@ -18,6 +18,7 @@ pub mod doctor;
 pub mod durations;
 pub mod early_cutoff;
 pub mod init_cmd;
+pub mod io_lanes;
 pub mod lastfailed;
 pub mod prefetch;
 pub mod progress;

@@ -26,6 +26,67 @@ pub fn resolve_effective_backend(backend: &str, subinterp_flag: bool) -> &'stati
     }
 }
 
+fn read_available_mem_mib_linux() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kib / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub fn compute_io_worker_scaling(
+    cfg: &RunConfig,
+    audit: &pure_opt::PruneAuditSummary,
+    avail_mem_mib_override: Option<u64>,
+) -> (usize, usize) {
+    if cfg.dist.as_deref() == Some("no") {
+        return (1, 1);
+    }
+    let base_cores = cfg.workers.max(1);
+    let async_io_concurrency =
+        if !audit.hermetic_async_files.is_empty() && (cfg.workers_auto || cfg.workers > 1) {
+            8
+        } else {
+            1
+        };
+    if !cfg.workers_auto {
+        return (base_cores, async_io_concurrency);
+    }
+    let total_io = audit.async_io_test_count + audit.sync_io_test_count;
+    if total_io == 0 {
+        return (base_cores, 1);
+    }
+    let mem_cap = if let Some(mib) = avail_mem_mib_override {
+        ((mib.saturating_sub(512)) / 96).max(1) as usize
+    } else {
+        read_available_mem_mib_linux()
+            .map(|mib| ((mib.saturating_sub(512)) / 96).max(1) as usize)
+            .unwrap_or_else(|| base_cores.saturating_mul(4))
+    };
+    let lane2_tests = audit.sync_io_test_count + audit.non_hermetic_async_io_test_count;
+    if lane2_tests > 0 {
+        let cap = base_cores.saturating_mul(4).min(mem_cap).max(1);
+        let desired = lane2_tests.max(base_cores);
+        (desired.min(cap), async_io_concurrency)
+    } else if !audit.hermetic_async_files.is_empty() {
+        let cap = base_cores.saturating_mul(2).min(mem_cap).max(1);
+        let desired = audit.async_io_test_count.div_ceil(4).max(base_cores);
+        (desired.min(cap), async_io_concurrency)
+    } else {
+        (base_cores, async_io_concurrency)
+    }
+}
+
 pub fn extract_cov_file_lines(resp: &Value) -> FxHashMap<String, Vec<u32>> {
     let mut out = FxHashMap::default();
     if let Some(obj) = resp["cov_file_lines"].as_object() {
@@ -255,6 +316,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             pruned_by_kleene: audit.pruned_by_kleene,
         });
     }
+    let (effective_workers, async_io_concurrency) = compute_io_worker_scaling(cfg, &audit, None);
     let effective_targets = if audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty()
     {
         audit.surviving_test_files
@@ -269,11 +331,6 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         "fork-heki"
     } else {
         input.effective_backend
-    };
-    let effective_workers = if cfg.dist.as_deref() == Some("no") {
-        1
-    } else {
-        cfg.workers
     };
     let resolved_basetemp = cfg.basetemp.as_ref().map(|p| {
         let full = if p.is_absolute() {
@@ -396,6 +453,11 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["cli_args"] = json!(cfg.extra_cli_args);
     req_payload["log_cli_level"] = json!(cfg.log_cli_level);
     let py_override = cfg.python.as_deref();
+    let prewarm_cexts = prefetch::compute_prewarm_cexts(input.root, py_override);
+    req_payload["async_io_concurrency"] = json!(async_io_concurrency);
+    req_payload["hermetic_async_files"] = json!(audit.hermetic_async_files);
+    req_payload["prewarm_cexts"] = json!(prewarm_cexts);
+    req_payload["cov_context"] = json!(cfg.cov_context);
     let dist_info_fp = prefetch::compute_dist_info_fingerprint(input.root, py_override);
     let single_phase_exts = if dispatched_backend == "auto" {
         let exts = prefetch::find_single_phase_extensions(input.root, py_override);

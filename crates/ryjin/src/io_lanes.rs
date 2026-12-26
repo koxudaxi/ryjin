@@ -1,0 +1,645 @@
+//! Transitive static 3-lane I/O and hermeticity classification built on
+//! `heki_ast` and `heki_semantic`.
+
+use heki_ast::raw_ast::{Expr, Number, Stmt, StmtFunctionDef, UnaryOp, visitor};
+use heki_ast::{ParsedModule, Ranged, parse_module, read_source};
+use heki_env::{PythonVersion, RuntimeProfile};
+use heki_semantic::{
+    GuardKind, ModuleIdentity, SemanticModel, analyze_module_as, resolve_relative_module,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
+use std::path::Path;
+
+const F_IO: u8 = 1;
+const F_MOCK: u8 = 2;
+const F_NH: u8 = 4;
+
+const REAL_IO_MODS: &str = "httpx aiohttp urllib3 requests socket ssl playwright selenium \
+    websockets grpc asyncpg psycopg psycopg2 aiomysql aiosqlite redis motor boto3 aioboto3 subprocess";
+const REAL_IO_CALLS: &str = "open_connection open_unix_connection start_server start_unix_server \
+    create_subprocess_exec create_subprocess_shell urlopen socketpair";
+const MOCK_NAMES: &str = "ASGITransport WSGITransport MockTransport respx pytest_httpx httpx_mock responses aioresponses";
+const MUT_METHODS: &str = "update pop setdefault clear popitem __setitem__ __delitem__ __ior__ \
+    append insert extend remove reverse sort";
+
+fn has_word(list: &str, name: &str) -> bool {
+    !name.is_empty() && list.split(' ').any(|w| w == name)
+}
+
+fn sym_of(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(n) => Some(n.id.as_str()),
+        Expr::Attribute(a) => Some(a.attr.as_str()),
+        _ => None,
+    }
+}
+
+fn bit(cond: bool, flag: u8) -> u8 {
+    if cond { flag } else { 0 }
+}
+
+fn sym_flags(sym: &str) -> u8 {
+    bit(has_word(MOCK_NAMES, sym), F_MOCK)
+        | bit(
+            has_word(
+                "time_machine _time_machine tracemalloc faulthandler inline_snapshot",
+                sym,
+            ),
+            F_NH,
+        )
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IoLaneSummary {
+    pub async_io_test_count: usize,
+    pub sync_io_test_count: usize,
+    pub non_hermetic_async_io_test_count: usize,
+    pub hermetic_async_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExistingFileFlags {
+    pub proc_global_hazard: bool,
+    pub stateful_order_locked: bool,
+    pub uses_inline_snapshot: bool,
+}
+
+type AliasMap = FxHashMap<String, String>;
+type SpanImport = (u32, u8, Vec<String>);
+type Spans = Vec<(u32, u32)>;
+type Ctx<'a> = (&'a SemanticModel, &'a [(u32, u32)], &'a [SpanImport]);
+type FixEnv<'a> = (&'a FxHashMap<String, Vec<Fix>>, &'a [Fix]);
+struct FileAst(ParsedModule, SemanticModel, Spans, Vec<SpanImport>);
+#[derive(Clone)]
+struct Fix(usize, String, bool, u8, Vec<String>, Vec<String>);
+#[derive(Clone)]
+struct TestItem(bool, u8, Vec<String>, Vec<String>, Vec<Fix>);
+#[derive(Clone, Default)]
+struct Slots(u8, Vec<String>, Vec<Fix>);
+
+struct ScopeScanner<'s>(&'s SemanticModel, &'s [(u32, u32)], AliasMap, u8);
+
+impl<'s> ScopeScanner<'s> {
+    fn canon(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Name(n) => Some(
+                self.2
+                    .get(n.id.as_str())
+                    .map_or_else(|| n.id.to_string(), Clone::clone),
+            ),
+            Expr::Attribute(a) => Some(format!("{}.{}", self.canon(&a.value)?, a.attr.as_str())),
+            _ => None,
+        }
+    }
+
+    fn is_cont(&self, expr: &Expr) -> bool {
+        self.canon(expr)
+            .is_some_and(|c| has_word("os.environ sys.modules sys.path", &c))
+    }
+
+    fn scan_target(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Subscript(s) => {
+                self.3 |= bit(self.is_cont(&s.value), F_NH);
+                visitor::Visitor::visit_expr(self, &s.slice);
+            }
+            Expr::Attribute(a) => {
+                self.3 |= bit(self.is_cont(expr), F_NH);
+                visitor::Visitor::visit_expr(self, &a.value);
+            }
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| self.scan_target(e)),
+            Expr::List(l) => l.elts.iter().for_each(|e| self.scan_target(e)),
+            Expr::Starred(s) => self.scan_target(&s.value),
+            _ => {}
+        }
+    }
+}
+
+impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let off = stmt.range().start().to_u32();
+        if self.0.in_main_guard(off) || self.1.iter().any(|&(s, e)| off >= s && off < e) {
+            return;
+        }
+        match stmt {
+            Stmt::Global(_) => self.3 |= F_NH,
+            Stmt::Import(im) => im.names.iter().for_each(|al| {
+                let n = al.name.as_str();
+                if matches!(n, "os" | "sys" | "signal" | "importlib") {
+                    self.2
+                        .insert(al.asname.as_deref().unwrap_or(n).into(), n.into());
+                }
+            }),
+            Stmt::ImportFrom(im) => {
+                let m = im.module.as_deref().unwrap_or("");
+                for al in &im.names {
+                    if al.name.as_str() == "*" {
+                        self.3 |= F_NH;
+                    } else if im.level == 0 && matches!(m, "os" | "sys" | "signal" | "importlib") {
+                        let b = al.asname.as_ref().unwrap_or(&al.name).as_str();
+                        self.2.insert(b.into(), format!("{m}.{}", al.name.as_str()));
+                    }
+                }
+            }
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                let saved = self.2.clone();
+                visitor::walk_stmt(self, stmt);
+                self.2 = saved;
+            }
+            Stmt::Assign(a) => {
+                a.targets.iter().for_each(|t| self.scan_target(t));
+                visitor::Visitor::visit_expr(self, &a.value);
+            }
+            Stmt::AugAssign(a) => {
+                self.3 |= bit(self.is_cont(&a.target), F_NH);
+                self.scan_target(&a.target);
+                visitor::Visitor::visit_expr(self, &a.value);
+            }
+            Stmt::AnnAssign(a) if a.value.is_some() => {
+                self.scan_target(&a.target);
+                visitor::Visitor::visit_expr(self, a.value.as_ref().unwrap());
+            }
+            Stmt::Delete(d) => d.targets.iter().for_each(|t| self.scan_target(t)),
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr {
+            let nh = self.canon(&call.func).is_some_and(|c| {
+                has_word(
+                    "__import__ importlib.import_module os.chdir os.umask os.putenv os.unsetenv signal.signal",
+                    &c,
+                )
+            }) || matches!(&*call.func, Expr::Attribute(a) if has_word(MUT_METHODS, a.attr.as_str()) && self.is_cont(&a.value));
+            let io = sym_of(&call.func).is_some_and(|n| {
+                has_word(REAL_IO_CALLS, n)
+                    || (n == "sleep"
+                        && !call.arguments.args.first().map_or_else(
+                            || matches!(call.arguments.keywords.as_slice(), [kw] if kw.arg.as_deref() == Some("delay") && is_zero_lit(&kw.value)),
+                            is_zero_lit,
+                        ))
+            });
+            self.3 |= bit(nh, F_NH) | bit(io, F_IO);
+        } else if let Some(sym) = sym_of(expr) {
+            self.3 |= sym_flags(sym);
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+fn is_zero_lit(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(n) => {
+            matches!(&n.value, Number::Int(i) if i.as_usize() == Some(0))
+                || matches!(&n.value, Number::Float(f) if *f == 0.0)
+        }
+        Expr::UnaryOp(u) if matches!(u.op, UnaryOp::UAdd | UnaryOp::USub) => {
+            is_zero_lit(&u.operand)
+        }
+        _ => false,
+    }
+}
+
+fn classify_import(level: u32, is_from: bool, module: Option<&str>, name: &str) -> u8 {
+    let mut f = sym_flags(name) | bit(name == "*", F_NH);
+    if level > 0 {
+        return f;
+    }
+    let full = module.unwrap_or(if is_from { "" } else { name });
+    let top = full.split('.').next().unwrap_or("");
+    f |= sym_flags(top)
+        | bit(
+            has_word(MOCK_NAMES, full.rsplit('.').next().unwrap_or("")),
+            F_MOCK,
+        );
+    let is_io = has_word(REAL_IO_MODS, top)
+        || full == "urllib.request"
+        || full.starts_with("urllib.request.")
+        || (!is_from && full == "urllib.urlopen")
+        || (is_from && full == "urllib" && matches!(name, "request" | "urlopen"));
+    f | bit(is_io, F_IO)
+}
+
+fn resolve_repo_targets(
+    root: &Path,
+    (imp_rel, imp_mod, is_pkg): (&str, &str, bool),
+    (level, is_from, module, name): (u32, bool, Option<&str>, &str),
+) -> Vec<String> {
+    let imp_dir = (level == 0).then(|| Path::new(imp_rel).parent()).flatten();
+    let base = if level > 0 {
+        resolve_relative_module(imp_mod, is_pkg, level, module, false)
+    } else {
+        module.map(ToOwned::to_owned)
+    };
+    let mut cands = Vec::new();
+    if is_from && let Some(b) = base {
+        if !b.is_empty() {
+            cands.push(b.clone());
+        }
+        if !name.is_empty() && name != "*" {
+            cands.push(if b.is_empty() {
+                name.into()
+            } else {
+                format!("{b}.{name}")
+            });
+        }
+    } else if !is_from && let Some(full) = base.or_else(|| (!name.is_empty()).then(|| name.into()))
+    {
+        cands.push(full);
+    }
+    let mut out = Vec::new();
+    let dirs = [Some(Path::new("")), Some(Path::new("src")), imp_dir];
+    for c in cands {
+        let parts: Vec<&str> = c.split('.').filter(|s| !s.is_empty()).collect();
+        let before = out.len();
+        for (i, pref) in dirs.into_iter().enumerate() {
+            let Some(pref) = pref else { continue };
+            if parts.is_empty() || (i == 2 && (pref.as_os_str().is_empty() || out.len() > before)) {
+                continue;
+            }
+            let mut rel_p = pref.to_path_buf();
+            for (idx, part) in parts.iter().enumerate() {
+                if has_word(".venv venv .git node_modules site-packages", part) {
+                    break;
+                }
+                rel_p.push(part);
+                let abs = root.join(&rel_p);
+                let rel = rel_p.to_string_lossy().replace('\\', "/");
+                if abs.join("__init__.py").is_file() {
+                    out.push(format!("{rel}/__init__.py"));
+                }
+                if idx + 1 == parts.len() && abs.with_extension("py").is_file() {
+                    out.push(format!("{rel}.py"));
+                }
+            }
+        }
+    }
+    out.retain(|t| t != imp_rel);
+    out
+}
+
+fn fixture_meta(f: &StmtFunctionDef) -> Option<(String, bool)> {
+    f.decorator_list
+        .iter()
+        .find_map(|dec| match &dec.expression {
+            e if sym_of(e) == Some("fixture") => Some((f.name.to_string(), false)),
+            Expr::Call(c) if sym_of(&c.func) == Some("fixture") => {
+                let (mut name, mut autouse) = (f.name.to_string(), false);
+                for kw in &c.arguments.keywords {
+                    match (kw.arg.as_deref(), &kw.value) {
+                        (Some("name"), Expr::StringLiteral(s)) => name = s.value.to_str().into(),
+                        (Some("autouse"), Expr::BooleanLiteral(b)) => autouse = b.value,
+                        (Some("autouse"), _) => autouse = true,
+                        _ => {}
+                    }
+                }
+                Some((name, autouse))
+            }
+            _ => None,
+        })
+}
+
+fn collect_uf(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Call(c) if sym_of(&c.func) == Some("usefixtures") => {
+            for a in &c.arguments.args {
+                if let Expr::StringLiteral(s) = a {
+                    out.push(s.value.to_str().into());
+                }
+            }
+        }
+        Expr::List(l) => l.elts.iter().for_each(|e| collect_uf(e, out)),
+        Expr::Tuple(t) => t.elts.iter().for_each(|e| collect_uf(e, out)),
+        _ => {}
+    }
+}
+
+fn fn_parts(
+    ctx: Ctx<'_>,
+    f: &StmtFunctionDef,
+    cls: bool,
+    al: &AliasMap,
+) -> (u8, Vec<String>, Vec<String>) {
+    let mut sc = ScopeScanner(ctx.0, ctx.1, al.clone(), 0);
+    f.body
+        .iter()
+        .for_each(|s| visitor::Visitor::visit_stmt(&mut sc, s));
+    let (s, e) = (f.range().start().to_u32(), f.range().end().to_u32());
+    let (mut repos, mut deps) = (Vec::new(), Vec::new());
+    for (off, fl, tgts) in ctx.2 {
+        if *off >= s && *off < e {
+            sc.3 |= *fl;
+            repos.extend(tgts.iter().cloned());
+        }
+    }
+    let ps = &f.parameters;
+    for p in ps.posonlyargs.iter().chain(&ps.args).chain(&ps.kwonlyargs) {
+        let n = p.parameter.name.as_str();
+        if !(cls && matches!(n, "self" | "cls")) {
+            deps.push(n.into());
+        }
+    }
+    f.decorator_list
+        .iter()
+        .for_each(|d| collect_uf(&d.expression, &mut deps));
+    (sc.3, repos, deps)
+}
+
+struct Analyzer<'a> {
+    root: &'a Path,
+    next_id: usize,
+    helpers: FxHashMap<String, (u8, Vec<String>)>,
+    conftests: FxHashMap<String, Slots>,
+}
+
+impl<'a> Analyzer<'a> {
+    fn parse_file(&self, rel: &str) -> Option<FileAst> {
+        let src = read_source(&self.root.join(rel)).ok()?;
+        let parsed = parse_module(&src).ok()?;
+        let stem = rel.strip_prefix("src/").unwrap_or(rel);
+        let stem = stem.strip_suffix(".py").unwrap_or(stem);
+        let is_pkg = stem == "__init__" || stem.ends_with("/__init__");
+        let base = if is_pkg {
+            stem.strip_suffix("/__init__").unwrap_or("")
+        } else {
+            stem
+        };
+        let mod_name = base.replace('/', ".");
+        let prof = RuntimeProfile::from(PythonVersion::PY313);
+        let id = ModuleIdentity {
+            name: &mod_name,
+            is_package: is_pkg,
+            root_is_package: false,
+        };
+        let sem = analyze_module_as(&parsed, &src, prof, Some(id));
+        let tc = sem
+            .guards
+            .iter()
+            .filter(|g| g.kind == GuardKind::TypeChecking)
+            .map(|g| (g.span.start, g.span.end))
+            .collect();
+        let mut imps = Vec::new();
+        for i in &sem.imports {
+            if !i.in_type_checking && !sem.in_main_guard(i.span.start) {
+                let (lv, fr, md, nm) = (
+                    i.level,
+                    i.is_from,
+                    i.module.as_deref(),
+                    i.imported_name.as_str(),
+                );
+                let fl = classify_import(lv, fr, md, nm);
+                let tgts =
+                    resolve_repo_targets(self.root, (rel, &mod_name, is_pkg), (lv, fr, md, nm));
+                imps.push((i.span.start, fl, tgts));
+            }
+        }
+        Some(FileAst(parsed, sem, tc, imps))
+    }
+
+    fn resolve_helpers(&mut self, initial: &[String]) -> u8 {
+        let (mut flags, mut seen, mut q) = (0u8, FxHashSet::default(), VecDeque::new());
+        for r in initial {
+            if seen.insert(r.clone()) {
+                q.push_back(r.clone());
+            }
+        }
+        while let Some(rel) = q.pop_front() {
+            let (fl, nexts) = self.helpers.get(&rel).cloned().unwrap_or_else(|| {
+                let mut res = (0u8, Vec::new());
+                if let Some(FileAst(p, sem, tc, imps)) = self.parse_file(&rel) {
+                    let mut sc = ScopeScanner(&sem, &tc, AliasMap::default(), 0);
+                    p.suite()
+                        .iter()
+                        .for_each(|s| visitor::Visitor::visit_stmt(&mut sc, s));
+                    res.0 = sc.3 | bit(sem.scopes.iter().any(|s| !s.global_decls.is_empty()), F_NH);
+                    for (_, ifl, tgts) in imps {
+                        res.0 |= ifl;
+                        res.1.extend(tgts);
+                    }
+                }
+                self.helpers.insert(rel, res.clone());
+                res
+            });
+            flags |= fl;
+            q.extend(nexts.into_iter().filter(|n| seen.insert(n.clone())));
+        }
+        flags
+    }
+
+    fn walk_scope(
+        &mut self,
+        ctx: Ctx<'_>,
+        stmts: &[Stmt],
+        mode: u8,
+        al: &AliasMap,
+        uf0: &[String],
+    ) -> (Slots, Spans, Vec<TestItem>) {
+        let (is_cf, is_cls) = (mode == 1, mode == 2);
+        let (mut uf, mut fn_spans, mut slots, mut tests) =
+            (uf0.to_vec(), Vec::new(), Slots::default(), Vec::new());
+        let mut sc = ScopeScanner(ctx.0, ctx.1, al.clone(), 0);
+        for stmt in stmts {
+            if !is_cls
+                && let Stmt::Assign(a) = stmt
+                && a.targets.iter().any(|t| sym_of(t) == Some("pytestmark"))
+            {
+                collect_uf(&a.value, &mut uf);
+            }
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    let meta = fixture_meta(f);
+                    if meta.is_some() || (!is_cf && f.name.as_str().starts_with("test_")) {
+                        fn_spans.push((f.range().start().to_u32(), f.range().end().to_u32()));
+                        let (flags, repos, deps) = fn_parts(ctx, f, is_cls, &sc.2);
+                        if let Some((name, is_auto)) = meta {
+                            self.next_id += 1;
+                            slots.2.push(Fix(self.next_id, name, is_auto, flags, repos, deps));
+                        } else {
+                            tests.push(TestItem(f.is_async, flags, repos, deps, Vec::new()));
+                        }
+                    } else if is_cls {
+                        let (fl, r, _) = fn_parts(ctx, f, true, &sc.2);
+                        sc.3 |= fl;
+                        slots.1.extend(r);
+                    } else {
+                        visitor::Visitor::visit_stmt(&mut sc, stmt);
+                    }
+                }
+                Stmt::ClassDef(cls)
+                    if !is_cf
+                        && cls.name.as_str().starts_with("Test")
+                        && !cls.body.iter().any(|s| matches!(s, Stmt::FunctionDef(f) if matches!(f.name.as_str(), "__init__" | "__new__"))) =>
+                {
+                    fn_spans.push((cls.range().start().to_u32(), cls.range().end().to_u32()));
+                    let mut cuf = uf.clone();
+                    cls.decorator_list.iter().for_each(|d| collect_uf(&d.expression, &mut cuf));
+                    let (cs, _, mut ctests) = self.walk_scope(ctx, &cls.body, 2, &sc.2, &cuf);
+                    for t in &mut ctests {
+                        t.1 |= cs.0;
+                        t.2.extend(cs.1.iter().cloned());
+                        t.3.extend(cs.2.iter().filter(|f| f.2).map(|f| f.1.clone()));
+                        t.4.splice(0..0, cs.2.iter().cloned());
+                    }
+                    tests.extend(ctests);
+                }
+                _ => visitor::Visitor::visit_stmt(&mut sc, stmt),
+            }
+        }
+        tests
+            .iter_mut()
+            .for_each(|t| t.3.extend(uf.iter().cloned()));
+        slots.0 = sc.3;
+        (slots, fn_spans, tests)
+    }
+
+    fn parse_slots(&mut self, rel: &str, is_cf: bool) -> (Slots, Vec<TestItem>) {
+        if is_cf && let Some(c) = self.conftests.get(rel) {
+            return (c.clone(), Vec::new());
+        }
+        let Some(FileAst(parsed, sem, tc, imps)) = self.parse_file(rel) else {
+            return (Slots::default(), Vec::new());
+        };
+        let al = AliasMap::default();
+        let (mut slots, fn_spans, tests) = self.walk_scope(
+            (&sem, &tc, &imps),
+            parsed.suite(),
+            u8::from(is_cf),
+            &al,
+            &[],
+        );
+        for (off, fl, tgts) in &imps {
+            if !fn_spans.iter().any(|&(s, e)| *off >= s && *off < e) {
+                slots.0 |= *fl;
+                slots.1.extend(tgts.iter().cloned());
+            }
+        }
+        if is_cf {
+            self.conftests.insert(rel.into(), slots.clone());
+        }
+        (slots, tests)
+    }
+
+    fn resolve_deps(
+        &mut self,
+        (stacks, cfix): FixEnv<'_>,
+        deps: &[String],
+        vis: &mut FxHashSet<usize>,
+    ) -> u8 {
+        let mut flags = 0u8;
+        for name in deps {
+            flags |= bit(
+                has_word(
+                    "monkeypatch capsys capfd capsysbinary capfdbinary caplog recwarn pytester testdir httpserver",
+                    name,
+                ),
+                F_NH,
+            ) | bit(has_word(MOCK_NAMES, name), F_MOCK);
+            let picked = cfix
+                .iter()
+                .rev()
+                .filter(|f| f.1 == *name)
+                .chain(stacks.get(name).into_iter().flat_map(|st| st.iter().rev()))
+                .find(|f| !vis.contains(&f.0));
+            if let Some(fd) = picked
+                && vis.insert(fd.0)
+            {
+                flags |= fd.3
+                    | self.resolve_helpers(&fd.4)
+                    | self.resolve_deps((stacks, cfix), &fd.5, vis);
+                vis.remove(&fd.0);
+            }
+        }
+        flags
+    }
+}
+
+pub fn classify_surviving_test_files(
+    root: &Path,
+    surviving_test_files: &[String],
+    existing_flags: &FxHashMap<String, ExistingFileFlags>,
+) -> IoLaneSummary {
+    let mut summary = IoLaneSummary::default();
+    let mut seen = FxHashSet::default();
+    let mut vis = FxHashSet::default();
+    let mut az = Analyzer {
+        root,
+        next_id: 0,
+        helpers: FxHashMap::default(),
+        conftests: FxHashMap::default(),
+    };
+    for raw in surviving_test_files {
+        let fp = Path::new(raw.split("::").next().unwrap_or(raw));
+        let rel = fp
+            .strip_prefix(root)
+            .unwrap_or(fp)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let rel = rel.trim_start_matches("./").to_string();
+        if rel.is_empty() || !seen.insert(rel.clone()) {
+            continue;
+        }
+        let (test_mod, tests) = az.parse_slots(&rel, false);
+        if tests.is_empty() {
+            continue;
+        }
+        let mut all_slots = Vec::new();
+        for d in Path::new(&rel)
+            .parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+        {
+            let cf = d.join("conftest.py");
+            if root.join(&cf).is_file() {
+                all_slots.push(
+                    az.parse_slots(&cf.to_string_lossy().replace('\\', "/"), true)
+                        .0,
+                );
+            }
+        }
+        all_slots.reverse();
+        all_slots.push(test_mod);
+        let (mut stacks, mut autouse, mut base) =
+            (FxHashMap::<String, Vec<Fix>>::default(), Vec::new(), 0u8);
+        for Slots(fl, repos, fixes) in all_slots {
+            base |= fl | az.resolve_helpers(&repos);
+            for f in fixes {
+                if f.2 {
+                    autouse.push(f.clone());
+                }
+                stacks.entry(f.1.clone()).or_default().push(f);
+            }
+        }
+        for af in &autouse {
+            base |=
+                af.3 | az.resolve_helpers(&af.4) | az.resolve_deps((&stacks, &[]), &af.5, &mut vis);
+        }
+        let ex_nh = existing_flags.get(&rel).is_some_and(|e| {
+            e.proc_global_hazard || e.stateful_order_locked || e.uses_inline_snapshot
+        });
+        let (mut file_flags, mut async_io, mut sync_io) = (base | bit(ex_nh, F_NH), 0, 0);
+        for t in tests {
+            let fl = base
+                | t.1
+                | az.resolve_helpers(&t.2)
+                | az.resolve_deps((&stacks, &t.4), &t.3, &mut vis);
+            file_flags |= fl;
+            if (fl & F_IO) != 0 {
+                async_io += usize::from(t.0);
+                sync_io += usize::from(!t.0);
+            }
+        }
+        if (file_flags & F_MOCK) == 0 {
+            summary.async_io_test_count += async_io;
+            summary.sync_io_test_count += sync_io;
+            if (file_flags & F_NH) != 0 {
+                summary.non_hermetic_async_io_test_count += async_io;
+            } else if async_io > 0 {
+                summary.hermetic_async_files.push(rel);
+            }
+        }
+    }
+    summary.hermetic_async_files.sort();
+    summary
+}
