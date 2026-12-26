@@ -99,9 +99,7 @@ fn git_show_prefix(root: &Path) -> String {
         return String::new();
     };
     let norm = raw.trim().replace('\\', "/");
-    if norm.is_empty() {
-        norm
-    } else if norm.ends_with('/') {
+    if norm.is_empty() || norm.ends_with('/') {
         norm
     } else {
         format!("{norm}/")
@@ -161,7 +159,10 @@ pub fn collect_changed_lines(
         ) else {
             bail!("failed to run `git diff {ref_str}` in {}", root.display());
         };
-        return Ok((ref_str.to_string(), diff_lines_for_prefix(&diff_txt, &prefix)));
+        return Ok((
+            ref_str.to_string(),
+            diff_lines_for_prefix(&diff_txt, &prefix),
+        ));
     }
 
     let has_head = Command::new("git")
@@ -495,10 +496,7 @@ diff --git a/src/pkg/old.py b/src/pkg/old.py
             changed.get("pkg/mod.py"),
             Some(ChangedLines::Lines(s)) if s.contains(&2)
         ));
-        assert!(matches!(
-            changed.get("pkg/new.py"),
-            Some(ChangedLines::All)
-        ));
+        assert!(matches!(changed.get("pkg/new.py"), Some(ChangedLines::All)));
         assert!(!changed.contains_key("other/skip.py"));
         assert!(!changed.contains_key("packages/alpha/pkg/mod.py"));
         let _ = std::fs::remove_dir_all(&dir);
