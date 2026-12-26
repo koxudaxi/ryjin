@@ -12,8 +12,11 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import builtins
 import configparser
 import contextlib
+import contextvars
+import ctypes
 import dis
 import fnmatch
 import gc
@@ -56,10 +59,250 @@ DEBUGGER_TOOL_ID = 0
 PROBE_TOOL_ID = 3
 COVERAGE_TOOL_ID = 4
 
-_SECRET_NAME_RE = re.compile(
-    r"(token|secret|password|passwd|pwd|key|auth|credential|bearer)",
-    re.IGNORECASE,
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+_SECRET_SINGLE_TOKENS = frozenset({
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "apikey",
+    "credential",
+    "credentials",
+    "bearer",
+    "dsn",
+    "cookie",
+})
+_SECRET_BIGRAM_TOKENS = frozenset({
+    ("api", "key"),
+    ("secret", "key"),
+    ("private", "key"),
+    ("access", "key"),
+    ("auth", "token"),
+    ("client", "secret"),
+    ("conn", "str"),
+    ("connection", "string"),
+    ("database", "url"),
+})
+_SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"://[^/@\s]+:[^/@\s]+@"), "://[REDACTED]@"),
+    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/-]+=*"), "Bearer [REDACTED]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"), "[REDACTED]"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED]"),
+    (
+        re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+        "[REDACTED]",
+    ),
 )
+
+
+def _is_secret_name(name: str) -> bool:
+    if not name:
+        return False
+    segs: list[str] = []
+    for chunk in _NON_ALNUM_RE.split(str(name)):
+        if not chunk:
+            continue
+        for part in _CAMEL_SPLIT_RE.split(chunk):
+            if part:
+                segs.append(part.lower())
+    if not segs:
+        return False
+    for seg in segs:
+        if seg in _SECRET_SINGLE_TOKENS:
+            return True
+    for i in range(len(segs) - 1):
+        if (segs[i], segs[i + 1]) in _SECRET_BIGRAM_TOKENS:
+            return True
+    return False
+
+
+def _record_secret_val(val: Any, out: set[str]) -> None:
+    if isinstance(val, str):
+        if len(val) >= 6:
+            out.add(val)
+    elif isinstance(val, (bytes, bytearray)):
+        if len(val) >= 6:
+            try:
+                dec = bytes(val).decode("utf-8", "ignore")
+                if len(dec) >= 6:
+                    out.add(dec)
+            except Exception:
+                pass
+
+
+def _collect_env_secret_values() -> set[str]:
+    vals: set[str] = set()
+    for k, v in os.environ.items():
+        if _is_secret_name(k):
+            _record_secret_val(v, vals)
+    return vals
+
+
+def _collect_frame_secret_values(frame: Any, out: set[str]) -> None:
+    if frame is None:
+        return
+    try:
+        items = list(frame.f_locals.items())
+    except Exception:
+        return
+    for k, v in items:
+        if k.startswith("__") or k.startswith("@py_") or isinstance(v, types.ModuleType):
+            continue
+        if _is_secret_name(k):
+            _record_secret_val(v, out)
+        elif isinstance(v, dict):
+            for dk, dv in list(v.items())[:24]:
+                if _is_secret_name(str(dk)):
+                    _record_secret_val(dv, out)
+
+
+def _collect_tb_secret_values(tb: Any, root_real: str) -> set[str]:
+    out: set[str] = set()
+    cur = tb
+    try:
+        while cur is not None:
+            fr = cur.tb_frame
+            if _is_first_party_file(fr.f_code.co_filename, root_real):
+                _collect_frame_secret_values(fr, out)
+            cur = cur.tb_next
+    finally:
+        cur = None
+    return out
+
+
+def _scrub_secrets_in_text(text: str, extra_secrets: set[str] | None = None) -> str:
+    if not text:
+        return text
+    secrets_all = _collect_env_secret_values()
+    if extra_secrets:
+        secrets_all.update(extra_secrets)
+    if secrets_all:
+        ordered = sorted((s for s in secrets_all if isinstance(s, str) and len(s) >= 6), key=len, reverse=True)
+        for sec in ordered:
+            if sec in text:
+                text = text.replace(sec, "[REDACTED]")
+            rep_inner = repr(sec)[1:-1]
+            if rep_inner != sec and len(rep_inner) >= 6 and rep_inner in text:
+                text = text.replace(rep_inner, "[REDACTED]")
+    for pat, repl in _SECRET_VALUE_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
+
+
+def _scrub_locals_dict(
+    locs: dict[str, dict[str, str]] | None,
+    extra_secrets: set[str] | None = None,
+) -> dict[str, dict[str, str]] | None:
+    if not locs:
+        return locs
+    for entry in locs.values():
+        val = entry.get("value")
+        if isinstance(val, str) and val != "[REDACTED]":
+            entry["value"] = _scrub_secrets_in_text(val, extra_secrets)
+    return locs
+
+
+def _scrub_failure_entry(
+    entry: dict[str, Any],
+    extra_secrets: set[str] | None = None,
+) -> dict[str, Any]:
+    for field in ("longrepr", "msg"):
+        val = entry.get(field)
+        if isinstance(val, str) and val:
+            entry[field] = _scrub_secrets_in_text(val, extra_secrets)
+    if isinstance(entry.get("locals"), dict):
+        _scrub_locals_dict(entry["locals"], extra_secrets)
+    return entry
+
+
+_IMPORT_NAME_FROM_PATH_RE = re.compile(r"cannot import name '[^']+' from '([^']+)' \(([^)]+)\)")
+_IMPORT_NAME_FROM_RE = re.compile(r"cannot import name '[^']+' from '([^']+)'")
+_MOD_NO_ATTR_RE = re.compile(r"module '([^']+)' has no attribute '[^']+'")
+
+
+def _module_resolves_inside_root(mod_name: str, root_real: str) -> bool:
+    if not mod_name:
+        return False
+    mod = sys.modules.get(mod_name)
+    if mod is not None:
+        mfile = getattr(mod, "__file__", None)
+        if isinstance(mfile, str) and _is_first_party_file(mfile, root_real):
+            return True
+        mpaths = getattr(mod, "__path__", None)
+        if mpaths:
+            for mp in mpaths:
+                if isinstance(mp, str) and _is_first_party_file(os.path.join(mp, "__init__.py"), root_real):
+                    return True
+    try:
+        spec = importlib.util.find_spec(mod_name)
+    except Exception:
+        spec = None
+    if spec is not None:
+        if isinstance(spec.origin, str) and spec.origin not in ("built-in", "frozen"):
+            if _is_first_party_file(spec.origin, root_real):
+                return True
+        if spec.submodule_search_locations:
+            for loc in spec.submodule_search_locations:
+                if isinstance(loc, str) and _is_first_party_file(os.path.join(loc, "__init__.py"), root_real):
+                    return True
+    return False
+
+
+def _is_first_party_missing_symbol(
+    exc_type: Any,
+    exc_val: Any,
+    raw_txt: str,
+    root_real: str,
+) -> bool:
+    exc_name = getattr(exc_type, "__name__", str(exc_type or ""))
+    if (isinstance(exc_type, type) and issubclass(exc_type, ModuleNotFoundError)) or exc_name == "ModuleNotFoundError":
+        return False
+    if isinstance(exc_val, ModuleNotFoundError):
+        return False
+
+    if (isinstance(exc_type, type) and issubclass(exc_type, ImportError)) or exc_name == "ImportError":
+        msg = str(exc_val) if exc_val is not None else ""
+        combined = f"{msg}\n{raw_txt}"
+        if "cannot import name" not in combined:
+            return False
+        epath = getattr(exc_val, "path", None) if exc_val is not None else None
+        if isinstance(epath, str) and _is_first_party_file(epath, root_real):
+            return True
+        ename = getattr(exc_val, "name", None) if exc_val is not None else None
+        if isinstance(ename, str) and _module_resolves_inside_root(ename, root_real):
+            return True
+        m_p = _IMPORT_NAME_FROM_PATH_RE.search(combined)
+        if m_p is not None:
+            if _is_first_party_file(m_p.group(2), root_real) or _module_resolves_inside_root(m_p.group(1), root_real):
+                return True
+        m_n = _IMPORT_NAME_FROM_RE.search(combined)
+        if m_n is not None and _module_resolves_inside_root(m_n.group(1), root_real):
+            return True
+        return False
+
+    if (isinstance(exc_type, type) and issubclass(exc_type, AttributeError)) or exc_name == "AttributeError":
+        obj = getattr(exc_val, "obj", None) if exc_val is not None else None
+        if isinstance(obj, types.ModuleType):
+            mfile = getattr(obj, "__file__", None)
+            if isinstance(mfile, str) and _is_first_party_file(mfile, root_real):
+                return True
+            mname = getattr(obj, "__name__", "")
+            if mname and _module_resolves_inside_root(mname, root_real):
+                return True
+        elif obj is not None:
+            mod_name = getattr(obj, "__module__", None) or getattr(type(obj), "__module__", None)
+            if isinstance(mod_name, str) and _module_resolves_inside_root(mod_name, root_real):
+                return True
+        combined = f"{exc_val or ''}\n{raw_txt}"
+        m_attr = _MOD_NO_ATTR_RE.search(combined)
+        if m_attr is not None and _module_resolves_inside_root(m_attr.group(1), root_real):
+            return True
+        return False
+
+    return False
 _EXCLUDED_PATH_PARTS = frozenset({".venv", "venv", "site-packages", "_pytest", "pluggy"})
 def _canonical_fs_key(path_str: str) -> str:
     real = os.path.realpath(path_str)
@@ -232,15 +475,21 @@ def _format_collection_failures(
     for rf in raw_failures:
         txt = str(rf.get("longrepr") or "Interrupted: errors during collection")
         msg = _format_llm_longrepr_text(txt, root_real) if (llm and not llm_full_tb) else txt
-        out.append({
+        exc_type_name = rf.get("exc_type") or "CollectError"
+        item_out: dict[str, Any] = {
             "node_id": rf.get("node_id") or "<collection>",
             "duration_ms": rf.get("duration_ms", 0.0),
             "stage": "collect",
-            "exc_type": rf.get("exc_type") or "CollectError",
+            "exc_type": exc_type_name,
             "hit_project_code": False,
-            "longrepr": msg,
+            "longrepr": _scrub_secrets_in_text(msg),
             "locals": None,
-        })
+        }
+        if rf.get("first_party_missing_symbol") or _is_first_party_missing_symbol(
+            exc_type_name, None, txt, root_real
+        ):
+            item_out["first_party_missing_symbol"] = True
+        out.append(item_out)
     return out
 
 
@@ -348,8 +597,96 @@ def _is_rel_in_cov_scope(rel: str, cov_sources: list[str] | None) -> bool:
     return False
 
 
+class _SettraceHub:
+    """Composes multiple `sys.settrace` subscribers (coverage + probes) safely across any uninstall order."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: list[Any] = []
+        self._prev_trace: Any = None
+        self._active_dispatcher: Any = None
+
+    def register(self, fn: Any) -> None:
+        with self._lock:
+            if fn in self._subscribers:
+                return
+            if not self._subscribers:
+                prev = sys.gettrace()
+                self._prev_trace = prev if (prev is None or callable(prev)) else None
+            self._subscribers.append(fn)
+            self._install_locked()
+
+    def unregister(self, fn: Any) -> None:
+        with self._lock:
+            if fn not in self._subscribers:
+                return
+            self._subscribers.remove(fn)
+            if not self._subscribers:
+                if sys.gettrace() is self._active_dispatcher:
+                    sys.settrace(self._prev_trace)
+                self._active_dispatcher = None
+                self._prev_trace = None
+            else:
+                self._install_locked()
+
+    def _install_locked(self) -> None:
+        subs = tuple(self._subscribers)
+        prev = self._prev_trace
+        if len(subs) == 1 and prev is None:
+            disp = subs[0]
+        else:
+            def _dispatch(frame: Any, event: str, arg: Any) -> Any:
+                locals_fns: list[Any] = []
+                for sub in subs:
+                    ret = sub(frame, event, arg)
+                    if ret is not None:
+                        locals_fns.append(ret)
+                if prev is not None:
+                    pret = prev(frame, event, arg)
+                    if pret is not None:
+                        locals_fns.append(pret)
+                if not locals_fns:
+                    return None
+                if len(locals_fns) == 1:
+                    return locals_fns[0]
+                active_locals = list(locals_fns)
+
+                def _local_mux(fr: Any, ev: str, a: Any) -> Any:
+                    nxt_fns: list[Any] = []
+                    for lf in active_locals:
+                        r = lf(fr, ev, a)
+                        if r is not None:
+                            nxt_fns.append(r)
+                    if not nxt_fns:
+                        return None
+                    active_locals[:] = nxt_fns
+                    return _local_mux
+
+                return _local_mux
+
+            disp = _dispatch
+        self._active_dispatcher = disp
+        sys.settrace(disp)
+
+
+_SETTRACE_HUB = _SettraceHub()
+
+
+def _code_offset_to_line_map(code: types.CodeType, cache: dict[types.CodeType, dict[int, int]]) -> dict[int, int]:
+    m = cache.get(code)
+    if m is not None:
+        return m
+    m = {}
+    for start, end, line in code.co_lines():
+        if line is not None:
+            for off in range(start, end, 2):
+                m[off] = line
+    cache[code] = m
+    return m
+
+
 class _ScopedCoverageController:
-    """Target-scoped local `LINE` coverage, dynamic reachability, and project-hit tracker on `COVERAGE_TOOL_ID = 4`."""
+    """Target-scoped local `LINE`/branch coverage, dynamic reachability, and project-hit tracker on `COVERAGE_TOOL_ID = 4`, with Python 3.11 `sys.settrace` fallback."""
 
     def __init__(
         self,
@@ -362,27 +699,33 @@ class _ScopedCoverageController:
         dyn_reach: dict[str, set[str]],
         track_project_hit: bool = False,
         item_hit_project: list[bool] | None = None,
+        cov_branch: bool = False,
+        branch_arcs: dict[str, set[tuple[int, int]]] | None = None,
     ) -> None:
         self.root_real = root_real
         self.root_key = _canonical_fs_key(root_real)
         self.prefix = self.root_key if self.root_key.endswith(os.sep) else self.root_key + os.sep
         self.cov_sources = list(cov_sources or ())
         self.enable_cov = bool(enable_cov)
+        self.cov_branch = bool(enable_cov and cov_branch)
         self.track_dyn_reach = bool(track_dyn_reach)
         self.track_project_hit = bool(track_project_hit)
         self.item_hit_project = item_hit_project
         self.active_test_rel = active_test_rel
         self.cov_hits = cov_hits
+        self.branch_arcs: dict[str, set[tuple[int, int]]] = branch_arcs if branch_arcs is not None else {}
         self.dyn_reach = dyn_reach
         self._mon: Any = None
         self._active = False
         self._prev_profile: Any = None
         self._profile_active = False
-        self._prev_trace: Any = None
-        self._trace_active = False
+        self._settrace_cb: Any = None
         self._bound_codes: set[types.CodeType] = set()
         self._code_hit_sets: dict[types.CodeType, set[int]] = {}
+        self._code_arc_sets: dict[types.CodeType, set[tuple[int, int]]] = {}
+        self._off_to_line_cache: dict[types.CodeType, dict[int, int]] = {}
         self._cls_cache: dict[str, tuple[bool, bool, str]] = {}
+        self._used_branch_split = False
 
     def _classify(self, fn: str | None) -> tuple[bool, bool, str]:
         if not fn or fn.startswith("<"):
@@ -406,11 +749,75 @@ class _ScopedCoverageController:
         self._cls_cache[fn] = res
         return res
 
+    def _install_settrace(self) -> bool:
+        classify = self._classify
+        cov_hits = self.cov_hits
+        branch_arcs = self.branch_arcs
+        cov_branch = self.cov_branch
+        dyn_reach = self.dyn_reach
+        track_dyn_reach = self.track_dyn_reach
+        item_hit_project = self.item_hit_project
+        active_test_rel = self.active_test_rel
+
+        def _global_trace(frame: Any, event: str, _arg: Any) -> Any:
+            if event != "call":
+                return None
+            in_cov, in_proj, rel = classify(frame.f_code.co_filename)
+            if in_proj:
+                if item_hit_project is not None:
+                    item_hit_project[0] = True
+                if track_dyn_reach:
+                    t = active_test_rel[0]
+                    if t:
+                        ds = dyn_reach.get(rel)
+                        if ds is None:
+                            ds = set()
+                            dyn_reach[rel] = ds
+                        ds.add(t)
+            if not in_cov:
+                return None
+            hit_set = cov_hits.get(rel)
+            if hit_set is None:
+                hit_set = set()
+                cov_hits[rel] = hit_set
+            if cov_branch:
+                arc_set = branch_arcs.get(rel)
+                if arc_set is None:
+                    arc_set = set()
+                    branch_arcs[rel] = arc_set
+                prev_line = [None]
+
+                def _trace_lines_and_arcs(fr: Any, ev: str, _a: Any) -> Any:
+                    if ev == "line":
+                        cur = fr.f_lineno
+                        hit_set.add(cur)
+                        pl = prev_line[0]
+                        if pl is not None:
+                            arc_set.add((pl, cur))
+                        prev_line[0] = cur
+                    return _trace_lines_and_arcs
+
+                return _trace_lines_and_arcs
+
+            def _trace_lines_only(fr: Any, ev: str, _a: Any) -> Any:
+                if ev == "line":
+                    hit_set.add(fr.f_lineno)
+                return _trace_lines_only
+
+            return _trace_lines_only
+
+        self._settrace_cb = _global_trace
+        _SETTRACE_HUB.register(_global_trace)
+        return True
+
     def install(self) -> bool:
         if not self.enable_cov and not self.track_dyn_reach and not self.track_project_hit:
             return False
-        mon = getattr(sys, "monitoring", None)
+        force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE") == "1"
+        mon = None if force_settrace else getattr(sys, "monitoring", None)
         if mon is None:
+            if self.enable_cov or self.track_dyn_reach:
+                return self._install_settrace()
             if self.track_project_hit and self.item_hit_project is not None:
                 item_hit_project = self.item_hit_project
                 classify = self._classify
@@ -429,22 +836,7 @@ class _ScopedCoverageController:
                     self._profile_active = True
                     sys.setprofile(_prof)
                     return True
-                # Preserve non-callable C profilers (such as cProfile.Profile) by using settrace.
-                prev_trace = sys.gettrace()
-                if prev_trace is None or callable(prev_trace):
-                    def _trace(frame: Any, event: str, arg: Any) -> Any:
-                        if not item_hit_project[0] and event == "call":
-                            if classify(frame.f_code.co_filename)[1]:
-                                item_hit_project[0] = True
-                        if prev_trace is not None:
-                            return prev_trace(frame, event, arg)
-                        return _trace
-
-                    self._prev_trace = prev_trace
-                    self._trace_active = True
-                    sys.settrace(_trace)
-                    return True
-                return False
+                return self._install_settrace()
             return False
         try:
             mon.restart_events()
@@ -456,9 +848,21 @@ class _ScopedCoverageController:
         self._active = True
         disable = mon.DISABLE
         line_ev = mon.events.LINE
+        cov_branch = self.cov_branch
+        has_split_branch = cov_branch and hasattr(mon.events, "BRANCH_LEFT") and hasattr(mon.events, "BRANCH_RIGHT")
+        self._used_branch_split = has_split_branch
+        local_mask = line_ev
+        if cov_branch:
+            if has_split_branch:
+                local_mask |= mon.events.BRANCH_LEFT | mon.events.BRANCH_RIGHT
+            elif hasattr(mon.events, "BRANCH"):
+                local_mask |= mon.events.BRANCH
         bound_codes = self._bound_codes
         code_hit_sets = self._code_hit_sets
+        code_arc_sets = self._code_arc_sets
+        off_cache = self._off_to_line_cache
         cov_hits = self.cov_hits
+        branch_arcs = self.branch_arcs
         dyn_reach = self.dyn_reach
         track_dyn_reach = self.track_dyn_reach
         item_hit_project = self.item_hit_project
@@ -470,7 +874,7 @@ class _ScopedCoverageController:
             if code in bound_codes:
                 return
             try:
-                mon.set_local_events(COVERAGE_TOOL_ID, code, line_ev)
+                mon.set_local_events(COVERAGE_TOOL_ID, code, local_mask)
             except Exception:
                 return
             bound_codes.add(code)
@@ -479,13 +883,17 @@ class _ScopedCoverageController:
                 s = set()
                 cov_hits[rel] = s
             code_hit_sets[code] = s
+            if cov_branch:
+                a = branch_arcs.get(rel)
+                if a is None:
+                    a = set()
+                    branch_arcs[rel] = a
+                code_arc_sets[code] = a
 
         def _on_py_start(code: types.CodeType, _offset: int) -> Any:
             in_cov, in_proj, rel = classify(code.co_filename)
             if not in_cov and not in_proj:
                 return disable
-            # On Python 3.14, calling `set_local_events(..., LINE)` inside `PY_START`
-            # still delivers `LINE` for the initial statement line without skipping it.
             if in_cov and code not in bound_codes:
                 _bind_code(code, rel)
             if in_proj:
@@ -508,10 +916,37 @@ class _ScopedCoverageController:
                 s.add(line)
             return disable
 
+        def _on_branch_split(code: types.CodeType, src_off: int, dst_off: int) -> Any:
+            a = code_arc_sets.get(code)
+            if a is not None:
+                omap = _code_offset_to_line_map(code, off_cache)
+                fl = omap.get(src_off)
+                tl = omap.get(dst_off)
+                if fl is not None and tl is not None:
+                    a.add((fl, tl))
+            return disable
+
+        def _on_branch_legacy(code: types.CodeType, src_off: int, dst_off: int) -> Any:
+            a = code_arc_sets.get(code)
+            if a is not None:
+                omap = _code_offset_to_line_map(code, off_cache)
+                fl = omap.get(src_off)
+                tl = omap.get(dst_off)
+                if fl is not None and tl is not None:
+                    a.add((fl, tl))
+            # On Python 3.12-3.13, `BRANCH` covers both directions so returning `DISABLE` would mask the other side.
+            return None
+
         try:
             mon.register_callback(COVERAGE_TOOL_ID, mon.events.PY_START, _on_py_start)
             if enable_cov:
                 mon.register_callback(COVERAGE_TOOL_ID, line_ev, _on_line)
+                if cov_branch:
+                    if has_split_branch:
+                        mon.register_callback(COVERAGE_TOOL_ID, mon.events.BRANCH_LEFT, _on_branch_split)
+                        mon.register_callback(COVERAGE_TOOL_ID, mon.events.BRANCH_RIGHT, _on_branch_split)
+                    elif hasattr(mon.events, "BRANCH"):
+                        mon.register_callback(COVERAGE_TOOL_ID, mon.events.BRANCH, _on_branch_legacy)
                 for mod in list(sys.modules.values()):
                     mfile = getattr(mod, "__file__", None)
                     if not mfile:
@@ -530,10 +965,9 @@ class _ScopedCoverageController:
         return True
 
     def uninstall(self) -> None:
-        if self._trace_active:
-            sys.settrace(self._prev_trace)
-            self._prev_trace = None
-            self._trace_active = False
+        if self._settrace_cb is not None:
+            _SETTRACE_HUB.unregister(self._settrace_cb)
+            self._settrace_cb = None
         if self._profile_active:
             sys.setprofile(self._prev_profile)
             self._prev_profile = None
@@ -548,11 +982,19 @@ class _ScopedCoverageController:
                 pass
         self._bound_codes.clear()
         self._code_hit_sets.clear()
+        self._code_arc_sets.clear()
+        self._off_to_line_cache.clear()
         try:
             mon.set_events(COVERAGE_TOOL_ID, 0)
             mon.register_callback(COVERAGE_TOOL_ID, mon.events.PY_START, None)
             if self.enable_cov:
                 mon.register_callback(COVERAGE_TOOL_ID, mon.events.LINE, None)
+                if self.cov_branch:
+                    if self._used_branch_split:
+                        mon.register_callback(COVERAGE_TOOL_ID, mon.events.BRANCH_LEFT, None)
+                        mon.register_callback(COVERAGE_TOOL_ID, mon.events.BRANCH_RIGHT, None)
+                    elif hasattr(mon.events, "BRANCH"):
+                        mon.register_callback(COVERAGE_TOOL_ID, mon.events.BRANCH, None)
             mon.free_tool_id(COVERAGE_TOOL_ID)
         except Exception:
             pass
@@ -641,6 +1083,7 @@ def _safe_llm_repr(
     max_chars: int = 240,
     max_depth: int = 2,
     _depth: int = 0,
+    secret_sink: set[str] | None = None,
 ) -> str:
     if isinstance(val, dict):
         if _depth >= max_depth:
@@ -651,10 +1094,18 @@ def _safe_llm_repr(
                 parts.append(f"...(+{len(val) - idx})")
                 break
             ks = str(k)
-            if _SECRET_NAME_RE.search(ks):
+            if _is_secret_name(ks):
+                if secret_sink is not None:
+                    _record_secret_val(v, secret_sink)
                 vs = "'[REDACTED]'"
             else:
-                vs = _safe_llm_repr(v, max_chars=max_chars, max_depth=max_depth, _depth=_depth + 1)
+                vs = _safe_llm_repr(
+                    v,
+                    max_chars=max_chars,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    secret_sink=secret_sink,
+                )
             parts.append(f"{ks!r}: {vs}")
         out = "{" + ", ".join(parts) + "}"
     elif isinstance(val, list):
@@ -665,7 +1116,15 @@ def _safe_llm_repr(
             if idx >= 12:
                 parts.append(f"...(+{len(val) - idx})")
                 break
-            parts.append(_safe_llm_repr(item, max_chars=max_chars, max_depth=max_depth, _depth=_depth + 1))
+            parts.append(
+                _safe_llm_repr(
+                    item,
+                    max_chars=max_chars,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    secret_sink=secret_sink,
+                )
+            )
         out = "[" + ", ".join(parts) + "]"
     elif isinstance(val, tuple):
         if _depth >= max_depth:
@@ -675,7 +1134,15 @@ def _safe_llm_repr(
             if idx >= 12:
                 parts.append(f"...(+{len(val) - idx})")
                 break
-            parts.append(_safe_llm_repr(item, max_chars=max_chars, max_depth=max_depth, _depth=_depth + 1))
+            parts.append(
+                _safe_llm_repr(
+                    item,
+                    max_chars=max_chars,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    secret_sink=secret_sink,
+                )
+            )
         suffix = "," if len(val) == 1 else ""
         out = "(" + ", ".join(parts) + suffix + ")"
     elif isinstance(val, (set, frozenset)):
@@ -686,7 +1153,15 @@ def _safe_llm_repr(
             if idx >= 12:
                 parts.append(f"...(+{len(val) - idx})")
                 break
-            parts.append(_safe_llm_repr(item, max_chars=max_chars, max_depth=max_depth, _depth=_depth + 1))
+            parts.append(
+                _safe_llm_repr(
+                    item,
+                    max_chars=max_chars,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    secret_sink=secret_sink,
+                )
+            )
         out = "{" + ", ".join(parts) + "}"
     else:
         try:
@@ -703,10 +1178,13 @@ def _redact_var_value(
     val: Any,
     max_chars: int = 240,
     max_depth: int = 2,
+    secret_sink: set[str] | None = None,
 ) -> str:
-    if _SECRET_NAME_RE.search(name):
+    if _is_secret_name(name):
+        if secret_sink is not None:
+            _record_secret_val(val, secret_sink)
         return "[REDACTED]"
-    return _safe_llm_repr(val, max_chars=max_chars, max_depth=max_depth)
+    return _safe_llm_repr(val, max_chars=max_chars, max_depth=max_depth, secret_sink=secret_sink)
 
 
 def _snapshot_frame_locals(
@@ -714,6 +1192,7 @@ def _snapshot_frame_locals(
     filter_vars: set[str] | None = None,
     max_chars: int = 240,
     max_depth: int = 2,
+    secret_sink: set[str] | None = None,
 ) -> dict[str, dict[str, str]]:
     out: dict[str, dict[str, str]] = {}
     if frame is None:
@@ -722,15 +1201,27 @@ def _snapshot_frame_locals(
         items = list(frame.f_locals.items())
     except Exception:
         return out
+    local_secrets: set[str] = set()
     for k, v in items:
         if k.startswith("__") or k.startswith("@py_") or isinstance(v, types.ModuleType):
             continue
+        if _is_secret_name(k):
+            _record_secret_val(v, local_secrets)
         if filter_vars and k not in filter_vars:
             continue
         out[k] = {
             "type": type(v).__name__,
-            "value": _redact_var_value(k, v, max_chars=max_chars, max_depth=max_depth),
+            "value": _redact_var_value(
+                k,
+                v,
+                max_chars=max_chars,
+                max_depth=max_depth,
+                secret_sink=local_secrets,
+            ),
         }
+    if secret_sink is not None:
+        secret_sink.update(local_secrets)
+    _scrub_locals_dict(out, local_secrets)
     return out
 
 
@@ -739,24 +1230,45 @@ def _extract_tb_locals(
     root_real: str,
     max_chars: int = 240,
     max_depth: int = 2,
+    secret_sink: set[str] | None = None,
 ) -> dict[str, dict[str, str]] | None:
     deepest_fp = None
     test_frame = None
     cur = tb
+    collected_secrets: set[str] = set()
     try:
         while cur is not None:
             fr = cur.tb_frame
             fn = fr.f_code.co_filename
             if _is_first_party_file(fn, root_real):
+                _collect_frame_secret_values(fr, collected_secrets)
                 deepest_fp = fr
                 if fr.f_code.co_name.startswith("test_"):
                     test_frame = fr
             cur = cur.tb_next
         merged: dict[str, dict[str, str]] = {}
         if test_frame is not None:
-            merged.update(_snapshot_frame_locals(test_frame, max_chars=max_chars, max_depth=max_depth))
+            merged.update(
+                _snapshot_frame_locals(
+                    test_frame,
+                    max_chars=max_chars,
+                    max_depth=max_depth,
+                    secret_sink=collected_secrets,
+                )
+            )
         if deepest_fp is not None and deepest_fp is not test_frame:
-            merged.update(_snapshot_frame_locals(deepest_fp, max_chars=max_chars, max_depth=max_depth))
+            merged.update(
+                _snapshot_frame_locals(
+                    deepest_fp,
+                    max_chars=max_chars,
+                    max_depth=max_depth,
+                    secret_sink=collected_secrets,
+                )
+            )
+        if secret_sink is not None:
+            secret_sink.update(collected_secrets)
+        if merged:
+            _scrub_locals_dict(merged, collected_secrets)
         return merged or None
     finally:
         cur = None
@@ -1008,6 +1520,8 @@ class _RyjinProbeManager:
         self._mon: Any = None
         self._installed = False
         self._finder: _RyjinCodeMetaPathFinder | None = None
+        self._settrace_cb: Any = None
+        self._fn_cache: dict[str, str] = {}
         self._line_by_file: dict[str, list[dict[str, Any]]] = {}
         self._func_by_mod: dict[str, list[dict[str, Any]]] = {}
         for sp in specs:
@@ -1016,11 +1530,114 @@ class _RyjinProbeManager:
             else:
                 self._func_by_mod.setdefault(sp["module"], []).append(sp)
 
+    def _capture_probe_event(self, code: types.CodeType, lineno: int, frame: Any) -> dict[str, Any]:
+        rel = _normalize_rel_posix(code.co_filename, self.root_real)
+        stack: list[str] = []
+        cur = frame
+        while cur is not None and len(stack) < 12:
+            if _is_first_party_file(cur.f_code.co_filename, self.root_real):
+                srel = _normalize_rel_posix(cur.f_code.co_filename, self.root_real)
+                stack.append(f"{srel}:{cur.f_lineno} in {cur.f_code.co_name}")
+            cur = cur.f_back
+        locs = _snapshot_frame_locals(frame, filter_vars=self.filter_vars)
+        return {
+            "t": "probe",
+            "at": f"{rel}:{lineno}",
+            "fn": getattr(code, "co_qualname", code.co_name),
+            "stack": stack,
+            "locals": locs,
+        }
+
+    def _install_settrace(self) -> None:
+        line_by_file = self._line_by_file
+        func_by_mod = self._func_by_mod
+        fn_cache = self._fn_cache
+        pending_probe: dict[int, list[tuple[int, str]]] = {}
+
+        def _real_fn(raw_fn: str) -> str:
+            cached = fn_cache.get(raw_fn)
+            if cached is not None:
+                return cached
+            real = "" if (not raw_fn or raw_fn.startswith("<")) else _canonical_fs_key(raw_fn)
+            fn_cache[raw_fn] = real
+            return real
+
+        def _global_trace(frame: Any, event: str, _arg: Any) -> Any:
+            if event != "call":
+                return None
+            code = frame.f_code
+            if func_by_mod:
+                mod_name = frame.f_globals.get("__name__", "")
+                fspecs = func_by_mod.get(mod_name)
+                if fspecs:
+                    qname = getattr(code, "co_qualname", code.co_name)
+                    cname = code.co_name
+                    with self.lock:
+                        for sp in fspecs:
+                            key = sp["key"]
+                            if self.hits[key] >= self.max_hits:
+                                continue
+                            if qname == sp["qualname"] or cname == sp["qualname"]:
+                                self.hits[key] += 1
+                                ev_dict = self._capture_probe_event(code, frame.f_lineno, frame)
+                                ev_dict["_probe_key"] = key
+                                self.collected.append(ev_dict)
+            if not line_by_file:
+                return None
+            real = _real_fn(code.co_filename)
+            lspecs = line_by_file.get(real)
+            if not lspecs:
+                return None
+            with self.lock:
+                active_targets = [
+                    (sp["line"], sp["key"])
+                    for sp in lspecs
+                    if self.hits[sp["key"]] < self.max_hits
+                ]
+            if not active_targets:
+                return None
+
+            def _local_trace(fr: Any, ev: str, _a: Any) -> Any:
+                fid = id(fr)
+                if ev in ("line", "return", "exception"):
+                    pend = pending_probe.pop(fid, None)
+                    if pend:
+                        with self.lock:
+                            for tline, key in pend:
+                                if self.hits[key] < self.max_hits:
+                                    self.hits[key] += 1
+                                    ev_dict = self._capture_probe_event(fr.f_code, tline, fr)
+                                    ev_dict["_probe_key"] = key
+                                    self.collected.append(ev_dict)
+                if ev == "line":
+                    cur_ln = fr.f_lineno
+                    matching = [
+                        (tline, key)
+                        for tline, key in active_targets
+                        if tline == cur_ln and self.hits[key] < self.max_hits
+                    ]
+                    if matching:
+                        pending_probe[fid] = matching
+                if ev == "return":
+                    pending_probe.pop(fid, None)
+                    return None
+                if fid in pending_probe or any(self.hits[k] < self.max_hits for _, k in active_targets):
+                    return _local_trace
+                return None
+
+            return _local_trace
+
+        self._settrace_cb = _global_trace
+        self._installed = True
+        _SETTRACE_HUB.register(_global_trace)
+
     def install(self) -> None:
         if not self.specs:
             return
-        mon = getattr(sys, "monitoring", None)
+        force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE") == "1"
+        mon = None if force_settrace else getattr(sys, "monitoring", None)
         if mon is None:
+            self._install_settrace()
             return
         try:
             mon.use_tool_id(PROBE_TOOL_ID, "ryjin_probe")
@@ -1029,24 +1646,7 @@ class _RyjinProbeManager:
         self._mon = mon
         self._installed = True
         disable = mon.DISABLE
-
-        def _capture(code: types.CodeType, lineno: int, frame: Any) -> dict[str, Any]:
-            rel = _normalize_rel_posix(code.co_filename, self.root_real)
-            stack: list[str] = []
-            cur = frame
-            while cur is not None and len(stack) < 12:
-                if _is_first_party_file(cur.f_code.co_filename, self.root_real):
-                    srel = _normalize_rel_posix(cur.f_code.co_filename, self.root_real)
-                    stack.append(f"{srel}:{cur.f_lineno} in {cur.f_code.co_name}")
-                cur = cur.f_back
-            locs = _snapshot_frame_locals(frame, filter_vars=self.filter_vars)
-            return {
-                "t": "probe",
-                "at": f"{rel}:{lineno}",
-                "fn": getattr(code, "co_qualname", code.co_name),
-                "stack": stack,
-                "locals": locs,
-            }
+        _capture = self._capture_probe_event
 
         def _update_code_events(code: types.CodeType) -> None:
             ev = 0
@@ -1170,6 +1770,11 @@ class _RyjinProbeManager:
             return list(self.collected)
 
     def uninstall(self) -> None:
+        if self._settrace_cb is not None:
+            _SETTRACE_HUB.unregister(self._settrace_cb)
+            self._settrace_cb = None
+            self._installed = False
+            return
         if self._finder is not None:
             try:
                 sys.meta_path.remove(self._finder)
@@ -1233,6 +1838,8 @@ except Exception:
 _spool_dir = os.environ.get("RYJIN_COV_SPOOL_DIR", "")
 _src_root = os.environ.get("RYJIN_COV_SRC_ROOT", "")
 _subproc_cov = os.environ.get("RYJIN_SUBPROC_COV", "0") == "1"
+_subproc_branch = os.environ.get("RYJIN_SUBPROC_COV_BRANCH", "0") == "1"
+_force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE", "0") == "1"
 _active_test = os.environ.get("RYJIN_ACTIVE_TEST_FILE", "")
 _excl_parts = {".venv", "venv", "site-packages", "_pytest", "pluggy"}
 _is_ryjin_spawn_worker = len(sys.argv) >= 2 and sys.argv[1] == "--spawn-worker"
@@ -1241,11 +1848,14 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
     _root_real = os.path.realpath(_src_root)
     _prefix = _root_real if _root_real.endswith(os.sep) else _root_real + os.sep
     _lines = {}
+    _branches = {}
     _reached = set()
     _rel_cache = {}
-    _mon = getattr(sys, "monitoring", None)
+    _off_cache = {}
+    _mon = None if _force_settrace else getattr(sys, "monitoring", None)
     _tool_id = 4
     _mon_ok = False
+    _used_settrace = False
 
     def _to_rel(fn):
         cached = _rel_cache.get(fn)
@@ -1266,6 +1876,18 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         _rel_cache[fn] = rel
         return rel
 
+    def _o2l(co):
+        m = _off_cache.get(co)
+        if m is not None:
+            return m
+        m = {}
+        for s, e, l in co.co_lines():
+            if l is not None:
+                for o in range(s, e, 2):
+                    m[o] = l
+        _off_cache[co] = m
+        return m
+
     if _mon is not None:
         try:
             _disable = _mon.DISABLE
@@ -1283,7 +1905,31 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                     return _disable
 
                 _mon.register_callback(_tool_id, _mon.events.LINE, _on_line)
-                _mon.set_events(_tool_id, _mon.events.LINE)
+                _ev_mask = _mon.events.LINE
+                if _subproc_branch:
+                    _has_split = hasattr(_mon.events, "BRANCH_LEFT") and hasattr(_mon.events, "BRANCH_RIGHT")
+                    def _on_br(code, src_off, dst_off):
+                        rel = _to_rel(code.co_filename)
+                        if rel:
+                            m = _o2l(code)
+                            fl = m.get(src_off)
+                            tl = m.get(dst_off)
+                            if fl is not None and tl is not None:
+                                b = _branches.get(rel)
+                                if b is None:
+                                    b = set()
+                                    _branches[rel] = b
+                                b.add((fl, tl))
+                        return _disable if _has_split else None
+
+                    if _has_split:
+                        _mon.register_callback(_tool_id, _mon.events.BRANCH_LEFT, _on_br)
+                        _mon.register_callback(_tool_id, _mon.events.BRANCH_RIGHT, _on_br)
+                        _ev_mask |= _mon.events.BRANCH_LEFT | _mon.events.BRANCH_RIGHT
+                    elif hasattr(_mon.events, "BRANCH"):
+                        _mon.register_callback(_tool_id, _mon.events.BRANCH, _on_br)
+                        _ev_mask |= _mon.events.BRANCH
+                _mon.set_events(_tool_id, _ev_mask)
             else:
                 def _on_start(code, _offset):
                     rel = _to_rel(code.co_filename)
@@ -1296,14 +1942,53 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
             _mon_ok = True
         except Exception:
             _mon_ok = False
+    else:
+        def _st_trace(frame, event, _arg):
+            if event != "call":
+                return None
+            rel = _to_rel(frame.f_code.co_filename)
+            if not rel:
+                return None
+            _reached.add(rel)
+            if not _subproc_cov:
+                return None
+            ls = _lines.get(rel)
+            if ls is None:
+                ls = set()
+                _lines[rel] = ls
+            if _subproc_branch:
+                bs = _branches.get(rel)
+                if bs is None:
+                    bs = set()
+                    _branches[rel] = bs
+                prev_ln = [None]
+                def _loc(fr, ev, _a):
+                    if ev == "line":
+                        cur = fr.f_lineno
+                        ls.add(cur)
+                        if prev_ln[0] is not None:
+                            bs.add((prev_ln[0], cur))
+                        prev_ln[0] = cur
+                    return _loc
+                return _loc
+            def _loc_l(fr, ev, _a):
+                if ev == "line":
+                    ls.add(fr.f_lineno)
+                return _loc_l
+            return _loc_l
+        sys.settrace(_st_trace)
+        _used_settrace = True
 
     def _flush_spool():
-        if not _lines and not _reached:
+        if _used_settrace:
+            sys.settrace(None)
+        if not _lines and not _reached and not _branches:
             return
         try:
             payload = marshal.dumps({
                 "test_file": _active_test,
                 "lines": {k: tuple(sorted(v)) for k, v in _lines.items()},
+                "branches": {k: tuple(sorted(v)) for k, v in _branches.items()},
                 "reached": tuple(sorted(_reached)),
             })
             base = os.path.join(_spool_dir, f"spool_{os.getpid()}_{time.time_ns()}.marshal")
@@ -1331,12 +2016,14 @@ class _SubprocessSpoolEnv:
         "RYJIN_COV_BOOT_DIR",
         "RYJIN_COV_SRC_ROOT",
         "RYJIN_SUBPROC_COV",
+        "RYJIN_SUBPROC_COV_BRANCH",
         "RYJIN_ACTIVE_TEST_FILE",
     )
 
-    def __init__(self, root_real: str, enable_cov: bool, active: bool) -> None:
+    def __init__(self, root_real: str, enable_cov: bool, active: bool, cov_branch: bool = False) -> None:
         self.root_real = root_real
         self.enable_cov = enable_cov
+        self.cov_branch = bool(enable_cov and cov_branch)
         self.active = active
         self.spool_root: str | None = None
         self.spools_dir: str | None = None
@@ -1359,9 +2046,15 @@ class _SubprocessSpoolEnv:
         os.environ["RYJIN_COV_BOOT_DIR"] = boot_dir
         os.environ["RYJIN_COV_SRC_ROOT"] = self.root_real
         os.environ["RYJIN_SUBPROC_COV"] = "1" if self.enable_cov else "0"
+        os.environ["RYJIN_SUBPROC_COV_BRANCH"] = "1" if self.cov_branch else "0"
         return self
 
-    def merge_into(self, cov_out: dict[str, set[int]], dyn_reach_out: dict[str, set[str]]) -> None:
+    def merge_into(
+        self,
+        cov_out: dict[str, set[int]],
+        dyn_reach_out: dict[str, set[str]],
+        branch_arcs_out: dict[str, set[tuple[int, int]]] | None = None,
+    ) -> None:
         if not self.active or not self.spools_dir or not os.path.isdir(self.spools_dir):
             return
         for name in os.listdir(self.spools_dir):
@@ -1382,6 +2075,15 @@ class _SubprocessSpoolEnv:
                     rel = _normalize_rel_posix(str(raw_path), self.root_real)
                     if rel and not _is_excluded_rel_parts(rel):
                         cov_out.setdefault(rel, set()).update(int(x) for x in lns)
+            raw_branches = data.get("branches") or {}
+            if self.cov_branch and branch_arcs_out is not None and isinstance(raw_branches, dict):
+                for raw_path, arcs in raw_branches.items():
+                    rel = _normalize_rel_posix(str(raw_path), self.root_real)
+                    if rel and not _is_excluded_rel_parts(rel):
+                        bset = branch_arcs_out.setdefault(rel, set())
+                        for arc in arcs:
+                            if isinstance(arc, (list, tuple)) and len(arc) == 2:
+                                bset.add((int(arc[0]), int(arc[1])))
             raw_reached = data.get("reached") or ()
             if test_file and not _is_excluded_rel_parts(test_file):
                 for raw_path in raw_reached:
@@ -1411,6 +2113,24 @@ def _normalize_cov_hits(raw_cov: dict[str, set[int]], root_real: str) -> dict[st
             continue
         merged.setdefault(rel, set()).update(lines)
     return {k: sorted(v) for k, v in sorted(merged.items())}
+
+
+def _normalize_branch_arcs(
+    raw_arcs: dict[str, set[tuple[int, int]]],
+    root_real: str,
+) -> dict[str, list[list[int]]]:
+    merged: dict[str, set[tuple[int, int]]] = {}
+    for raw_fn, arcs in raw_arcs.items():
+        if not arcs:
+            continue
+        rel = _normalize_rel_posix(raw_fn, root_real)
+        if not rel or os.path.isabs(rel) or _is_excluded_rel_parts(rel):
+            continue
+        merged.setdefault(rel, set()).update(arcs)
+    return {
+        k: [[a, b] for (a, b) in sorted(v)]
+        for k, v in sorted(merged.items())
+    }
 
 
 def _normalize_dyn_reach(raw_reach: dict[str, set[str]]) -> dict[str, list[str]]:
@@ -1560,6 +2280,7 @@ def _make_timeout_response(
         "cov_files_hit": 0,
         "cov_lines_hit": 0,
         "cov_file_lines": {},
+        "branch_arcs": {},
         "dyn_reach": {},
         "file_durations_ms": {},
         "reruns": 0,
@@ -1857,6 +2578,15 @@ class _EnvOverlayManager:
         if last_overlay is not None:
             self.last_overlay = dict(last_overlay)
 
+    def restore_to_baseline(self) -> None:
+        for key, orig_val in list(self.baseline.items()):
+            if orig_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = orig_val
+        self.baseline.clear()
+        self.last_overlay.clear()
+
     def apply_for_root(
         self,
         root: Path,
@@ -2148,6 +2878,9 @@ class _RyjinBuiltinFlagsPlugin:
             (("--reruns",), {"action": "store", "type": int, "default": 0, "dest": "ryjin_reruns"}),
             (("--reruns-delay",), {"action": "store", "type": float, "default": 0.0, "dest": "ryjin_reruns_delay"}),
             (("--only-rerun",), {"action": "append", "default": [], "dest": "ryjin_only_rerun"}),
+            (("--timeout",), {"action": "store", "default": None, "dest": "timeout"}),
+            (("--timeout-method",), {"action": "store", "default": None, "dest": "timeout_method"}),
+            (("--timeout-func-only",), {"action": "store_true", "default": None, "dest": "timeout_func_only"}),
         ]
         if not self.ryjin_split_loaded:
             specs.extend([
@@ -2200,6 +2933,9 @@ class _RyjinBuiltinFlagsPlugin:
             ("env", "environment variables to set (consolidated pytest-env)", "linelist", []),
             ("env_files", "dotenv files to load (consolidated pytest-dotenv)", "linelist", []),
             ("env_override_existing_values", "override existing environment variables from dotenv files", "bool", False),
+            ("timeout", "per-test execution timeout in seconds (consolidated pytest-timeout)", "string", None),
+            ("timeout_method", "timeout mechanism: signal or thread (consolidated pytest-timeout)", "string", None),
+            ("timeout_func_only", "apply timeout only to test call phase (consolidated pytest-timeout)", "bool", False),
         ):
             try:
                 parser.addini(ini_name, ini_help, type=ini_type, default=ini_default)
@@ -2229,7 +2965,7 @@ class _RyjinBuiltinFlagsPlugin:
 
         eff_disable = self.ryjin_benchmark_disable or bool(getattr(config.option, "benchmark_disable", False))
         eff_skip = self.ryjin_benchmark_skip or bool(getattr(config.option, "benchmark_skip", False))
-        if (not config.pluginmanager.hasplugin("benchmark")) or eff_disable:
+        if (not config.pluginmanager.hasplugin("benchmark")) or eff_disable or eff_skip:
             if not config.pluginmanager.hasplugin("ryjin_builtin_benchmark"):
                 config.pluginmanager.register(
                     _make_benchmark_plugin(skip=eff_skip),
@@ -2252,33 +2988,53 @@ class _RyjinBuiltinFlagsPlugin:
             items[:] = keep
 
 
-def _make_xdist_compat_plugin(worker_id: str = "master", testrun_uid: str = "") -> Any:
+def _is_builtin_xdist_fixture_func(fn: Any) -> bool:
+    raw = getattr(fn, "__func__", fn)
+    return bool(getattr(fn, "_ryjin_builtin_xdist", False) or getattr(raw, "_ryjin_builtin_xdist", False))
+
+
+def _make_xdist_compat_plugin(
+    worker_id: str = "master",
+    testrun_uid: str = "",
+    worker_count: int = 1,
+) -> Any:
     import pytest
 
-    def _worker_id_fn(request: Any) -> str:
-        return str(getattr(request.config, "_ryjin_worker_id", "master"))
-
-    def _testrun_uid_fn(request: Any) -> str:
-        return str(getattr(request.config, "_ryjin_testrun_uid", ""))
-
-    _worker_id_fn._ryjin_builtin_xdist = True  # type: ignore[attr-defined]
-    _testrun_uid_fn._ryjin_builtin_xdist = True  # type: ignore[attr-defined]
+    def _mark_builtin(fn: Any) -> Any:
+        fn._ryjin_builtin_xdist = True
+        return fn
 
     class _RyjinXdistCompatPlugin:
         _ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
 
-        def __init__(self, wid: str, uid: str) -> None:
+        def __init__(self, wid: str, uid: str, n_workers: int) -> None:
             self._worker_id = wid
             self._testrun_uid = uid
+            self._worker_count = max(1, int(n_workers))
 
         def pytest_configure(self, config: Any) -> None:
             config._ryjin_worker_id = self._worker_id
             config._ryjin_testrun_uid = self._testrun_uid
+            if self._worker_count > 1:
+                config.workerinput = {
+                    "workerid": self._worker_id,
+                    "workercount": self._worker_count,
+                    "testrunuid": self._testrun_uid,
+                }
 
-        worker_id = pytest.fixture(scope="session")(staticmethod(_worker_id_fn))
-        testrun_uid = pytest.fixture(scope="session")(staticmethod(_testrun_uid_fn))
+        @pytest.fixture(scope="session")
+        @staticmethod
+        @_mark_builtin
+        def worker_id(request: Any) -> str:
+            return str(getattr(request.config, "_ryjin_worker_id", "master"))
 
-    return _RyjinXdistCompatPlugin(worker_id, testrun_uid)
+        @pytest.fixture(scope="session")
+        @staticmethod
+        @_mark_builtin
+        def testrun_uid(request: Any) -> str:
+            return str(getattr(request.config, "_ryjin_testrun_uid", ""))
+
+    return _RyjinXdistCompatPlugin(worker_id, testrun_uid, worker_count)
 
 
 def _apply_worker_xdist_identity(
@@ -2291,6 +3047,17 @@ def _apply_worker_xdist_identity(
 ) -> None:
     cfg._ryjin_worker_id = wid_label
     cfg._ryjin_testrun_uid = run_uid
+    if requested_workers > 1:
+        cfg.workerinput = {
+            "workerid": wid_label,
+            "workercount": requested_workers,
+            "testrunuid": run_uid,
+        }
+    elif hasattr(cfg, "workerinput"):
+        try:
+            delattr(cfg, "workerinput")
+        except Exception:
+            pass
     fm = getattr(sess, "_fixturemanager", None)
     if fm is not None:
         raw_fmap = getattr(fm, "_arg2node2fixturedefs", getattr(fm, "_arg2fixturedefs", {}))
@@ -2299,11 +3066,11 @@ def _apply_worker_xdist_identity(
             if isinstance(val, dict):
                 for fds in val.values():
                     for fd in fds:
-                        if getattr(fd.func, "_ryjin_builtin_xdist", False):
+                        if _is_builtin_xdist_fixture_func(fd.func):
                             fd.cached_result = None
             elif val:
                 for fd in val:
-                    if getattr(fd.func, "_ryjin_builtin_xdist", False):
+                    if _is_builtin_xdist_fixture_func(fd.func):
                         fd.cached_result = None
     if set_env:
         if requested_workers > 1:
@@ -2443,14 +3210,507 @@ def _repo_has_conftest_hooks(root: Path) -> bool:
     return False
 
 
-def _should_prefer_cow_fork(requested_backend: str, has_conftest_hooks: bool) -> bool:
+def _torch_cuda_initialized() -> bool:
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return False
+    cuda = getattr(torch_mod, "cuda", None)
+    is_init = getattr(cuda, "is_initialized", None)
+    if callable(is_init):
+        try:
+            return bool(is_init())
+        except Exception:
+            return False
+    return False
+
+
+_WORKER_THREAD_CAP_KEYS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+def _apply_worker_thread_caps(n_workers: int) -> None:
+    if n_workers > 1:
+        for key in _WORKER_THREAD_CAP_KEYS:
+            os.environ.setdefault(key, "1")
+
+
+def _should_prefer_cow_fork(requested_backend: str, has_conftest_hooks: bool = False) -> bool:
+    del has_conftest_hooks
     return (
         requested_backend == "auto"
         and hasattr(os, "fork")
         and fcntl is not None
         and _process_threads_count() == 1
-        and has_conftest_hooks
+        and not _torch_cuda_initialized()
     )
+
+
+_SO_PEP734_COMPAT_CACHE: dict[tuple[str, int, int], bool] = {}
+_TOP_IMPORT_RE = re.compile(r"(?m)^\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _is_single_phase_so_file(so_path: str) -> bool:
+    try:
+        st = os.stat(so_path)
+    except OSError:
+        return False
+    if st.st_size == 0:
+        return False
+    ckey = (so_path, st.st_mtime_ns, st.st_size)
+    cached = _SO_PEP734_COMPAT_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    is_single = False
+    try:
+        with open(so_path, "rb") as fh:
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                if mm.find(b"PyModule_Create2") != -1 and mm.find(b"PyModuleDef_Init") == -1:
+                    is_single = True
+    except Exception:
+        is_single = False
+    _SO_PEP734_COMPAT_CACHE[ckey] = is_single
+    return is_single
+
+
+def _check_referenced_single_phase_cext(root: Path, targets: list[str]) -> str | None:
+    """Fast (< 2 ms) symbol scan of referenced `site-packages` `.so` files for single-phase C-extensions."""
+    t_start = time.perf_counter()
+    budget_s = 0.0018
+    referenced_pkgs: set[str] = set()
+    scan_files: list[Path] = []
+    if targets:
+        for t in targets:
+            fp_part = t.split("::", 1)[0].strip()
+            if not fp_part:
+                continue
+            cand = Path(fp_part) if os.path.isabs(fp_part) else (root / fp_part)
+            if cand.is_file() and cand.suffix == ".py":
+                scan_files.append(cand)
+            elif cand.is_dir():
+                for dp, dns, fns in os.walk(cand):
+                    dns[:] = [d for d in dns if not d.startswith(".") and d != "__pycache__"]
+                    for fn in fns:
+                        if fn.endswith(".py"):
+                            scan_files.append(Path(dp, fn))
+                            if len(scan_files) >= 32:
+                                break
+                    if len(scan_files) >= 32:
+                        break
+    else:
+        for sub in (root / "tests", root):
+            if not sub.is_dir():
+                continue
+            for dp, dns, fns in os.walk(sub):
+                dns[:] = [
+                    d for d in dns
+                    if not d.startswith(".")
+                    and d not in ("__pycache__", "node_modules", "venv", "target", "dist", "build")
+                    and not os.path.isfile(os.path.join(dp, d, "pyvenv.cfg"))
+                ]
+                for fn in fns:
+                    if fn.endswith(".py"):
+                        scan_files.append(Path(dp, fn))
+                        if len(scan_files) >= 32:
+                            break
+                if len(scan_files) >= 32:
+                    break
+            if len(scan_files) >= 32:
+                break
+
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    for sf in scan_files:
+        if (time.perf_counter() - t_start) >= budget_s:
+            break
+        try:
+            txt = sf.read_bytes()[:16384].decode("utf-8", "ignore")
+        except OSError:
+            continue
+        for m in _TOP_IMPORT_RE.finditer(txt):
+            pkg = m.group(1)
+            if pkg and pkg not in stdlib_names and pkg not in ("pytest", "unittest"):
+                referenced_pkgs.add(pkg)
+
+    checked_sos: set[str] = set()
+    for pkg in referenced_pkgs:
+        if (time.perf_counter() - t_start) >= budget_s:
+            break
+        mod = sys.modules.get(pkg)
+        cand_sos: list[str] = []
+        if mod is not None:
+            for mname, mobj in list(sys.modules.items()):
+                if mobj is None or (mname != pkg and not mname.startswith(f"{pkg}.")):
+                    continue
+                mf = getattr(mobj, "__file__", None)
+                if isinstance(mf, str) and mf.endswith(".so"):
+                    norm = mf.replace("\\", "/")
+                    if "site-packages" in norm or "dist-packages" in norm:
+                        cand_sos.append(mf)
+        else:
+            try:
+                spec = importlib.util.find_spec(pkg)
+            except Exception:
+                spec = None
+            if spec is not None:
+                if isinstance(spec.origin, str) and spec.origin.endswith(".so"):
+                    norm = spec.origin.replace("\\", "/")
+                    if "site-packages" in norm or "dist-packages" in norm:
+                        cand_sos.append(spec.origin)
+                elif spec.submodule_search_locations:
+                    for loc in spec.submodule_search_locations:
+                        norm_loc = str(loc).replace("\\", "/")
+                        if "site-packages" not in norm_loc and "dist-packages" not in norm_loc:
+                            continue
+                        try:
+                            with os.scandir(loc) as it_dir:
+                                for ent in it_dir:
+                                    if ent.name.endswith(".so") and ent.is_file():
+                                        cand_sos.append(ent.path)
+                        except OSError:
+                            pass
+        for so_p in cand_sos:
+            if so_p in checked_sos:
+                continue
+            checked_sos.add(so_p)
+            if (time.perf_counter() - t_start) >= budget_s:
+                break
+            if _is_single_phase_so_file(so_p):
+                return (
+                    f"module {pkg} ({os.path.basename(so_p)}) uses single-phase initialization "
+                    "and does not support loading in subinterpreters"
+                )
+    return None
+
+
+_FAST_ASGI_TLS = threading.local()
+_FAST_ASGI_WORKER_ACTIVE = False
+_FAST_ASGI_FINDER: Any = None
+
+
+def _set_fast_asgi_worker_active(active: bool) -> None:
+    global _FAST_ASGI_WORKER_ACTIVE
+    _FAST_ASGI_WORKER_ACTIVE = bool(active)
+
+
+def _fast_asgi_reset_runner() -> None:
+    runner = getattr(_FAST_ASGI_TLS, "runner", None)
+    _FAST_ASGI_TLS.runner = None
+    if runner is not None:
+        try:
+            runner.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+def _fast_asgi_get_runner() -> asyncio.Runner:
+    runner = getattr(_FAST_ASGI_TLS, "runner", None)
+    if runner is not None:
+        try:
+            if runner.get_loop().is_closed():
+                _fast_asgi_reset_runner()
+                runner = None
+        except Exception:
+            _fast_asgi_reset_runner()
+            runner = None
+    if runner is None:
+        runner = asyncio.Runner()
+        runner.__enter__()
+        _FAST_ASGI_TLS.runner = runner
+    return runner
+
+
+def _fast_asgi_discard_portal() -> None:
+    cm = getattr(_FAST_ASGI_TLS, "portal_cm", None)
+    _FAST_ASGI_TLS.portal = None
+    _FAST_ASGI_TLS.portal_cm = None
+    if cm is not None:
+        try:
+            cm.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+def _cleanup_fast_asgi_tls() -> None:
+    _FAST_ASGI_TLS.runner_busy = False
+    _FAST_ASGI_TLS.portal_in_use = False
+    _fast_asgi_reset_runner()
+    _fast_asgi_discard_portal()
+
+
+@contextlib.contextmanager
+def _fast_asgi_cached_portal() -> Any:
+    import anyio.from_thread as _anyio_ft
+
+    if getattr(_FAST_ASGI_TLS, "portal_in_use", False):
+        with _anyio_ft.start_blocking_portal(backend="asyncio") as nested_portal:
+            yield nested_portal
+        return
+    portal = getattr(_FAST_ASGI_TLS, "portal", None)
+    if portal is None:
+        cm = _anyio_ft.start_blocking_portal(backend="asyncio")
+        portal = cm.__enter__()
+        _FAST_ASGI_TLS.portal = portal
+        _FAST_ASGI_TLS.portal_cm = cm
+    _FAST_ASGI_TLS.portal_in_use = True
+    try:
+        yield portal
+    except BaseException:
+        _fast_asgi_discard_portal()
+        raise
+    finally:
+        _FAST_ASGI_TLS.portal_in_use = False
+
+
+def _patch_starlette_testclient(tc_mod: Any) -> bool:
+    if tc_mod is None or getattr(tc_mod, "_ryjin_fast_asgi_patched", False):
+        return bool(getattr(tc_mod, "_ryjin_fast_asgi_patched", False))
+    tc_cls = getattr(tc_mod, "TestClient", None)
+    tr_cls = getattr(tc_mod, "_TestClientTransport", None)
+    if tc_cls is None or tr_cls is None:
+        return False
+    orig_request = getattr(tc_cls, "request", None)
+    orig_portal_factory = getattr(tc_cls, "_portal_factory", None)
+    orig_handle_request = getattr(tr_cls, "handle_request", None)
+    if not (callable(orig_request) and callable(orig_portal_factory) and callable(orig_handle_request)):
+        return False
+    try:
+        req_params = list(inspect.signature(orig_request).parameters.keys())
+        hr_params = list(inspect.signature(orig_handle_request).parameters.keys())
+    except Exception:
+        return False
+    if req_params[:3] != ["self", "method", "url"] or hr_params[:2] != ["self", "request"]:
+        return False
+
+    from urllib.parse import unquote as _unquote
+    _httpx = getattr(tc_mod, "httpx", None)
+    if _httpx is None:
+        import httpx as _httpx
+
+    @contextlib.contextmanager
+    def _fast_portal_factory(self: Any) -> Any:
+        if getattr(self, "portal", None) is not None:
+            yield self.portal
+            return
+        if (
+            _FAST_ASGI_WORKER_ACTIVE
+            and getattr(self, "async_backend", None) == {"backend": "asyncio", "backend_options": {}}
+        ):
+            with _fast_asgi_cached_portal() as portal:
+                yield portal
+            return
+        with orig_portal_factory(self) as portal:
+            yield portal
+
+    def _fast_handle_request(self: Any, request: Any) -> Any:
+        if not _FAST_ASGI_WORKER_ACTIVE:
+            return orig_handle_request(self, request)
+        scheme = getattr(getattr(request, "url", None), "scheme", None)
+        if scheme not in ("http", "https"):
+            return orig_handle_request(self, request)
+        client_obj = getattr(getattr(self, "portal_factory", None), "__self__", None)
+        if client_obj is None or getattr(client_obj, "portal", None) is not None:
+            return orig_handle_request(self, request)
+        if getattr(client_obj, "async_backend", None) != {"backend": "asyncio", "backend_options": {}}:
+            return orig_handle_request(self, request)
+        if getattr(_FAST_ASGI_TLS, "runner_busy", False):
+            return orig_handle_request(self, request)
+        if asyncio._get_running_loop() is not None:
+            return orig_handle_request(self, request)
+
+        host = request.url.raw_host.decode(encoding="ascii")
+        path = request.url.path
+        raw_path = request.url.raw_path
+        query = request.url.query.decode(encoding="ascii")
+        default_port = 80 if scheme == "http" else 443
+        port = request.url.port if request.url.port is not None else default_port
+        if "host" in request.headers:
+            headers: list[tuple[bytes, bytes]] = []
+        else:
+            headers = [(b"host", request.url.netloc)]
+        headers += [(k.lower().encode(), v.encode()) for k, v in request.headers.multi_items()]
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": request.method,
+            "path": _unquote(path),
+            "raw_path": raw_path.split(b"?", 1)[0],
+            "root_path": self.root_path,
+            "scheme": scheme,
+            "query_string": query.encode(),
+            "headers": headers,
+            "client": self.client,
+            "server": [host, port],
+            "extensions": {"http.response.debug": {}, "http.response.trailers": {}},
+            "state": self.app_state.copy(),
+        }
+
+        request_complete = False
+        response_started = False
+        body_complete = False
+        trailers_expected = False
+        trailers: list[tuple[bytes, bytes]] = []
+        raw_kwargs: dict[str, Any] = {"stream": io.BytesIO()}
+        debug_info: dict[str, Any] | None = None
+
+        async def _drive() -> None:
+            nonlocal request_complete, response_started, body_complete, trailers_expected, debug_info
+            response_complete = asyncio.Event()
+
+            async def receive() -> dict[str, Any]:
+                nonlocal request_complete
+                if request_complete:
+                    if not response_complete.is_set():
+                        await response_complete.wait()
+                    return {"type": "http.disconnect"}
+                body = request.read()
+                if isinstance(body, str):
+                    body_bytes: bytes = body.encode("utf-8")
+                elif body is None:
+                    body_bytes = b""
+                elif isinstance(body, types.GeneratorType):
+                    try:
+                        chunk = body.send(None)
+                        if isinstance(chunk, str):
+                            chunk = chunk.encode("utf-8")
+                        return {"type": "http.request", "body": chunk, "more_body": True}
+                    except StopIteration:
+                        request_complete = True
+                        return {"type": "http.request", "body": b""}
+                else:
+                    body_bytes = body
+                request_complete = True
+                return {"type": "http.request", "body": body_bytes}
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal response_started, body_complete, trailers_expected, debug_info
+                mtype = message["type"]
+                if mtype == "http.response.start":
+                    assert not response_started, 'Received multiple "http.response.start" messages.'
+                    raw_kwargs["status_code"] = message["status"]
+                    raw_kwargs["headers"] = [
+                        (k.decode(), v.decode()) for k, v in message.get("headers", [])
+                    ]
+                    response_started = True
+                    trailers_expected = bool(message.get("trailers", False))
+                elif mtype == "http.response.body":
+                    assert response_started, 'Received "http.response.body" without "http.response.start".'
+                    assert not response_complete.is_set(), 'Received "http.response.body" after response completed.'
+                    assert not body_complete, 'Received "http.response.body" after body completed.'
+                    body_chunk = message.get("body", b"")
+                    more_body = bool(message.get("more_body", False))
+                    if request.method != "HEAD":
+                        raw_kwargs["stream"].write(body_chunk)
+                    if not more_body:
+                        raw_kwargs["stream"].seek(0)
+                        body_complete = True
+                        if not trailers_expected:
+                            response_complete.set()
+                elif mtype == "http.response.trailers":
+                    assert trailers_expected, 'Received "http.response.trailers" without declaring trailers.'
+                    assert body_complete, 'Received "http.response.trailers" before body completed.'
+                    assert not response_complete.is_set(), 'Received "http.response.trailers" after response completed.'
+                    trailers.extend(message.get("headers", []))
+                    if not message.get("more_trailers", False):
+                        response_complete.set()
+                elif mtype == "http.response.debug":
+                    debug_info = message["info"]
+
+            await self.app(scope, receive, send)
+
+        runner = _fast_asgi_get_runner()
+        _FAST_ASGI_TLS.runner_busy = True
+        try:
+            runner.run(_drive(), context=contextvars.Context())
+        except BaseException as exc:
+            if self.raise_server_exceptions:
+                raise exc
+        finally:
+            _FAST_ASGI_TLS.runner_busy = False
+            _drain_runner_pending_tasks(runner, contextvars)
+            try:
+                loop = runner.get_loop()
+                if (
+                    loop.is_closed()
+                    or loop.get_exception_handler() is not None
+                    or loop.get_task_factory() is not None
+                    or loop.get_debug()
+                ):
+                    _fast_asgi_reset_runner()
+            except Exception:
+                _fast_asgi_reset_runner()
+
+        if self.raise_server_exceptions:
+            assert response_started, "TestClient did not receive any response."
+        elif not response_started:
+            raw_kwargs = {
+                "status_code": 500,
+                "headers": [],
+                "stream": io.BytesIO(),
+            }
+
+        raw_kwargs["stream"] = _httpx.ByteStream(raw_kwargs["stream"].read())
+        response = _httpx.Response(**raw_kwargs, request=request)
+        if trailers_expected:
+            response.extensions["http.response.trailers"] = trailers
+        if debug_info is not None:
+            response.extensions["http.response.debug"] = debug_info
+            if "template" in debug_info:
+                response.template = debug_info["template"]  # type: ignore[attr-defined]
+            if "context" in debug_info:
+                response.context = debug_info["context"]  # type: ignore[attr-defined]
+        return response
+
+    tc_cls._portal_factory = _fast_portal_factory
+    tr_cls.handle_request = _fast_handle_request
+    tc_mod._ryjin_fast_asgi_patched = True
+    return True
+
+
+class _FastAsgiMetaPathFinder:
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if fullname != "starlette.testclient" or getattr(self._local, "busy", False):
+            return None
+        self._local.busy = True
+        try:
+            for finder in list(sys.meta_path):
+                if finder is self:
+                    continue
+                fs = getattr(finder, "find_spec", None)
+                if fs is None:
+                    continue
+                spec = fs(fullname, path, target)
+                if spec is not None:
+                    if (
+                        spec.loader is not None
+                        and not isinstance(spec.loader, _PostExecLoader)
+                        and hasattr(spec.loader, "exec_module")
+                    ):
+                        spec.loader = _PostExecLoader(spec.loader, _patch_starlette_testclient)
+                    return spec
+            return None
+        finally:
+            self._local.busy = False
+
+
+def _install_fast_asgi_hook(no_fast_asgi: bool = False) -> None:
+    global _FAST_ASGI_FINDER
+    if no_fast_asgi or os.environ.get("RYJIN_NO_FAST_ASGI") == "1":
+        return
+    loaded = sys.modules.get("starlette.testclient")
+    if loaded is not None:
+        _patch_starlette_testclient(loaded)
+    if _FAST_ASGI_FINDER is None:
+        _FAST_ASGI_FINDER = _FastAsgiMetaPathFinder()
+    if _FAST_ASGI_FINDER not in sys.meta_path:
+        sys.meta_path.insert(0, _FAST_ASGI_FINDER)
 
 
 def _file_has_proc_global_hazard(path: str) -> bool:
@@ -2524,7 +3784,7 @@ def _make_sessionfinish_failure(exc: Any) -> dict[str, Any]:
         "stage": "teardown",
         "exc_type": exc_type,
         "hit_project_code": False,
-        "longrepr": str(exc),
+        "longrepr": _scrub_secrets_in_text(str(exc)),
     }
 
 
@@ -2558,6 +3818,7 @@ def _build_collection_error_response(
         "cov_files_hit": 0,
         "cov_lines_hit": 0,
         "cov_file_lines": {},
+        "branch_arcs": {},
         "dyn_reach": {},
         "file_durations_ms": {},
         "reruns": 0,
@@ -2576,6 +3837,29 @@ def _build_collection_error_response(
         resp["phase_durations"] = []
         resp["hidden_durations"] = 0
     return resp
+
+
+def _resolve_effective_dist(
+    root: Path,
+    dist: str | None,
+    override_ini: list[str] | None = None,
+    config_file: str | None = None,
+) -> str | None:
+    if dist is not None:
+        return dist
+    eff: str | None = None
+    ao_toks = _read_active_addopts_tokens(root, override_ini=override_ini, config_file=config_file)
+    i_ao = 0
+    while i_ao < len(ao_toks):
+        tok = ao_toks[i_ao]
+        if tok == "--dist" and i_ao + 1 < len(ao_toks):
+            eff = ao_toks[i_ao + 1]
+            i_ao += 2
+            continue
+        if tok.startswith("--dist="):
+            eff = tok.split("=", 1)[1]
+        i_ao += 1
+    return eff
 
 
 def _resolve_effective_import_mode(
@@ -2670,6 +3954,8 @@ DENYLIST_PYTEST11 = frozenset({
     "xdist.dession",
     "xdist.dsession",
     "pytest_xdist",
+    "pytest_timeout",
+    "timeout",
     "pytest_split",
     "split",
     "pytest_randomly",
@@ -2677,6 +3963,10 @@ DENYLIST_PYTEST11 = frozenset({
     "pytest_rerunfailures",
     "rerunfailures",
     "flaky",
+    "pytest_env",
+    "env",
+    "pytest_dotenv",
+    "dotenv",
     "pytest_sugar",
     "sugar",
     "pytest_clarity",
@@ -2858,25 +4148,27 @@ def _parse_plugin_directives(
             name = clean[3:].strip()
             if not name:
                 continue
-            norm = _normalize_plugin_key(name)
-            enabled_order = [e for e in enabled_order if _normalize_plugin_key(e) != norm]
-            enabled_keys -= {name.lower(), norm}
+            no_variants = _plugin_key_variants(name, name)
+            enabled_order = [
+                e for e in enabled_order if not (_plugin_key_variants(e, e) & no_variants)
+            ]
+            enabled_keys = {
+                k for k in enabled_keys if not (_plugin_key_variants(k, k) & no_variants)
+            }
             if name not in disabled_order:
                 disabled_order.append(name)
-            disabled_keys.update({name.lower(), norm})
-            if not norm.startswith("pytest_"):
-                disabled_keys.add(f"pytest_{norm}")
+            disabled_keys.update(no_variants)
         else:
-            norm = _normalize_plugin_key(clean)
-            disabled_order = [d for d in disabled_order if _normalize_plugin_key(d) != norm]
-            disabled_keys -= {clean.lower(), norm}
-            if norm.startswith("pytest_"):
-                disabled_keys.discard(norm[7:])
-            else:
-                disabled_keys.discard(f"pytest_{norm}")
+            en_variants = _plugin_key_variants(clean, clean)
+            disabled_order = [
+                d for d in disabled_order if not (_plugin_key_variants(d, d) & en_variants)
+            ]
+            disabled_keys = {
+                k for k in disabled_keys if not (_plugin_key_variants(k, k) & en_variants)
+            }
             if clean not in enabled_order:
                 enabled_order.append(clean)
-            enabled_keys.update({clean.lower(), norm})
+            enabled_keys.update(en_variants)
     return disabled_order, disabled_keys, enabled_order, enabled_keys
 
 
@@ -3100,6 +4392,12 @@ def _discover_needed_plugins(
         if vars_set & {"randomly", "pytest_randomly"}:
             randomly_loaded = True
 
+    eff_bench_suppress = (
+        benchmark_disable
+        or benchmark_skip
+        or ("--benchmark-disable" in ao_toks)
+        or ("--benchmark-skip" in ao_toks)
+    )
     explicit_norm_keys = {_normalize_plugin_key(en) for en in enabled_order}
     if not disable_plugin_autoload:
         installed = _scan_installed_pytest11_plugins(root)
@@ -3110,6 +4408,8 @@ def _discover_needed_plugins(
             if _is_plugin_disabled(ep_name, ep_val, disabled_keys):
                 continue
             vars_set = _plugin_key_variants(ep_name, mod_path)
+            if (vars_set & {"benchmark", "pytest_benchmark"}) and eff_bench_suppress:
+                continue
             if (vars_set & {"inline_snapshot", "inline_snapshot.pytest_plugin"}) and not need_inline_snap:
                 continue
             ep_norm = _normalize_plugin_key(ep_name)
@@ -3188,13 +4488,12 @@ def _discover_needed_plugins(
             boot_args.append("--snapshot-details")
     if inline_snapshot_loaded and eff_snap_mode:
         boot_args.append(f"--inline-snapshot={eff_snap_mode}")
-    if benchmark_loaded:
-        if benchmark_disable:
-            boot_args.append("--benchmark-disable")
-        if benchmark_skip:
-            boot_args.append("--benchmark-skip")
-        if benchmark_only:
-            boot_args.append("--benchmark-only")
+    if benchmark_disable:
+        boot_args.append("--benchmark-disable")
+    if benchmark_skip:
+        boot_args.append("--benchmark-skip")
+    if benchmark_only:
+        boot_args.append("--benchmark-only")
 
     return boot_args, {
         "entrypoint_names": entrypoint_names,
@@ -3584,11 +4883,11 @@ def _run_item_with_retry(
             "duration_ms": dur_ms,
             "retries": retries_used,
             "flaky": bool(flaky_inc),
-            "message": msg[:500] if msg else None,
-            "trace": longrepr_val if longrepr_val else None,
-            "stdout": final_state["stdout"] or None,
-            "stderr": final_state["stderr"] or None,
-            "rerun_traces": rerun_traces,
+            "message": _scrub_secrets_in_text(msg[:500]) if msg else None,
+            "trace": _scrub_secrets_in_text(longrepr_val) if longrepr_val else None,
+            "stdout": _scrub_secrets_in_text(final_state["stdout"]) if final_state["stdout"] else None,
+            "stderr": _scrub_secrets_in_text(final_state["stderr"]) if final_state["stderr"] else None,
+            "rerun_traces": [_scrub_secrets_in_text(rt) for rt in rerun_traces],
         }
         test_cases.append(tc)
 
@@ -3596,7 +4895,7 @@ def _run_item_with_retry(
 
 
 _BLOCKED_DIRECT_MARKERS = frozenset({
-    "skip", "skipif", "xfail", "timeout", "filterwarnings", "flaky", "time_machine", "freeze_time",
+    "skip", "skipif", "xfail", "flaky", "time_machine", "freeze_time",
 })
 _BLOCKED_CLS_HOOKS = (
     "setup_class", "teardown_class", "setup_method", "teardown_method", "setUp", "tearDown",
@@ -3944,6 +5243,213 @@ def _compile_direct_item_plan(
     )
 
 
+_PYTEST_DIRECT_COMPAT_WARNED = False
+
+
+def _check_pytest_direct_compat(cfg: Any = None, sess: Any = None) -> bool:
+    """Validate `_pytest` internal attributes required by the direct-call fast path."""
+    global _PYTEST_DIRECT_COMPAT_WARNED
+    missing: list[str] = []
+    try:
+        import _pytest.config as _pc
+        if not callable(getattr(_pc, "_prepareconfig", None)):
+            missing.append("_pytest.config._prepareconfig")
+    except Exception:
+        missing.append("_pytest.config._prepareconfig")
+    try:
+        import _pytest.python as _pp
+        im_cls = getattr(_pp, "IdMaker", None)
+        if im_cls is None or not hasattr(im_cls, "make_unique_parameterset_ids"):
+            missing.append("_pytest.python.IdMaker")
+    except Exception:
+        missing.append("_pytest.python.IdMaker")
+    try:
+        import _pytest.fixtures as _pf
+        fd_cls = getattr(_pf, "FixtureDef", None)
+        if fd_cls is None:
+            missing.append("_pytest.fixtures.FixtureDef.cached_result")
+        else:
+            init_code = getattr(getattr(fd_cls, "__init__", None), "__code__", None)
+            has_cr = hasattr(fd_cls, "cached_result") or (
+                init_code is not None and "cached_result" in getattr(init_code, "co_names", ())
+            )
+            if not has_cr:
+                missing.append("FixtureDef.cached_result")
+    except Exception:
+        missing.append("FixtureDef.cached_result")
+    if cfg is not None:
+        if cfg.pluginmanager.hasplugin("tmpdir") and not hasattr(cfg, "_tmp_path_factory"):
+            missing.append("config._tmp_path_factory")
+    if sess is not None:
+        ss = getattr(sess, "_setupstate", None)
+        if ss is None or not hasattr(ss, "teardown_exact") or not hasattr(ss, "stack"):
+            missing.append("session._setupstate")
+    if missing:
+        if not _PYTEST_DIRECT_COMPAT_WARNED:
+            _PYTEST_DIRECT_COMPAT_WARNED = True
+            try:
+                err_stream = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+                err_stream.write(
+                    f"ryjin: pytest internal compatibility guard triggered (missing {', '.join(missing)}); "
+                    "falling back to standard pytest protocol\n"
+                )
+                err_stream.flush()
+            except Exception:
+                pass
+        return False
+    return True
+
+
+def _warn_if_return_not_none(res: Any, nodeid: str) -> None:
+    if res is None:
+        return
+    import pytest as _pt
+    warn_cls = getattr(_pt, "PytestReturnNotNoneWarning", UserWarning)
+    warnings.warn(
+        warn_cls(
+            f"Expected None, but {nodeid} returned {res!r}, which will be an error in a future "
+            "version of pytest. Did you mean to use `assert` instead of `return`?"
+        )
+    )
+
+
+def _parse_timeout_seconds(raw: Any) -> float | None:
+    if raw is None or raw is False:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if val > 0.0 else None
+
+
+def _resolve_item_timeout(it: Any, cfg: Any) -> tuple[float | None, str, bool]:
+    """Resolve effective per-test timeout: `@pytest.mark.timeout(N)` > CLI `--timeout` > env > ini."""
+    mk = it.get_closest_marker("timeout") if it is not None and hasattr(it, "get_closest_marker") else None
+    raw_t: Any = None
+    raw_m: Any = None
+    raw_fo: Any = None
+    has_marker_timeout = False
+    if mk is not None:
+        if "timeout" in mk.kwargs:
+            raw_t = mk.kwargs["timeout"]
+            has_marker_timeout = True
+        elif mk.args:
+            raw_t = mk.args[0]
+            has_marker_timeout = True
+        if "method" in mk.kwargs:
+            raw_m = mk.kwargs["method"]
+        elif len(mk.args) >= 2:
+            raw_m = mk.args[1]
+        if "func_only" in mk.kwargs:
+            raw_fo = mk.kwargs["func_only"]
+        elif len(mk.args) >= 3:
+            raw_fo = mk.args[2]
+
+    if has_marker_timeout:
+        sec = _parse_timeout_seconds(raw_t)
+    else:
+        opt = getattr(cfg, "option", None)
+        cli_t = getattr(opt, "timeout", None)
+        if cli_t is not None and str(cli_t).strip() != "":
+            sec = _parse_timeout_seconds(cli_t)
+        elif os.environ.get("PYTEST_TIMEOUT"):
+            sec = _parse_timeout_seconds(os.environ.get("PYTEST_TIMEOUT"))
+        else:
+            ini_t = None
+            if cfg is not None and hasattr(cfg, "getini"):
+                try:
+                    ini_t = cfg.getini("timeout")
+                except (ValueError, KeyError):
+                    ini_t = None
+            sec = _parse_timeout_seconds(ini_t)
+
+    if sec is None:
+        return (None, "signal", False)
+
+    opt = getattr(cfg, "option", None)
+    if raw_m is None:
+        raw_m = getattr(opt, "timeout_method", None) or os.environ.get("PYTEST_TIMEOUT_METHOD")
+        if raw_m is None and cfg is not None and hasattr(cfg, "getini"):
+            try:
+                raw_m = cfg.getini("timeout_method")
+            except (ValueError, KeyError):
+                raw_m = None
+    method = str(raw_m).strip().lower() if raw_m else ("signal" if hasattr(signal, "setitimer") else "thread")
+
+    if raw_fo is None:
+        opt_fo = getattr(opt, "timeout_func_only", None)
+        if opt_fo is not None:
+            raw_fo = opt_fo
+        elif os.environ.get("PYTEST_TIMEOUT_FUNC_ONLY"):
+            raw_fo = os.environ.get("PYTEST_TIMEOUT_FUNC_ONLY")
+        elif cfg is not None and hasattr(cfg, "getini"):
+            try:
+                raw_fo = cfg.getini("timeout_func_only")
+            except (ValueError, KeyError):
+                raw_fo = False
+    func_only = _parse_ini_bool(raw_fo) if raw_fo is not None else False
+    return (sec, method, func_only)
+
+
+@contextlib.contextmanager
+def _item_timeout_guard(timeout_sec: float | None, method: str = "signal") -> Any:
+    if timeout_sec is None or timeout_sec <= 0.0:
+        yield
+        return
+    use_signal = (
+        method != "thread"
+        and hasattr(signal, "setitimer")
+        and hasattr(signal, "SIGALRM")
+        and threading.current_thread() is threading.main_thread()
+    )
+    if use_signal:
+        def _on_alarm(_signum: int, _frame: Any) -> None:
+            raise TimeoutError(f"Failed: Timeout >{timeout_sec}s")
+
+        prev_handler = signal.getsignal(signal.SIGALRM)
+        prev_timer = signal.getitimer(signal.ITIMER_REAL)
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, timeout_sec)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            signal.signal(signal.SIGALRM, prev_handler)
+            if prev_timer[0] > 0.0:
+                signal.setitimer(signal.ITIMER_REAL, prev_timer[0], prev_timer[1])
+        return
+
+    lock = threading.Lock()
+    done = [False]
+    tid = threading.get_ident()
+
+    def _trigger_thread_timeout() -> None:
+        with lock:
+            if done[0]:
+                return
+            try:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(tid),
+                    ctypes.py_object(TimeoutError),
+                )
+            except Exception:
+                pass
+
+    timer = threading.Timer(timeout_sec, _trigger_thread_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        with lock:
+            done[0] = True
+        timer.cancel()
+
+
 @contextlib.contextmanager
 def _pytest8_warnings_context(ini_filters: Any, cmdline_filters: Any) -> Any:
     import warnings as _w
@@ -3954,16 +5460,29 @@ def _pytest8_warnings_context(ini_filters: Any, cmdline_filters: Any) -> Any:
         yield
 
 
-def _configured_warnings_context(cfg: Any) -> Any:
+@contextlib.contextmanager
+def _configured_warnings_context(cfg: Any, item: Any = None) -> Any:
     if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
-        return contextlib.nullcontext()
-    pywarn = getattr(cfg.option, "pythonwarnings", None)
+        yield
+        return
+    import pytest as _pt
+    from _pytest.config import apply_warning_filters, parse_warning_filter
+
+    pywarn = getattr(cfg.option, "pythonwarnings", None) or ()
     ini_warn = cfg.getini("filterwarnings") if hasattr(cfg, "getini") else ()
-    if not pywarn and not ini_warn:
-        return contextlib.nullcontext()
-    if hasattr(cfg, "_catch_configured_warnings"):
-        return cfg._catch_configured_warnings(record=False)
-    return _pytest8_warnings_context(ini_warn, pywarn)
+    with warnings.catch_warnings():
+        if not sys.warnoptions:
+            warnings.filterwarnings("always", category=DeprecationWarning)
+            warnings.filterwarnings("always", category=PendingDeprecationWarning)
+        removed_in_9 = getattr(_pt, "PytestRemovedIn9Warning", None)
+        if removed_in_9 is not None:
+            warnings.filterwarnings("error", category=removed_in_9)
+        apply_warning_filters(ini_warn or (), pywarn or ())
+        if item is not None:
+            for mark in item.iter_markers(name="filterwarnings"):
+                for arg in mark.args:
+                    warnings.filterwarnings(*parse_warning_filter(arg, escape=False))
+        yield
 
 
 def _run_direct_item(
@@ -4013,179 +5532,192 @@ def _run_direct_item(
     t_setup0 = t_it0
     t_call0: float | None = None
     t_call_end: float | None = None
-    warn_ctx = _configured_warnings_context(cfg)
-    try:
-        with warn_ctx:
-            for sfn, sargs in s_direct:
-                sfn(item=it) if "item" in sargs else sfn()
-            for s_name, s_fd, s_fn, s_deps in sess_autouse_steps:
-                cached = getattr(s_fd, "cached_result", None)
-                if cached is not None:
-                    if len(cached) >= 3 and cached[2] is not None:
-                        exc_info = cached[2]
-                        if isinstance(exc_info, tuple) and len(exc_info) == 2:
-                            exc_obj, exc_tb = exc_info
-                            raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
-                        raise exc_info
-                    env_vals[s_name] = cached[0]
-                else:
-                    try:
-                        s_val = s_fn(*(env_vals[d] for d in s_deps))
-                    except BaseException as s_exc:
-                        s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
-                        raise
-                    s_fd.cached_result = (s_val, None, None)
-                    env_vals[s_name] = s_val
-            if uses_tmp_path:
-                created_tmp = cfg._tmp_path_factory.mktemp(sanitized_prefix, numbered=True)
-                env_vals["tmp_path"] = created_tmp
-            item_ctx = None
-            _ctxvars = None
-            if is_async_fn:
-                import contextvars as _ctxvars_mod
-                _ctxvars = _ctxvars_mod
-                item_ctx = _ctxvars.Context()
-            for fx_name, fx_fn, fx_deps in topo_steps:
-                if item_ctx is not None:
-                    env_vals[fx_name] = item_ctx.run(fx_fn, *(env_vals[d] for d in fx_deps))
-                else:
-                    env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
-            in_setup = False
-            t_call0 = time.perf_counter()
-            if record_phase_fn is not None:
-                record_phase_fn(t_call0 - t_setup0, "setup", it.nodeid)
-            call_kwargs = {a: env_vals[a] for a in item_argnames}
-            target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
-            if is_async_fn:
-                assert _ctxvars is not None and item_ctx is not None
-                if is_pytest_asyncio_coro:
-                    with asyncio.Runner() as local_runner:
-                        try:
-                            local_runner.run(target_fn(**call_kwargs), context=item_ctx)
-                        finally:
-                            _drain_runner_pending_tasks(local_runner, _ctxvars)
-                else:
-                    if async_runner_box is None:
-                        async_runner_box = [None]
-                    runner = async_runner_box[0]
-                    if runner is not None and runner.get_loop().is_closed():
-                        try:
-                            runner.__exit__(None, None, None)
-                        except Exception:
-                            pass
-                        runner = None
-                        async_runner_box[0] = None
-                    if runner is None:
-                        runner = asyncio.Runner()
-                        runner.__enter__()
-                        async_runner_box[0] = runner
-                    try:
-                        runner.run(target_fn(**call_kwargs), context=item_ctx)
-                    finally:
-                        _drain_runner_pending_tasks(runner, _ctxvars)
-                        loop = runner.get_loop()
-                        if (
-                            loop.is_closed()
-                            or loop.get_exception_handler() is not None
-                            or loop.get_task_factory() is not None
-                            or loop.get_debug()
-                        ):
-                            try:
-                                runner.__exit__(None, None, None)
-                            except Exception:
-                                pass
-                            async_runner_box[0] = None
-            else:
-                target_fn(**call_kwargs)
-            t_call_end = time.perf_counter()
-            if record_phase_fn is not None:
-                record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
-    except Skipped:
-        outcome = "skipped"
-        t_now = time.perf_counter()
-        if record_phase_fn is not None:
-            if t_call0 is None:
-                record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
-            else:
-                t_call_end = t_now
-                record_phase_fn(t_now - t_call0, "call", it.nodeid)
-    except XFailed:
-        outcome = "xfailed"
-        t_now = time.perf_counter()
-        if record_phase_fn is not None:
-            if t_call0 is None:
-                record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
-            else:
-                t_call_end = t_now
-                record_phase_fn(t_now - t_call0, "call", it.nodeid)
-    except BaseException as exc:
-        outcome = "failed"
-        item_failed = True
-        t_now = time.perf_counter()
-        if record_phase_fn is not None:
-            if t_call0 is None:
-                record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
-            else:
-                t_call_end = t_now
-                record_phase_fn(t_now - t_call0, "call", it.nodeid)
-        tb = exc.__traceback__
-        msg = (
-            _format_llm_traceback(type(exc), exc, tb, root_real)
-            if (llm and not llm_full_tb)
-            else "".join(traceback.format_exception(type(exc), exc, tb))
-        )
-        stage = "setup" if in_setup else "call"
-        if in_setup:
-            msg = f"error_setup: {msg}"
-        fail_entry = {
-            "node_id": it.nodeid,
-            "duration_ms": round((t_now - t_it0) * 1000.0, 2),
-            "stage": stage,
-            "exc_type": type(exc).__name__,
-            "hit_project_code": bool((item_hit_project and item_hit_project[0]) or _tb_hits_project_code(tb, root_real)),
-            "longrepr": msg,
-        }
-        if capture_locals:
-            fail_entry["locals"] = _extract_tb_locals(tb, root_real)
-    finally:
-        t_td0 = time.perf_counter()
+    t_sec, t_method, t_func_only = _resolve_item_timeout(it, cfg)
+    outer_timeout_ctx = _item_timeout_guard(None if t_func_only else t_sec, t_method)
+    call_timeout_ctx = _item_timeout_guard(t_sec if t_func_only else None, t_method)
+    with _configured_warnings_context(cfg, item=it):
         try:
-            for tfn, targs in t_direct:
-                kw = {}
-                if "item" in targs:
-                    kw["item"] = it
-                if "nextitem" in targs:
-                    kw["nextitem"] = nxt
-                tfn(**kw) if kw else tfn()
-        except BaseException as td_exc:
-            if fail_entry is None:
-                outcome = "failed"
-                item_failed = True
-                td_tb = td_exc.__traceback__
-                td_msg = (
-                    _format_llm_traceback(type(td_exc), td_exc, td_tb, root_real)
-                    if (llm and not llm_full_tb)
-                    else "".join(traceback.format_exception(type(td_exc), td_exc, td_tb))
-                )
-                fail_entry = {
-                    "node_id": it.nodeid,
-                    "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
-                    "stage": "teardown",
-                    "exc_type": type(td_exc).__name__,
-                    "hit_project_code": bool((item_hit_project and item_hit_project[0]) or _tb_hits_project_code(td_tb, root_real)),
-                    "longrepr": f"error_teardown: {td_msg}",
-                }
-                if capture_locals:
-                    fail_entry["locals"] = _extract_tb_locals(td_tb, root_real)
-        finally:
-            if (
-                created_tmp is not None
-                and not item_failed
-                and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
-            ):
-                shutil.rmtree(created_tmp, ignore_errors=True)
+            with outer_timeout_ctx:
+                for sfn, sargs in s_direct:
+                    sfn(item=it) if "item" in sargs else sfn()
+                for s_name, s_fd, s_fn, s_deps in sess_autouse_steps:
+                    cached = getattr(s_fd, "cached_result", None)
+                    if cached is not None:
+                        if len(cached) >= 3 and cached[2] is not None:
+                            exc_info = cached[2]
+                            if isinstance(exc_info, tuple) and len(exc_info) == 2:
+                                exc_obj, exc_tb = exc_info
+                                raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
+                            raise exc_info
+                        env_vals[s_name] = cached[0]
+                    else:
+                        try:
+                            s_val = s_fn(*(env_vals[d] for d in s_deps))
+                        except BaseException as s_exc:
+                            s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
+                            raise
+                        s_fd.cached_result = (s_val, None, None)
+                        env_vals[s_name] = s_val
+                if uses_tmp_path:
+                    created_tmp = cfg._tmp_path_factory.mktemp(sanitized_prefix, numbered=True)
+                    env_vals["tmp_path"] = created_tmp
+                item_ctx = None
+                _ctxvars = None
+                if is_async_fn:
+                    import contextvars as _ctxvars_mod
+                    _ctxvars = _ctxvars_mod
+                    item_ctx = _ctxvars.Context()
+                for fx_name, fx_fn, fx_deps in topo_steps:
+                    if item_ctx is not None:
+                        env_vals[fx_name] = item_ctx.run(fx_fn, *(env_vals[d] for d in fx_deps))
+                    else:
+                        env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
+                in_setup = False
+                t_call0 = time.perf_counter()
+                if record_phase_fn is not None:
+                    record_phase_fn(t_call0 - t_setup0, "setup", it.nodeid)
+                call_kwargs = {a: env_vals[a] for a in item_argnames}
+                target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
+                with call_timeout_ctx:
+                    if is_async_fn:
+                        assert _ctxvars is not None and item_ctx is not None
+                        if is_pytest_asyncio_coro:
+                            with asyncio.Runner() as local_runner:
+                                try:
+                                    res = local_runner.run(target_fn(**call_kwargs), context=item_ctx)
+                                finally:
+                                    _drain_runner_pending_tasks(local_runner, _ctxvars)
+                        else:
+                            if async_runner_box is None:
+                                async_runner_box = [None]
+                            runner = async_runner_box[0]
+                            if runner is not None and runner.get_loop().is_closed():
+                                try:
+                                    runner.__exit__(None, None, None)
+                                except Exception:
+                                    pass
+                                runner = None
+                                async_runner_box[0] = None
+                            if runner is None:
+                                runner = asyncio.Runner()
+                                runner.__enter__()
+                                async_runner_box[0] = runner
+                            try:
+                                res = runner.run(target_fn(**call_kwargs), context=item_ctx)
+                            finally:
+                                _drain_runner_pending_tasks(runner, _ctxvars)
+                                loop = runner.get_loop()
+                                if (
+                                    loop.is_closed()
+                                    or loop.get_exception_handler() is not None
+                                    or loop.get_task_factory() is not None
+                                    or loop.get_debug()
+                                ):
+                                    try:
+                                        runner.__exit__(None, None, None)
+                                    except Exception:
+                                        pass
+                                    async_runner_box[0] = None
+                    else:
+                        res = target_fn(**call_kwargs)
+                _warn_if_return_not_none(res, it.nodeid)
+                t_call_end = time.perf_counter()
+                if record_phase_fn is not None:
+                    record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
+        except Skipped:
+            outcome = "skipped"
+            t_now = time.perf_counter()
             if record_phase_fn is not None:
-                record_phase_fn(time.perf_counter() - t_td0, "teardown", it.nodeid)
+                if t_call0 is None:
+                    record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
+                else:
+                    t_call_end = t_now
+                    record_phase_fn(t_now - t_call0, "call", it.nodeid)
+        except XFailed:
+            outcome = "xfailed"
+            t_now = time.perf_counter()
+            if record_phase_fn is not None:
+                if t_call0 is None:
+                    record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
+                else:
+                    t_call_end = t_now
+                    record_phase_fn(t_now - t_call0, "call", it.nodeid)
+        except BaseException as exc:
+            outcome = "failed"
+            item_failed = True
+            t_now = time.perf_counter()
+            if record_phase_fn is not None:
+                if t_call0 is None:
+                    record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
+                else:
+                    t_call_end = t_now
+                    record_phase_fn(t_now - t_call0, "call", it.nodeid)
+            tb = exc.__traceback__
+            extra_secrets = _collect_tb_secret_values(tb, root_real)
+            msg = (
+                _format_llm_traceback(type(exc), exc, tb, root_real)
+                if (llm and not llm_full_tb)
+                else "".join(traceback.format_exception(type(exc), exc, tb))
+            )
+            stage = "setup" if in_setup else "call"
+            if in_setup:
+                msg = f"error_setup: {msg}"
+            fail_entry = {
+                "node_id": it.nodeid,
+                "duration_ms": round((t_now - t_it0) * 1000.0, 2),
+                "stage": stage,
+                "exc_type": type(exc).__name__,
+                "hit_project_code": bool((item_hit_project and item_hit_project[0]) or _tb_hits_project_code(tb, root_real)),
+                "longrepr": msg,
+            }
+            if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
+                fail_entry["first_party_missing_symbol"] = True
+            if capture_locals:
+                fail_entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
+            _scrub_failure_entry(fail_entry, extra_secrets)
+        finally:
+            t_td0 = time.perf_counter()
+            try:
+                for tfn, targs in t_direct:
+                    kw = {}
+                    if "item" in targs:
+                        kw["item"] = it
+                    if "nextitem" in targs:
+                        kw["nextitem"] = nxt
+                    tfn(**kw) if kw else tfn()
+            except BaseException as td_exc:
+                if fail_entry is None:
+                    outcome = "failed"
+                    item_failed = True
+                    td_tb = td_exc.__traceback__
+                    td_secrets = _collect_tb_secret_values(td_tb, root_real)
+                    td_msg = (
+                        _format_llm_traceback(type(td_exc), td_exc, td_tb, root_real)
+                        if (llm and not llm_full_tb)
+                        else "".join(traceback.format_exception(type(td_exc), td_exc, td_tb))
+                    )
+                    fail_entry = {
+                        "node_id": it.nodeid,
+                        "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
+                        "stage": "teardown",
+                        "exc_type": type(td_exc).__name__,
+                        "hit_project_code": bool((item_hit_project and item_hit_project[0]) or _tb_hits_project_code(td_tb, root_real)),
+                        "longrepr": f"error_teardown: {td_msg}",
+                    }
+                    if _is_first_party_missing_symbol(type(td_exc), td_exc, td_msg, root_real):
+                        fail_entry["first_party_missing_symbol"] = True
+                    if capture_locals:
+                        fail_entry["locals"] = _extract_tb_locals(td_tb, root_real, secret_sink=td_secrets)
+                    _scrub_failure_entry(fail_entry, td_secrets)
+            finally:
+                if (
+                    created_tmp is not None
+                    and not item_failed
+                    and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
+                ):
+                    shutil.rmtree(created_tmp, ignore_errors=True)
+                if record_phase_fn is not None:
+                    record_phase_fn(time.perf_counter() - t_td0, "teardown", it.nodeid)
     return outcome, fail_entry
 
 
@@ -4269,9 +5801,14 @@ def _build_session_and_plan(
     xdist_testrun_uid: str = "",
     subinterp_wid: int = 0,
     uses_hypothesis: bool | None = None,
+    enable_cov: bool = False,
+    cov_branch: bool = False,
+    cov_sources: list[str] | None = None,
+    no_fast_asgi: bool = False,
 ) -> dict[str, Any]:
     """Collect once in a fresh Session and build the fixture-scope execution plan."""
     t_col0 = time.perf_counter()
+    root_real = os.path.realpath(str(root))
     eff_import_mode = _resolve_effective_import_mode(
         root, import_mode, override_ini=override_ini, config_file=config_file
     )
@@ -4283,6 +5820,12 @@ def _build_session_and_plan(
     if in_subinterpreter:
         gc.freeze = lambda: None  # type: ignore[assignment]
 
+    if not _check_pytest_direct_compat():
+        disable_direct_call = True
+        allow_symbolic_groups = False
+
+    _install_fast_asgi_hook(no_fast_asgi=no_fast_asgi)
+
     import pytest
     from _pytest.config import _prepareconfig
     from _pytest.mark.structures import ParameterSet
@@ -4291,10 +5834,21 @@ def _build_session_and_plan(
 
     _install_zero_assert_bypass(root, set(zero_assert_files))
 
+    ao_toks_col = _read_active_addopts_tokens(root, override_ini=override_ini, config_file=config_file)
     cli_args: list[str] = ["-p", "no:junitxml", "-p", "no:lfplugin", "-p", "no:xdist"]
-    # `faulthandler` refuses initialization inside sub-interpreters.
+    # `faulthandler` refuses initialization inside sub-interpreters; force `--capture=sys` unless `-s`/`--capture=no`.
     if in_subinterpreter:
         cli_args.extend(["-p", "no:faulthandler"])
+        capture_disabled = (
+            "-s" in ao_toks_col
+            or "--capture=no" in ao_toks_col
+            or any(
+                ao_toks_col[i] == "--capture" and i + 1 < len(ao_toks_col) and ao_toks_col[i + 1] == "no"
+                for i in range(len(ao_toks_col))
+            )
+        )
+        if not capture_disabled:
+            cli_args.append("--capture=sys")
     discovered_plugins, plugin_meta = _discover_needed_plugins(
         root,
         inline_snapshot_mode=inline_snapshot_mode,
@@ -4393,14 +5947,17 @@ def _build_session_and_plan(
             elif report.failed:
                 txt = getattr(report, "longreprtext", None) or str(report.longrepr)
                 exc_name = _extract_exc_type_from_report(report, txt, "collect")
-                collect_failures.append({
+                cf_entry: dict[str, Any] = {
                     "node_id": getattr(report, "nodeid", "") or "<collection>",
                     "duration_ms": round(float(getattr(report, "duration", 0.0) or 0.0) * 1000.0, 2),
                     "stage": "collect",
                     "exc_type": exc_name,
                     "hit_project_code": False,
-                    "longrepr": txt,
-                })
+                    "longrepr": _scrub_secrets_in_text(txt),
+                }
+                if _is_first_party_missing_symbol(exc_name, None, txt, root_real):
+                    cf_entry["first_party_missing_symbol"] = True
+                collect_failures.append(cf_entry)
                 if in_subinterpreter and _is_pep734_cext_error(txt):
                     subinterp_cext_errors.append(txt)
                     # Stop collecting immediately after the first incompatible C-extension.
@@ -4414,17 +5971,75 @@ def _build_session_and_plan(
                 return
             nid = getattr(report, "nodeid", "") or getattr(node, "nodeid", "") or "<collection>"
             exc_type = call.excinfo.type
+            exc_val = call.excinfo.value
             exc_name = getattr(exc_type, "__name__", str(exc_type))
             for cf in reversed(collect_failures):
                 if cf["node_id"] == nid:
                     cf["exc_type"] = exc_name
+                    if _is_first_party_missing_symbol(exc_type, exc_val, str(cf.get("longrepr") or ""), root_real):
+                        cf["first_party_missing_symbol"] = True
                     break
+
+    import_cov: dict[str, set[int]] = {}
+    import_branches: dict[str, set[tuple[int, int]]] = {}
+    import_cov_ctrl: _ScopedCoverageController | None = None
+    if enable_cov:
+        import_cov_ctrl = _ScopedCoverageController(
+            root_real=root_real,
+            cov_sources=cov_sources,
+            enable_cov=True,
+            track_dyn_reach=False,
+            active_test_rel=[""],
+            cov_hits=import_cov,
+            dyn_reach={},
+            track_project_hit=False,
+            cov_branch=cov_branch,
+            branch_arcs=import_branches,
+        )
+        import_cov_ctrl.install()
+
+    collection_data_files: dict[str, tuple[int, int]] = {}
+    _col_root_key = _canonical_fs_key(root_real)
+    _col_root_prefix = _col_root_key if _col_root_key.endswith(os.sep) else _col_root_key + os.sep
+    orig_builtin_open = builtins.open
+    orig_io_open = io.open
+
+    def _record_collection_data_file(file_arg: Any, mode: Any) -> None:
+        if not isinstance(file_arg, (str, bytes, os.PathLike)):
+            return
+        if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x")):
+            return
+        try:
+            p_str = os.fsdecode(file_arg)
+        except Exception:
+            return
+        if not p_str or p_str.endswith((".py", ".pyc", ".pyo")):
+            return
+        real = _canonical_fs_key(p_str)
+        if not real.startswith(_col_root_prefix):
+            return
+        rel = real[len(_col_root_prefix) :].replace("\\", "/")
+        if not rel or _is_excluded_rel_parts(rel) or ".ryjin_cache" in rel or ".pytest_cache" in rel:
+            return
+        try:
+            st = os.stat(real)
+            collection_data_files[real] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
+
+    def _tracked_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        _record_collection_data_file(file, mode)
+        return orig_io_open(file, mode, *args, **kwargs)
+
+    builtins.open = _tracked_open  # type: ignore[assignment]
+    io.open = _tracked_open  # type: ignore[assignment]
 
     gc.disable()
     orig_genfunctions = PyCollector._genfunctions
     orig_py_collect_file = _py_mod.pytest_collect_file
     detector_plugin = _CollectionMonitor()
     cfg = None
+    eff_dist: str | None = dist
     try:
         cfg = _prepareconfig(
             cli_args,
@@ -4440,10 +6055,12 @@ def _build_session_and_plan(
                     split_loaded=bool(plugin_meta["split_loaded"]),
                     randomly_loaded=bool(plugin_meta["randomly_loaded"]),
                 ),
-                _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid),
+                _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid, worker_count=n_workers),
             ],
         )
         cfg._do_configure()
+        raw_cfg_dist = getattr(cfg.option, "ryjin_dist", None)
+        eff_dist = dist if dist is not None else (str(raw_cfg_dist).strip() if raw_cfg_dist else None)
         eff_maxfail = int(maxfail) if maxfail is not None else max(0, int(cfg.getvalue("maxfail") or 0))
         if maxfail is not None:
             cfg.option.maxfail = eff_maxfail
@@ -4570,7 +6187,7 @@ def _build_session_and_plan(
         _, m_b = extract_direct_hooks("pytest_collection_modifyitems", set())
         _, g_b = extract_direct_hooks("pytest_generate_tests", set())
         pre_collect_direct_ok = (not disable_direct_call) and (
-            not any(has_any_custom_hook(hn) for hn in _DIRECT_CALL_BLOCKED_HOOKS)
+            not any(has_any_direct_blocking_hook(hn) for hn in _DIRECT_CALL_BLOCKED_HOOKS)
         )
         has_conftest_hooks = _repo_has_conftest_hooks(root)
         has_explicit_node_id = any("::" in t for t in targets)
@@ -4594,18 +6211,26 @@ def _build_session_and_plan(
             and not deselect
             and not bool(getattr(cfg.option, "deselect", None))
             and not bool(getattr(sys.flags, "context_aware_warnings", 0))
-            and dist not in ("loadfile", "loadscope")
+            and eff_dist not in ("loadfile", "loadscope")
         )
 
         sess = pytest.Session.from_config(cfg)
         sess_ref[0] = sess
         cfg.hook.pytest_sessionstart(session=sess)
+        if not _check_pytest_direct_compat(cfg=cfg, sess=sess):
+            disable_direct_call = True
+            allow_symbolic_groups = False
+            can_vectorize = False
         parent_base = cfg._tmp_path_factory.getbasetemp() if hasattr(cfg, "_tmp_path_factory") else None
         fm = sess._fixturemanager
         raw_fmap = getattr(fm, "_arg2node2fixturedefs", getattr(fm, "_arg2fixturedefs", {}))
 
-        from _pytest.python import IdMaker as _SymIdMaker
-        _sym_im_has_func_name = "func_name" in inspect.signature(_SymIdMaker).parameters
+        _SymIdMaker = getattr(_py_mod, "IdMaker", None) if can_vectorize else None
+        if _SymIdMaker is None:
+            can_vectorize = False
+            _sym_im_has_func_name = False
+        else:
+            _sym_im_has_func_name = "func_name" in inspect.signature(_SymIdMaker).parameters
         target_slice = 512 if in_subinterpreter else 1500
 
         def _symbolic_genfunctions(self: Any, name: str, funcobj: Any) -> Any:
@@ -4822,6 +6447,10 @@ def _build_session_and_plan(
         PyCollector._genfunctions = _symbolic_genfunctions
         cfg.hook.pytest_collection(session=sess)
     finally:
+        builtins.open = orig_builtin_open  # type: ignore[assignment]
+        io.open = orig_io_open  # type: ignore[assignment]
+        if import_cov_ctrl is not None:
+            import_cov_ctrl.uninstall()
         if cfg is not None and detector_plugin is not None:
             try:
                 cfg.pluginmanager.unregister(detector_plugin)
@@ -4948,7 +6577,7 @@ def _build_session_and_plan(
                 if (
                     fname not in _BUILTIN_SESSION_FIXTURES
                     and not fmod.startswith("_pytest.")
-                    and not getattr(fd.func, "_ryjin_builtin_xdist", False)
+                    and not _is_builtin_xdist_fixture_func(fd.func)
                 ):
                     if getattr(fd, "_autouse", False):
                         autouse_custom_session = True
@@ -5075,7 +6704,7 @@ def _build_session_and_plan(
                         fn_name not in _BUILTIN_SESSION_FIXTURES
                         and not fmod.startswith("_pytest.")
                         and not getattr(fd, "_autouse", False)
-                        and not getattr(fd.func, "_ryjin_builtin_xdist", False)
+                        and not _is_builtin_xdist_fixture_func(fd.func)
                     ):
                         item_has_session = True
                 elif sc == "package":
@@ -5109,17 +6738,25 @@ def _build_session_and_plan(
             scope_key = ("cls", str(it.path), cls_parent.nodeid if cls_parent is not None else "")
             stateful_buckets.setdefault(scope_key, []).append(idx)
         elif cls_parent is not None:
-            scope_key = ("free_cls", str(it.path), cls_parent.nodeid)
-            stateless_cls_buckets.setdefault(scope_key, []).append(idx)
+            if eff_dist == "loadscope":
+                # Keep every unpinned class together as an indivisible unit under `loadscope`.
+                scope_key = ("cls", str(it.path), cls_parent.nodeid)
+                stateful_buckets.setdefault(scope_key, []).append(idx)
+            else:
+                scope_key = ("free_cls", str(it.path), cls_parent.nodeid)
+                stateless_cls_buckets.setdefault(scope_key, []).append(idx)
         else:
             free_std.append(idx)
 
     # Only pin session fixtures to worker 0 when a proper subset of items requests them.
     if pinned_w0 and len(pinned_w0) == len(all_items):
         for idx in pinned_w0:
-            xg_name = _xdist_group_name(all_items[idx])
+            it_p = all_items[idx]
+            xg_name = _xdist_group_name(it_p)
             if xg_name is not None:
                 stateful_buckets.setdefault(("xdist_group", xg_name), []).append(idx)
+            elif eff_dist == "loadscope" and (cp := it_p.getparent(Class)) is not None:
+                stateful_buckets.setdefault(("cls", str(it_p.path), cp.nodeid), []).append(idx)
             else:
                 free_std.append(idx)
         pinned_w0 = []
@@ -5130,7 +6767,7 @@ def _build_session_and_plan(
             if extra_idxs:
                 pinned_w0.extend(extra_idxs)
         pinned_w0.sort()
-    if pinned_w0 and dist == "loadscope":
+    if pinned_w0 and eff_dist == "loadscope":
         # Propagate worker-0 pinning across entire class/module loadscope units.
         pinned_cls_keys: set[tuple[str, str, str]] = set()
         pinned_mod_keys: set[tuple[str, str]] = set()
@@ -5164,13 +6801,13 @@ def _build_session_and_plan(
     # independent of `n_workers` and locked files keep declaration order.
     shard_m = shard[0] if shard is not None else 1
     shard_n = shard[1] if shard is not None else 1
-    w_eff = 1 if dist == "no" else max(1, n_workers)
+    w_eff = 1 if eff_dist == "no" else max(1, n_workers)
     use_fine_lpt = (
         shard_n == 1
         and randomly_seed is None
         and not mutating_inline_snapshot
         and not (syrupy_loaded and snapshot_update)
-        and dist not in ("loadfile", "loadscope", "no")
+        and eff_dist not in ("loadfile", "loadscope", "no")
     )
     std_total = sum(len(v) for v in stateful_buckets.values()) + sum(len(v) for v in stateless_cls_buckets.values()) + len(free_std)
     dominant_thresh = (
@@ -5239,7 +6876,7 @@ def _build_session_and_plan(
         ff_pulled: list[int] = []
         kept_stateless: dict[Any, list[int]] = {}
         for sk, idxs in stateless_cls_buckets.items():
-            has_locked = dist == "loadscope" or any(
+            has_locked = eff_dist == "loadscope" or any(
                 _normalize_rel_posix(str(all_items[i].path), root_real) in locked_rel_set
                 for i in idxs
             )
@@ -5265,7 +6902,7 @@ def _build_session_and_plan(
         new_free_std: list[int] = []
         for fpath, f_idxs in free_by_file_tmp.items():
             is_locked_file = (
-                dist == "loadscope"
+                eff_dist == "loadscope"
                 or _normalize_rel_posix(str(fpath), root_real) in locked_rel_set
             )
             if is_locked_file:
@@ -5308,7 +6945,7 @@ def _build_session_and_plan(
             dir_items.sort(key=lambda idxs: 0 if any(_item_in_lf(all_items[i]) for i in idxs) else 1)
         for d_idxs in dir_items:
             tagged_units.append(("std", d_idxs, True))
-    elif mutating_inline_snapshot or dist == "loadfile":
+    elif mutating_inline_snapshot or eff_dist == "loadfile":
         # Keep every test in a file on one worker for inline-snapshot safety or `--dist=loadfile`.
         pinned_paths = {str(all_items[i].path) for i in pinned_w0}
         by_file: dict[str, list[int]] = {}
@@ -5369,7 +7006,7 @@ def _build_session_and_plan(
         free_by_file = {}
         for idx in free_std:
             free_by_file.setdefault(all_items[idx].path, []).append(idx)
-        if shard_n > 1 or randomly_seed is not None or dist == "loadscope" or len(free_by_file) >= 2 * w_eff:
+        if shard_n > 1 or randomly_seed is not None or eff_dist == "loadscope" or len(free_by_file) >= 2 * w_eff:
             for _, f_idxs in free_by_file.items():
                 tagged_units.append(("std", list(f_idxs), False))
         else:
@@ -5447,7 +7084,7 @@ def _build_session_and_plan(
         units = [(ukind, upayload) for ukind, upayload, _ in tagged_units]
 
     has_any_retry = any(r > 0 for r, _ in item_retry_policies)
-    cap_workers_one = bool((syrupy_loaded and snapshot_warn_unused) or dist == "no")
+    cap_workers_one = bool((syrupy_loaded and snapshot_warn_unused) or eff_dist == "no")
     serialize_syrupy_update = bool(syrupy_loaded and snapshot_update)
 
     can_reuse_subinterp_plan = (
@@ -5476,6 +7113,7 @@ def _build_session_and_plan(
         "direct_single": direct_single,
         "direct_plans": direct_plans,
         "eff_maxfail": eff_maxfail,
+        "eff_dist": eff_dist,
         "item_retry_policies": item_retry_policies,
         "compiled_only_rerun": compiled_only_rerun,
         "syrupy_loaded": syrupy_loaded,
@@ -5496,6 +7134,9 @@ def _build_session_and_plan(
         "total_cases": len(all_items) - len(sym_units) + sym_cases_total,
         "SymbolicParamAxisGroup": SymbolicParamAxisGroup,
         "collected_test_files": sorted(_COLLECTED_TEST_RELS),
+        "import_cov": {k: set(v) for k, v in import_cov.items()},
+        "import_branches": {k: set(v) for k, v in import_branches.items()},
+        "collection_data_files": dict(collection_data_files),
         "_lpt_repartition_ctx": lpt_repartition_ctx,
         "_durations_mtime_ns": durations_mtime_ns,
     }
@@ -5559,11 +7200,17 @@ def _run_symbolic_group(
             warnings._filters_mutated()
 
     vc_cfg = getattr(vc, "config", None)
-    sym_warn_ctx = _configured_warnings_context(vc_cfg)
+    sym_warn_ctx = _configured_warnings_context(vc_cfg, item=vc)
+    sym_t_sec, sym_t_method, _ = _resolve_item_timeout(vc, vc_cfg)
+
+    def _check_ret(res: Any, idx_tuple: tuple[int, ...]) -> None:
+        if res is not None:
+            _warn_if_return_not_none(res, f"{vc.parent.nodeid}::{fn.__name__}[{_format_idx_label(idx_tuple)}]")
 
     def rec_fail(idx_tuple: tuple[int, ...], exc: BaseException, stage: str = "call") -> None:
         nonlocal aborted
         tb = exc.__traceback__
+        extra_secrets = _collect_tb_secret_values(tb, root_real) if root_real else set()
         if llm and not llm_full_tb and root_real:
             longrepr = _format_llm_traceback(type(exc), exc, tb, root_real)
         else:
@@ -5577,8 +7224,11 @@ def _run_symbolic_group(
             "hit_project_code": hit_proj,
             "longrepr": longrepr,
         }
+        if root_real and _is_first_party_missing_symbol(type(exc), exc, longrepr, root_real):
+            entry["first_party_missing_symbol"] = True
         if capture_locals and root_real:
-            entry["locals"] = _extract_tb_locals(tb, root_real)
+            entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
+        _scrub_failure_entry(entry, extra_secrets)
         fails.append(entry)
         if on_fail_fn is not None and on_fail_fn(1):
             aborted = True
@@ -5593,9 +7243,12 @@ def _run_symbolic_group(
                         break
                     _reset_hit()
                     try:
-                        if s_call is not None:
-                            s_call()
-                        fn(v0)
+                        with _item_timeout_guard(sym_t_sec, sym_t_method):
+                            if s_call is not None:
+                                s_call()
+                            _res = fn(v0)
+                            if _res is not None:
+                                _check_ret(_res, (o_lo + i0_rel,))
                         passed += 1
                         if track_cleared:
                             _clear_label((o_lo + i0_rel,))
@@ -5620,9 +7273,12 @@ def _run_symbolic_group(
                         break
                     _reset_hit()
                     try:
-                        if s_call is not None:
-                            s_call()
-                        fn(*v0)
+                        with _item_timeout_guard(sym_t_sec, sym_t_method):
+                            if s_call is not None:
+                                s_call()
+                            _res = fn(*v0)
+                            if _res is not None:
+                                _check_ret(_res, (o_lo + i0_rel,))
                         passed += 1
                         if track_cleared:
                             _clear_label((o_lo + i0_rel,))
@@ -5647,9 +7303,12 @@ def _run_symbolic_group(
                         break
                     _reset_hit()
                     try:
-                        if s_call is not None:
-                            s_call()
-                        fn(c_cls(), v0)
+                        with _item_timeout_guard(sym_t_sec, sym_t_method):
+                            if s_call is not None:
+                                s_call()
+                            _res = fn(c_cls(), v0)
+                            if _res is not None:
+                                _check_ret(_res, (o_lo + i0_rel,))
                         passed += 1
                         if track_cleared:
                             _clear_label((o_lo + i0_rel,))
@@ -5674,9 +7333,12 @@ def _run_symbolic_group(
                         break
                     _reset_hit()
                     try:
-                        if s_call is not None:
-                            s_call()
-                        fn(c_cls(), *v0)
+                        with _item_timeout_guard(sym_t_sec, sym_t_method):
+                            if s_call is not None:
+                                s_call()
+                            _res = fn(c_cls(), *v0)
+                            if _res is not None:
+                                _check_ret(_res, (o_lo + i0_rel,))
                         passed += 1
                         if track_cleared:
                             _clear_label((o_lo + i0_rel,))
@@ -5709,9 +7371,12 @@ def _run_symbolic_group(
                             break
                         _reset_hit()
                         try:
-                            if s_call is not None:
-                                s_call()
-                            fn(v0, v1)
+                            with _item_timeout_guard(sym_t_sec, sym_t_method):
+                                if s_call is not None:
+                                    s_call()
+                                _res = fn(v0, v1)
+                                if _res is not None:
+                                    _check_ret(_res, (g0, i1))
                             passed += 1
                             if track_cleared:
                                 _clear_label((g0, i1))
@@ -5741,9 +7406,12 @@ def _run_symbolic_group(
                             break
                         _reset_hit()
                         try:
-                            if s_call is not None:
-                                s_call()
-                            fn(c_cls(), v0, v1)
+                            with _item_timeout_guard(sym_t_sec, sym_t_method):
+                                if s_call is not None:
+                                    s_call()
+                                _res = fn(c_cls(), v0, v1)
+                                if _res is not None:
+                                    _check_ret(_res, (g0, i1))
                             passed += 1
                             if track_cleared:
                                 _clear_label((g0, i1))
@@ -5775,12 +7443,15 @@ def _run_symbolic_group(
                         args = t0_part + (tuple(v1) if m1 else (v1,))
                         _reset_hit()
                         try:
-                            if s_call is not None:
-                                s_call()
-                            if c_cls is not None:
-                                fn(c_cls(), *args)
-                            else:
-                                fn(*args)
+                            with _item_timeout_guard(sym_t_sec, sym_t_method):
+                                if s_call is not None:
+                                    s_call()
+                                if c_cls is not None:
+                                    _res = fn(c_cls(), *args)
+                                else:
+                                    _res = fn(*args)
+                                if _res is not None:
+                                    _check_ret(_res, (g0, i1))
                             passed += 1
                             if track_cleared:
                                 _clear_label((g0, i1))
@@ -5814,19 +7485,22 @@ def _run_symbolic_group(
                         flat.append(val)
                 _reset_hit()
                 try:
-                    if s_call is not None:
-                        s_call()
-                    if anames is None:
-                        if c_cls is not None:
-                            fn(c_cls(), *flat)
+                    with _item_timeout_guard(sym_t_sec, sym_t_method):
+                        if s_call is not None:
+                            s_call()
+                        if anames is None:
+                            if c_cls is not None:
+                                _res = fn(c_cls(), *flat)
+                            else:
+                                _res = fn(*flat)
                         else:
-                            fn(*flat)
-                    else:
-                        kw = dict(zip(anames, flat))
-                        if c_cls is not None:
-                            getattr(c_cls(), fn.__name__)(**kw)
-                        else:
-                            fn(**kw)
+                            kw = dict(zip(anames, flat))
+                            if c_cls is not None:
+                                _res = getattr(c_cls(), fn.__name__)(**kw)
+                            else:
+                                _res = fn(**kw)
+                        if _res is not None:
+                            _check_ret(_res, global_idxs)
                     passed += 1
                     if track_cleared:
                         _clear_label(global_idxs)
@@ -5847,6 +7521,33 @@ def _run_symbolic_group(
                     break
 
     return passed, skipped, xfailed, fails
+
+
+def _make_native_timeout_plugin(cfg: Any) -> Any:
+    import pytest as _pt
+
+    class _RyjinNativeTimeoutPlugin:
+        _ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
+
+        @_pt.hookimpl(hookwrapper=True, tryfirst=True)
+        def pytest_runtest_protocol(self, item: Any) -> Any:
+            t_sec, t_method, t_fo = _resolve_item_timeout(item, cfg)
+            if t_sec is not None and not t_fo:
+                with _item_timeout_guard(t_sec, t_method):
+                    yield
+            else:
+                yield
+
+        @_pt.hookimpl(hookwrapper=True, tryfirst=True)
+        def pytest_runtest_call(self, item: Any) -> Any:
+            t_sec, t_method, t_fo = _resolve_item_timeout(item, cfg)
+            if t_sec is not None and t_fo:
+                with _item_timeout_guard(t_sec, t_method):
+                    yield
+            else:
+                yield
+
+    return _RyjinNativeTimeoutPlugin()
 
 
 def _execute_shard_in_current_subinterp(
@@ -5883,6 +7584,8 @@ def _execute_shard_in_current_subinterp(
     testrun_uid: str = "",
     set_xdist_env: bool = False,
     requested_workers: int = 1,
+    cov_branch: bool = False,
+    no_fast_asgi: bool = False,
 ) -> dict[str, Any]:
     """Runs inside a `PEP 734` sub-interpreter (or `inproc-serial` / `--dap`) with isolated
     `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=4`)."""
@@ -5956,6 +7659,7 @@ def _execute_shard_in_current_subinterp(
             probe_mgr.install()
 
     cov_hits: dict[str, set[int]] = {}
+    branch_arcs: dict[str, set[tuple[int, int]]] = {}
     dyn_reach: dict[str, set[str]] = {}
     file_durations_ms: dict[str, float] = {}
     active_test_rel = [""]
@@ -5971,8 +7675,14 @@ def _execute_shard_in_current_subinterp(
         dyn_reach=dyn_reach,
         track_project_hit=bool(llm or expect_red),
         item_hit_project=item_hit_project,
+        cov_branch=cov_branch,
+        branch_arcs=branch_arcs,
     )
     cov_ctrl.install()
+    fast_asgi_enabled = (not no_fast_asgi) and os.environ.get("RYJIN_NO_FAST_ASGI") != "1"
+    if fast_asgi_enabled:
+        _install_fast_asgi_hook(no_fast_asgi=False)
+    _set_fast_asgi_worker_active(fast_asgi_enabled)
 
     if prog_q is not None:
         prog_batcher: _ProgressBatcher | None = _ProgressBatcher(
@@ -6012,14 +7722,17 @@ def _execute_shard_in_current_subinterp(
         msg = _format_llm_longrepr_text(raw_txt, root_real) if (llm and not llm_full_tb) else raw_txt
         when = getattr(report, "when", "call")
         stage = when if when in ("collect", "setup", "call", "teardown") else "call"
+        exc_type_name = _extract_exc_type_from_report(report, raw_txt, stage)
         entry: dict[str, Any] = {
             "node_id": report.nodeid,
             "duration_ms": round(getattr(report, "duration", 0.0) * 1000.0, 2),
             "stage": stage,
-            "exc_type": _extract_exc_type_from_report(report, raw_txt, stage),
+            "exc_type": exc_type_name,
             "hit_project_code": bool(item_hit_project[0]) if stage != "collect" else False,
-            "longrepr": msg,
+            "longrepr": _scrub_secrets_in_text(msg),
         }
+        if _is_first_party_missing_symbol(exc_type_name, None, raw_txt, root_real):
+            entry["first_party_missing_symbol"] = True
         if capture_locals:
             entry["locals"] = None
         if track_pending:
@@ -6152,13 +7865,17 @@ def _execute_shard_in_current_subinterp(
             )
             if entry is not None:
                 entry["exc_type"] = getattr(exc_type, "__name__", str(exc_type))
+                extra_secrets = _collect_tb_secret_values(tb, root_real) if tb is not None else set()
+                if _is_first_party_missing_symbol(exc_type, exc_val, str(entry.get("longrepr") or ""), root_real):
+                    entry["first_party_missing_symbol"] = True
                 if tb is not None:
                     if _tb_hits_project_code(tb, root_real):
                         entry["hit_project_code"] = True
                     if llm and not llm_full_tb:
                         entry["longrepr"] = _format_llm_traceback(exc_type, exc_val, tb, root_real)
                     if capture_locals:
-                        entry["locals"] = _extract_tb_locals(tb, root_real)
+                        entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
+                _scrub_failure_entry(entry, extra_secrets)
             if self.active is not None:
                 _record_attempt_exception(self.active, entry, exc_type, exc_val)
             tb = None
@@ -6166,7 +7883,9 @@ def _execute_shard_in_current_subinterp(
 
     rec = Rec()
     rec._ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
+    timeout_plug = _make_native_timeout_plugin(cfg)
     cfg.pluginmanager.register(rec, f"ryjin_sub_rec_{wid}")
+    cfg.pluginmanager.register(timeout_plug, f"ryjin_sub_timeout_{wid}")
     devnull_out = io.StringIO()
     devnull_err = io.StringIO()
     orig_out, orig_err = sys.stdout, sys.stderr
@@ -6377,6 +8096,8 @@ def _execute_shard_in_current_subinterp(
 
         _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
     finally:
+        _set_fast_asgi_worker_active(False)
+        _cleanup_fast_asgi_tls()
         if async_runner_box[0] is not None:
             try:
                 async_runner_box[0].close()
@@ -6387,13 +8108,14 @@ def _execute_shard_in_current_subinterp(
             prog_batcher.flush(force=True)
         active_test_rel[0] = ""
         sys.stdout, sys.stderr = orig_out, orig_err
+        cfg.pluginmanager.unregister(timeout_plug)
         cfg.pluginmanager.unregister(rec)
+        cov_ctrl.uninstall()
         if probe_mgr is not None:
             collected_probes = probe_mgr.results()
             probe_mgr.uninstall()
         else:
             collected_probes = []
-        cov_ctrl.uninstall()
         if finalize_session:
             try:
                 cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
@@ -6417,6 +8139,7 @@ def _execute_shard_in_current_subinterp(
         "skipped": counts[1] + counts[2],
         "failures": failures,
         "cov": cov_hits if enable_cov else {},
+        "branch_arcs": branch_arcs if (enable_cov and cov_branch) else {},
         "dyn_reach": dyn_reach if track_dyn_reach else {},
         "file_durations_ms": file_durations_ms,
         "probes": collected_probes,
@@ -6505,18 +8228,30 @@ else:
             disable_plugin_autoload=bool(_ryjin_disable_plugin_autoload),
             subinterp_wid=int(_ryjin_wid),
             uses_hypothesis=_ryjin_uses_hypothesis,
+            enable_cov=bool(_ryjin_enable_cov) and int(_ryjin_wid) == 0,
+            cov_branch=bool(_ryjin_cov_branch) and int(_ryjin_wid) == 0,
+            cov_sources=list(_ryjin_cov_sources),
+            no_fast_asgi=bool(_ryjin_no_fast_asgi),
         )
         _has_tm = ("time_machine" in sys.modules or "_time_machine" in sys.modules)
         _has_django = ("pytest_django" in sys.modules)
-        if _has_tm or _has_django:
+        _has_capfd = False
+        if not _RYJIN_PLAN["collection_failed"]:
+            for _it in (_RYJIN_PLAN.get("all_items") or ()):
+                _fnames = getattr(_it, "fixturenames", ())
+                if "capfd" in _fnames or "capfdbinary" in _fnames:
+                    _has_capfd = True
+                    break
+        if _has_tm or _has_django or _has_capfd:
             _tr = _RYJIN_PLAN["cfg"].pluginmanager.get_plugin("terminalreporter")
             if _tr is not None:
                 _RYJIN_PLAN["cfg"].pluginmanager.unregister(_tr)
-            _reason = (
-                "time_machine requires OS process isolation"
-                if _has_tm
-                else "pytest_django requires OS process isolation"
-            )
+            if _has_tm:
+                _reason = "time_machine requires OS process isolation"
+            elif _has_django:
+                _reason = "pytest_django requires OS process isolation"
+            else:
+                _reason = "capfd requires OS process fd isolation"
             _ryjin_boot_q.put(json.dumps({
                 "wid": int(_ryjin_wid),
                 "ok": False,
@@ -6543,6 +8278,17 @@ else:
             _tr = _RYJIN_PLAN["cfg"].pluginmanager.get_plugin("terminalreporter")
             if _tr is not None:
                 _RYJIN_PLAN["cfg"].pluginmanager.unregister(_tr)
+            _imp_cov = {
+                k: sorted(v) for k, v in (_RYJIN_PLAN.get("import_cov") or {}).items()
+            }
+            _imp_br = {
+                k: [[a, b] for (a, b) in sorted(v)]
+                for k, v in (_RYJIN_PLAN.get("import_branches") or {}).items()
+            }
+            _col_data = {
+                k: [int(st[0]), int(st[1])]
+                for k, st in (_RYJIN_PLAN.get("collection_data_files") or {}).items()
+            }
             _ryjin_boot_q.put(json.dumps({
                 "wid": int(_ryjin_wid),
                 "ok": True,
@@ -6558,6 +8304,9 @@ else:
                 "direct_cases": _RYJIN_PLAN["direct_cases"],
                 "total_cases": _RYJIN_PLAN["total_cases"],
                 "collected_test_files": list(_RYJIN_PLAN.get("collected_test_files") or ()),
+                "import_cov": _imp_cov,
+                "import_branches": _imp_br,
+                "collection_data_files": _col_data,
             }))
     except BaseException as _exc:
         _ryjin_boot_q.put(json.dumps({
@@ -6604,6 +8353,8 @@ try:
         testrun_uid=str(_ryjin_run_uid),
         set_xdist_env=False,
         requested_workers=int(_ryjin_req_workers),
+        cov_branch=bool(_ryjin_cov_branch),
+        no_fast_asgi=bool(_ryjin_no_fast_asgi),
     )
     _ryjin_last_failed = len(_res["failures"])
     _ryjin_res_q.put(_pkl.dumps(_res, protocol=5))
@@ -6653,6 +8404,9 @@ class SubInterpreterPlanPool:
         eff_maxfail: int = 0,
         requested_workers: int = 1,
         collected_test_files: list[str] | None = None,
+        import_cov: dict[str, set[int]] | None = None,
+        import_branches: dict[str, set[tuple[int, int]]] | None = None,
+        collection_data_files: dict[str, tuple[int, int]] | None = None,
     ) -> None:
         self.root = root
         self.root_real = os.path.realpath(str(root))
@@ -6668,6 +8422,11 @@ class SubInterpreterPlanPool:
         self.eff_maxfail = eff_maxfail
         self.requested_workers = requested_workers
         self.collected_test_files = list(collected_test_files or ())
+        self.import_cov: dict[str, set[int]] = {k: set(v) for k, v in (import_cov or {}).items()}
+        self.import_branches: dict[str, set[tuple[int, int]]] = {
+            k: set(v) for k, v in (import_branches or {}).items()
+        }
+        self.collection_data_files: dict[str, tuple[int, int]] = dict(collection_data_files or {})
         self.closed = False
 
     @classmethod
@@ -6716,6 +8475,10 @@ class SubInterpreterPlanPool:
         plugins: list[str] | None = None,
         disable_plugin_autoload: bool = False,
         uses_hypothesis: bool | None = None,
+        enable_cov: bool = False,
+        cov_branch: bool = False,
+        cov_sources: list[str] | None = None,
+        no_fast_asgi: bool = False,
     ) -> tuple[SubInterpreterPlanPool | None, dict[str, Any] | None, str | None]:
         """Creates and boots `PEP 734` sub-interpreters with serialized `i0` initialization.
         Returns `(pool, collection_error_response, fallback_reason)`."""
@@ -6727,6 +8490,9 @@ class SubInterpreterPlanPool:
             root, import_mode, override_ini=override_ini, config_file=config_file
         )
         _configure_sys_path(root, import_mode=eff_import_mode)
+        so_incompat = _check_referenced_single_phase_cext(root, targets)
+        if so_incompat is not None:
+            return None, None, so_incompat
         _, _pre_pmeta = _discover_needed_plugins(
             root,
             inline_snapshot_mode=inline_snapshot_mode,
@@ -6754,7 +8520,8 @@ class SubInterpreterPlanPool:
         base_paths = [p for p in sys.path if isinstance(p, str) and p != host_dir]
         forwarded_sys_path = tuple([*base_paths, host_dir])
         boot_q = _pep734_ci.create_queue()
-        target_workers = 1 if dist == "no" else max(1, n_workers)
+        eff_dist = _resolve_effective_dist(root, dist, override_ini=override_ini, config_file=config_file)
+        target_workers = 1 if eff_dist == "no" else max(1, n_workers)
         interps: list[Any] = []
         common_boot_kw: dict[str, Any] = {
             "_ryjin_sys_path": forwarded_sys_path,
@@ -6772,7 +8539,7 @@ class SubInterpreterPlanPool:
             "_ryjin_rootdir": rootdir,
             "_ryjin_disable_warnings": bool(disable_warnings),
             "_ryjin_import_mode": import_mode,
-            "_ryjin_dist": dist,
+            "_ryjin_dist": eff_dist,
             "_ryjin_plugins": tuple(plugins or ()),
             "_ryjin_disable_plugin_autoload": bool(disable_plugin_autoload),
             "_ryjin_override_ini": tuple(override_ini or ()),
@@ -6801,6 +8568,10 @@ class SubInterpreterPlanPool:
             "_ryjin_has_async_tests": bool(has_async_tests),
             "_ryjin_capture_durations": bool(capture_durations),
             "_ryjin_uses_hypothesis": uses_hypothesis,
+            "_ryjin_enable_cov": bool(enable_cov),
+            "_ryjin_cov_branch": bool(cov_branch),
+            "_ryjin_cov_sources": tuple(cov_sources or ()),
+            "_ryjin_no_fast_asgi": bool(no_fast_asgi),
             "_ryjin_boot_q": boot_q,
         }
 
@@ -6892,6 +8663,19 @@ class SubInterpreterPlanPool:
                     return None, None, f"{first_bad.get('exc_type')}: {first_bad.get('error')}"
 
             boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 2)
+            imp_cov_0 = {
+                str(k): {int(x) for x in v}
+                for k, v in (meta0.get("import_cov") or {}).items()
+            }
+            imp_br_0 = {
+                str(k): {(int(a[0]), int(a[1])) for a in v if isinstance(a, list) and len(a) == 2}
+                for k, v in (meta0.get("import_branches") or {}).items()
+            }
+            col_data_0 = {
+                str(k): (int(v[0]), int(v[1]))
+                for k, v in (meta0.get("collection_data_files") or {}).items()
+                if isinstance(v, list) and len(v) == 2
+            }
             pool = cls(
                 root=root,
                 interps=interps,
@@ -6906,6 +8690,9 @@ class SubInterpreterPlanPool:
                 eff_maxfail=int(meta0.get("eff_maxfail", 0)),
                 requested_workers=target_workers,
                 collected_test_files=list(meta0.get("collected_test_files") or ()),
+                import_cov=imp_cov_0,
+                import_branches=imp_br_0,
+                collection_data_files=col_data_0,
             )
             return pool, None, None
         except BaseException as exc:
@@ -6944,6 +8731,8 @@ class SubInterpreterPlanPool:
         capture_durations: bool = False,
         durations_n: int | None = None,
         durations_min: float = 0.005,
+        cov_branch: bool = False,
+        no_fast_asgi: bool = False,
     ) -> dict[str, Any]:
         assert _pep734_ci is not None
         active_interps = list(self.interps)
@@ -6962,6 +8751,12 @@ class SubInterpreterPlanPool:
             )
             if finalize_and_close and not process_exiting:
                 self.close()
+            cov_file_lines_0 = _normalize_cov_hits(self.import_cov, self.root_real) if enable_cov else {}
+            branch_arcs_0 = (
+                _normalize_branch_arcs(self.import_branches, self.root_real)
+                if (enable_cov and cov_branch)
+                else {}
+            )
             return {
                 "ok": True,
                 "backend_used": "pep734-subinterp",
@@ -6972,9 +8767,10 @@ class SubInterpreterPlanPool:
                 "failures": [],
                 "probes": [],
                 "snapshot_updates": [],
-                "cov_files_hit": 0,
-                "cov_lines_hit": 0,
-                "cov_file_lines": {},
+                "cov_files_hit": len(cov_file_lines_0),
+                "cov_lines_hit": sum(len(v) for v in cov_file_lines_0.values()),
+                "cov_file_lines": cov_file_lines_0,
+                "branch_arcs": branch_arcs_0,
                 "dyn_reach": {},
                 "file_durations_ms": {},
                 "reruns": 0,
@@ -7040,7 +8836,12 @@ class SubInterpreterPlanPool:
             work_q.put(-1)
 
         worker_errors: list[str] = []
-        merged_cov: dict[str, set[int]] = {}
+        merged_cov: dict[str, set[int]] = (
+            {k: set(v) for k, v in self.import_cov.items()} if enable_cov else {}
+        )
+        merged_branches: dict[str, set[tuple[int, int]]] = (
+            {k: set(v) for k, v in self.import_branches.items()} if (enable_cov and cov_branch) else {}
+        )
         merged_dyn_reach: dict[str, set[str]] = {}
         merged_durations: dict[str, float] = {}
         all_probes: list[dict[str, Any]] = []
@@ -7057,10 +8858,15 @@ class SubInterpreterPlanPool:
         merged_cleared_lf: set[str] = set()
         cov_sources_tup = tuple(cov_sources or ())
 
+        orig_cap_env = {k: os.environ.get(k) for k in _WORKER_THREAD_CAP_KEYS} if self.requested_workers > 1 else None
+        if self.requested_workers > 1:
+            _apply_worker_thread_caps(self.requested_workers)
+
         spool_env = _SubprocessSpoolEnv(
             self.root_real,
             enable_cov=enable_cov,
             active=(enable_cov or track_dyn_reach),
+            cov_branch=cov_branch,
         )
         run_uid = uuid.uuid4().hex
         timed_out_flag = False
@@ -7075,6 +8881,8 @@ class SubInterpreterPlanPool:
                             _ryjin_work_q=work_q,
                             _ryjin_res_q=res_q,
                             _ryjin_use_cov=enable_cov,
+                            _ryjin_cov_branch=bool(cov_branch),
+                            _ryjin_no_fast_asgi=bool(no_fast_asgi),
                             _ryjin_track_dyn_reach=track_dyn_reach,
                             _ryjin_llm=llm,
                             _ryjin_llm_full_tb=llm_full_tb,
@@ -7144,6 +8952,8 @@ class SubInterpreterPlanPool:
                     all_failures.extend(part["failures"])
                     for fn, lines in part["cov"].items():
                         merged_cov.setdefault(fn, set()).update(lines)
+                    for fn, arcs in (part.get("branch_arcs") or {}).items():
+                        merged_branches.setdefault(fn, set()).update(arcs)
                     for mod_rel, tset in (part.get("dyn_reach") or {}).items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
                     for frel, ms in (part.get("file_durations_ms") or {}).items():
@@ -7168,8 +8978,14 @@ class SubInterpreterPlanPool:
                                 )
                             )
 
-                spool_env.merge_into(merged_cov, merged_dyn_reach)
+                spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
         finally:
+            if orig_cap_env is not None:
+                for ck, cv in orig_cap_env.items():
+                    if cv is None:
+                        os.environ.pop(ck, None)
+                    else:
+                        os.environ[ck] = cv
             if not timed_out_flag and abort_mv is not None:
                 try:
                     abort_mv.release()
@@ -7187,6 +9003,11 @@ class SubInterpreterPlanPool:
             self.close()
 
         cov_file_lines = _normalize_cov_hits(merged_cov, self.root_real) if enable_cov else {}
+        branch_arcs_out = (
+            _normalize_branch_arcs(merged_branches, self.root_real)
+            if (enable_cov and cov_branch)
+            else {}
+        )
         dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
         probes_out = _finalize_probes(all_probes, max_hits)
         durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
@@ -7205,6 +9026,7 @@ class SubInterpreterPlanPool:
             "cov_files_hit": len(cov_file_lines),
             "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
             "cov_file_lines": cov_file_lines,
+            "branch_arcs": branch_arcs_out,
             "dyn_reach": dyn_reach_out,
             "file_durations_ms": durations_out,
             "reruns": tot_reruns,
@@ -7242,8 +9064,8 @@ def _should_attempt_pep734(requested_backend: str) -> bool:
 
 def _needs_spawn_backend(requested_backend: str) -> bool:
     """Use isolated spawned subprocess workers when requested, when `os.fork` is unsafe/absent,
-    or when an unclosed sub-interpreter is retained in this process (CPython 3.14 crashes on fork)."""
-    if requested_backend == "spawn" or bool(_DEAD_SUBINTERPRETERS):
+    when CUDA is initialized in PyTorch, or when an unclosed sub-interpreter is retained."""
+    if requested_backend == "spawn" or bool(_DEAD_SUBINTERPRETERS) or _torch_cuda_initialized():
         return True
     return not hasattr(os, "fork") or fcntl is None or _process_threads_count() > 1
 
@@ -7325,6 +9147,14 @@ def _execute_plan_spawned(
                 "plan_hit": plan_hit,
             },
         )
+        enable_cov_0 = bool(opts.get("enable_cov", False))
+        cov_branch_0 = bool(opts.get("cov_branch", False))
+        cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real) if enable_cov_0 else {}
+        br_arcs_0 = (
+            _normalize_branch_arcs(plan.get("import_branches") or {}, root_real)
+            if (enable_cov_0 and cov_branch_0)
+            else {}
+        )
         return {
             "ok": True,
             "backend_used": backend_label,
@@ -7335,9 +9165,10 @@ def _execute_plan_spawned(
             "failures": [],
             "probes": [],
             "snapshot_updates": [],
-            "cov_files_hit": 0,
-            "cov_lines_hit": 0,
-            "cov_file_lines": {},
+            "cov_files_hit": len(cov_lines_0),
+            "cov_lines_hit": sum(len(v) for v in cov_lines_0.values()),
+            "cov_file_lines": cov_lines_0,
+            "branch_arcs": br_arcs_0,
             "dyn_reach": {},
             "file_durations_ms": {},
             "reruns": 0,
@@ -7369,6 +9200,8 @@ def _execute_plan_spawned(
         },
     )
     enable_cov = bool(opts["enable_cov"])
+    cov_branch = bool(opts.get("cov_branch", False))
+    no_fast_asgi = bool(opts.get("no_fast_asgi", False))
     track_dyn_reach = bool(opts["track_dyn_reach"])
     timeout_sec = opts["timeout_sec"]
     max_hits = int(opts["max_hits"])
@@ -7530,6 +9363,8 @@ def _execute_plan_spawned(
         "shard": list(opts["shard"]) if opts["shard"] is not None else None,
         "resolved_seed": opts["resolved_seed"],
         "enable_cov": enable_cov,
+        "cov_branch": cov_branch,
+        "no_fast_asgi": no_fast_asgi,
         "cov_sources": list(opts.get("cov_sources") or ()),
         "stream_progress": emit_progress is not None,
         "track_dyn_reach": track_dyn_reach,
@@ -7564,11 +9399,19 @@ def _execute_plan_spawned(
         root_real,
         enable_cov=enable_cov,
         active=(enable_cov or track_dyn_reach),
+        cov_branch=cov_branch,
     )
     procs: list[subprocess.Popen[bytes]] = []
     w_files: list[str] = []
     err_files: list[str] = []
-    merged_cov: dict[str, set[int]] = {}
+    merged_cov: dict[str, set[int]] = (
+        {k: set(v) for k, v in (plan.get("import_cov") or {}).items()} if enable_cov else {}
+    )
+    merged_branches: dict[str, set[tuple[int, int]]] = (
+        {k: set(v) for k, v in (plan.get("import_branches") or {}).items()}
+        if (enable_cov and cov_branch)
+        else {}
+    )
     merged_dyn_reach: dict[str, set[str]] = {}
     merged_durations: dict[str, float] = {}
     all_probes: list[dict[str, Any]] = []
@@ -7672,6 +9515,8 @@ def _execute_plan_spawned(
                     all_failures.extend(part["failures"])
                     for fn, lines in part["cov"].items():
                         merged_cov.setdefault(fn, set()).update(lines)
+                    for fn, arcs in (part.get("branch_arcs") or {}).items():
+                        merged_branches.setdefault(fn, set()).update(arcs)
                     for mod_rel, tset in (part.get("dyn_reach") or {}).items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
                     for frel, ms in (part.get("file_durations_ms") or {}).items():
@@ -7682,7 +9527,7 @@ def _execute_plan_spawned(
                     all_phase_durs.extend(part.get("phase_durations") or ())
                     tot_hidden_durs += int(part.get("hidden_durations", 0))
 
-                spool_env.merge_into(merged_cov, merged_dyn_reach)
+                spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
     finally:
         stop_srv.set()
         try:
@@ -7703,6 +9548,9 @@ def _execute_plan_spawned(
         }
 
     cov_file_lines = _normalize_cov_hits(merged_cov, root_real) if enable_cov else {}
+    branch_arcs_out = (
+        _normalize_branch_arcs(merged_branches, root_real) if (enable_cov and cov_branch) else {}
+    )
     dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
     probes_out = _finalize_probes(all_probes, max_hits)
     durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
@@ -7725,6 +9573,7 @@ def _execute_plan_spawned(
         "cov_files_hit": len(cov_file_lines),
         "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
         "cov_file_lines": cov_file_lines,
+        "branch_arcs": branch_arcs_out,
         "dyn_reach": dyn_reach_out,
         "file_durations_ms": durations_out,
         "reruns": tot_reruns,
@@ -7770,6 +9619,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         snap_mod = _rsnap
 
     requested_workers = max(1, int(spec.get("requested_workers", 1)))
+    _apply_worker_thread_caps(requested_workers)
     wid_label = "master" if requested_workers <= 1 else f"gw{wid}"
     run_uid = str(spec.get("run_uid") or uuid.uuid4().hex)
     raw_bt = spec.get("basetemp")
@@ -7782,7 +9632,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         keyword=spec["keyword"],
         markexpr=spec["markexpr"],
         zero_assert_files=list(spec["zero_assert"]),
-        n_workers=1,
+        n_workers=requested_workers,
         in_subinterpreter=False,
         ignores=list(spec["ignores"]),
         override_ini=list(spec["override_ini"]),
@@ -7824,6 +9674,10 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         xdist_worker_id=wid_label,
         xdist_testrun_uid=run_uid,
         uses_hypothesis=spec.get("uses_hypothesis"),
+        enable_cov=bool(spec["enable_cov"]),
+        cov_branch=bool(spec.get("cov_branch", False)),
+        cov_sources=list(spec.get("cov_sources") or ()),
+        no_fast_asgi=bool(spec.get("no_fast_asgi", False)),
     )
     if plan["collection_failed"]:
         raise RuntimeError("collection failed inside spawn worker")
@@ -7948,7 +9802,15 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             testrun_uid=run_uid,
             set_xdist_env=True,
             requested_workers=requested_workers,
+            cov_branch=bool(spec.get("cov_branch", False)),
+            no_fast_asgi=bool(spec.get("no_fast_asgi", False)),
         )
+        if spec.get("enable_cov"):
+            for fn, lines in (plan.get("import_cov") or {}).items():
+                part["cov"].setdefault(fn, set()).update(lines)
+            if spec.get("cov_branch"):
+                for fn, arcs in (plan.get("import_branches") or {}).items():
+                    part.setdefault("branch_arcs", {}).setdefault(fn, set()).update(arcs)
         if serialize_finish:
             conn.sendall(b"F")
             _recv_exact(1)
@@ -8010,6 +9872,8 @@ def _execute_plan_forked(
     capture_durations: bool = False,
     durations_n: int | None = None,
     durations_min: float = 0.005,
+    cov_branch: bool = False,
+    no_fast_asgi: bool = False,
 ) -> dict[str, Any]:
     t_exec0 = time.perf_counter()
     root_real = os.path.realpath(str(root))
@@ -8064,6 +9928,12 @@ def _execute_plan_forked(
                 "plan_hit": plan_hit,
             },
         )
+        cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real) if enable_cov else {}
+        br_arcs_0 = (
+            _normalize_branch_arcs(plan.get("import_branches") or {}, root_real)
+            if (enable_cov and cov_branch)
+            else {}
+        )
         return {
             "ok": True,
             "backend_used": backend_label,
@@ -8074,9 +9944,10 @@ def _execute_plan_forked(
             "failures": [],
             "probes": [],
             "snapshot_updates": [],
-            "cov_files_hit": 0,
-            "cov_lines_hit": 0,
-            "cov_file_lines": {},
+            "cov_files_hit": len(cov_lines_0),
+            "cov_lines_hit": sum(len(v) for v in cov_lines_0.values()),
+            "cov_file_lines": cov_lines_0,
+            "branch_arcs": br_arcs_0,
             "dyn_reach": {},
             "file_durations_ms": {},
             "reruns": 0,
@@ -8121,6 +9992,7 @@ def _execute_plan_forked(
             root_real,
             enable_cov=enable_cov,
             active=(enable_cov or track_dyn_reach),
+            cov_branch=cov_branch,
         )
         with spool_env:
             if timeout_sec is not None:
@@ -8158,6 +10030,8 @@ def _execute_plan_forked(
                                 testrun_uid=run_uid,
                                 set_xdist_env=False,
                                 requested_workers=requested_workers,
+                                cov_branch=cov_branch,
+                                no_fast_asgi=no_fast_asgi,
                             )
                         )
                     except BaseException as exc:
@@ -8209,15 +10083,33 @@ def _execute_plan_forked(
                     testrun_uid=run_uid,
                     set_xdist_env=False,
                     requested_workers=requested_workers,
+                    cov_branch=cov_branch,
+                    no_fast_asgi=no_fast_asgi,
                 )
 
-            merged_cov_s: dict[str, set[int]] = {k: set(v) for k, v in part["cov"].items()}
+            merged_cov_s: dict[str, set[int]] = (
+                {k: set(v) for k, v in (plan.get("import_cov") or {}).items()} if enable_cov else {}
+            )
+            for k, v in part["cov"].items():
+                merged_cov_s.setdefault(k, set()).update(v)
+            merged_branches_s: dict[str, set[tuple[int, int]]] = (
+                {k: set(v) for k, v in (plan.get("import_branches") or {}).items()}
+                if (enable_cov and cov_branch)
+                else {}
+            )
+            for k, v in (part.get("branch_arcs") or {}).items():
+                merged_branches_s.setdefault(k, set()).update(v)
             merged_reach_s: dict[str, set[str]] = {
                 k: set(v) for k, v in (part.get("dyn_reach") or {}).items()
             }
-            spool_env.merge_into(merged_cov_s, merged_reach_s)
+            spool_env.merge_into(merged_cov_s, merged_reach_s, merged_branches_s if cov_branch else None)
 
         cov_file_lines_s = _normalize_cov_hits(merged_cov_s, root_real) if enable_cov else {}
+        branch_arcs_s = (
+            _normalize_branch_arcs(merged_branches_s, root_real)
+            if (enable_cov and cov_branch)
+            else {}
+        )
         dyn_reach_s = _normalize_dyn_reach(merged_reach_s)
         durations_s = {k: round(v, 2) for k, v in sorted((part.get("file_durations_ms") or {}).items())}
         probes_s = _finalize_probes(list(part.get("probes") or ()), max_hits)
@@ -8234,6 +10126,7 @@ def _execute_plan_forked(
             "cov_files_hit": len(cov_file_lines_s),
             "cov_lines_hit": sum(len(v) for v in cov_file_lines_s.values()),
             "cov_file_lines": cov_file_lines_s,
+            "branch_arcs": branch_arcs_s,
             "dyn_reach": dyn_reach_s,
             "file_durations_ms": durations_s,
             "reruns": int(part.get("reruns", 0)),
@@ -8293,6 +10186,7 @@ def _execute_plan_forked(
         root_real,
         enable_cov=enable_cov,
         active=(enable_cov or track_dyn_reach),
+        cov_branch=cov_branch,
     )
 
     pids: list[int] = []
@@ -8305,7 +10199,14 @@ def _execute_plan_forked(
     any_maxfail = False
     merged_cleared_lf: set[str] = set()
     all_failures: list[dict[str, Any]] = []
-    merged_cov: dict[str, set[int]] = {}
+    merged_cov: dict[str, set[int]] = (
+        {k: set(v) for k, v in (plan.get("import_cov") or {}).items()} if enable_cov else {}
+    )
+    merged_branches: dict[str, set[tuple[int, int]]] = (
+        {k: set(v) for k, v in (plan.get("import_branches") or {}).items()}
+        if (enable_cov and cov_branch)
+        else {}
+    )
     merged_dyn_reach: dict[str, set[str]] = {}
     merged_durations: dict[str, float] = {}
     all_probes: list[dict[str, Any]] = []
@@ -8366,6 +10267,7 @@ def _execute_plan_forked(
                         with _w.catch_warnings():
                             _w.simplefilter("ignore", DeprecationWarning)
                             asyncio.set_event_loop(None)
+                        _apply_worker_thread_caps(requested_workers)
                         # Open lock file AFTER fork() so each child owns a distinct kernel open file description.
                         lf = open(lock_path, "r+")
                         lock_fd = lf.fileno()
@@ -8395,6 +10297,7 @@ def _execute_plan_forked(
                             snap_mod = _rsnap
 
                         cov_hits: dict[str, set[int]] = {}
+                        branch_arcs: dict[str, set[tuple[int, int]]] = {}
                         dyn_reach: dict[str, set[str]] = {}
                         file_durations_ms: dict[str, float] = {}
                         active_test_rel = [""]
@@ -8410,8 +10313,14 @@ def _execute_plan_forked(
                             dyn_reach=dyn_reach,
                             track_project_hit=bool(llm or expect_red),
                             item_hit_project=item_hit_project,
+                            cov_branch=cov_branch,
+                            branch_arcs=branch_arcs,
                         )
                         cov_ctrl.install()
+                        fast_asgi_enabled = (not no_fast_asgi) and os.environ.get("RYJIN_NO_FAST_ASGI") != "1"
+                        if fast_asgi_enabled:
+                            _install_fast_asgi_hook(no_fast_asgi=False)
+                        _set_fast_asgi_worker_active(fast_asgi_enabled)
 
                         counts = [0, int(plan.get("collect_skipped", 0)) if w == 0 else 0, 0]
                         failures: list[dict[str, Any]] = []
@@ -8457,14 +10366,17 @@ def _execute_plan_forked(
                             msg = _format_llm_longrepr_text(raw_txt, root_real) if (llm and not llm_full_tb) else raw_txt
                             when = getattr(report, "when", "call")
                             stage = when if when in ("collect", "setup", "call", "teardown") else "call"
+                            exc_type_name = _extract_exc_type_from_report(report, raw_txt, stage)
                             entry: dict[str, Any] = {
                                 "node_id": report.nodeid,
                                 "duration_ms": round(getattr(report, "duration", 0.0) * 1000.0, 2),
                                 "stage": stage,
-                                "exc_type": _extract_exc_type_from_report(report, raw_txt, stage),
+                                "exc_type": exc_type_name,
                                 "hit_project_code": bool(item_hit_project[0]) if stage != "collect" else False,
-                                "longrepr": msg,
+                                "longrepr": _scrub_secrets_in_text(msg),
                             }
+                            if _is_first_party_missing_symbol(exc_type_name, None, raw_txt, root_real):
+                                entry["first_party_missing_symbol"] = True
                             if capture_locals:
                                 entry["locals"] = None
                             if track_pending:
@@ -8576,13 +10488,17 @@ def _execute_plan_forked(
                                 )
                                 if entry is not None:
                                     entry["exc_type"] = getattr(exc_type, "__name__", str(exc_type))
+                                    extra_secrets = _collect_tb_secret_values(tb, root_real) if tb is not None else set()
+                                    if _is_first_party_missing_symbol(exc_type, exc_val, str(entry.get("longrepr") or ""), root_real):
+                                        entry["first_party_missing_symbol"] = True
                                     if tb is not None:
                                         if _tb_hits_project_code(tb, root_real):
                                             entry["hit_project_code"] = True
                                         if llm and not llm_full_tb:
                                             entry["longrepr"] = _format_llm_traceback(exc_type, exc_val, tb, root_real)
                                         if capture_locals:
-                                            entry["locals"] = _extract_tb_locals(tb, root_real)
+                                            entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
+                                    _scrub_failure_entry(entry, extra_secrets)
                                 if self.active is not None:
                                     _record_attempt_exception(self.active, entry, exc_type, exc_val)
                                 tb = None
@@ -8590,7 +10506,9 @@ def _execute_plan_forked(
 
                         rec = Rec()
                         rec._ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
+                        timeout_plug = _make_native_timeout_plugin(cfg)
                         cfg.pluginmanager.register(rec, f"ryjin_rec_{w}")
+                        cfg.pluginmanager.register(timeout_plug, f"ryjin_timeout_{w}")
                         devnull_out = io.StringIO()
                         devnull_err = io.StringIO()
 
@@ -8820,6 +10738,8 @@ def _execute_plan_forked(
                             curr_u = next_u
 
                         _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
+                        _set_fast_asgi_worker_active(False)
+                        _cleanup_fast_asgi_tls()
                         if async_runner_box[0] is not None:
                             try:
                                 async_runner_box[0].close()
@@ -8830,15 +10750,15 @@ def _execute_plan_forked(
                             phase_durations = heapq.nlargest(eff_dur_n, phase_durations)
                         if prog_batcher is not None:
                             prog_batcher.flush(force=True)
+                        if cov_ctrl is not None:
+                            cov_ctrl.uninstall()
+                            cov_ctrl = None
                         if probe_mgr is not None:
                             collected_probes = probe_mgr.results()
                             probe_mgr.uninstall()
                             probe_mgr = None
                         else:
                             collected_probes = []
-                        if cov_ctrl is not None:
-                            cov_ctrl.uninstall()
-                            cov_ctrl = None
                         if serialize_finish:
                             with open(finish_lock_path, "r+") as flf:
                                 fcntl.flock(flf.fileno(), fcntl.LOCK_EX)
@@ -8880,6 +10800,7 @@ def _execute_plan_forked(
                                 counts[2],
                                 failures,
                                 cov_hits,
+                                branch_arcs if (enable_cov and cov_branch) else {},
                                 dyn_reach,
                                 file_durations_ms,
                                 collected_probes,
@@ -8895,6 +10816,8 @@ def _execute_plan_forked(
                         )
                         os._exit(0)
                     except BaseException as exc:
+                        _set_fast_asgi_worker_active(False)
+                        _cleanup_fast_asgi_tls()
                         if async_runner_box[0] is not None:
                             try:
                                 async_runner_box[0].close()
@@ -9023,6 +10946,7 @@ def _execute_plan_forked(
                             x_c,
                             f_l,
                             ch,
+                            cbr,
                             dr,
                             fdurs,
                             cprobes,
@@ -9047,6 +10971,8 @@ def _execute_plan_forked(
                     all_failures.extend(f_l)
                     for fn, lines in ch.items():
                         merged_cov.setdefault(fn, set()).update(lines)
+                    for fn, arcs in (cbr or {}).items():
+                        merged_branches.setdefault(fn, set()).update(arcs)
                     for mod_rel, tset in dr.items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
                     for frel, ms in fdurs.items():
@@ -9057,7 +10983,7 @@ def _execute_plan_forked(
                     all_phase_durs.extend(c_phase_durs or ())
                     tot_hidden_durs += int(c_hidden_durs or 0)
 
-                spool_env.merge_into(merged_cov, merged_dyn_reach)
+                spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
     finally:
         if prog_w_fd >= 0:
             try:
@@ -9100,6 +11026,9 @@ def _execute_plan_forked(
         }
 
     cov_file_lines = _normalize_cov_hits(merged_cov, root_real) if enable_cov else {}
+    branch_arcs_out = (
+        _normalize_branch_arcs(merged_branches, root_real) if (enable_cov and cov_branch) else {}
+    )
     dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
     probes_out = _finalize_probes(all_probes, max_hits)
     durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
@@ -9118,6 +11047,7 @@ def _execute_plan_forked(
         "cov_files_hit": len(cov_file_lines),
         "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
         "cov_file_lines": cov_file_lines,
+        "branch_arcs": branch_arcs_out,
         "dyn_reach": dyn_reach_out,
         "file_durations_ms": durations_out,
         "reruns": tot_reruns,
@@ -9136,9 +11066,76 @@ def _execute_plan_forked(
 
 
 _MAX_RPC_BYTES = 64 * 1024 * 1024
-_MANIFEST_SKIP_DIRS = frozenset({
-    "__pycache__", "venv", "env", "node_modules", "target", "build", "dist", "site", "docs",
-})
+_MANIFEST_ALWAYS_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
+_MANIFEST_ROOT_ONLY_SKIP_DIRS = frozenset({"target", "dist", "build", "docs", "site"})
+_DAEMON_INTERNAL_ENV_KEYS = frozenset({"RYJIN_RPC_TOKEN", "PYTEST_DISABLE_PLUGIN_AUTOLOAD"})
+_LOCKFILE_NAMES = ("uv.lock", "poetry.lock", "pdm.lock")
+
+
+def _compute_env_deps_stamp(root: Path) -> tuple[Any, ...]:
+    """Snapshot `site-packages` `.dist-info` metadata and lockfiles to detect env changes."""
+    locks: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(root) as it:
+            for ent in it:
+                name = ent.name
+                if name in _LOCKFILE_NAMES or (name.startswith("requirements") and name.endswith(".txt")):
+                    try:
+                        st = ent.stat()
+                        locks.append((name, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    locks.sort()
+
+    sp_dirs: list[str] = []
+    seen_sp: set[str] = set()
+    sys_paths_cfg = sysconfig.get_paths()
+    cand_dirs: list[str] = [
+        p for p in (sys_paths_cfg.get("purelib"), sys_paths_cfg.get("platlib")) if isinstance(p, str) and p
+    ]
+    for raw_p in sys.path:
+        if isinstance(raw_p, str) and ("site-packages" in raw_p or "dist-packages" in raw_p):
+            cand_dirs.append(raw_p)
+    for d in cand_dirs:
+        if not os.path.isdir(d):
+            continue
+        dk = _canonical_fs_key(d)
+        if dk not in seen_sp:
+            seen_sp.add(dk)
+            sp_dirs.append(d)
+
+    sp_entries: list[tuple[str, tuple[tuple[str, int], ...]]] = []
+    for d in sorted(sp_dirs):
+        dists: list[tuple[str, int]] = []
+        try:
+            with os.scandir(d) as it:
+                for ent in it:
+                    if ent.name.endswith((".dist-info", ".egg-info")):
+                        try:
+                            dists.append((ent.name, ent.stat().st_mtime_ns))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        dists.sort()
+        sp_entries.append((d, tuple(dists)))
+
+    return (tuple(locks), tuple(sp_entries))
+
+
+def _collection_data_files_changed(data_files: dict[str, tuple[int, int]] | None) -> bool:
+    if not data_files:
+        return False
+    for fp, old_st in data_files.items():
+        try:
+            st = os.stat(fp)
+            if (st.st_mtime_ns, st.st_size) != old_st:
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _compute_repo_py_manifest(
@@ -9183,13 +11180,21 @@ def _compute_repo_py_manifest(
     root_str = str(root)
     for dirpath, dirnames, filenames in os.walk(root_str):
         rel_dir = os.path.relpath(dirpath, root_str).replace("\\", "/")
-        dirnames[:] = [
-            dn
-            for dn in dirnames
-            if not dn.startswith(".")
-            and dn not in _MANIFEST_SKIP_DIRS
-            and not (dn == "data" and (rel_dir == "tests" or rel_dir.startswith("tests/")))
-        ]
+        is_root_level = rel_dir == "."
+        kept_dirs: list[str] = []
+        for dn in dirnames:
+            if dn.startswith(".") or dn in _MANIFEST_ALWAYS_SKIP_DIRS:
+                continue
+            sub_path = os.path.join(dirpath, dn)
+            if os.path.isfile(os.path.join(sub_path, "pyvenv.cfg")):
+                continue
+            if dn == "data" and (rel_dir == "tests" or rel_dir.startswith("tests/")):
+                continue
+            has_init = os.path.isfile(os.path.join(sub_path, "__init__.py"))
+            if not has_init and is_root_level and dn in _MANIFEST_ROOT_ONLY_SKIP_DIRS:
+                continue
+            kept_dirs.append(dn)
+        dirnames[:] = kept_dirs
         for fn in filenames:
             if fn.endswith(".py"):
                 fp = os.path.join(dirpath, fn)
@@ -9345,6 +11350,8 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "markexpr": req.get("markexpr"),
         "workers": max(1, int(req.get("workers", 1))),
         "enable_cov": bool(req.get("cov", False)),
+        "cov_branch": bool(req.get("cov_branch", False)),
+        "no_fast_asgi": bool(req.get("no_fast_asgi", False)),
         "cov_sources": list(req.get("cov_sources") or []),
         "stream_progress": bool(req.get("stream_progress", False)),
         "track_dyn_reach": bool(req.get("track_dyn_reach", False)),
@@ -9431,6 +11438,15 @@ def _serve_loop(
     last_pep734_opts: dict[str, Any] | None = None
     last_pep734_key: tuple[Any, ...] | None = None
     conftest_hooks_cache: list[tuple[int, bool] | None] = [None]
+    deps_stamp = _compute_env_deps_stamp(root)
+    daemon_base_env = {
+        k: v for k, v in os.environ.items() if k not in _DAEMON_INTERNAL_ENV_KEYS
+    }
+    last_caller_env: dict[str, str] | None = None
+    try:
+        idle_ttl_sec = float(os.environ.get("RYJIN_DAEMON_IDLE_TTL", "900"))
+    except ValueError:
+        idle_ttl_sec = 900.0
     bg_lock = threading.Lock()
     bg_state: dict[str, Any] = {
         "thread": None,
@@ -9526,6 +11542,7 @@ def _serve_loop(
             and p_key == expected_key
             and expected_key is not None
             and expected_key not in subinterp_pools
+            and not _collection_data_files_changed(getattr(pool, "collection_data_files", None))
         ):
             subinterp_pools[p_key] = pool
             with bg_lock:
@@ -9592,6 +11609,10 @@ def _serve_loop(
                 plugins=spec_opts["plugins"],
                 disable_plugin_autoload=spec_opts["disable_plugin_autoload"],
                 uses_hypothesis=spec_opts["uses_hypothesis"],
+                enable_cov=spec_opts["enable_cov"],
+                cov_branch=spec_opts["cov_branch"],
+                cov_sources=spec_opts["cov_sources"],
+                no_fast_asgi=spec_opts["no_fast_asgi"],
             )
             if col_err_resp is not None or pool is None:
                 if pool is not None:
@@ -9640,6 +11661,8 @@ def _serve_loop(
     signal.signal(signal.SIGINT, _cleanup)
     srv.settimeout(0.2)
     last_idle_check = time.monotonic()
+    last_rpc_at = last_idle_check
+    last_run_at = last_idle_check
 
     def _maybe_check_idle_edits(min_interval: float) -> None:
         nonlocal manifest, manifest_gen, last_pep734_opts, last_pep734_key, last_idle_check
@@ -9700,7 +11723,14 @@ def _serve_loop(
         try:
             conn, _ = srv.accept()
         except socket.timeout:
-            _maybe_check_idle_edits(0.25)
+            now_t = time.monotonic()
+            if idle_ttl_sec > 0.0 and (now_t - last_rpc_at) >= idle_ttl_sec:
+                _cleanup()
+            idle_elapsed = now_t - last_run_at
+            if idle_elapsed < 10.0:
+                _maybe_check_idle_edits(0.5)
+            elif idle_elapsed < 60.0:
+                _maybe_check_idle_edits(2.0)
             continue
         with conn:
             try:
@@ -9718,6 +11748,12 @@ def _serve_loop(
                     except OSError:
                         pass
                     continue
+            last_rpc_at = time.monotonic()
+            if req.get("idle_ttl_sec") is not None:
+                try:
+                    idle_ttl_sec = max(0.0, float(req["idle_ttl_sec"]))
+                except (TypeError, ValueError):
+                    pass
             cmd = req.get("cmd")
             if cmd == "status":
                 _maybe_check_idle_edits(0.15)
@@ -9751,11 +11787,18 @@ def _serve_loop(
                     pass
                 _cleanup()
             elif cmd == "run":
+                last_run_at = time.monotonic()
                 last_pep734_opts = None
                 last_pep734_key = None
                 send_lock = threading.Lock()
+                bg_prewarm_after_send: tuple[int, tuple[Any, ...], dict[str, Any]] | None = None
                 try:
                     t0 = time.perf_counter()
+                    if _compute_env_deps_stamp(root) != deps_stamp:
+                        _harvest_bg_prewarm(install_if_match=False)
+                        _close_all_subinterp_pools()
+                        _abort_wedged_daemon(conn)
+
                     new_manifest = _compute_repo_py_manifest(
                         root,
                         override_ini=req.get("override_ini"),
@@ -9778,6 +11821,27 @@ def _serve_loop(
                         manifest_gen += 1
 
                     opts = _extract_run_options(root, req)
+                    raw_caller_env = req.get("caller_env")
+                    caller_env_changed = False
+                    if isinstance(raw_caller_env, dict):
+                        incoming_env = {
+                            str(k): str(v)
+                            for k, v in raw_caller_env.items()
+                            if str(k) not in _DAEMON_INTERNAL_ENV_KEYS
+                        }
+                        if "disable_plugin_autoload" not in req and "PYTEST_DISABLE_PLUGIN_AUTOLOAD" in raw_caller_env:
+                            opts["disable_plugin_autoload"] = bool(raw_caller_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"])
+                        prev_env = last_caller_env if last_caller_env is not None else daemon_base_env
+                        if incoming_env != prev_env:
+                            _ENV_OVERLAY_MGR.restore_to_baseline()
+                            for del_k in set(prev_env.keys()) - set(incoming_env.keys()):
+                                os.environ.pop(del_k, None)
+                            for set_k, set_v in incoming_env.items():
+                                if os.environ.get(set_k) != set_v:
+                                    os.environ[set_k] = set_v
+                            caller_env_changed = True
+                        last_caller_env = dict(incoming_env)
+
                     emit_progress: Any = None
                     if opts["stream_progress"]:
                         def _emit_rpc_prog(ev: dict[str, Any]) -> None:
@@ -9793,7 +11857,7 @@ def _serve_loop(
                     )
                     if env_overlay.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
                         opts["disable_plugin_autoload"] = True
-                    if env_changed:
+                    if env_changed or caller_env_changed:
                         if _harvest_bg_prewarm(install_if_match=False):
                             _abort_wedged_daemon(conn)
                         if not evicted:
@@ -9807,6 +11871,10 @@ def _serve_loop(
                         opts["keyword"] or "",
                         opts["markexpr"] or "",
                         opts["workers"],
+                        opts["enable_cov"],
+                        opts["cov_branch"],
+                        tuple(opts["cov_sources"]) if opts["enable_cov"] else (),
+                        opts["no_fast_asgi"],
                         tuple(opts["ignores"]),
                         tuple(opts["ignore_globs"]),
                         tuple(opts["deselect"]),
@@ -9851,6 +11919,22 @@ def _serve_loop(
                         opts["capture_durations"],
                         opts["requested_backend"],
                     )
+                    # Check whether any non-`.py` data files read during prior collection changed.
+                    cached_fork_plan = plan_cache.get(cache_key)
+                    cached_sub_pool = subinterp_pools.get(cache_key)
+                    data_dirty = (
+                        (cached_fork_plan is not None and _collection_data_files_changed(cached_fork_plan.get("collection_data_files")))
+                        or (cached_sub_pool is not None and _collection_data_files_changed(getattr(cached_sub_pool, "collection_data_files", None)))
+                    )
+                    if data_dirty:
+                        if _harvest_bg_prewarm(install_if_match=False):
+                            _abort_wedged_daemon(conn)
+                        if not evicted:
+                            evicted = _evict_all_first_party_modules(root)
+                        plan_cache.clear()
+                        _close_all_subinterp_pools()
+                        manifest_gen += 1
+
                     # Join any background prewarm thread before checking thread count or forking.
                     p_gen, p_key, bg_pool, hung = _pop_bg_prewarm(cancel_if_running=False)
                     if hung:
@@ -9873,7 +11957,8 @@ def _serve_loop(
                     fallback_reason: str | None = None
 
                     if use_pep734:
-                        pool = subinterp_pools.get(cache_key)
+                        # SubInterpreterPlanPool is strictly single-use: never reuse an executed pool.
+                        pool = subinterp_pools.pop(cache_key, None)
                         plan_hit = pool is not None
                         if pool is None:
                             _safe_emit(emit_progress, {"phase": "collecting"})
@@ -9921,6 +12006,10 @@ def _serve_loop(
                                 plugins=opts["plugins"],
                                 disable_plugin_autoload=opts["disable_plugin_autoload"],
                                 uses_hypothesis=opts["uses_hypothesis"],
+                                enable_cov=opts["enable_cov"],
+                                cov_branch=opts["cov_branch"],
+                                cov_sources=opts["cov_sources"],
+                                no_fast_asgi=opts["no_fast_asgi"],
                             )
                             if col_err_resp is not None:
                                 if opts["llm"] and not opts["llm_full_tb"]:
@@ -9935,10 +12024,15 @@ def _serve_loop(
                                     daemon_pep734_cext_incompatible = True
 
                         if res is None and pool is not None:
-                            keep_warm = pool.can_reuse
+                            can_prewarm_standby = (
+                                pool.can_reuse
+                                and not opts["probes"]
+                                and not opts["snapshot_update"]
+                                and not opts["basetemp"]
+                            )
                             res = pool.execute(
                                 enable_cov=opts["enable_cov"],
-                                finalize_and_close=not keep_warm,
+                                finalize_and_close=True,
                                 process_exiting=False,
                                 timeout_sec=opts["timeout_sec"],
                                 track_dyn_reach=opts["track_dyn_reach"],
@@ -9963,16 +12057,13 @@ def _serve_loop(
                                 capture_durations=opts["capture_durations"],
                                 durations_n=opts["durations_n"],
                                 durations_min=opts["durations_min"],
+                                cov_branch=opts["cov_branch"],
+                                no_fast_asgi=opts["no_fast_asgi"],
                             )
-                            if res.get("timed_out"):
-                                subinterp_pools.pop(cache_key, None)
-                            elif keep_warm:
-                                subinterp_pools[cache_key] = pool
-                                if not opts["probes"] and not opts["snapshot_update"]:
-                                    last_pep734_opts = dict(opts)
-                                    last_pep734_key = cache_key
-                            else:
-                                subinterp_pools.pop(cache_key, None)
+                            if not res.get("timed_out") and can_prewarm_standby:
+                                last_pep734_opts = dict(opts)
+                                last_pep734_key = cache_key
+                                bg_prewarm_after_send = (manifest_gen, cache_key, dict(opts))
 
                     if res is None:
                         last_pep734_opts = None
@@ -9980,8 +12071,16 @@ def _serve_loop(
                         requested_backend = opts["requested_backend"]
                         use_spawn = _needs_spawn_backend(requested_backend)
                         mutating_snap = _is_mutating_inline_snapshot_mode(opts["inline_snapshot_mode"])
-                        eff_workers_req = 1 if opts["dist"] == "no" else opts["workers"]
+                        eff_dist_req = _resolve_effective_dist(
+                            root,
+                            opts["dist"],
+                            override_ini=opts["override_ini"],
+                            config_file=opts["config_file"],
+                        )
+                        eff_workers_req = 1 if eff_dist_req == "no" else opts["workers"]
                         if use_spawn:
+                            if opts["enable_cov"] and not evicted:
+                                evicted = _evict_all_first_party_modules(root)
                             _safe_emit(emit_progress, {"phase": "collecting"})
                             plan = _build_session_and_plan(
                                 root=root,
@@ -10029,6 +12128,10 @@ def _serve_loop(
                                 plugins=opts["plugins"],
                                 disable_plugin_autoload=opts["disable_plugin_autoload"],
                                 uses_hypothesis=opts["uses_hypothesis"],
+                                enable_cov=opts["enable_cov"],
+                                cov_branch=opts["cov_branch"],
+                                cov_sources=opts["cov_sources"],
+                                no_fast_asgi=opts["no_fast_asgi"],
                             )
                             res = _execute_plan_spawned(
                                 root,
@@ -10056,6 +12159,9 @@ def _serve_loop(
                                             **lpt_ctx,
                                         )
                             if plan is None:
+                                if opts["enable_cov"] and not evicted:
+                                    # Ensure first-party modules re-import so import-time coverage is recorded.
+                                    evicted = _evict_all_first_party_modules(root)
                                 _safe_emit(emit_progress, {"phase": "collecting"})
                                 plan = _build_session_and_plan(
                                     root=root,
@@ -10102,6 +12208,10 @@ def _serve_loop(
                                     plugins=opts["plugins"],
                                     disable_plugin_autoload=opts["disable_plugin_autoload"],
                                     uses_hypothesis=opts["uses_hypothesis"],
+                                    enable_cov=opts["enable_cov"],
+                                    cov_branch=opts["cov_branch"],
+                                    cov_sources=opts["cov_sources"],
+                                    no_fast_asgi=opts["no_fast_asgi"],
                                 )
                                 if (
                                     not plan["collection_failed"]
@@ -10109,33 +12219,47 @@ def _serve_loop(
                                     and not opts["snapshot_update"]
                                     and not mutating_snap
                                     and not opts["basetemp"]
+                                    and not _torch_cuda_initialized()
                                 ):
                                     plan_cache[cache_key] = plan
-                            res = _execute_plan_forked(
-                                root,
-                                plan,
-                                eff_workers_req,
-                                opts["enable_cov"],
-                                backend_label=backend_lbl,
-                                timeout_sec=opts["timeout_sec"],
-                                track_dyn_reach=opts["track_dyn_reach"],
-                                llm=opts["llm"],
-                                llm_full_tb=opts["llm_full_tb"],
-                                capture_locals=opts["capture_locals"],
-                                probes=opts["probes"],
-                                probe_vars=opts["probe_vars"],
-                                max_hits=opts["max_hits"],
-                                snapshot_update=opts["snapshot_update"],
-                                emit_test_cases=opts["emit_test_cases"],
-                                cov_sources=opts["cov_sources"],
-                                emit_progress=emit_progress,
-                                plan_hit=plan_hit,
-                                prev_lastfailed=opts["prev_lastfailed"],
-                                expect_red=opts["expect_red"],
-                                capture_durations=opts["capture_durations"],
-                                durations_n=opts["durations_n"],
-                                durations_min=opts["durations_min"],
-                            )
+                            if _torch_cuda_initialized():
+                                plan_cache.pop(cache_key, None)
+                                res = _execute_plan_spawned(
+                                    root,
+                                    plan,
+                                    opts,
+                                    backend_label="spawn",
+                                    emit_progress=emit_progress,
+                                    plan_hit=False,
+                                )
+                            else:
+                                res = _execute_plan_forked(
+                                    root,
+                                    plan,
+                                    eff_workers_req,
+                                    opts["enable_cov"],
+                                    backend_label=backend_lbl,
+                                    timeout_sec=opts["timeout_sec"],
+                                    track_dyn_reach=opts["track_dyn_reach"],
+                                    llm=opts["llm"],
+                                    llm_full_tb=opts["llm_full_tb"],
+                                    capture_locals=opts["capture_locals"],
+                                    probes=opts["probes"],
+                                    probe_vars=opts["probe_vars"],
+                                    max_hits=opts["max_hits"],
+                                    snapshot_update=opts["snapshot_update"],
+                                    emit_test_cases=opts["emit_test_cases"],
+                                    cov_sources=opts["cov_sources"],
+                                    emit_progress=emit_progress,
+                                    plan_hit=plan_hit,
+                                    prev_lastfailed=opts["prev_lastfailed"],
+                                    expect_red=opts["expect_red"],
+                                    capture_durations=opts["capture_durations"],
+                                    durations_n=opts["durations_n"],
+                                    durations_min=opts["durations_min"],
+                                    cov_branch=opts["cov_branch"],
+                                    no_fast_asgi=opts["no_fast_asgi"],
+                                )
                         if fallback_reason:
                             res["fallback_reason"] = fallback_reason
 
@@ -10154,6 +12278,8 @@ def _serve_loop(
                             pass
                         _unlink_cleanup()
                         os._exit(0)
+                    if bg_prewarm_after_send is not None:
+                        _start_bg_prewarm(*bg_prewarm_after_send)
                     last_idle_check = time.monotonic()
                 except Exception as exc:
                     with send_lock:
@@ -10230,11 +12356,15 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
             opts["disable_plugin_autoload"] = True
         res: dict[str, Any] | None = None
         fallback_reason: str | None = None
-        eff_workers_req = 1 if opts["dist"] == "no" else opts["workers"]
-
-        prefer_cow_fork = _should_prefer_cow_fork(
-            opts["requested_backend"], _repo_has_conftest_hooks(root)
+        eff_dist_cold = _resolve_effective_dist(
+            root,
+            opts["dist"],
+            override_ini=opts["override_ini"],
+            config_file=opts["config_file"],
         )
+        eff_workers_req = 1 if eff_dist_cold == "no" else opts["workers"]
+
+        prefer_cow_fork = _should_prefer_cow_fork(opts["requested_backend"])
         if not prefer_cow_fork and _should_attempt_pep734(opts["requested_backend"]):
             _safe_emit(emit_progress, {"phase": "collecting"})
             pool, col_err_resp, fb_err = SubInterpreterPlanPool.create_and_boot(
@@ -10281,6 +12411,10 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 plugins=opts["plugins"],
                 disable_plugin_autoload=opts["disable_plugin_autoload"],
                 uses_hypothesis=opts["uses_hypothesis"],
+                enable_cov=opts["enable_cov"],
+                cov_branch=opts["cov_branch"],
+                cov_sources=opts["cov_sources"],
+                no_fast_asgi=opts["no_fast_asgi"],
             )
             if col_err_resp is not None:
                 if opts["llm"] and not opts["llm_full_tb"]:
@@ -10316,6 +12450,8 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     capture_durations=opts["capture_durations"],
                     durations_n=opts["durations_n"],
                     durations_min=opts["durations_min"],
+                    cov_branch=opts["cov_branch"],
+                    no_fast_asgi=opts["no_fast_asgi"],
                 )
             else:
                 fallback_reason = fb_err
@@ -10379,8 +12515,12 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 plugins=opts["plugins"],
                 disable_plugin_autoload=opts["disable_plugin_autoload"],
                 uses_hypothesis=opts["uses_hypothesis"],
+                enable_cov=opts["enable_cov"],
+                cov_branch=opts["cov_branch"],
+                cov_sources=opts["cov_sources"],
+                no_fast_asgi=opts["no_fast_asgi"],
             )
-            if use_spawn:
+            if use_spawn or _torch_cuda_initialized():
                 res = _execute_plan_spawned(
                     root,
                     plan,
@@ -10414,6 +12554,8 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     capture_durations=opts["capture_durations"],
                     durations_n=opts["durations_n"],
                     durations_min=opts["durations_min"],
+                    cov_branch=opts["cov_branch"],
+                    no_fast_asgi=opts["no_fast_asgi"],
                 )
             if fallback_reason:
                 res["fallback_reason"] = fallback_reason
