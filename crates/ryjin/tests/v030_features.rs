@@ -482,10 +482,16 @@ fn pure_function_fixtures_diamond_tmp_path_and_sound_fallbacks() {
         repo.write(
             "tests/test_pure_fixtures.py",
             r#"import pytest
+import uuid
 from pathlib import Path
 
 _BASE_CALLS = 0
-_CREATED = Path(__file__).resolve().parent.parent / "tmp_paths.txt"
+_CREATED_DIR = Path(__file__).resolve().parent.parent / "tmp_paths_dir"
+
+
+def _record_tmp(path):
+    _CREATED_DIR.mkdir(exist_ok=True)
+    (_CREATED_DIR / f"{uuid.uuid4().hex}.txt").write_text(str(path), encoding="utf-8")
 
 
 @pytest.fixture
@@ -511,27 +517,26 @@ def test_diamond_and_tmp(left, right, tmp_path):
     p = tmp_path / "data.txt"
     p.write_text("ok", encoding="utf-8")
     assert p.read_text(encoding="utf-8") == "ok"
-    with _CREATED.open("a", encoding="utf-8") as f:
-        f.write(str(tmp_path) + "\n")
+    _record_tmp(tmp_path)
 
 
 def test_plain_tmp(tmp_path):
     assert tmp_path.is_dir()
-    with _CREATED.open("a", encoding="utf-8") as f:
-        f.write(str(tmp_path) + "\n")
+    _record_tmp(tmp_path)
 "#,
         );
         repo.write(
             "tests/test_fallbacks.py",
             r#"import pytest
+import uuid
 from pathlib import Path
 
-LOG = Path(__file__).resolve().parent.parent / "events.log"
+LOG_DIR = Path(__file__).resolve().parent.parent / "events_dir"
 
 
 def _log(msg):
-    with LOG.open("a", encoding="utf-8") as f:
-        f.write(msg + "\n")
+    LOG_DIR.mkdir(exist_ok=True)
+    (LOG_DIR / f"{uuid.uuid4().hex}.txt").write_text(msg, encoding="utf-8")
 
 
 @pytest.fixture(autouse=True)
@@ -615,15 +620,28 @@ class TestMethodHooks:
         );
 
         // Passed tmp_path directories must be cleaned up under tmp_path_retention_policy=failed.
-        let tmp_lines = fs::read_to_string(repo.path.join("tmp_paths.txt")).unwrap();
-        for line in tmp_lines.lines() {
+        let mut tmp_paths = Vec::new();
+        for entry in fs::read_dir(repo.path.join("tmp_paths_dir")).unwrap() {
+            let entry = entry.unwrap();
+            tmp_paths.push(fs::read_to_string(entry.path()).unwrap().trim().to_string());
+        }
+        assert_eq!(
+            tmp_paths.len(),
+            2,
+            "expected 2 recorded tmp_paths ({backend}): {tmp_paths:?}"
+        );
+        for line in &tmp_paths {
             assert!(
-                !Path::new(line.trim()).exists(),
+                !Path::new(line).exists(),
                 "expected passed tmp_path to be removed ({backend}): {line}"
             );
         }
 
-        let events = fs::read_to_string(repo.path.join("events.log")).unwrap();
+        let mut events = Vec::new();
+        for entry in fs::read_dir(repo.path.join("events_dir")).unwrap() {
+            let entry = entry.unwrap();
+            events.push(fs::read_to_string(entry.path()).unwrap().trim().to_string());
+        }
         for expected in [
             "autouse_setup",
             "autouse_teardown",
@@ -634,7 +652,7 @@ class TestMethodHooks:
             "teardown_method",
         ] {
             assert!(
-                events.contains(expected),
+                events.iter().any(|e| e == expected),
                 "missing fallback lifecycle event {expected} ({backend}): {events:?}"
             );
         }
