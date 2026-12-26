@@ -72,6 +72,7 @@ _SECRET_SINGLE_TOKENS = frozenset({
     "credential",
     "credentials",
     "bearer",
+    "authorization",
     "dsn",
     "cookie",
 })
@@ -89,6 +90,7 @@ _SECRET_BIGRAM_TOKENS = frozenset({
 _SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"://[^/@\s]+:[^/@\s]+@"), "://[REDACTED]@"),
     (re.compile(r"Bearer\s+[A-Za-z0-9._~+/-]+=*"), "Bearer [REDACTED]"),
+    (re.compile(r"Basic\s+[A-Za-z0-9+/]{8,}={0,2}"), "Basic [REDACTED]"),
     (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"), "[REDACTED]"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED]"),

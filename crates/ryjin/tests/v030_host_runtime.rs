@@ -996,9 +996,10 @@ def test_deadlock_thread(simple_val):
         &[],
     );
     let elapsed = t0.elapsed();
+    let exec_ms = resp["exec_ms"].as_f64().unwrap_or(f64::INFINITY);
     assert!(
-        elapsed < Duration::from_secs(2),
-        "thread timeout did not interrupt blocking calls quickly: {elapsed:?} resp={resp}"
+        exec_ms < 1500.0 && elapsed < Duration::from_secs(10),
+        "thread timeout did not interrupt blocking calls quickly: exec_ms={exec_ms} elapsed={elapsed:?} resp={resp}"
     );
     assert_eq!(resp["ok"].as_bool(), Some(true), "{resp}");
     assert_eq!(resp["passed"].as_u64(), Some(1), "{resp}");
@@ -1077,10 +1078,11 @@ def test_secret_boundaries_and_scrubbing(monkeypatch):
     dbPassword = "super_db_password_xyz"
     conn_str = "postgres://admin:topsecretpass@db.internal:5432/app"
     hdr = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijklmno"
+    headers = {"Authorization": "Basic dXNlcjpzdXBlcnNlY3JldHBhc3M="}
     env_tok = os.environ.get("RYJIN_TEST_SECRET_TOKEN", "")
     assert False, (
         f"leak check {myApiKey} {dbPassword} {conn_str} "
-        f"{hdr} sk-abcdefghijklmnop1234 ghp_1234567890abcdef1234 AKIAIOSFODNN7EXAMPLE {env_tok}"
+        f"{hdr} {headers} sk-abcdefghijklmnop1234 ghp_1234567890abcdef1234 AKIAIOSFODNN7EXAMPLE {env_tok}"
     )
 "#,
     );
@@ -1151,6 +1153,7 @@ def test_secret_boundaries_and_scrubbing(monkeypatch):
         "sk-abcdefghijklmnop1234",
         "ghp_1234567890abcdef1234",
         "AKIAIOSFODNN7EXAMPLE",
+        "dXNlcjpzdXBlcnNlY3JldHBhc3M=",
         "env_secret_value_abcdef",
     ] {
         assert!(
