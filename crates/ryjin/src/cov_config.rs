@@ -10,16 +10,28 @@ use std::sync::{Mutex, OnceLock};
 pub struct ResolvedCovConfig {
     pub sources: Vec<String>,
     pub omit: Vec<String>,
-    pub include: Vec<String>,
+    pub run_include: Vec<String>,
+    pub report_include: Vec<String>,
     pub fail_under: Option<f64>,
     pub branch_enabled: bool,
 }
 
-/// Return true if the resolved Python interpreter has `pytest-cov` installed.
-pub fn python_has_pytest_cov(root: &Path, python: Option<&Path>) -> bool {
-    static CACHE: OnceLock<Mutex<FxHashMap<String, bool>>> = OnceLock::new();
+impl ResolvedCovConfig {
+    /// Return effective `run.include` patterns (`coverage.py` ignores `run.include` when `source` is set).
+    pub fn effective_run_include(&self) -> &[String] {
+        if self.sources.is_empty() {
+            &self.run_include
+        } else {
+            &[]
+        }
+    }
+}
+
+/// Return true if the resolved Python interpreter can import `module`.
+pub fn python_has_module(root: &Path, python: Option<&Path>, module: &str) -> bool {
+    static CACHE: OnceLock<Mutex<FxHashMap<(String, String), bool>>> = OnceLock::new();
     let py = crate::daemon::resolve_python(root, python);
-    let key = py.to_string_lossy().into_owned();
+    let key = (py.to_string_lossy().into_owned(), module.to_string());
     if let Some(cached) = CACHE
         .get_or_init(|| Mutex::new(FxHashMap::default()))
         .lock()
@@ -28,13 +40,13 @@ pub fn python_has_pytest_cov(root: &Path, python: Option<&Path>) -> bool {
     {
         return cached;
     }
+    let script = format!(
+        "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({module:?}) else 1)"
+    );
     let mut cmd = std::process::Command::new(&py);
     crate::daemon::configure_python_child_env(&mut cmd, &py);
     let present = cmd
-        .args([
-            "-c",
-            "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pytest_cov') else 1)",
-        ])
+        .args(["-c", &script])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -46,6 +58,11 @@ pub fn python_has_pytest_cov(root: &Path, python: Option<&Path>) -> bool {
         m.insert(key, present);
     }
     present
+}
+
+/// Return true if the resolved Python interpreter has `pytest-cov` installed.
+pub fn python_has_pytest_cov(root: &Path, python: Option<&Path>) -> bool {
+    python_has_module(root, python, "pytest_cov")
 }
 
 /// Parse basic pytest summary counts (`passed`, `failed + errors`, `skipped + xfailed + xpassed`).
@@ -252,7 +269,7 @@ fn parse_toml_cov_doc(
             resolved.omit.extend(read_toml_string_list(omit));
         }
         if let Some(inc) = run_tbl.get("include") {
-            resolved.include.extend(read_toml_string_list(inc));
+            resolved.run_include.extend(read_toml_string_list(inc));
         }
     }
     if let Some(rep_tbl) = cov_tbl.get("report") {
@@ -260,7 +277,7 @@ fn parse_toml_cov_doc(
             resolved.omit.extend(read_toml_string_list(omit));
         }
         if let Some(inc) = rep_tbl.get("include") {
-            resolved.include.extend(read_toml_string_list(inc));
+            resolved.report_include.extend(read_toml_string_list(inc));
         }
         if fill_fail_under && let Some(val) = rep_tbl.get("fail_under") {
             let parsed = val
@@ -359,15 +376,16 @@ fn parse_ini_cov_text(
             resolved.branch_enabled = parse_cov_ini_bool(&val);
         } else if in_run && key == "source" && fill_sources {
             resolved.sources.extend(
-                val.split([',', ' ', '\t', '\n'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| normalize_cov_source(root, s)),
+                split_pattern_list(&val)
+                    .into_iter()
+                    .map(|s| normalize_cov_source(root, &s)),
             );
         } else if (in_run || in_rep) && key == "omit" {
             resolved.omit.extend(split_pattern_list(&val));
-        } else if (in_run || in_rep) && key == "include" {
-            resolved.include.extend(split_pattern_list(&val));
+        } else if in_run && key == "include" {
+            resolved.run_include.extend(split_pattern_list(&val));
+        } else if in_rep && key == "include" {
+            resolved.report_include.extend(split_pattern_list(&val));
         } else if in_rep && key == "fail_under" && fill_fail_under {
             match val.parse::<f64>() {
                 Ok(pct) => resolved.fail_under = Some(pct),
@@ -395,7 +413,8 @@ pub fn resolve_cov_config(
             .map(|s| normalize_cov_source(root, s))
             .collect(),
         omit: Vec::new(),
-        include: Vec::new(),
+        run_include: Vec::new(),
+        report_include: Vec::new(),
         fail_under: cli_fail_under,
         branch_enabled: false,
     };
@@ -499,6 +518,106 @@ pub fn resolve_cov_config(
     Ok(resolved)
 }
 
+fn seg_glob_match(pat: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len()
+            && pat[pi] == '['
+            && let Some(end_rel) = pat[pi + 1..].iter().position(|&c| c == ']')
+        {
+            let cls = &pat[pi + 1..pi + 1 + end_rel];
+            let (neg, body) = match cls.first() {
+                Some(&'!' | &'^') => (true, &cls[1..]),
+                _ => (false, cls),
+            };
+            let ch = text[ti];
+            let mut hit = false;
+            let mut k = 0usize;
+            while k < body.len() {
+                if k + 2 < body.len() && body[k + 1] == '-' {
+                    if ch >= body[k] && ch <= body[k + 2] {
+                        hit = true;
+                    }
+                    k += 3;
+                } else {
+                    if ch == body[k] {
+                        hit = true;
+                    }
+                    k += 1;
+                }
+            }
+            if hit != neg {
+                pi += 2 + end_rel;
+                ti += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn cov_segs_match(pat_segs: &[&str], path_segs: &[&str], pat_idx: usize) -> bool {
+    if pat_idx == pat_segs.len() {
+        return path_segs.is_empty();
+    }
+    let seg = pat_segs[pat_idx];
+    let is_all_stars = !seg.is_empty() && seg.bytes().all(|b| b == b'*');
+    if seg == "**" || (pat_idx == 0 && is_all_stars) {
+        if cov_segs_match(pat_segs, path_segs, pat_idx + 1) {
+            return true;
+        }
+        if !path_segs.is_empty() {
+            return cov_segs_match(pat_segs, &path_segs[1..], pat_idx);
+        }
+        return false;
+    }
+    if pat_idx + 1 == pat_segs.len() && is_all_stars {
+        return !path_segs.is_empty();
+    }
+    if path_segs.is_empty() {
+        return false;
+    }
+    let pc: Vec<char> = seg.chars().collect();
+    let tc: Vec<char> = path_segs[0].chars().collect();
+    seg_glob_match(&pc, &tc) && cov_segs_match(pat_segs, &path_segs[1..], pat_idx + 1)
+}
+
+fn cov_glob_match_raw(pat: &str, candidate: &str) -> bool {
+    let norm_pat = if pat.contains('/') {
+        pat.to_string()
+    } else {
+        format!("**/{pat}")
+    };
+    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = candidate.split('/').filter(|s| !s.is_empty()).collect();
+    cov_segs_match(&pat_segs, &path_segs, 0)
+}
+
 fn cov_pattern_matches(root: &Path, rel_posix: &str, abs_posix: &str, raw_pat: &str) -> bool {
     let mut pat = raw_pat.replace('\\', "/");
     while let Some(rest) = pat.strip_prefix("./") {
@@ -507,35 +626,30 @@ fn cov_pattern_matches(root: &Path, rel_posix: &str, abs_posix: &str, raw_pat: &
     if pat.is_empty() {
         return false;
     }
-    let file_name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
-    if !pat.contains('/') && crate::lastfailed::fnmatch_str(&pat, file_name) {
+    if cov_glob_match_raw(&pat, rel_posix) || cov_glob_match_raw(&pat, abs_posix) {
         return true;
     }
-    if crate::lastfailed::fnmatch_str(&pat, rel_posix)
-        || crate::lastfailed::fnmatch_str(&pat, abs_posix)
-    {
-        return true;
-    }
-    if !Path::new(&pat).is_absolute() && !pat.starts_with("*/") {
+    if !pat.starts_with(['*', '?']) && !Path::new(&pat).is_absolute() {
         let abs_pat = std::path::absolute(root.join(&pat))
             .unwrap_or_else(|_| root.join(&pat))
             .to_string_lossy()
             .replace('\\', "/");
-        if crate::lastfailed::fnmatch_str(&abs_pat, abs_posix) {
+        if cov_glob_match_raw(&abs_pat, abs_posix) {
             return true;
         }
     }
     false
 }
 
-/// Apply `coverage.py`-compatible `omit` and `include` filters to a root-relative POSIX path.
+/// Apply `coverage.py`-compatible `omit`, `run.include`, and `report.include` filters.
 pub fn matches_cov_file_filters(
     root: &Path,
     rel_posix: &str,
     omit: &[String],
-    include: &[String],
+    run_include: &[String],
+    report_include: &[String],
 ) -> bool {
-    if omit.is_empty() && include.is_empty() {
+    if omit.is_empty() && run_include.is_empty() && report_include.is_empty() {
         return true;
     }
     let abs_posix = std::path::absolute(root.join(rel_posix))
@@ -548,8 +662,15 @@ pub fn matches_cov_file_filters(
     {
         return false;
     }
-    if !include.is_empty()
-        && !include
+    if !run_include.is_empty()
+        && !run_include
+            .iter()
+            .any(|pat| cov_pattern_matches(root, rel_posix, &abs_posix, pat))
+    {
+        return false;
+    }
+    if !report_include.is_empty()
+        && !report_include
             .iter()
             .any(|pat| cov_pattern_matches(root, rel_posix, &abs_posix, pat))
     {

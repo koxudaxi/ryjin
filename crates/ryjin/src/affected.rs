@@ -318,6 +318,8 @@ struct DepGraphCache {
     #[serde(default)]
     testpaths: Option<Vec<String>>,
     #[serde(default)]
+    norecursedirs: Vec<String>,
+    #[serde(default)]
     doctest_modules: bool,
     nodes: Vec<ModuleNode>,
 }
@@ -333,7 +335,7 @@ pub(crate) fn rel_in_testpaths(rel_posix: &str, testpaths: Option<&[String]>) ->
 }
 
 pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<AffectedSummary> {
-    compute_affected_tests_scoped(root, changed_paths, None, None, false)
+    compute_affected_tests_scoped(root, changed_paths, None, None, false, None)
 }
 
 pub fn compute_affected_tests_with_patterns(
@@ -342,7 +344,7 @@ pub fn compute_affected_tests_with_patterns(
     python_files: Option<&[String]>,
     testpaths: Option<&[String]>,
 ) -> Result<AffectedSummary> {
-    compute_affected_tests_scoped(root, changed_paths, python_files, testpaths, false)
+    compute_affected_tests_scoped(root, changed_paths, python_files, testpaths, false, None)
 }
 
 pub fn compute_affected_tests_scoped(
@@ -351,10 +353,14 @@ pub fn compute_affected_tests_scoped(
     python_files: Option<&[String]>,
     testpaths: Option<&[String]>,
     doctest_modules: bool,
+    norecursedirs_override: Option<&[String]>,
 ) -> Result<AffectedSummary> {
     let t0 = Instant::now();
     unlink_stale_pycs_for_paths(root, changed_paths);
-    let py_files = discover_all_project_python_files(root);
+    let norec_key: Vec<String> = norecursedirs_override
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    let py_files = discover_all_project_python_files_with_norecurse(root, norecursedirs_override);
     let py_pats: Vec<String> = match python_files {
         Some(pats) => pats.to_vec(),
         None => crate::lastfailed::read_active_python_files(root)
@@ -370,6 +376,7 @@ pub fn compute_affected_tests_scoped(
         .filter(|c| {
             c.python_files == py_pats
                 && c.testpaths == tp_owned
+                && c.norecursedirs == norec_key
                 && c.doctest_modules == doctest_modules
         })
         .map(|c| {
@@ -436,6 +443,7 @@ pub fn compute_affected_tests_scoped(
         if let Ok(encoded) = serde_json::to_vec(&DepGraphCache {
             python_files: py_pats.clone(),
             testpaths: tp_owned.clone(),
+            norecursedirs: norec_key,
             doctest_modules,
             nodes: nodes.clone(),
         }) {
@@ -527,7 +535,11 @@ pub fn compute_affected_tests_scoped(
             // Union dynamic subprocess reachability edges (`.marshal` spool) for scripts / CLI modules.
             if let Some(tests) = dyn_reach.get(&n.rel_path) {
                 for t in tests {
-                    if path_to_idx.contains_key(t) && selected_set.insert(t.clone()) {
+                    if path_to_idx
+                        .get(t)
+                        .is_some_and(|&tidx| nodes[tidx].is_test_file)
+                        && selected_set.insert(t.clone())
+                    {
                         dynamic_edges_used += 1;
                     }
                 }
@@ -578,7 +590,17 @@ fn should_skip_dir(name: &str, rel_str: &str) -> bool {
 }
 
 pub fn discover_all_project_python_files(root: &Path) -> Vec<PathBuf> {
-    let norecurse = read_norecursedirs(root);
+    discover_all_project_python_files_with_norecurse(root, None)
+}
+
+pub fn discover_all_project_python_files_with_norecurse(
+    root: &Path,
+    norecursedirs_override: Option<&[String]>,
+) -> Vec<PathBuf> {
+    let norecurse = match norecursedirs_override {
+        Some(pats) => crate::collector::build_norecursedirs_globset(pats),
+        None => read_norecursedirs(root),
+    };
     let mut out = Vec::new();
     let root_clone = root.to_path_buf();
     let norec_clone = norecurse.clone();

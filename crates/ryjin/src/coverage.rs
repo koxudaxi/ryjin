@@ -525,6 +525,7 @@ pub fn build_coverage_summary_with_tests(
         cov_sources,
         &[],
         &[],
+        &[],
         collected_test_files,
     )
 }
@@ -534,7 +535,8 @@ pub fn build_coverage_summary_scoped(
     raw_file_lines: &FxHashMap<String, Vec<u32>>,
     cov_sources: &[String],
     cov_omit: &[String],
-    cov_include: &[String],
+    cov_run_include: &[String],
+    cov_report_include: &[String],
     collected_test_files: &FxHashSet<String>,
 ) -> CoverageSummary {
     let all_py = resolve_cov_source_paths(root, cov_sources)
@@ -548,7 +550,13 @@ pub fn build_coverage_summary_scoped(
                 .to_string_lossy()
                 .replace('\\', "/");
             if !is_source_file_in_scope(&rel, cov_sources, collected_test_files)
-                || !crate::cov_config::matches_cov_file_filters(root, &rel, cov_omit, cov_include)
+                || !crate::cov_config::matches_cov_file_filters(
+                    root,
+                    &rel,
+                    cov_omit,
+                    cov_run_include,
+                    cov_report_include,
+                )
             {
                 return None;
             }

@@ -106,6 +106,7 @@ def main() -> int:
             "--llm",
             "--python",
             args.python,
+            "--cov-config=/dev/null",
             "-o",
             "addopts=",
             *mark_flags,

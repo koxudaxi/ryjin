@@ -166,6 +166,27 @@ pub fn discover_uv_workspace_for_run(
     )
 }
 
+fn effective_member_config(
+    ws_root: &Path,
+    member_root: &Path,
+    resolved_ws_cfg: Option<&Path>,
+    allow_pytest9: bool,
+) -> Option<PathBuf> {
+    if let Some(p) = resolved_ws_cfg {
+        return Some(p.to_path_buf());
+    }
+    if member_root == ws_root {
+        return None;
+    }
+    if lastfailed::read_active_cfg_path_and_table_mode(member_root, allow_pytest9)
+        .0
+        .is_some()
+    {
+        return None;
+    }
+    lastfailed::read_active_cfg_path_and_table_mode(ws_root, allow_pytest9).0
+}
+
 fn discover_uv_workspace_internal(
     root: &Path,
     explicit_paths: &[String],
@@ -244,9 +265,10 @@ fn discover_uv_workspace_internal(
     }
     members.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let descendant_rels: Vec<String> = members.iter().map(|m| m.rel_path.clone()).collect();
-    let py_file_pats =
-        pytest_config::resolve_active_settings(root, config_file, override_ini, python, &[])
-            .python_files;
+    let ws_settings =
+        pytest_config::resolve_active_settings(root, config_file, override_ini, python, &[]);
+    let py_file_pats = ws_settings.python_files;
+    let doctest_modules = ws_settings.doctest_modules;
     let explicit_root_target = explicit_paths.iter().any(|raw| {
         let path_part = raw.split_once("::").map_or(raw.as_str(), |(a, _)| a);
         let norm = normalize_target_against_root(root, path_part);
@@ -259,7 +281,15 @@ fn discover_uv_workspace_internal(
         !in_desc && !exc_set.is_match(&norm) && root.join(&norm).exists()
     });
     if explicit_root_target
-        || root_has_own_tests(root, root, 64, &descendant_rels, &exc_set, &py_file_pats)
+        || root_has_own_tests(
+            root,
+            root,
+            64,
+            &descendant_rels,
+            &exc_set,
+            &py_file_pats,
+            doctest_modules,
+        )
     {
         let (name, deps) = parse_member_metadata(root);
         let mut root_ignores = descendant_rels;
@@ -299,6 +329,7 @@ fn root_has_own_tests(
     descendant_rels: &[String],
     exc_set: &GlobSet,
     py_file_pats: &[String],
+    doctest_modules: bool,
 ) -> bool {
     if max_depth == 0 {
         return false;
@@ -332,6 +363,7 @@ fn root_has_own_tests(
                 descendant_rels,
                 exc_set,
                 py_file_pats,
+                doctest_modules,
             ) {
                 return true;
             }
@@ -342,6 +374,8 @@ fn root_has_own_tests(
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|| name.clone());
             if lastfailed::matches_pytest_python_files_path(&path, &rel_posix, &name, py_file_pats)
+                || (doctest_modules
+                    && !matches!(name.as_str(), "conftest.py" | "setup.py" | "__main__.py"))
             {
                 return true;
             }
@@ -441,7 +475,9 @@ pub(crate) fn route_paths_to_members_detailed(
                     .map(|m| m.rel_path.clone())
                     .collect();
                 dir_abs.is_dir()
-                    && root_has_own_tests(ws_root, &dir_abs, 64, &desc_rels, exc_set, py_pats)
+                    && root_has_own_tests(
+                        ws_root, &dir_abs, 64, &desc_rels, exc_set, py_pats, false,
+                    )
             };
             if include_root {
                 let target = match node_suffix {
@@ -664,13 +700,34 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         t_wall,
     } = *params;
 
-    let resolved_ws_cfg: Option<PathBuf> = cfg.config_file.as_ref().map(|cf| {
-        if cf.is_absolute() {
-            cf.clone()
-        } else {
-            root.join(cf)
-        }
-    });
+    let ws_settings = pytest_config::resolve_active_settings(
+        root,
+        cfg.config_file.as_deref(),
+        &cfg.override_ini,
+        cfg.python.as_deref(),
+        raw_args,
+    );
+    if let Some(ref err) = ws_settings.invalid_explicit_config {
+        anyhow::bail!("{err}");
+    }
+    let resolved_ws_cfg: Option<PathBuf> = cfg
+        .config_file
+        .as_ref()
+        .map(|cf| {
+            if cf.is_absolute() {
+                cf.clone()
+            } else {
+                root.join(cf)
+            }
+        })
+        .or_else(|| {
+            // Honor explicit `-c` supplied through `PYTEST_ADDOPTS`.
+            let env_ao = std::env::var("PYTEST_ADDOPTS").ok()?;
+            env_ao
+                .contains("-c")
+                .then(|| ws_settings.active_config_path.clone())
+                .flatten()
+        });
 
     let Some(DiscoveredWorkspace {
         members,
@@ -749,10 +806,16 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             for (idx, inner_files) in owned_changes {
                 let m = &members[idx];
                 let forced_rootdir = (m.rel_path != ".").then_some(m.root.as_path());
+                let eff_member_cfg = effective_member_config(
+                    root,
+                    &m.root,
+                    resolved_ws_cfg.as_deref(),
+                    ws_settings.allow_pytest9,
+                );
                 let m_settings = pytest_config::resolve_active_settings_with_rootdir(
                     &m.root,
                     forced_rootdir,
-                    resolved_ws_cfg.as_deref(),
+                    eff_member_cfg.as_deref(),
                     &cfg.override_ini,
                     cfg.python.as_deref(),
                     raw_args,
@@ -786,15 +849,14 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                             Some(&m_settings.python_files),
                             m_settings.testpaths.as_deref(),
                             m_settings.doctest_modules,
+                            Some(&m_settings.norecursedirs_patterns),
                         )?;
+                        let mut eff_ig = cfg.ignores.clone();
+                        eff_ig.extend(m_settings.configured_ignores.iter().cloned());
+                        let mut eff_igg = cfg.ignore_globs.clone();
+                        eff_igg.extend(m_settings.configured_ignore_globs.iter().cloned());
                         aff.affected_test_files.retain(|tf| {
-                            !lastfailed::is_rel_ignored(
-                                root,
-                                &m.root,
-                                tf,
-                                &cfg.ignores,
-                                &cfg.ignore_globs,
-                            )
+                            !lastfailed::is_rel_ignored(root, &m.root, tf, &eff_ig, &eff_igg)
                         });
                         if !m.extra_ignores.is_empty() {
                             aff.affected_test_files.retain(|tf| {
@@ -985,7 +1047,13 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 }
             })
             .collect();
-        member_cfg.config_file = resolved_ws_cfg.clone();
+        let eff_member_cfg = effective_member_config(
+            root,
+            &m.root,
+            resolved_ws_cfg.as_deref(),
+            ws_settings.allow_pytest9,
+        );
+        member_cfg.config_file = eff_member_cfg.clone();
         if let Some(ref bt) = cfg.basetemp {
             let base = if bt.is_absolute() {
                 bt.clone()
@@ -1064,7 +1132,11 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             allow_pytest_cache,
             python_files: Some(&m_settings.python_files),
             testpaths: m_settings.testpaths.as_deref(),
+            norecursedirs_patterns: Some(&m_settings.norecursedirs_patterns),
+            configured_ignores: &m_settings.configured_ignores,
+            configured_ignore_globs: &m_settings.configured_ignore_globs,
             doctest_modules: m_settings.doctest_modules,
+            allow_static_pruning: !m_settings.has_active_external_plugins,
             default_markexpr: m_settings.default_markexpr.as_deref(),
             force_rootdir,
             prev_lastfailed: &prev_lf,

@@ -2320,7 +2320,7 @@ BUILTIN_SAFE_PLUGINS = {
     "terminalreporter", "lfplugin", "nfplugin", "stepwiseplugin", "cacheprovider",
     "debugging", "faulthandler", "doctest", "junitxml", "setuponly", "setupplan",
     "threadexception", "unraisableexception", "marks", "mark", "main", "session", "skipping",
-    "subtests", "ryjin_subinterp_cext_detector", "ryjin_xdist_compat",
+    "subtests",
 }
 
 
@@ -3039,17 +3039,25 @@ def _discover_needed_plugins(
         elif "pytester" in variants:
             active_iso_reason = "pytester requires OS process isolation"
 
-    def _alias_keys(ep_name: str, mod_path: str = "") -> set[str]:
+    def _alias_keys(ep_name: str, ep_target: str = "") -> set[str]:
         out: set[str] = set()
-        for raw in (ep_name, mod_path):
-            clean = raw.strip()
-            if clean:
-                out.add(clean.lower())
-                out.add(_normalize_plugin_key(clean))
+        ep_clean = ep_name.strip()
+        if ep_clean:
+            out.add(ep_clean.lower())
+            out.add(_normalize_plugin_key(ep_clean))
+        tgt_clean = ep_target.strip()
+        if tgt_clean:
+            if ":" in tgt_clean:
+                # Attribute entry points (`mod:attr1`, `mod:attr2`) are distinct plugins.
+                out.add(tgt_clean.lower())
+            else:
+                out.add(tgt_clean.lower())
+                out.add(_normalize_plugin_key(tgt_clean))
         return out
 
-    def _add_entrypoint(ep_name: str, mod_path: str = "") -> None:
-        keys = _alias_keys(ep_name, mod_path)
+    def _add_entrypoint(ep_name: str, ep_target: str = "") -> None:
+        mod_path = ep_target.split(":", 1)[0].strip()
+        keys = _alias_keys(ep_name, ep_target)
         if (keys & added_keys) or _normalize_plugin_key(ep_name) == "xdist":
             return
         added_keys.update(keys)
@@ -3106,11 +3114,11 @@ def _discover_needed_plugins(
                 continue
             ep_norm = _normalize_plugin_key(ep_name)
             mod_norm = _normalize_plugin_key(mod_path)
-            if mod_norm and mod_norm in explicit_norm_keys and ep_norm not in explicit_norm_keys:
+            if ":" not in ep_val and mod_norm and mod_norm in explicit_norm_keys and ep_norm not in explicit_norm_keys:
                 _add_plugin(mod_path, mod_path)
-                added_keys.update(_alias_keys(ep_name, mod_path))
+                added_keys.update(_alias_keys(ep_name, ep_val))
             else:
-                _add_entrypoint(ep_name, mod_path)
+                _add_entrypoint(ep_name, ep_val)
             _record_flags(ep_name, ep_val)
 
         # Support stubbed/namespace modules in tests that lack `.dist-info/entry_points.txt`.
@@ -5122,6 +5130,33 @@ def _build_session_and_plan(
             if extra_idxs:
                 pinned_w0.extend(extra_idxs)
         pinned_w0.sort()
+    if pinned_w0 and dist == "loadscope":
+        # Propagate worker-0 pinning across entire class/module loadscope units.
+        pinned_cls_keys: set[tuple[str, str, str]] = set()
+        pinned_mod_keys: set[tuple[str, str]] = set()
+        for idx in pinned_w0:
+            it_p = all_items[idx]
+            cp = it_p.getparent(Class)
+            if cp is not None:
+                pinned_cls_keys.add(("cls", str(it_p.path), cp.nodeid))
+            else:
+                pinned_mod_keys.add(("mod", str(it_p.path)))
+        for key in list(stateful_buckets.keys()):
+            if (key[0] == "cls" and key in pinned_cls_keys) or (key[0] == "mod" and key in pinned_mod_keys):
+                pinned_w0.extend(stateful_buckets.pop(key))
+        for key in list(stateless_cls_buckets.keys()):
+            if ("cls", key[1], key[2]) in pinned_cls_keys:
+                pinned_w0.extend(stateless_cls_buckets.pop(key))
+        if pinned_mod_keys and free_std:
+            keep_free: list[int] = []
+            for idx in free_std:
+                it_p = all_items[idx]
+                if ("mod", str(it_p.path)) in pinned_mod_keys:
+                    pinned_w0.append(idx)
+                else:
+                    keep_free.append(idx)
+            free_std = keep_free
+        pinned_w0 = sorted(set(pinned_w0))
 
     # Stateless class & dominant-module scope-safe tail-skew splitting.
     # When sharding (`shard_n > 1`) or seeding (`randomly_seed is not None`), keep
@@ -9636,10 +9671,12 @@ def _serve_loop(
             plan_cache.clear()
             _close_all_subinterp_pools()
             pep734_incompatible_keys.clear()
-            changed_rels = {
-                os.path.relpath(fp, str(root)).replace("\\", "/")
-                for fp in idle_changed
-            }
+            changed_rels: set[str] = set()
+            for fp in idle_changed:
+                try:
+                    changed_rels.add(os.path.relpath(fp, str(root)).replace("\\", "/"))
+                except ValueError:
+                    changed_rels.add(fp.replace("\\", "/"))
             manifest = idle_manifest
             manifest_gen += 1
             safe_opts = dict(last_pep734_opts)

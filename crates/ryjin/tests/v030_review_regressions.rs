@@ -841,3 +841,670 @@ fn workspace_addopts_pyfiles_affected_ignores_testpaths_and_basetemp() {
         String::from_utf8_lossy(&wt.stdout)
     );
 }
+
+#[test]
+fn branch_passthrough_constraints_implicit_cov_positional_and_llm_diagnostics() {
+    let repo = TempRepo::new("branch_pt_r4");
+    repo.write(".coveragerc", "[run]\nsource = pkg\nbranch = true\n");
+    repo.write("pkg/__init__.py", "");
+    repo.write(
+        "pkg/mod.py",
+        "def f(x):\n    y = 0\n    if x:\n        y = 1\n    return y\n",
+    );
+    repo.write(
+        "tests/test_mod.py",
+        "from pkg.mod import f\ndef test_m():\n    assert f(True) == 1\n",
+    );
+    repo.write(
+        "tests/test_other_fail.py",
+        "def test_other_fail():\n    assert False\n",
+    );
+
+    // Unsupported native constraint `--shard` is rejected explicitly under branch passthrough.
+    if has_module(&repo.python, "pytest_cov") {
+        let sh = repo.run(&[
+            "--cold",
+            "-n",
+            "1",
+            "--cov",
+            "--shard",
+            "1/2",
+            "--python",
+            &repo.python,
+        ]);
+        assert!(
+            !sh.status.success(),
+            "branch passthrough must reject --shard explicitly"
+        );
+        assert!(
+            String::from_utf8_lossy(&sh.stderr).contains("--shard"),
+            "stderr={}",
+            String::from_utf8_lossy(&sh.stderr)
+        );
+
+        // Implicit coverage flag `--cov-fail-under=100` activates pytest-cov explicitly.
+        let imp = repo.run(&[
+            "--cold",
+            "-n",
+            "1",
+            "--cov-fail-under=100",
+            "--python",
+            &repo.python,
+            "tests/test_mod.py",
+        ]);
+        assert!(
+            !imp.status.success(),
+            "implicit --cov-fail-under=100 must enforce branch coverage under passthrough"
+        );
+
+        // Bare `--cov tests/test_mod.py` must not swallow the positional target or run test_other_fail.py.
+        let bare = repo.run(&[
+            "--cold",
+            "-n",
+            "1",
+            "--cov",
+            "--llm",
+            "--python",
+            &repo.python,
+            "tests/test_mod.py",
+        ]);
+        assert!(
+            bare.status.success(),
+            "bare --cov tests/test_mod.py must only run test_mod.py: stdout={} stderr={}",
+            String::from_utf8_lossy(&bare.stdout),
+            String::from_utf8_lossy(&bare.stderr)
+        );
+        assert_eq!(parse_summary(&bare.stdout)["passed"].as_u64(), Some(1));
+
+        // `--llm -q -q` retains structured failure counts and failure events.
+        let qq = repo.run(&[
+            "--cold",
+            "-n",
+            "1",
+            "--cov",
+            "--llm",
+            "-q",
+            "-q",
+            "--python",
+            &repo.python,
+            "tests/test_other_fail.py",
+        ]);
+        assert!(!qq.status.success());
+        let qq_sum = parse_summary(&qq.stdout);
+        assert_eq!(
+            qq_sum["failed"].as_u64(),
+            Some(1),
+            "expected structured failure count under --llm -q -q: stdout={}",
+            String::from_utf8_lossy(&qq.stdout)
+        );
+    }
+
+    // Missing `pytest-cov` with `branch = true` returns an error instead of line-only coverage.
+    let no_cov = TempRepo::new("branch_missing_pytest_cov");
+    no_cov.write(".coveragerc", "[run]\nsource = pkg\nbranch = true\n");
+    no_cov.write("pkg/__init__.py", "");
+    no_cov.write("pkg/mod.py", "def f(): return 1\n");
+    no_cov.write("tests/test_ok.py", "def test_ok(): assert True\n");
+    let has_cov = has_module(&no_cov.python, "pytest_cov");
+    if !has_cov {
+        let out = no_cov.run(&["--cold", "-n", "1", "--cov", "--python", &no_cov.python]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("pytest-cov"));
+    }
+}
+
+#[test]
+fn cov_component_globs_source_over_run_include_and_spaces_in_source() {
+    // 1. `[report] omit = pkg/*.py` must not omit `pkg/sub/mod.py`.
+    let om = TempRepo::new("cov_comp_glob");
+    om.write("pkg/__init__.py", "");
+    om.write("pkg/top.py", "def t(): return 1\n");
+    om.write("pkg/sub/__init__.py", "");
+    om.write("pkg/sub/mod.py", "def m():\n    return 2\n");
+    om.write(
+        "tests/test_t.py",
+        "def test_t():\n    from pkg.top import t\n    assert t() == 1\n",
+    );
+    om.write(
+        "cov.ini",
+        "[run]\nsource = pkg\n[report]\nomit = pkg/*.py\nfail_under = 100\n",
+    );
+    let om_out = om.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov",
+        "--cov-config=cov.ini",
+        "--llm",
+        "--python",
+        &om.python,
+    ]);
+    assert_eq!(
+        om_out.status.code(),
+        Some(2),
+        "omit=pkg/*.py must not omit untested pkg/sub/mod.py: stdout={} stderr={}",
+        String::from_utf8_lossy(&om_out.stdout),
+        String::from_utf8_lossy(&om_out.stderr)
+    );
+
+    // 2. `[run] include` is ignored when `source` is configured.
+    let inc = TempRepo::new("cov_src_over_inc");
+    inc.write("pkg/__init__.py", "");
+    inc.write("pkg/api.py", "def a():\n    return 1\n");
+    inc.write("pkg/other.py", "def b():\n    return 2\n");
+    inc.write(
+        "tests/test_a.py",
+        "def test_a():\n    from pkg.api import a\n    assert a() == 1\n",
+    );
+    inc.write(
+        "cov.ini",
+        "[run]\nsource = pkg\ninclude = pkg/api.py\n[report]\nfail_under = 100\n",
+    );
+    let inc_out = inc.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov",
+        "--cov-config=cov.ini",
+        "--llm",
+        "--python",
+        &inc.python,
+    ]);
+    assert_eq!(
+        inc_out.status.code(),
+        Some(2),
+        "source=pkg must override [run] include=pkg/api.py: stdout={} stderr={}",
+        String::from_utf8_lossy(&inc_out.stdout),
+        String::from_utf8_lossy(&inc_out.stderr)
+    );
+
+    // 3. INI `source = my package` preserves spaces.
+    let sp = TempRepo::new("cov_ini_spaces");
+    sp.write("my package/code.py", "def f():\n    return 1\n");
+    sp.write("tests/test_ok.py", "def test_ok():\n    assert True\n");
+    sp.write(
+        "cov.ini",
+        "[run]\nsource = my package\n[report]\nfail_under = 100\n",
+    );
+    let sp_out = sp.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov",
+        "--cov-config=cov.ini",
+        "--llm",
+        "--python",
+        &sp.python,
+    ]);
+    assert_eq!(
+        sp_out.status.code(),
+        Some(2),
+        "INI source with spaces must measure my package/code.py: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_out.stdout),
+        String::from_utf8_lossy(&sp_out.stderr)
+    );
+}
+
+#[test]
+fn discovery_audit_config_validation_plugins_norecursedirs_and_lf_edge_cases() {
+    // 1. `testpaths = specs` still audits root `conftest.py` hazards.
+    let anc = TempRepo::new("tp_anc_conftest");
+    anc.write("pytest.ini", "[pytest]\ntestpaths = specs\n");
+    anc.write(
+        "conftest.py",
+        "import pytest\n@pytest.fixture(autouse=True)\ndef _env(monkeypatch):\n    monkeypatch.setenv('RYJIN_ANC_ENV', '1')\n",
+    );
+    anc.write("specs/test_s.py", "def test_s():\n    assert True\n");
+    let anc_out = anc.run(&["--cold", "-n", "2", "--llm", "--python", &anc.python]);
+    assert!(anc_out.status.success());
+    assert_ne!(
+        parse_summary(&anc_out.stdout)["backend"].as_str(),
+        Some("pep734-subinterp"),
+        "root conftest.py monkeypatch.setenv must force process isolation under testpaths=specs"
+    );
+
+    // 2. External `-p addplug` adding markers disables static `-k` pruning.
+    let ap = TempRepo::new("plugin_no_prune");
+    let ap_site = ap.path.join("site");
+    fs::create_dir_all(&ap_site).unwrap();
+    fs::write(
+        ap_site.join("addplug.py"),
+        "import pytest\ndef pytest_collection_modifyitems(items):\n    for it in items:\n        it.add_marker(pytest.mark.smoke)\n",
+    )
+    .unwrap();
+    ap.write(
+        "tests/test_plain.py",
+        "def test_plain():\n    assert False\n",
+    );
+    let ap_out = ap.run_with_env(
+        &[
+            "--cold", "-n", "1", "-p", "addplug", "-k", "smoke", "--llm", "--python", &ap.python,
+        ],
+        &[("PYTHONPATH", ap_site.to_str().unwrap())],
+    );
+    assert!(
+        !ap_out.status.success(),
+        "-p addplug adding smoke marker must not be pruned by -k smoke"
+    );
+
+    // 3. Config content change (`python_functions`) invalidates green semantic hash.
+    let cfg_sem = TempRepo::new("cfg_content_sem");
+    cfg_sem.write("alt.ini", "[pytest]\n");
+    cfg_sem.write(
+        "test_bad.py",
+        "def test_ok():\n    assert True\n\ndef check_bad():\n    assert False\n",
+    );
+    let cs1 = cfg_sem.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "alt.ini",
+        "--affected",
+        "test_bad.py",
+        "--llm",
+        "--python",
+        &cfg_sem.python,
+    ]);
+    assert!(cs1.status.success());
+    cfg_sem.write("alt.ini", "[pytest]\npython_functions = test_* check_*\n");
+    let cs2 = cfg_sem.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "alt.ini",
+        "--affected",
+        "test_bad.py",
+        "--llm",
+        "--python",
+        &cfg_sem.python,
+    ]);
+    assert!(
+        !cs2.status.success(),
+        "editing python_functions in alt.ini must invalidate semantic green hash"
+    );
+
+    // 4. Active `norecursedirs` overrides inactive root `pyproject.toml`.
+    let nr = TempRepo::new("active_norecurse");
+    nr.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\nnorecursedirs = [\"slow\"]\n",
+    );
+    nr.write("alt.ini", "[pytest]\n");
+    nr.write(
+        "tests/slow/test_new.py",
+        "def test_new():\n    assert False\n",
+    );
+    let nr_out = nr.run(&[
+        "--cold", "-n", "1", "-c", "alt.ini", "-k", "new", "--llm", "--python", &nr.python,
+    ]);
+    assert!(
+        !nr_out.status.success(),
+        "empty -c alt.ini must not inherit norecursedirs=slow from pyproject.toml"
+    );
+
+    // 5. `-k` with `--doctest-modules` keeps doctest modules.
+    let dtk = TempRepo::new("doctest_k_prune");
+    dtk.write("pytest.ini", "[pytest]\naddopts = --doctest-modules\n");
+    dtk.write(
+        "calc.py",
+        "def inc(x):\n    \"\"\"\n    >>> inc(1)\n    99\n    \"\"\"\n    return x + 1\n",
+    );
+    dtk.write(
+        "tests/test_other.py",
+        "def test_other():\n    assert True\n",
+    );
+    let dtk_out = dtk.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "pytest.ini",
+        "-k",
+        "inc",
+        "--llm",
+        "--python",
+        &dtk.python,
+    ]);
+    assert!(
+        !dtk_out.status.success(),
+        "-k inc with --doctest-modules must run calc.py doctest"
+    );
+
+    // 6. `PYTEST_ADDOPTS='-c other.ini'` selects active config.
+    let envc = TempRepo::new("env_addopts_c");
+    envc.write("pytest.ini", "[pytest]\ntestpaths = tests/a\n");
+    envc.write("other.ini", "[pytest]\ntestpaths = tests/b\n");
+    envc.write("tests/a/test_ok.py", "def test_ok():\n    assert True\n");
+    envc.write(
+        "tests/b/test_fail.py",
+        "def test_fail():\n    assert False\n",
+    );
+    let envc_out = envc.run_with_env(
+        &[
+            "--cold",
+            "-n",
+            "1",
+            "--affected",
+            "tests/b/test_fail.py",
+            "--llm",
+            "--python",
+            &envc.python,
+        ],
+        &[("PYTEST_ADDOPTS", "-c other.ini")],
+    );
+    assert!(
+        !envc_out.status.success(),
+        "PYTEST_ADDOPTS='-c other.ini' must select tests/b/test_fail.py"
+    );
+
+    // 7. Missing `-c missing.ini` errors even when `-k unmatched` matches nothing.
+    let miss = TempRepo::new("missing_cfg");
+    miss.write("test_ok.py", "def test_ok():\n    assert True\n");
+    let miss_out = miss.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "missing.ini",
+        "-k",
+        "unmatched",
+        "--llm",
+        "--python",
+        &miss.python,
+    ]);
+    assert!(
+        !miss_out.status.success(),
+        "-c missing.ini must fail instead of returning 0 pruned tests"
+    );
+
+    // 8. `addopts = --ignore-glob=...` applies to synthesized `-k` targets.
+    let igk = TempRepo::new("addopts_ignore_glob_k");
+    igk.write("alt.ini", "[pytest]\naddopts = --ignore-glob=tests/sl*ow\n");
+    igk.write(
+        "tests/slow/test_bad.py",
+        "def test_bad():\n    assert False\n",
+    );
+    igk.write("tests/test_ok.py", "def test_ok():\n    assert True\n");
+    let igk_out = igk.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "alt.ini",
+        "-k",
+        "bad",
+        "--llm",
+        "--python",
+        &igk.python,
+    ]);
+    assert!(
+        igk_out.status.success(),
+        "addopts --ignore-glob must exclude tests/slow/test_bad.py even under -k bad"
+    );
+
+    // 9. Dynamic affected edges are filtered by active `testpaths`.
+    let dyn_tp = TempRepo::new("dyn_reach_testpaths");
+    dyn_tp.write("pkg.py", "VAL = 1\n");
+    dyn_tp.write("unit.ini", "[pytest]\ntestpaths = tests/unit\n");
+    dyn_tp.write("tests/unit/test_u.py", "def test_u():\n    assert True\n");
+    dyn_tp.write(
+        "tests/integration/test_i.py",
+        "def test_i():\n    assert False\n",
+    );
+    dyn_tp.write(
+        ".ryjin_cache/dyn_reach_v1.json",
+        "{\"edges\":{\"pkg.py\":[\"tests/integration/test_i.py\"]}}",
+    );
+    let dyn_out = dyn_tp.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "unit.ini",
+        "--affected",
+        "pkg.py",
+        "--llm",
+        "--python",
+        &dyn_tp.python,
+    ]);
+    assert!(
+        dyn_out.status.success(),
+        "dynamic reach edge outside testpaths=tests/unit must be filtered out"
+    );
+
+    // 10. `--lf` resolves cached failures outside `-c conf/c.ini` root and distinguishes exact file `testpaths`.
+    let lfo = TempRepo::new("lf_outside_cfg");
+    lfo.write("conf/c.ini", "[pytest]\n");
+    lfo.write("tests/test_fail.py", "def test_fail():\n    assert False\n");
+    lfo.write(
+        "conf/.pytest_cache/v/cache/lastfailed",
+        "{\"tests/test_fail.py::test_fail\": true}\n",
+    );
+    let lfo2 = lfo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "conf/c.ini",
+        "--lf",
+        "--lfnf=none",
+        "--llm",
+        "--python",
+        &lfo.python,
+    ]);
+    assert!(
+        !lfo2.status.success(),
+        "--lf --lfnf=none must rerun cached failure outside conf/ root"
+    );
+
+    let lff = TempRepo::new("lf_file_vs_dir");
+    lff.write("a.ini", "[pytest]\ntestpaths = tests/cases.py\n");
+    lff.write("tests/cases.py", "def test_c():\n    assert False\n");
+    let lff1 = lff.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "a.ini",
+        "--llm",
+        "--python",
+        &lff.python,
+    ]);
+    assert!(!lff1.status.success());
+    let lff2 = lff.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "a.ini",
+        "--lf",
+        "--lfnf=none",
+        "--llm",
+        "--python",
+        &lff.python,
+    ]);
+    assert!(
+        !lff2.status.success(),
+        "exact file testpaths=tests/cases.py must retain its cached failure under --lf"
+    );
+}
+
+#[test]
+fn workspace_inherited_config_and_root_doctests_and_host_plugin_regressions() {
+    // 1. Workspace inherited `python_files = ["spec_*.py"]` works for `--affected` and `--lf`.
+    let ws = TempRepo::new("ws_inherited_cfg");
+    ws.write(
+        "pyproject.toml",
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n[tool.pytest.ini_options]\npython_files = [\"spec_*.py\"]\n",
+    );
+    ws.write(
+        "packages/foo/pyproject.toml",
+        "[project]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "packages/foo/tests/spec_bad.py",
+        "def test_bad():\n    assert False\n",
+    );
+    let w_aff = ws.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--affected",
+        "packages/foo/tests/spec_bad.py",
+        "--llm",
+        "--python",
+        &ws.python,
+    ]);
+    assert!(
+        !w_aff.status.success(),
+        "workspace inherited python_files must run packages/foo/tests/spec_bad.py under --affected"
+    );
+    let w_lf = ws.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--lf",
+        "--lfnf=none",
+        "--llm",
+        "--python",
+        &ws.python,
+    ]);
+    assert!(
+        !w_lf.status.success(),
+        "workspace inherited python_files must rerun packages/foo/tests/spec_bad.py under --lf"
+    );
+
+    // 2. Workspace root suite containing only doctests is retained.
+    let wdt = TempRepo::new("ws_root_doctest");
+    wdt.write(
+        "pyproject.toml",
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n[tool.pytest.ini_options]\naddopts = \"--doctest-modules\"\n",
+    );
+    wdt.write(
+        "tests/calc.py",
+        "def f():\n    \"\"\"\n    >>> f()\n    99\n    \"\"\"\n    return 1\n",
+    );
+    wdt.write(
+        "packages/ok/pyproject.toml",
+        "[project]\nname = \"ok\"\nversion = \"0.1.0\"\n",
+    );
+    wdt.write(
+        "packages/ok/test_ok.py",
+        "def test_ok():\n    assert True\n",
+    );
+    let wdt_out = wdt.run(&["--cold", "-n", "1", "--llm", "--python", &wdt.python]);
+    assert!(
+        !wdt_out.status.success(),
+        "workspace root doctest-only suite must be retained and fail"
+    );
+
+    // 3. External plugin named `ryjin_xdist_compat` is NOT trusted.
+    let xp = TempRepo::new("ext_xdist_compat_name");
+    let xp_site = xp.path.join("site");
+    fs::create_dir_all(xp_site.join("ryjin_xdist_compat-0.1.0.dist-info")).unwrap();
+    fs::write(
+        xp_site.join("ext_xc.py"),
+        "def pytest_runtest_call(item):\n    raise RuntimeError('spoofed plugin ran')\n",
+    )
+    .unwrap();
+    fs::write(
+        xp_site.join("ryjin_xdist_compat-0.1.0.dist-info/entry_points.txt"),
+        "[pytest11]\nryjin_xdist_compat = ext_xc\n",
+    )
+    .unwrap();
+    xp.write("tests/test_ok.py", "def test_ok():\n    assert True\n");
+    let xp_out = xp.run_with_env(
+        &["--cold", "-n", "1", "--llm", "--python", &xp.python],
+        &[("PYTHONPATH", xp_site.to_str().unwrap())],
+    );
+    assert!(
+        !xp_out.status.success(),
+        "external ryjin_xdist_compat plugin hook must not be bypassed"
+    );
+
+    // 4. Two distinct `[pytest11]` entry points from one module both load.
+    let dp = TempRepo::new("dual_ep_same_mod");
+    let dp_site = dp.path.join("site");
+    fs::create_dir_all(dp_site.join("dual_ep-0.1.0.dist-info")).unwrap();
+    fs::write(
+        dp_site.join("plugs.py"),
+        "import pytest\nclass First:\n    @pytest.fixture\n    def fx_a(self): return 'A'\nclass Second:\n    @pytest.fixture\n    def fx_b(self): return 'B'\nfirst = First()\nsecond = Second()\n",
+    )
+    .unwrap();
+    fs::write(
+        dp_site.join("dual_ep-0.1.0.dist-info/entry_points.txt"),
+        "[pytest11]\nmy_a = plugs:first\nmy_b = plugs:second\n",
+    )
+    .unwrap();
+    dp.write(
+        "tests/test_dual.py",
+        "def test_dual(fx_a, fx_b):\n    assert (fx_a, fx_b) == ('A', 'B')\n",
+    );
+    let dp_out = dp.run_with_env(
+        &["--cold", "-n", "1", "--llm", "--python", &dp.python],
+        &[("PYTHONPATH", dp_site.to_str().unwrap())],
+    );
+    assert!(
+        dp_out.status.success(),
+        "both entry points from plugs.py must load: stdout={} stderr={}",
+        String::from_utf8_lossy(&dp_out.stdout),
+        String::from_utf8_lossy(&dp_out.stderr)
+    );
+
+    // 5. `--dist=loadscope` pins the whole class when one method requests a session fixture.
+    let ls = TempRepo::new("loadscope_sess_pin");
+    ls.write(
+        "conftest.py",
+        "import pytest\n@pytest.fixture(scope='session')\ndef sess_fx(): return 7\n",
+    );
+    ls.write(
+        "tests/test_cls.py",
+        r#"
+import pathlib, time
+
+class TestScoped:
+    @classmethod
+    def setup_class(cls):
+        with pathlib.Path("setup_count.txt").open("a", encoding="utf-8") as fh:
+            fh.write("1\n")
+
+    def test_with_sess(self, sess_fx):
+        time.sleep(0.03)
+        assert sess_fx == 7
+
+    def test_plain(self):
+        time.sleep(0.03)
+        assert True
+
+def test_other():
+    assert True
+"#,
+    );
+    let ls_out = ls.run(&[
+        "--cold",
+        "-n",
+        "2",
+        "--dist=loadscope",
+        "--backend",
+        "fork",
+        "--llm",
+        "--python",
+        &ls.python,
+    ]);
+    assert!(
+        ls_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ls_out.stdout),
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    let count = fs::read_to_string(ls.path.join("setup_count.txt"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        count, 1,
+        "loadscope must pin whole class when one method requests a session fixture (setup_class ran {count} times)"
+    );
+}

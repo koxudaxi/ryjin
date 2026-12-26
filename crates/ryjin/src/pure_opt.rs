@@ -679,6 +679,9 @@ pub fn audit_and_prune_test_files_full(
         default_mark.as_deref(),
         python_files,
         None,
+        None,
+        false,
+        true,
         true,
     )
 }
@@ -694,10 +697,16 @@ pub fn audit_and_prune_test_files_scoped(
     default_markexpr: Option<&str>,
     python_files: Option<&[String]>,
     testpaths: Option<&[String]>,
+    norecursedirs_override: Option<&[String]>,
+    doctest_modules: bool,
+    allow_static_pruning: bool,
     targets_are_explicit: bool,
 ) -> PruneAuditSummary {
     let t0 = Instant::now();
-    let norecurse = read_norecursedirs(root);
+    let norecurse = match norecursedirs_override {
+        Some(pats) => crate::collector::build_norecursedirs_globset(pats),
+        None => read_norecursedirs(root),
+    };
     let effective_mark = markexpr
         .map(ToOwned::to_owned)
         .or_else(|| default_markexpr.map(ToOwned::to_owned));
@@ -760,7 +769,9 @@ pub fn audit_and_prune_test_files_scoped(
         .collect();
     let mut explicit_files = FxHashSet::default();
     let mut all_py = Vec::new();
+    let mut ancestor_dirs: Vec<PathBuf> = Vec::new();
     for sroot in search_roots {
+        ancestor_dirs.push(sroot.clone());
         if sroot.is_file() {
             if targets_are_explicit {
                 explicit_files.insert(sroot.clone());
@@ -825,28 +836,22 @@ pub fn audit_and_prune_test_files_scoped(
             }
         }
     }
-    if has_explicit_node_ids {
-        // Also audit applicable `conftest.py` files for process-global hazards.
-        for sroot in targets.iter().map(|t| {
-            let file_part = t.split("::").next().unwrap_or(t);
-            let p = Path::new(file_part);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                root.join(p)
+    // Always audit ancestor `conftest.py` files for narrowed search roots and explicit targets.
+    for sroot in ancestor_dirs {
+        let mut dir = if sroot.is_dir() {
+            Some(sroot.as_path())
+        } else {
+            sroot.parent()
+        };
+        while let Some(d) = dir {
+            let cf = d.join("conftest.py");
+            if cf.is_file() {
+                all_py.push(cf);
             }
-        }) {
-            let mut dir = sroot.parent();
-            while let Some(d) = dir {
-                let cf = d.join("conftest.py");
-                if cf.is_file() {
-                    all_py.push(cf);
-                }
-                if d == root {
-                    break;
-                }
-                dir = d.parent();
+            if d == root {
+                break;
             }
+            dir = d.parent();
         }
     }
     all_py.sort();
@@ -856,6 +861,7 @@ pub fn audit_and_prune_test_files_scoped(
         rel: String,
         is_test: bool,
         is_conftest: bool,
+        has_collection_hook: bool,
         keep_test: bool,
         zero_assert: bool,
         stateful_order_locked: bool,
@@ -900,9 +906,14 @@ pub fn audit_and_prune_test_files_scoped(
                 && (is_explicit_file
                     || crate::lastfailed::matches_pytest_python_files_path(
                         path, &rel, fname, &py_pats,
-                    ));
+                    )
+                    || (doctest_modules && fname != "setup.py" && fname != "__main__.py"));
             let src = read_source(path).ok()?;
             let parsed = parse_module(&src).ok();
+            let has_collection_hook = is_conftest
+                && (src.contains("pytest_collection_modifyitems")
+                    || src.contains("pytest_generate_tests")
+                    || src.contains("pytest_collect_file"));
 
             let zero_assert = parsed
                 .as_ref()
@@ -910,8 +921,8 @@ pub fn audit_and_prune_test_files_scoped(
 
             let mut keep_test = is_test;
 
-            // Never prune explicit `::node_id` selections.
-            if !has_explicit_node_ids {
+            // Never prune explicit `::node_id` selections or when plugins/doctests can alter items.
+            if allow_static_pruning && !has_explicit_node_ids && !doctest_modules {
                 // Static `-m` file-level pruning via module `pytestmark`.
                 if keep_test
                     && let Some(ref mke) = mk_expr
@@ -987,6 +998,7 @@ pub fn audit_and_prune_test_files_scoped(
                 rel,
                 is_test,
                 is_conftest,
+                has_collection_hook,
                 keep_test,
                 zero_assert,
                 stateful_order_locked,
@@ -999,6 +1011,9 @@ pub fn audit_and_prune_test_files_scoped(
         })
         .collect();
 
+    let conftest_alters_collection = audits
+        .iter()
+        .any(|a| a.is_conftest && a.has_collection_hook);
     let mut total_test_files = 0usize;
     let mut surviving_test_files = Vec::new();
     let mut zero_assert_files = Vec::new();
@@ -1033,7 +1048,7 @@ pub fn audit_and_prune_test_files_scoped(
         }
         if a.is_test {
             total_test_files += 1;
-            if a.keep_test {
+            if a.keep_test || conftest_alters_collection {
                 if a.proc_global_hazard {
                     requires_process_isolation = true;
                 }

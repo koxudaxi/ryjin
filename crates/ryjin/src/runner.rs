@@ -156,7 +156,11 @@ pub struct SuiteRunInput<'a> {
     pub allow_pytest_cache: bool,
     pub python_files: Option<&'a [String]>,
     pub testpaths: Option<&'a [String]>,
+    pub norecursedirs_patterns: Option<&'a [String]>,
+    pub configured_ignores: &'a [String],
+    pub configured_ignore_globs: &'a [String],
     pub doctest_modules: bool,
+    pub allow_static_pruning: bool,
     pub default_markexpr: Option<&'a str>,
     pub force_rootdir: Option<&'a Path>,
     pub prev_lastfailed: &'a BTreeSet<String>,
@@ -182,9 +186,15 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     let mut lf_active = false;
     let mut lf_nodeids: Vec<String> = Vec::new();
     let mut all_ignores = cfg.ignores.clone();
-    for ig in input.extra_ignores {
+    for ig in input.extra_ignores.iter().chain(input.configured_ignores) {
         if !all_ignores.contains(ig) {
             all_ignores.push(ig.clone());
+        }
+    }
+    let mut all_ignore_globs = cfg.ignore_globs.clone();
+    for igg in input.configured_ignore_globs {
+        if !all_ignore_globs.contains(igg) {
+            all_ignore_globs.push(igg.clone());
         }
     }
     if input.eff_lf {
@@ -195,7 +205,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             input.prev_lastfailed,
             input.eff_lfnf,
             &all_ignores,
-            &cfg.ignore_globs,
+            &all_ignore_globs,
             input.python_files,
             input.testpaths,
             input.doctest_modules,
@@ -222,12 +232,15 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         input.root,
         &targets,
         &all_ignores,
-        &cfg.ignore_globs,
+        &all_ignore_globs,
         cfg.keyword.as_deref(),
         cfg.markexpr.as_deref(),
         input.default_markexpr,
         input.python_files,
         input.testpaths,
+        input.norecursedirs_patterns,
+        input.doctest_modules,
+        input.allow_static_pruning,
         targets_are_explicit,
     );
     if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {

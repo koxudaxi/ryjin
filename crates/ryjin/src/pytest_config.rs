@@ -9,14 +9,20 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Debug, Clone)]
 pub struct ActivePytestSettings {
     pub active_config_path: Option<PathBuf>,
+    pub invalid_explicit_config: Option<String>,
     pub effective_rootdir: PathBuf,
     pub addopts_tokens: Vec<String>,
     pub python_files: Vec<String>,
     pub testpaths: Option<Vec<String>>,
+    pub norecursedirs_patterns: Vec<String>,
+    pub norecursedirs: globset::GlobSet,
+    pub configured_ignores: Vec<String>,
+    pub configured_ignore_globs: Vec<String>,
     pub default_markexpr: Option<String>,
     pub doctest_active: bool,
     pub doctest_modules: bool,
     pub has_selection_filters: bool,
+    pub has_active_external_plugins: bool,
     pub report_options: ConfiguredReportOptions,
     pub lastfailed_cfg: LastFailedConfig,
     pub scope_key: String,
@@ -249,6 +255,94 @@ fn extract_rootdir_flag(tokens: &[String]) -> Option<String> {
         i += 1;
     }
     found.filter(|s| !s.trim().is_empty())
+}
+
+fn extract_config_file_flag(tokens: &[String]) -> Option<PathBuf> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        if t == "--" {
+            break;
+        }
+        if matches!(t, "-c" | "--config-file") && i + 1 < tokens.len() {
+            found = Some(PathBuf::from(&tokens[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(v) = t
+            .strip_prefix("--config-file=")
+            .or_else(|| t.strip_prefix("-c="))
+        {
+            found = Some(PathBuf::from(v));
+        } else if let Some(v) = t.strip_prefix("-c")
+            && !v.is_empty()
+        {
+            found = Some(PathBuf::from(v));
+        }
+        i += 1;
+    }
+    found
+}
+
+fn extract_ignore_flags(tokens: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut ignores = Vec::new();
+    let mut ignore_globs = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        if t == "--" {
+            break;
+        }
+        if t == "--ignore" && i + 1 < tokens.len() {
+            ignores.push(tokens[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("--ignore=") {
+            ignores.push(v.to_string());
+        } else if t == "--ignore-glob" && i + 1 < tokens.len() {
+            ignore_globs.push(tokens[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(v) = t.strip_prefix("--ignore-glob=") {
+            ignore_globs.push(v.to_string());
+        }
+        i += 1;
+    }
+    (ignores, ignore_globs)
+}
+
+fn has_enabled_external_plugin(tokens: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        if t == "--" {
+            break;
+        }
+        let val = if t == "-p" && i + 1 < tokens.len() {
+            i += 2;
+            Some(tokens[i - 1].as_str())
+        } else if let Some(v) = t.strip_prefix("-p=") {
+            i += 1;
+            Some(v)
+        } else if let Some(v) = t.strip_prefix("-p")
+            && !v.is_empty()
+        {
+            i += 1;
+            Some(v)
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(v) = val {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("no:") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -517,13 +611,26 @@ pub fn resolve_active_settings_with_env_and_rootdir(
     allow_pytest9: bool,
     raw_cli_args: &[String],
 ) -> ActivePytestSettings {
-    let (active_config_path, table, cfg_rootdir) = if let Some(cf) = config_file {
+    let env_toks = pytest_addopts.map(split_words).unwrap_or_default();
+    let env_ov = extract_override_inis(&env_toks);
+    let env_cfg_file = extract_config_file_flag(&env_toks);
+    let effective_config_file: Option<PathBuf> =
+        config_file.map(Path::to_path_buf).or(env_cfg_file);
+
+    let mut invalid_explicit_config: Option<String> = None;
+    let (active_config_path, table, cfg_rootdir) = if let Some(ref cf) = effective_config_file {
         let joined = if cf.is_absolute() {
             cf.to_path_buf()
         } else {
             root.join(cf)
         };
         let full = std::path::absolute(&joined).unwrap_or(joined);
+        if !full.is_file() || std::fs::read(&full).is_err() {
+            invalid_explicit_config = Some(format!(
+                "ERROR: Config file '{}' not found or unreadable. Check your '-c/--config-file' option.",
+                full.display()
+            ));
+        }
         let rootdir = full.parent().unwrap_or(root).to_path_buf();
         let tbl = lastfailed::read_explicit_cfg_table_mode(root, &full, allow_pytest9);
         (Some(full), tbl, rootdir)
@@ -531,9 +638,6 @@ pub fn resolve_active_settings_with_env_and_rootdir(
         let (path, tbl) = lastfailed::read_active_cfg_path_and_table_mode(root, allow_pytest9);
         (path, tbl, root.to_path_buf())
     };
-
-    let env_toks = pytest_addopts.map(split_words).unwrap_or_default();
-    let env_ov = extract_override_inis(&env_toks);
 
     let ov_addopts = cli_override_ini
         .iter()
@@ -560,6 +664,13 @@ pub fn resolve_active_settings_with_env_and_rootdir(
 
     let mut addopts_tokens = cfg_addopts_toks;
     addopts_tokens.extend(env_toks);
+    let (configured_ignores, configured_ignore_globs) = extract_ignore_flags(&addopts_tokens);
+    let has_env_plugins = std::env::var("PYTEST_PLUGINS")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_active_external_plugins = has_env_plugins
+        || has_enabled_external_plugin(&addopts_tokens)
+        || has_enabled_external_plugin(raw_cli_args);
 
     let cli_rootdir = forced_rootdir
         .map(Path::to_path_buf)
@@ -587,6 +698,24 @@ pub fn resolve_active_settings_with_env_and_rootdir(
             .and_then(|t| read_table_string_list(t, "python_files"))
     })
     .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
+
+    let norecursedirs_patterns = effective_ini_list(
+        table.as_ref(),
+        &cfg_addopts_ov,
+        &env_ov,
+        cli_override_ini,
+        "norecursedirs",
+    )
+    .filter(|v| !v.is_empty())
+    .unwrap_or_else(|| {
+        [
+            ".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    });
+    let norecursedirs = crate::collector::build_norecursedirs_globset(&norecursedirs_patterns);
 
     let raw_testpaths = effective_ini_list(
         table.as_ref(),
@@ -638,7 +767,7 @@ pub fn resolve_active_settings_with_env_and_rootdir(
         ctrf,
     };
 
-    let lastfailed_cfg = if let Some(cf) = config_file {
+    let lastfailed_cfg = if let Some(ref cf) = effective_config_file {
         lastfailed::read_config_from_explicit_file_mode(
             root,
             cf,
@@ -653,12 +782,21 @@ pub fn resolve_active_settings_with_env_and_rootdir(
     let mut hasher = blake3::Hasher::new();
     if let Some(ref p) = active_config_path {
         hasher.update(p.to_string_lossy().as_bytes());
+        hasher.update(b"\x1e");
+        if let Ok(bytes) = std::fs::read(p) {
+            hasher.update(&bytes);
+        }
     }
     hasher.update(b"\0");
     hasher.update(effective_rootdir.to_string_lossy().as_bytes());
     hasher.update(b"\0");
     for pf in &python_files {
         hasher.update(pf.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(b"\0");
+    for nr in &norecursedirs_patterns {
+        hasher.update(nr.as_bytes());
         hasher.update(b"\n");
     }
     hasher.update(b"\0");
@@ -717,14 +855,20 @@ pub fn resolve_active_settings_with_env_and_rootdir(
 
     ActivePytestSettings {
         active_config_path,
+        invalid_explicit_config,
         effective_rootdir,
         addopts_tokens,
         python_files,
         testpaths,
+        norecursedirs_patterns,
+        norecursedirs,
+        configured_ignores,
+        configured_ignore_globs,
         default_markexpr,
         doctest_active,
         doctest_modules,
         has_selection_filters,
+        has_active_external_plugins,
         report_options,
         lastfailed_cfg,
         scope_key,
@@ -789,7 +933,15 @@ pub fn plan_last_failed_scoped(
             Some((f, s)) => (f, format!("::{s}")),
             None => (norm.as_str(), String::new()),
         };
-        let abs_file = std::path::absolute(lf_root.join(rel)).unwrap_or_else(|_| lf_root.join(rel));
+        let mut abs_file =
+            std::path::absolute(lf_root.join(rel)).unwrap_or_else(|_| lf_root.join(rel));
+        if !abs_file.is_file() && !same_dir(lf_root, invocation_root) {
+            let inv_cand = std::path::absolute(invocation_root.join(rel))
+                .unwrap_or_else(|_| invocation_root.join(rel));
+            if inv_cand.is_file() {
+                abs_file = inv_cand;
+            }
+        }
         if !abs_file.is_file() {
             continue;
         }
@@ -809,11 +961,30 @@ pub fn plan_last_failed_scoped(
                 continue;
             };
             let fname = abs_file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let exact_testpath_file = testpaths.is_some_and(|tps| {
+                tps.iter().any(|raw| {
+                    let tp = raw.trim().trim_start_matches("./").trim_end_matches('/');
+                    tp == inv_rel
+                })
+            });
             crate::affected::rel_in_testpaths(&inv_rel, testpaths)
-                && (lastfailed::matches_pytest_python_files_path(
-                    &abs_file, &inv_rel, fname, py_pats,
-                ) || (doctest_modules && fname != "setup.py" && fname != "__main__.py"))
+                && (exact_testpath_file
+                    || lastfailed::matches_pytest_python_files_path(
+                        &abs_file, &inv_rel, fname, py_pats,
+                    )
+                    || (doctest_modules && fname != "setup.py" && fname != "__main__.py"))
         } else {
+            let inv_rel_opt = abs_file
+                .strip_prefix(&inv_abs)
+                .ok()
+                .or_else(|| {
+                    inv_canon
+                        .as_deref()
+                        .zip(abs_canon.as_deref())
+                        .and_then(|(ic, ac)| ac.strip_prefix(ic).ok())
+                })
+                .map(|r| r.to_string_lossy().replace('\\', "/"));
+            let fname = abs_file.file_name().and_then(|n| n.to_str()).unwrap_or("");
             resolved_targets.iter().any(|(t_abs, t_suf)| {
                 let t_canon = std::fs::canonicalize(t_abs).ok();
                 let same_file = abs_file == *t_abs
@@ -821,11 +992,18 @@ pub fn plan_last_failed_scoped(
                         .as_deref()
                         .zip(t_canon.as_deref())
                         .is_some_and(|(a, b)| a == b);
-                let inside_dir = abs_file.starts_with(t_abs)
-                    || abs_canon
-                        .as_deref()
-                        .zip(t_canon.as_deref())
-                        .is_some_and(|(a, b)| a.starts_with(b));
+                let inside_dir = t_abs.is_dir()
+                    && (abs_file.starts_with(t_abs)
+                        || abs_canon
+                            .as_deref()
+                            .zip(t_canon.as_deref())
+                            .is_some_and(|(a, b)| a.starts_with(b)));
+                let dir_descendant_ok = inside_dir
+                    && inv_rel_opt.as_deref().is_some_and(|inv_rel| {
+                        lastfailed::matches_pytest_python_files_path(
+                            &abs_file, inv_rel, fname, py_pats,
+                        ) || (doctest_modules && fname != "setup.py" && fname != "__main__.py")
+                    });
                 match t_suf {
                     Some(ts) => {
                         same_file
@@ -834,7 +1012,7 @@ pub fn plan_last_failed_scoped(
                                     .strip_prefix(ts.as_str())
                                     .is_some_and(|r| r.starts_with("::") || r.starts_with('[')))
                     }
-                    None => same_file || inside_dir,
+                    None => same_file || dir_descendant_ok,
                 }
             })
         };
