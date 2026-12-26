@@ -278,7 +278,18 @@ def test_action_cache_partitions_by_python_identity_and_runner_supports_py39(
     ws_py.chmod(0o755)
     monkeypatch.chdir(member)
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
-    assert py_id._candidate_python("") == str(ws_py.resolve())
+    assert py_id._candidate_python("tests/") == str(ws_py.resolve())
+    # Install-only invocations must not select or execute checkout-local interpreters.
+    local_py = member / ".venv" / "bin" / "python"
+    local_py.parent.mkdir(parents=True)
+    local_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    local_py.chmod(0o755)
+    assert py_id._candidate_python("--cov") == str(local_py.resolve())
+    install_only_cand = py_id._candidate_python("")
+    assert install_only_cand != str(local_py.resolve())
+    assert install_only_cand != str(ws_py.resolve())
+    monkeypatch.setenv("VIRTUAL_ENV", str(member / ".venv"))
+    assert py_id._candidate_python("") != str(local_py.resolve())
 
 
 def test_installer_detects_musl_loader_bytes(tmp_path: Path) -> None:

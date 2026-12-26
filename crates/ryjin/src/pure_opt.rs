@@ -647,6 +647,26 @@ pub fn audit_and_prune_test_files_with_opts(
     keyword: Option<&str>,
     markexpr: Option<&str>,
 ) -> PruneAuditSummary {
+    audit_and_prune_test_files_full(
+        root,
+        targets,
+        ignores,
+        ignore_globs,
+        keyword,
+        markexpr,
+        None,
+    )
+}
+
+pub fn audit_and_prune_test_files_full(
+    root: &Path,
+    targets: &[String],
+    ignores: &[String],
+    ignore_globs: &[String],
+    keyword: Option<&str>,
+    markexpr: Option<&str>,
+    python_files: Option<&[String]>,
+) -> PruneAuditSummary {
     let t0 = Instant::now();
     let norecurse = read_norecursedirs(root);
     let effective_mark = markexpr
@@ -690,29 +710,23 @@ pub fn audit_and_prune_test_files_with_opts(
         .map(|ig| ig.trim_end_matches('/').replace('\\', "/"))
         .filter(|ig| !ig.is_empty())
         .collect();
-    let ignore_glob_set = {
-        let mut b = globset::GlobSetBuilder::new();
-        for g in ignore_globs {
+    // Match pytest's `fnmatch.fnmatch(str(collection_path), pattern)` semantics rather than
+    // globset's recursive `**/` behavior.
+    let abs_ignore_globs: Vec<String> = ignore_globs
+        .iter()
+        .filter_map(|g| {
             let trimmed = g.trim();
             if trimmed.is_empty() {
-                continue;
+                return None;
             }
             let abs_pat = if Path::new(trimmed).is_absolute() {
                 PathBuf::from(trimmed)
             } else {
                 std::path::absolute(root.join(trimmed)).unwrap_or_else(|_| root.join(trimmed))
-            }
-            .to_string_lossy()
-            .replace('\\', "/");
-            if let Ok(gl) = globset::GlobBuilder::new(&abs_pat)
-                .literal_separator(false)
-                .build()
-            {
-                b.add(gl);
-            }
-        }
-        b.build().ok()
-    };
+            };
+            Some(abs_pat.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
     let mut explicit_files = FxHashSet::default();
     let mut all_py = Vec::new();
     for sroot in search_roots {
@@ -724,7 +738,7 @@ pub fn audit_and_prune_test_files_with_opts(
         let root_c = root.to_path_buf();
         let norec_c = norecurse.clone();
         let norm_ignores_c = norm_ignores.clone();
-        let ig_glob_c = ignore_glob_set.clone();
+        let ig_globs_c = abs_ignore_globs.clone();
         let walker = WalkBuilder::new(&sroot)
             .hidden(false)
             .git_ignore(true)
@@ -748,7 +762,9 @@ pub fn audit_and_prune_test_files_with_opts(
                     && (norm_ignores_c
                         .iter()
                         .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
-                        || ig_glob_c.as_ref().is_some_and(|gs| gs.is_match(&p_posix)))
+                        || ig_globs_c
+                            .iter()
+                            .any(|pat| crate::lastfailed::fnmatch_str(pat, &p_posix)))
                 {
                     return false;
                 }
@@ -802,8 +818,11 @@ pub fn audit_and_prune_test_files_with_opts(
         has_async_tests: bool,
     }
 
-    let py_pats = crate::lastfailed::read_active_python_files(root)
-        .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
+    let py_pats: Vec<String> = match python_files {
+        Some(pats) => pats.to_vec(),
+        None => crate::lastfailed::read_active_python_files(root)
+            .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
+    };
     let audits: Vec<FileAudit> = all_py
         .par_iter()
         .filter_map(|path| {
@@ -814,20 +833,26 @@ pub fn audit_and_prune_test_files_with_opts(
                 .replace('\\', "/");
             let p_posix = path.to_string_lossy().replace('\\', "/");
             let fname = path.file_name()?.to_str()?;
+            let is_explicit_file = explicit_files.contains(path);
             if !has_explicit_node_ids
-                && !explicit_files.contains(path)
+                && !is_explicit_file
                 && (norm_ignores
                     .iter()
                     .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
-                    || ignore_glob_set
-                        .as_ref()
-                        .is_some_and(|gs| gs.is_match(&p_posix)))
+                    || abs_ignore_globs
+                        .iter()
+                        .any(|pat| crate::lastfailed::fnmatch_str(pat, &p_posix)))
             {
                 return None;
             }
             let is_conftest = fname == "conftest.py";
+            // Explicitly targeted files are always collected by pytest regardless of python_files,
+            // so always audit them for process-global hazards.
             let is_test = !is_conftest
-                && crate::lastfailed::matches_pytest_python_files(&rel, fname, &py_pats);
+                && (is_explicit_file
+                    || crate::lastfailed::matches_pytest_python_files_path(
+                        path, &rel, fname, &py_pats,
+                    ));
             let src = read_source(path).ok()?;
             let parsed = parse_module(&src).ok();
 

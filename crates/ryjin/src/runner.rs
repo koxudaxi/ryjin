@@ -9,7 +9,7 @@ use crate::progress::ProgressRenderer;
 use crate::pure_opt;
 use crate::reports;
 use anyhow::{Result, bail};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -36,6 +36,18 @@ pub fn extract_cov_file_lines(resp: &Value) -> FxHashMap<String, Vec<u32>> {
                     .filter_map(|x| x.as_u64().map(|n| n as u32))
                     .collect();
                 out.insert(k.clone(), lines);
+            }
+        }
+    }
+    out
+}
+
+pub fn extract_collected_test_files(resp: &Value) -> FxHashSet<String> {
+    let mut out = FxHashSet::default();
+    if let Some(arr) = resp["collected_test_files"].as_array() {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                out.insert(s.to_string());
             }
         }
     }
@@ -139,6 +151,9 @@ pub struct SuiteRunInput<'a> {
     pub emit_test_cases: bool,
     pub track_dyn_reach: bool,
     pub cache_dir: &'a str,
+    pub allow_pytest_cache: bool,
+    pub python_files: Option<&'a [String]>,
+    pub force_rootdir: Option<&'a Path>,
     pub prev_lastfailed: &'a BTreeSet<String>,
     pub error_context: &'a str,
 }
@@ -191,13 +206,14 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         }
     }
 
-    let audit = pure_opt::audit_and_prune_test_files_with_opts(
+    let audit = pure_opt::audit_and_prune_test_files_full(
         input.root,
         &targets,
         &all_ignores,
         &cfg.ignore_globs,
         cfg.keyword.as_deref(),
         cfg.markexpr.as_deref(),
+        input.python_files,
     );
     if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
         return Ok(SuiteRunOutcome::PrunedAll {
@@ -254,6 +270,9 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     let shard_val = cfg.shard.map(|(m, n)| json!([m, n]));
     let progress_enabled = cfg.progress.is_enabled(cfg.llm);
 
+    let caller_disable_autoload = std::env::var("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+        .ok()
+        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false"));
     let mut req_payload = json!({
         "cmd": "run",
         "targets": effective_targets,
@@ -270,10 +289,12 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         "deselect": cfg.deselect,
         "basetemp": resolved_basetemp,
         "config_file": resolved_config_file,
+        "rootdir": input.force_rootdir.map(|p| p.to_string_lossy().into_owned()),
         "disable_warnings": cfg.disable_warnings,
         "import_mode": cfg.import_mode,
         "dist": cfg.dist,
         "plugins": cfg.plugins,
+        "disable_plugin_autoload": caller_disable_autoload,
         "override_ini": cfg.override_ini,
         "warnings": cfg.warnings,
         "zero_assert_files": audit.zero_assert_files,
@@ -344,11 +365,12 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         bail!("{}: {resp}", input.error_context);
     }
     if !resp["timed_out"].as_bool().unwrap_or(false) {
-        lastfailed::save_lastfailed_from_response(
+        lastfailed::save_lastfailed_from_response_with_opts(
             input.root,
             input.cache_dir,
             input.prev_lastfailed,
             &resp,
+            input.allow_pytest_cache,
         )?;
     }
     let plan_cache_hit = resp["plan_cache_hit"].as_bool().unwrap_or(false);

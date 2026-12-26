@@ -7,6 +7,10 @@ use crate::daemon;
 use crate::lastfailed;
 use crate::pure_opt::{self, EarlyCutoffOutcome};
 use crate::runner::{self, SuiteRunInput, SuiteRunOutcome};
+use crate::uv_workspace_rebase::{
+    normalize_target_against_root, prefix_rel_path, rebase_deselect_for_member,
+    rebase_ignores_for_member, rebase_probes_for_member,
+};
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde_json::{Value, json};
@@ -57,6 +61,7 @@ pub struct WorkspaceExecParams<'a> {
 pub struct WorkspacePlanItem {
     pub member: WorkspaceMember,
     pub targets: Vec<String>,
+    pub explicit_member_dir: bool,
     pub pending_green: Vec<(String, String)>,
     pub graph_ms: f64,
     pub can_record_member_green: bool,
@@ -213,6 +218,40 @@ struct DiscoveredWorkspace {
     py_file_pats: Vec<String>,
 }
 
+fn collect_excluded_dirs(
+    ws_root: &Path,
+    dir: &Path,
+    max_depth: usize,
+    exc_set: &GlobSet,
+    out: &mut Vec<String>,
+) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if WORKSPACE_SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(ws_root) else {
+            continue;
+        };
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        if exc_set.is_match(&rel_posix) {
+            out.push(rel_posix);
+            continue;
+        }
+        collect_excluded_dirs(ws_root, &path, max_depth - 1, exc_set, out);
+    }
+}
+
 pub fn discover_uv_workspace_for_run(
     root: &Path,
     explicit_paths: &[String],
@@ -220,7 +259,7 @@ pub fn discover_uv_workspace_for_run(
     python: Option<&Path>,
 ) -> Result<Option<Vec<WorkspaceMember>>> {
     Ok(
-        discover_uv_workspace_internal(root, explicit_paths, override_ini, python)?
+        discover_uv_workspace_internal(root, explicit_paths, None, override_ini, python)?
             .map(|dw| dw.members),
     )
 }
@@ -228,6 +267,7 @@ pub fn discover_uv_workspace_for_run(
 fn discover_uv_workspace_internal(
     root: &Path,
     explicit_paths: &[String],
+    config_file: Option<&Path>,
     override_ini: &[String],
     python: Option<&Path>,
 ) -> Result<Option<DiscoveredWorkspace>> {
@@ -302,10 +342,8 @@ fn discover_uv_workspace_internal(
     }
     members.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let descendant_rels: Vec<String> = members.iter().map(|m| m.rel_path.clone()).collect();
-    let allow_toml = lastfailed::python_supports_pytest_toml(root, python);
     let py_file_pats =
-        lastfailed::read_active_python_files_with_overrides(root, override_ini, allow_toml)
-            .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
+        lastfailed::read_active_python_files_for_runner(root, config_file, override_ini, python);
     let explicit_root_target = explicit_paths.iter().any(|raw| {
         let path_part = raw.split_once("::").map_or(raw.as_str(), |(a, _)| a);
         let norm = normalize_target_against_root(root, path_part);
@@ -322,10 +360,15 @@ fn discover_uv_workspace_internal(
     {
         let (name, deps) = parse_member_metadata(root);
         let mut root_ignores = descendant_rels;
-        for pat in &exclude_pats {
-            let norm = pat.trim().trim_end_matches('/').replace('\\', "/");
-            if !norm.is_empty() && !root_ignores.contains(&norm) {
-                root_ignores.push(norm);
+        if !exclude_pats.is_empty() {
+            let mut matched_excluded = Vec::new();
+            collect_excluded_dirs(root, root, 64, &exc_set, &mut matched_excluded);
+            matched_excluded.sort();
+            matched_excluded.dedup();
+            for ex in matched_excluded {
+                if !root_ignores.contains(&ex) {
+                    root_ignores.push(ex);
+                }
             }
         }
         members.insert(
@@ -395,105 +438,13 @@ fn root_has_own_tests(
                 .ok()
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|| name.clone());
-            if lastfailed::matches_pytest_python_files(&rel_posix, &name, py_file_pats) {
+            if lastfailed::matches_pytest_python_files_path(&path, &rel_posix, &name, py_file_pats)
+            {
                 return true;
             }
         }
     }
     false
-}
-
-fn rebase_probes_for_member(ws_root: &Path, probes: &[String]) -> Vec<String> {
-    probes
-        .iter()
-        .map(|raw| {
-            let spec = raw.trim();
-            if let Some((left, right)) = spec.rsplit_once(':')
-                && !right.is_empty()
-                && right.bytes().all(|b| b.is_ascii_digit())
-                && !Path::new(left).is_absolute()
-            {
-                let abs = ws_root.join(left);
-                let norm = std::path::absolute(&abs).unwrap_or(abs);
-                format!("{}:{right}", norm.display())
-            } else {
-                raw.clone()
-            }
-        })
-        .collect()
-}
-
-fn target_covered_by_ignore(target_file: &str, ignore_rel: &str) -> bool {
-    target_file == ignore_rel || target_file.starts_with(&format!("{ignore_rel}/"))
-}
-
-fn rebase_ignores_for_member(
-    ws_root: &Path,
-    member: &WorkspaceMember,
-    ignores: &[String],
-    explicit_targets: &[String],
-) -> Option<Vec<String>> {
-    let target_files: Vec<String> = explicit_targets
-        .iter()
-        .map(|t| {
-            let f = t.split_once("::").map_or(t.as_str(), |(a, _)| a);
-            normalize_target_against_root(&member.root, f)
-        })
-        .collect();
-    let has_targets = !target_files.is_empty();
-    let mut out = Vec::new();
-    for raw in ignores {
-        let norm = normalize_target_against_root(ws_root, raw);
-        if norm.is_empty() || norm == "." {
-            if !has_targets {
-                return None;
-            }
-            continue;
-        }
-        if member.rel_path == "." {
-            if !target_files
-                .iter()
-                .any(|tf| target_covered_by_ignore(tf, &norm))
-            {
-                out.push(norm);
-            }
-        } else if norm == member.rel_path || member.rel_path.starts_with(&format!("{norm}/")) {
-            if !has_targets {
-                return None;
-            }
-        } else if let Some(rest) = norm.strip_prefix(&format!("{}/", member.rel_path)) {
-            if !target_files
-                .iter()
-                .any(|tf| target_covered_by_ignore(tf, rest))
-            {
-                out.push(rest.to_string());
-            }
-        } else if Path::new(&norm).is_absolute() {
-            out.push(norm);
-        }
-    }
-    Some(out)
-}
-
-fn normalize_target_against_root(ws_root: &Path, raw_path_part: &str) -> String {
-    let p = Path::new(raw_path_part);
-    let stripped = if p.is_absolute() {
-        if let Ok(rel) = p.strip_prefix(ws_root) {
-            rel.to_string_lossy().into_owned()
-        } else if let Ok(canon_root) = std::fs::canonicalize(ws_root)
-            && let Ok(rel) = p.strip_prefix(&canon_root)
-        {
-            rel.to_string_lossy().into_owned()
-        } else {
-            return raw_path_part.replace('\\', "/");
-        }
-    } else {
-        raw_path_part.to_string()
-    };
-    stripped
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .replace('\\', "/")
 }
 
 pub fn route_paths_to_members(
@@ -513,11 +464,25 @@ pub fn route_paths_to_members_with_opts(
     exc_set: &GlobSet,
     py_pats: &[String],
 ) -> Vec<(usize, Vec<String>)> {
+    route_paths_to_members_detailed(ws_root, members, paths, exc_set, py_pats)
+        .into_iter()
+        .map(|(i, targets, _)| (i, targets))
+        .collect()
+}
+
+pub(crate) fn route_paths_to_members_detailed(
+    ws_root: &Path,
+    members: &[WorkspaceMember],
+    paths: &[String],
+    exc_set: &GlobSet,
+    py_pats: &[String],
+) -> Vec<(usize, Vec<String>, bool)> {
     if paths.is_empty() {
-        return (0..members.len()).map(|i| (i, Vec::new())).collect();
+        return (0..members.len()).map(|i| (i, Vec::new(), false)).collect();
     }
     let root_idx = members.iter().position(|m| m.rel_path == ".");
     let mut routed: BTreeMap<usize, Option<Vec<String>>> = BTreeMap::new();
+    let mut explicit_dirs: BTreeSet<usize> = BTreeSet::new();
     let add_target = |map: &mut BTreeMap<usize, Option<Vec<String>>>,
                       idx: usize,
                       target: String| match map.get_mut(&idx) {
@@ -547,6 +512,7 @@ pub fn route_paths_to_members_with_opts(
             }
             if norm == m.rel_path {
                 routed.insert(idx, None);
+                explicit_dirs.insert(idx);
                 matched_inside_descendant = true;
             } else if let Some(rest) = norm.strip_prefix(&format!("{}/", m.rel_path)) {
                 let target = match node_suffix {
@@ -585,7 +551,13 @@ pub fn route_paths_to_members_with_opts(
     }
     routed
         .into_iter()
-        .map(|(idx, targets)| (idx, targets.unwrap_or_default()))
+        .map(|(idx, targets)| {
+            (
+                idx,
+                targets.unwrap_or_default(),
+                explicit_dirs.contains(&idx),
+            )
+        })
         .collect()
 }
 
@@ -619,17 +591,6 @@ pub fn expand_reverse_dependents(
         }
     }
     visited
-}
-
-fn prefix_rel_path(member_rel: &str, raw: &str) -> String {
-    if raw.is_empty() || raw.starts_with('<') || Path::new(raw).is_absolute() {
-        return raw.to_string();
-    }
-    let norm = raw.replace('\\', "/");
-    if member_rel.is_empty() || member_rel == "." {
-        return norm;
-    }
-    format!("{member_rel}/{norm}")
 }
 
 fn merge_member_response(member_rel: &str, part: &Value, agg: &mut Value) {
@@ -780,6 +741,14 @@ fn merge_member_response(member_rel: &str, part: &Value, agg: &mut Value) {
             }
         }
     }
+    if let Some(arr) = part["collected_test_files"].as_array() {
+        let out = agg["collected_test_files"].as_array_mut().unwrap();
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                out.push(json!(prefix_rel_path(member_rel, s)));
+            }
+        }
+    }
 }
 
 pub fn stop_workspace_daemons(root: &Path, python: Option<&Path>) -> usize {
@@ -820,8 +789,13 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         members,
         exc_set,
         py_file_pats,
-    }) =
-        discover_uv_workspace_internal(root, &cfg.paths, &cfg.override_ini, cfg.python.as_deref())?
+    }) = discover_uv_workspace_internal(
+        root,
+        &cfg.paths,
+        cfg.config_file.as_deref(),
+        &cfg.override_ini,
+        cfg.python.as_deref(),
+    )?
     else {
         return Ok(None);
     };
@@ -870,6 +844,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 plan_items.push(WorkspacePlanItem {
                     member: m,
                     targets: Vec::new(),
+                    explicit_member_dir: false,
                     pending_green: Vec::new(),
                     graph_ms: 0.0,
                     can_record_member_green: false,
@@ -901,8 +876,17 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                         computed_hashes,
                         ..
                     } => {
-                        let mut aff =
-                            affected::compute_affected_tests(&m.root, &semantically_changed)?;
+                        let m_py_files = lastfailed::read_active_python_files_for_runner(
+                            &m.root,
+                            cfg.config_file.as_deref(),
+                            &cfg.override_ini,
+                            cfg.python.as_deref(),
+                        );
+                        let mut aff = affected::compute_affected_tests_with_patterns(
+                            &m.root,
+                            &semantically_changed,
+                            Some(&m_py_files),
+                        )?;
                         if !m.extra_ignores.is_empty() {
                             aff.affected_test_files.retain(|tf| {
                                 !m.extra_ignores
@@ -962,6 +946,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 plan_items.push(WorkspacePlanItem {
                     member: m,
                     targets,
+                    explicit_member_dir: false,
                     pending_green: seed_hashes.remove(&idx).unwrap_or_default(),
                     graph_ms: total_graph_ms,
                     can_record_member_green: allow_green_hash_record
@@ -971,12 +956,13 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             }
         }
     } else {
-        for (idx, targets) in
-            route_paths_to_members_with_opts(root, &members, &cfg.paths, &exc_set, &py_file_pats)
+        for (idx, targets, explicit_member_dir) in
+            route_paths_to_members_detailed(root, &members, &cfg.paths, &exc_set, &py_file_pats)
         {
             plan_items.push(WorkspacePlanItem {
                 member: members[idx].clone(),
                 targets,
+                explicit_member_dir,
                 pending_green: Vec::new(),
                 graph_ms: 0.0,
                 can_record_member_green: false,
@@ -1020,6 +1006,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         "timed_out": false,
         "maxfail_reached": false,
         "cleared_lastfailed": [],
+        "collected_test_files": [],
         "phase_durations": [],
         "hidden_durations": 0,
         "workspace_members": [],
@@ -1039,8 +1026,16 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             break;
         }
         let m = &item.member;
-        let Some(rebased_ignores) = rebase_ignores_for_member(root, m, &cfg.ignores, &item.targets)
-        else {
+        let Some(rebased_ignores) = rebase_ignores_for_member(
+            root,
+            m,
+            &cfg.ignores,
+            &item.targets,
+            item.explicit_member_dir,
+        ) else {
+            continue;
+        };
+        let Some(rebased_deselect) = rebase_deselect_for_member(root, m, &cfg.deselect) else {
             continue;
         };
         let mut member_cfg = cfg.clone();
@@ -1078,35 +1073,24 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             };
             member_cfg.basetemp = Some(base.join(slug));
         }
-        member_cfg.deselect = cfg
-            .deselect
-            .iter()
-            .filter_map(|raw| {
-                let (p, suf) = raw
-                    .split_once("::")
-                    .map_or((raw.as_str(), None), |(a, b)| (a, Some(b)));
-                let norm = normalize_target_against_root(root, p);
-                if m.rel_path == "." {
-                    Some(raw.clone())
-                } else {
-                    norm.strip_prefix(&format!("{}/", m.rel_path))
-                        .map(|rest| match suf {
-                            Some(s) => format!("{rest}::{s}"),
-                            None => rest.to_string(),
-                        })
-                }
-            })
-            .collect();
+        member_cfg.deselect = rebased_deselect;
         member_cfg.probes = rebase_probes_for_member(root, &cfg.probes);
-        let lf_opts = lastfailed::read_config_for_runner(
-            &m.root,
-            &member_cfg.override_ini,
-            member_cfg.python.as_deref(),
-        );
+        let lf_opts = if let Some(ref cf) = member_cfg.config_file {
+            lastfailed::read_config_from_explicit_file(&m.root, cf, &member_cfg.override_ini)
+        } else {
+            lastfailed::read_config_for_runner(
+                &m.root,
+                &member_cfg.override_ini,
+                member_cfg.python.as_deref(),
+            )
+        };
+        let allow_pytest_cache =
+            !lastfailed::is_cacheprovider_disabled(&lf_opts, &member_cfg.plugins);
         if member_cfg.cache_clear || lf_opts.cache_clear {
-            lastfailed::clear_caches(&m.root, &lf_opts.cache_dir);
+            lastfailed::clear_caches_with_opts(&m.root, &lf_opts.cache_dir, allow_pytest_cache);
         }
-        let prev_lf = lastfailed::load_lastfailed(&m.root, &lf_opts.cache_dir);
+        let prev_lf =
+            lastfailed::load_lastfailed_with_opts(&m.root, &lf_opts.cache_dir, allow_pytest_cache);
         let member_eff_lfnf =
             member_cfg
                 .last_failed_no_failures
@@ -1123,6 +1107,14 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 l.saturating_sub(accum_failed)
             }
         });
+        let member_py_files = lastfailed::read_active_python_files_for_runner(
+            &m.root,
+            member_cfg.config_file.as_deref(),
+            &member_cfg.override_ini,
+            member_cfg.python.as_deref(),
+        );
+        let force_rootdir =
+            (member_cfg.config_file.is_some() && m.rel_path != ".").then_some(m.root.as_path());
         let err_ctx = format!("Worker error in workspace member `{}`", m.rel_path);
         let outcome = runner::execute_single_suite(&SuiteRunInput {
             root: &m.root,
@@ -1139,6 +1131,9 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             emit_test_cases,
             track_dyn_reach: cfg.cov || !changed_files.is_empty(),
             cache_dir: &lf_opts.cache_dir,
+            allow_pytest_cache,
+            python_files: Some(&member_py_files),
+            force_rootdir,
             prev_lastfailed: &prev_lf,
             error_context: &err_ctx,
         })?;

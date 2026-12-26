@@ -2,7 +2,7 @@
 
 use crate::cli::RunConfig;
 use anyhow::{Result, bail};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 pub enum ExtendedFlagResult {
     Matched,
@@ -50,8 +50,9 @@ pub fn parse_cov_context(raw: &str) -> Result<String> {
     }
 }
 
-/// Return true only for plugin arguments that require single-process pytest passthrough
-/// (IDE runners and interactive terminal UI formatters).
+/// Return true for plugin arguments that require single-process pytest passthrough
+/// (IDE runners, interactive terminal UI formatters, and explicitly requested
+/// consolidated plugins whose CLI options conflict with native execution).
 pub fn is_passthrough_plugin_arg(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with("no:") {
@@ -72,9 +73,120 @@ pub fn is_passthrough_plugin_arg(raw: &str) -> bool {
             | "pytest_tldr"
             | "icdiff"
             | "pytest_icdiff"
+            | "cov"
+            | "pytest_cov"
+            | "xdist"
+            | "pytest_xdist"
+            | "rerunfailures"
+            | "pytest_rerunfailures"
+            | "flaky"
+            | "split"
+            | "pytest_split"
+            | "randomly"
+            | "pytest_randomly"
     ) || norm.contains("teamcity")
         || norm.contains("_jb_")
         || norm.contains("jetbrains")
+}
+
+/// Return true when `-p no:cacheprovider` remains active after applying all plugin entries in order.
+pub fn plugins_disable_cacheprovider(plugins: &[String], initial: bool) -> bool {
+    let mut disabled = initial;
+    for raw in plugins {
+        let trimmed = raw.trim();
+        if let Some(name) = trimmed.strip_prefix("no:") {
+            let norm = name.trim().to_ascii_lowercase().replace('-', "_");
+            let top = norm.split('.').next().unwrap_or(norm.as_str());
+            if matches!(top, "cacheprovider" | "pytest_cacheprovider") {
+                disabled = true;
+            }
+        } else if !trimmed.is_empty() {
+            let norm = trimmed.to_ascii_lowercase().replace('-', "_");
+            let top = norm.split('.').next().unwrap_or(norm.as_str());
+            if matches!(top, "cacheprovider" | "pytest_cacheprovider") {
+                disabled = false;
+            }
+        }
+    }
+    disabled
+}
+
+fn resolve_real_with_tail(path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            let mut out = real;
+            for part in tail.into_iter().rev() {
+                if part == Component::CurDir.as_os_str() || part.is_empty() {
+                    continue;
+                }
+                if part == Component::ParentDir.as_os_str() {
+                    out.pop();
+                } else {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        match cur.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                if !cur.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Validate `--basetemp` against the project root and current working directory
+/// (including symlinked ancestors) before any worker or member subdirectories
+/// are appended, then recreate it cleanly.
+pub fn validate_and_prepare_basetemp(root: &Path, raw_bt: &Path) -> Result<PathBuf> {
+    if raw_bt.as_os_str().is_empty() {
+        bail!(
+            "basetemp must not be empty, the current working directory or any parent directory of it"
+        );
+    }
+    let joined = if raw_bt.is_absolute() {
+        raw_bt.to_path_buf()
+    } else {
+        root.join(raw_bt)
+    };
+    let abs_bt = std::path::absolute(&joined).unwrap_or(joined);
+    let bt_real = resolve_real_with_tail(&abs_bt);
+    let root_real = resolve_real_with_tail(root);
+    let cwd_real = std::env::current_dir()
+        .ok()
+        .map(|c| resolve_real_with_tail(&c));
+    if bt_real == root_real
+        || root_real.starts_with(&bt_real)
+        || cwd_real
+            .as_ref()
+            .is_some_and(|c| bt_real == *c || c.starts_with(&bt_real))
+    {
+        bail!(
+            "basetemp `{}` must not be empty, the current working directory or any parent directory of it",
+            raw_bt.display()
+        );
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&abs_bt) {
+        if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(&abs_bt)?;
+        } else {
+            std::fs::remove_file(&abs_bt)?;
+        }
+    }
+    std::fs::create_dir_all(&abs_bt)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&abs_bt, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(abs_bt)
 }
 
 pub fn try_parse_extended_flag(
@@ -85,8 +197,7 @@ pub fn try_parse_extended_flag(
 ) -> Result<ExtendedFlagResult> {
     match arg {
         "--cov-branch" => {
-            cfg.cov_branch = true;
-            return Ok(ExtendedFlagResult::Matched);
+            return Ok(ExtendedFlagResult::Passthrough);
         }
         "--cov-config" => {
             cfg.cov_config = Some(PathBuf::from(next_val(raw, i, arg)?));
@@ -101,8 +212,8 @@ pub fn try_parse_extended_flag(
             return Ok(ExtendedFlagResult::Matched);
         }
         "--cov-context" => {
-            cfg.cov_context = Some(parse_cov_context(next_val(raw, i, arg)?)?);
-            return Ok(ExtendedFlagResult::Matched);
+            let _ = next_val(raw, i, arg)?;
+            return Ok(ExtendedFlagResult::Passthrough);
         }
         "--disable-warnings" | "--disable-pytest-warnings" => {
             cfg.disable_warnings = true;
@@ -129,7 +240,11 @@ pub fn try_parse_extended_flag(
             return Ok(ExtendedFlagResult::Matched);
         }
         "--dist" => {
-            cfg.dist = Some(parse_dist_mode(next_val(raw, i, arg)?)?);
+            let val = next_val(raw, i, arg)?;
+            if val.trim() == "each" {
+                return Ok(ExtendedFlagResult::Passthrough);
+            }
+            cfg.dist = Some(parse_dist_mode(val)?);
             return Ok(ExtendedFlagResult::Matched);
         }
         "-p" => {
@@ -145,8 +260,8 @@ pub fn try_parse_extended_flag(
 
     if let Some(v) = arg.strip_prefix("--cov-config=") {
         cfg.cov_config = Some(PathBuf::from(v));
-    } else if let Some(v) = arg.strip_prefix("--cov-context=") {
-        cfg.cov_context = Some(parse_cov_context(v)?);
+    } else if arg.starts_with("--cov-context=") {
+        return Ok(ExtendedFlagResult::Passthrough);
     } else if let Some(v) = arg.strip_prefix("--import-mode=") {
         cfg.import_mode = Some(parse_import_mode(v)?);
     } else if let Some(v) = arg.strip_prefix("--ignore-glob=") {
@@ -165,6 +280,9 @@ pub fn try_parse_extended_flag(
     {
         cfg.config_file = Some(PathBuf::from(v));
     } else if let Some(v) = arg.strip_prefix("--dist=") {
+        if v.trim() == "each" {
+            return Ok(ExtendedFlagResult::Passthrough);
+        }
         cfg.dist = Some(parse_dist_mode(v)?);
     } else if let Some(v) = arg.strip_prefix("-p=") {
         if is_passthrough_plugin_arg(v) {

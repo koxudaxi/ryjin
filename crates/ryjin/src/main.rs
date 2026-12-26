@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, collector, coverage, daemon, dev, diff_cov, doctor, durations, lastfailed, pure_opt,
-    red_green, reports, runner, snapshot, uv_workspace, watch,
+    affected, cli_flags, collector, coverage, daemon, dev, diff_cov, doctor, durations, lastfailed,
+    pure_opt, red_green, reports, runner, snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -200,13 +200,34 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cfg_eff.diff_cov = Some(Some(cand));
         }
     }
+    if let Some(ref raw_bt) = cfg_eff.basetemp {
+        cfg_eff.basetemp = Some(cli_flags::validate_and_prepare_basetemp(root, raw_bt)?);
+    }
     let cfg = &cfg_eff;
+
+    let mut eff_cov_sources_cfg = cfg.cov_sources.clone();
+    let mut eff_cov_fail_under = cfg.cov_fail_under;
+    if cfg.cov {
+        coverage::apply_cov_config_defaults(
+            root,
+            cfg.cov_config.as_deref(),
+            &mut eff_cov_sources_cfg,
+            &mut eff_cov_fail_under,
+        )?;
+    }
 
     let lf_opts = if let Some(ref cf) = cfg.config_file {
         lastfailed::read_config_from_explicit_file(root, cf, &cfg.override_ini)
     } else {
         lastfailed::read_config_for_runner(root, &cfg.override_ini, cfg.python.as_deref())
     };
+    let allow_pytest_cache = !lastfailed::is_cacheprovider_disabled(&lf_opts, &cfg.plugins);
+    let active_py_files = lastfailed::read_active_python_files_for_runner(
+        root,
+        cfg.config_file.as_deref(),
+        &cfg.override_ini,
+        cfg.python.as_deref(),
+    );
     let eff_maxfail = cfg.maxfail.or(lf_opts.maxfail);
     let eff_lf = cfg.last_failed || lf_opts.last_failed;
     let eff_ff = cfg.failed_first || lf_opts.failed_first;
@@ -215,9 +236,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         .clone()
         .unwrap_or(lf_opts.last_failed_no_failures);
     if cfg.cache_clear || lf_opts.cache_clear {
-        lastfailed::clear_caches(root, &lf_opts.cache_dir);
+        lastfailed::clear_caches_with_opts(root, &lf_opts.cache_dir, allow_pytest_cache);
     }
-    let prev_lastfailed = lastfailed::load_lastfailed(root, &lf_opts.cache_dir);
+    let prev_lastfailed =
+        lastfailed::load_lastfailed_with_opts(root, &lf_opts.cache_dir, allow_pytest_cache);
 
     let effective_backend = runner::resolve_effective_backend(&cfg.backend, cfg.subinterp);
     let user_paths_was_empty = cfg.paths.is_empty();
@@ -405,7 +427,11 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                     ..
                 } => {
                     pending_green_hashes = computed_hashes;
-                    let aff = affected::compute_affected_tests(root, &semantically_changed)?;
+                    let aff = affected::compute_affected_tests_with_patterns(
+                        root,
+                        &semantically_changed,
+                        Some(&active_py_files),
+                    )?;
                     graph_ms = aff.elapsed_ms;
                     if aff.affected_test_files.is_empty() {
                         if can_record_green && !aff.fallback_full_suite {
@@ -430,7 +456,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cfg,
             targets: &targets,
             extra_ignores: &[],
-            cov_sources: &cfg.cov_sources,
+            cov_sources: &eff_cov_sources_cfg,
             effective_backend,
             effective_inline_snapshot: effective_inline_snapshot.as_deref(),
             eff_maxfail,
@@ -440,6 +466,9 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             emit_test_cases: eff_junitxml.is_some() || eff_ctrf.is_some(),
             track_dyn_reach: cfg.cov || !changed_files.is_empty(),
             cache_dir: &lf_opts.cache_dir,
+            allow_pytest_cache,
+            python_files: Some(&active_py_files),
+            force_rootdir: None,
             prev_lastfailed: &prev_lastfailed,
             error_context: "Worker error",
         })? {
@@ -524,15 +553,13 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             coverage::load_and_merge_cov_cache(root, &mut raw_cov);
         }
         coverage::save_cov_cache(root, &raw_cov);
-        let mut eff_cov_sources = cfg.cov_sources.clone();
-        let mut eff_cov_fail_under = cfg.cov_fail_under;
-        coverage::apply_cov_config_defaults(
+        let collected_tests = runner::extract_collected_test_files(&resp);
+        let summary = coverage::build_coverage_summary_with_tests(
             root,
-            cfg.cov_config.as_deref(),
-            &mut eff_cov_sources,
-            &mut eff_cov_fail_under,
+            &raw_cov,
+            &eff_cov_sources_cfg,
+            &collected_tests,
         );
-        let summary = coverage::build_coverage_summary(root, &raw_cov, &eff_cov_sources);
         cov_pct_opt = Some(summary.percent);
         cov_term = coverage::emit_coverage_reports(root, &summary, &cfg.cov_reports, cfg.llm)?;
         if let Some(threshold) = eff_cov_fail_under
@@ -728,7 +755,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 snap_outcome.files_updated.len()
             );
         }
-        if cov_fail_under_failed && let Some(th) = cfg.cov_fail_under {
+        if cov_fail_under_failed && let Some(th) = eff_cov_fail_under {
             eprintln!(
                 "FAIL Required test coverage of {th:.1}% not reached. Total coverage: {:.1}%",
                 cov_pct_opt.unwrap_or(0.0)

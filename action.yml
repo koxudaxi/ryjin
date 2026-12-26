@@ -444,7 +444,17 @@ runs:
             ]
 
 
+        def _is_inside_dir(candidate: Path, base: Path) -> bool:
+            try:
+                Path(os.path.realpath(str(candidate))).relative_to(Path(os.path.realpath(str(base))))
+                return True
+            except ValueError:
+                return False
+
+
         def _candidate_python(raw_args: str = "") -> str | None:
+            run_tests = bool(raw_args.strip())
+            cwd = Path.cwd()
             explicit = _extract_python_override(raw_args)
             if explicit:
                 p = Path(explicit)
@@ -452,26 +462,31 @@ runs:
                     return os.path.abspath(str(p))
                 found = shutil.which(explicit)
                 return os.path.abspath(found) if found else explicit
-            cwd = Path.cwd()
-            for cand in _venv_candidates(cwd):
-                if cand.is_file() and os.access(cand, os.X_OK):
-                    return os.path.abspath(str(cand))
+            if run_tests:
+                for cand in _venv_candidates(cwd):
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        return os.path.abspath(str(cand))
             venv = os.environ.get("VIRTUAL_ENV")
             if venv and not _is_pre_commit_env(venv):
                 for rel in ("bin/python", "Scripts/python.exe"):
                     cand = Path(venv) / rel
                     if cand.is_file() and os.access(cand, os.X_OK):
+                        if not run_tests and _is_inside_dir(cand, cwd):
+                            continue
                         return os.path.abspath(str(cand))
-            for anc in list(cwd.parents):
-                pp = anc / "pyproject.toml"
-                if pp.is_file() and _has_uv_workspace(pp):
-                    for cand in _venv_candidates(anc):
-                        if cand.is_file() and os.access(cand, os.X_OK):
-                            return os.path.abspath(str(cand))
-                    break
+            if run_tests:
+                for anc in list(cwd.parents):
+                    pp = anc / "pyproject.toml"
+                    if pp.is_file() and _has_uv_workspace(pp):
+                        for cand in _venv_candidates(anc):
+                            if cand.is_file() and os.access(cand, os.X_OK):
+                                return os.path.abspath(str(cand))
+                        break
             for name in ("python3", "python"):
                 found = shutil.which(name)
                 if found and not _is_pre_commit_env(found):
+                    if not run_tests and _is_inside_dir(Path(found), cwd):
+                        continue
                     return os.path.abspath(found)
             return None
 

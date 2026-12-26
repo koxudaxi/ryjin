@@ -19,6 +19,7 @@ pub struct LastFailedConfig {
     pub last_failed: bool,
     pub failed_first: bool,
     pub cache_clear: bool,
+    pub cacheprovider_disabled: bool,
 }
 
 impl Default for LastFailedConfig {
@@ -31,6 +32,7 @@ impl Default for LastFailedConfig {
             last_failed: false,
             failed_first: false,
             cache_clear: false,
+            cacheprovider_disabled: false,
         }
     }
 }
@@ -98,6 +100,45 @@ fn read_ini_section(path: &Path, allowed_sections: &[&str]) -> Option<toml::Tabl
     found_section.then_some(map)
 }
 
+fn extract_toml_pytest_table(t: &toml::Table, allow_root_pytest: bool) -> Option<toml::Table> {
+    if allow_root_pytest && let Some(pt) = t.get("pytest").and_then(toml::Value::as_table) {
+        return Some(pt.clone());
+    }
+    if let Some(pt) = t
+        .get("tool")
+        .and_then(|v| v.get("pytest"))
+        .and_then(toml::Value::as_table)
+    {
+        if let Some(ini_opts) = pt.get("ini_options").and_then(toml::Value::as_table) {
+            return Some(ini_opts.clone());
+        }
+        if !pt.is_empty() {
+            return Some(pt.clone());
+        }
+    }
+    None
+}
+
+fn read_explicit_cfg_table(root: &Path, config_file: &Path) -> Option<toml::Table> {
+    let full = if config_file.is_absolute() {
+        config_file.to_path_buf()
+    } else {
+        root.join(config_file)
+    };
+    let is_pyproject = full.file_name().and_then(|n| n.to_str()) == Some("pyproject.toml");
+    if is_pyproject {
+        let s = std::fs::read_to_string(&full).ok()?;
+        let t = toml::from_str::<toml::Table>(&s).ok()?;
+        extract_toml_pytest_table(&t, false)
+    } else if full.extension().and_then(|e| e.to_str()) == Some("toml") {
+        let s = std::fs::read_to_string(&full).ok()?;
+        let t = toml::from_str::<toml::Table>(&s).ok()?;
+        extract_toml_pytest_table(&t, true)
+    } else {
+        read_ini_section(&full, &["pytest", "tool:pytest"])
+    }
+}
+
 /// Select the single active pytest configuration table following pytest precedence.
 fn read_active_cfg_table_mode(root: &Path, allow_pytest_toml: bool) -> Option<toml::Table> {
     const FILES: &[(&str, &str)] = &[
@@ -124,17 +165,8 @@ fn read_active_cfg_table_mode(root: &Path, allow_pytest_toml: bool) -> Option<to
             let Ok(t) = toml::from_str::<toml::Table>(&s) else {
                 continue;
             };
-            if let Some(pt) = t
-                .get("tool")
-                .and_then(|v| v.get("pytest"))
-                .and_then(toml::Value::as_table)
-            {
-                if let Some(ini_opts) = pt.get("ini_options").and_then(toml::Value::as_table) {
-                    return Some(ini_opts.clone());
-                }
-                if !pt.is_empty() {
-                    return Some(pt.clone());
-                }
+            if let Some(tbl) = extract_toml_pytest_table(&t, false) {
+                return Some(tbl);
             }
         } else if name.ends_with(".toml") {
             let tbl = std::fs::read_to_string(&path)
@@ -175,28 +207,161 @@ pub fn python_supports_pytest_toml(root: &Path, python: Option<&Path>) -> bool {
     .is_some_and(|major| major >= 9)
 }
 
+fn match_bracket_class(pat: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut j = start + 1;
+    if j >= pat.len() {
+        return None;
+    }
+    let negate = pat[j] == '!';
+    if negate {
+        j += 1;
+    }
+    if j < pat.len() && pat[j] == ']' {
+        j += 1;
+    }
+    while j < pat.len() && pat[j] != ']' {
+        j += 1;
+    }
+    if j >= pat.len() {
+        return None;
+    }
+    let end = j;
+    let mut k = start + 1 + usize::from(negate);
+    let mut matched = false;
+    while k < end {
+        let c = pat[k];
+        if k + 2 < end && pat[k + 1] == '-' {
+            let hi = pat[k + 2];
+            if c <= ch && ch <= hi {
+                matched = true;
+            }
+            k += 3;
+        } else {
+            if ch == c {
+                matched = true;
+            }
+            k += 1;
+        }
+    }
+    Some((if negate { !matched } else { matched }, end + 1))
+}
+
+/// Match `text` against a Python `fnmatch` pattern (`*` and `?` match `/`).
+pub fn fnmatch_str(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < txt.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            while pi < pat.len() && pat[pi] == '*' {
+                pi += 1;
+            }
+            if pi == pat.len() {
+                return true;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+        } else if pi < pat.len() && pat[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len()
+            && pat[pi] == '['
+            && let Some((hit, nxt)) = match_bracket_class(&pat, pi, txt[ti])
+        {
+            if hit {
+                pi = nxt;
+                ti += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && pat[pi] == txt[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 pub fn matches_pytest_python_files(rel_posix: &str, name: &str, patterns: &[String]) -> bool {
     for raw in patterns {
-        let pat = raw.trim();
+        let pat = raw.trim().replace('\\', "/");
         if pat.is_empty() {
             continue;
         }
-        let Ok(glob) = globset::GlobBuilder::new(pat)
-            .literal_separator(true)
-            .build()
-        else {
-            continue;
-        };
-        let matcher = glob.compile_matcher();
-        if pat.contains('/') {
-            if matcher.is_match(rel_posix) {
+        if !pat.contains('/') {
+            if fnmatch_str(&pat, name) {
                 return true;
             }
-        } else if matcher.is_match(name) {
+        } else if fnmatch_str(&pat, rel_posix)
+            || fnmatch_str(&format!("*/{}", pat.trim_start_matches('/')), rel_posix)
+        {
             return true;
         }
     }
     false
+}
+
+/// Match a file path using `_pytest.pathlib.fnmatch_ex` semantics (path-containing
+/// patterns match relative paths, absolute paths, and absolute suffixes with `*` crossing `/`).
+pub fn matches_pytest_python_files_path(
+    full_path: &Path,
+    rel_posix: &str,
+    name: &str,
+    patterns: &[String],
+) -> bool {
+    let abs_posix = std::path::absolute(full_path)
+        .unwrap_or_else(|_| full_path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    for raw in patterns {
+        let pat = raw.trim().replace('\\', "/");
+        if pat.is_empty() {
+            continue;
+        }
+        if !pat.contains('/') {
+            if fnmatch_str(&pat, name) {
+                return true;
+            }
+        } else if fnmatch_str(&pat, rel_posix)
+            || fnmatch_str(&pat, &abs_posix)
+            || fnmatch_str(&format!("*/{}", pat.trim_start_matches('/')), &abs_posix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_python_files_from_table(tbl: &toml::Table) -> Option<Vec<String>> {
+    let val = tbl.get("python_files")?;
+    let items: Vec<String> = match val.as_array() {
+        Some(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        None => val
+            .as_str()
+            .map(|s| s.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default(),
+    };
+    (!items.is_empty()).then_some(items)
 }
 
 pub fn read_active_python_files_with_overrides(
@@ -212,22 +377,30 @@ pub fn read_active_python_files_with_overrides(
             }
         }
     }
-    let val = read_active_cfg_table_mode(root, allow_pytest_toml)?
-        .get("python_files")?
-        .clone();
-    let items: Vec<String> = match val.as_array() {
-        Some(a) => a
-            .iter()
-            .filter_map(|x| x.as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect(),
-        None => val
-            .as_str()
-            .map(|s| s.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default(),
+    extract_python_files_from_table(&read_active_cfg_table_mode(root, allow_pytest_toml)?)
+}
+
+pub fn read_active_python_files_for_runner(
+    root: &Path,
+    config_file: Option<&Path>,
+    override_ini: &[String],
+    python: Option<&Path>,
+) -> Vec<String> {
+    for (k, v) in override_ini.iter().rev().filter_map(|o| o.split_once('=')) {
+        if k.trim() == "python_files" {
+            let items: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+            if !items.is_empty() {
+                return items;
+            }
+        }
+    }
+    let from_cfg = if let Some(cf) = config_file {
+        read_explicit_cfg_table(root, cf).and_then(|t| extract_python_files_from_table(&t))
+    } else {
+        let allow_toml = python_supports_pytest_toml(root, python);
+        read_active_python_files_with_overrides(root, override_ini, allow_toml)
     };
-    (!items.is_empty()).then_some(items)
+    from_cfg.unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()])
 }
 
 pub fn read_active_python_files(root: &Path) -> Option<Vec<String>> {
@@ -262,6 +435,13 @@ fn apply_addopts(cfg: &mut LastFailedConfig, toks: &[String], env_overrides: &mu
                 env_overrides.push(v.to_string());
                 i += 1;
             }
+            ("-p", Some(v)) => {
+                cfg.cacheprovider_disabled = crate::cli_flags::plugins_disable_cacheprovider(
+                    &[v.to_string()],
+                    cfg.cacheprovider_disabled,
+                );
+                i += 1;
+            }
             _ if t.starts_with("--maxfail=") => {
                 cfg.maxfail = t[10..].trim().parse().ok().or(cfg.maxfail)
             }
@@ -269,6 +449,18 @@ fn apply_addopts(cfg: &mut LastFailedConfig, toks: &[String], env_overrides: &mu
             _ if t.starts_with("--last-failed-no-failures=") => set_lfnf(cfg, &t[26..]),
             _ if t.starts_with("--override-ini=") => env_overrides.push(t[15..].to_string()),
             _ if t.starts_with("-o") && t.len() > 2 => env_overrides.push(t[2..].to_string()),
+            _ if t.starts_with("-p=") => {
+                cfg.cacheprovider_disabled = crate::cli_flags::plugins_disable_cacheprovider(
+                    &[t[3..].to_string()],
+                    cfg.cacheprovider_disabled,
+                );
+            }
+            _ if t.starts_with("-p") && t.len() > 2 => {
+                cfg.cacheprovider_disabled = crate::cli_flags::plugins_disable_cacheprovider(
+                    &[t[2..].to_string()],
+                    cfg.cacheprovider_disabled,
+                );
+            }
             _ => {}
         }
         i += 1;
@@ -345,32 +537,8 @@ pub fn read_config_from_explicit_file(
     config_file: &Path,
     override_ini: &[String],
 ) -> LastFailedConfig {
-    let full = if config_file.is_absolute() {
-        config_file.to_path_buf()
-    } else {
-        root.join(config_file)
-    };
     let mut cfg = LastFailedConfig::default();
-    let active = if full.file_name().and_then(|n| n.to_str()) == Some("pyproject.toml") {
-        std::fs::read_to_string(&full)
-            .ok()
-            .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
-            .and_then(|t| {
-                let pt = t.get("tool")?.get("pytest")?.as_table()?;
-                if let Some(ini) = pt.get("ini_options").and_then(toml::Value::as_table) {
-                    Some(ini.clone())
-                } else {
-                    (!pt.is_empty()).then(|| pt.clone())
-                }
-            })
-    } else if full.extension().and_then(|e| e.to_str()) == Some("toml") {
-        std::fs::read_to_string(&full)
-            .ok()
-            .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
-            .and_then(|t| t.get("pytest").and_then(toml::Value::as_table).cloned())
-    } else {
-        read_ini_section(&full, &["pytest", "tool:pytest"])
-    };
+    let active = read_explicit_cfg_table(root, config_file);
     let cfg_str = |k| {
         active
             .as_ref()
@@ -463,9 +631,19 @@ fn cache_paths(root: &Path, cache_dir: &str) -> (PathBuf, PathBuf) {
     )
 }
 
+pub fn is_cacheprovider_disabled(lf_cfg: &LastFailedConfig, cli_plugins: &[String]) -> bool {
+    crate::cli_flags::plugins_disable_cacheprovider(cli_plugins, lf_cfg.cacheprovider_disabled)
+}
+
 pub fn clear_caches(root: &Path, cache_dir: &str) {
-    let _ = std::fs::remove_dir_all(root.join(cache_dir).join("v"));
-    let _ = std::fs::remove_dir_all(root.join(cache_dir).join("d"));
+    clear_caches_with_opts(root, cache_dir, true);
+}
+
+pub fn clear_caches_with_opts(root: &Path, cache_dir: &str, allow_pytest_cache: bool) {
+    if allow_pytest_cache {
+        let _ = std::fs::remove_dir_all(root.join(cache_dir).join("v"));
+        let _ = std::fs::remove_dir_all(root.join(cache_dir).join("d"));
+    }
     let _ = std::fs::remove_file(cache_paths(root, cache_dir).0);
 }
 
@@ -481,7 +659,18 @@ fn parse_file(path: &Path) -> Option<BTreeSet<String>> {
 }
 
 pub fn load_lastfailed(root: &Path, cache_dir: &str) -> BTreeSet<String> {
+    load_lastfailed_with_opts(root, cache_dir, true)
+}
+
+pub fn load_lastfailed_with_opts(
+    root: &Path,
+    cache_dir: &str,
+    allow_pytest_cache: bool,
+) -> BTreeSet<String> {
     let (rp, pp) = cache_paths(root, cache_dir);
+    if !allow_pytest_cache {
+        return parse_file(&rp).unwrap_or_default();
+    }
     // Prefer the newer cache file so upstream pytest runs (including `{}` on pass) stay in sync.
     let mtime = |p: &Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
     let mut cands: Vec<(Option<SystemTime>, usize, &Path)> = [(1, rp.as_path()), (0, pp.as_path())]
@@ -570,6 +759,16 @@ pub fn save_lastfailed_from_response(
     prev: &BTreeSet<String>,
     resp: &Value,
 ) -> Result<()> {
+    save_lastfailed_from_response_with_opts(root, cache_dir, prev, resp, true)
+}
+
+pub fn save_lastfailed_from_response_with_opts(
+    root: &Path,
+    cache_dir: &str,
+    prev: &BTreeSet<String>,
+    resp: &Value,
+    allow_pytest_cache: bool,
+) -> Result<()> {
     let mut next: BTreeSet<String> = prev.iter().map(|s| normalize_nodeid(s)).collect();
     let cleared = resp["cleared_lastfailed"].as_array().into_iter().flatten();
     for norm in cleared.filter_map(Value::as_str).map(normalize_nodeid) {
@@ -588,21 +787,27 @@ pub fn save_lastfailed_from_response(
     let mut buf = serde_json::to_vec_pretty(&Value::Object(map))?;
     buf.push(b'\n');
     let (rp, pp) = cache_paths(root, cache_dir);
-    for p in [&rp, &pp] {
-        if let Err(err) = write_atomic(p, &buf) {
+    if let Err(err) = write_atomic(&rp, &buf) {
+        eprintln!(
+            "ryjin: warning: failed to update lastfailed cache at {}: {err}",
+            rp.display()
+        );
+    }
+    if allow_pytest_cache {
+        if let Err(err) = write_atomic(&pp, &buf) {
             eprintln!(
                 "ryjin: warning: failed to update lastfailed cache at {}: {err}",
-                p.display()
+                pp.display()
             );
         }
-    }
-    let rc = root.join(cache_dir);
-    let (gi, tag) = (rc.join(".gitignore"), rc.join("CACHEDIR.TAG"));
-    if !gi.exists() {
-        let _ = write_atomic(&gi, b"# Created by pytest automatically.\n*\n");
-    }
-    if !tag.exists() {
-        let _ = write_atomic(&tag, b"Signature: 8a477f597d28d172789f06886806bc55\n");
+        let rc = root.join(cache_dir);
+        let (gi, tag) = (rc.join(".gitignore"), rc.join("CACHEDIR.TAG"));
+        if !gi.exists() {
+            let _ = write_atomic(&gi, b"# Created by pytest automatically.\n*\n");
+        }
+        if !tag.exists() {
+            let _ = write_atomic(&tag, b"Signature: 8a477f597d28d172789f06886806bc55\n");
+        }
     }
     Ok(())
 }
@@ -801,6 +1006,38 @@ mod tests {
         assert_eq!(parse_file(&pp), Some(exp));
         assert!(d.join(".pytest_cache/.gitignore").is_file());
         assert!(d.join(".pytest_cache/CACHEDIR.TAG").is_file());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fnmatch_and_custom_toml_follow_pytest_semantics() {
+        assert!(fnmatch_str("tests/*.py", "tests/sub/test_bad.py"));
+        assert!(!fnmatch_str("tests/**/test_bad.py", "tests/test_bad.py"));
+        assert!(fnmatch_str("tests/**/test_bad.py", "tests/sub/test_bad.py"));
+        assert!(fnmatch_str("test_[ab]?.py", "test_a1.py"));
+        assert!(!fnmatch_str("test_[!a].py", "test_a.py"));
+        assert!(matches_pytest_python_files_path(
+            Path::new("/repo/tests/sub/test_bad.py"),
+            "tests/sub/test_bad.py",
+            "test_bad.py",
+            &["tests/*.py".into()],
+        ));
+
+        let d = tmp("custom_toml");
+        let cfg_path = d.join("custom.toml");
+        std::fs::write(
+            &cfg_path,
+            "[tool.pytest.ini_options]\naddopts = \"--lf --lfnf=none -p no:cacheprovider\"\npython_files = [\"check_*.py\"]\n",
+        )
+        .unwrap();
+        let lf = read_config_from_explicit_file(&d, &cfg_path, &[]);
+        assert!(lf.last_failed);
+        assert_eq!(lf.last_failed_no_failures, "none");
+        assert!(lf.cacheprovider_disabled);
+        assert_eq!(
+            read_active_python_files_for_runner(&d, Some(&cfg_path), &[], None),
+            vec!["check_*.py".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

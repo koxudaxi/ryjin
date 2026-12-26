@@ -17,4 +17,5 @@ pub mod reports;
 pub mod runner;
 pub mod snapshot;
 pub mod uv_workspace;
+mod uv_workspace_rebase;
 pub mod watch;

@@ -279,11 +279,22 @@ struct DepGraphCache {
 }
 
 pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<AffectedSummary> {
+    compute_affected_tests_with_patterns(root, changed_paths, None)
+}
+
+pub fn compute_affected_tests_with_patterns(
+    root: &Path,
+    changed_paths: &[PathBuf],
+    python_files: Option<&[String]>,
+) -> Result<AffectedSummary> {
     let t0 = Instant::now();
     unlink_stale_pycs_for_paths(root, changed_paths);
     let py_files = discover_all_project_python_files(root);
-    let py_pats = crate::lastfailed::read_active_python_files(root)
-        .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
+    let py_pats: Vec<String> = match python_files {
+        Some(pats) => pats.to_vec(),
+        None => crate::lastfailed::read_active_python_files(root)
+            .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
+    };
     let profile = RuntimeProfile::from(PythonVersion::PY313);
 
     let cache_path = root.join(".ryjin_cache").join("dep_graph_v1.json");
@@ -532,7 +543,7 @@ fn parse_module_node(
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_conftest = file_name == "conftest.py";
     let is_test_file = !is_conftest
-        && crate::lastfailed::matches_pytest_python_files(&rel_path, file_name, py_pats);
+        && crate::lastfailed::matches_pytest_python_files_path(path, &rel_path, file_name, py_pats);
     let conftest_dir = is_conftest.then(|| {
         Path::new(&rel_path)
             .parent()

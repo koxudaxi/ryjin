@@ -174,17 +174,23 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
             &dir,
             &ws[1],
             &["packages/alpha/tests/test_bad.py".into()],
-            &[]
+            &[],
+            false,
         ),
         Some(vec!["tests/test_bad.py".into()])
     );
     assert_eq!(
-        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha".into()], &[]),
+        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha".into()], &[], false),
         None
     );
     assert_eq!(
-        rebase_ignores_for_member(&dir, &ws[1], &["packages".into()], &[]),
+        rebase_ignores_for_member(&dir, &ws[1], &["packages".into()], &[], false),
         None
+    );
+    // Explicitly naming a member directory overrides `--ignore` for that member.
+    assert_eq!(
+        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha".into()], &[], true),
+        Some(Vec::new())
     );
     // Explicit target beneath an ignored member or file overrides the ancestor ignore.
     assert_eq!(
@@ -193,8 +199,26 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
             &ws[1],
             &["packages/alpha".into(), "packages/alpha/tests".into()],
             &["tests/test_bad.py::test_bad".into()],
+            false,
         ),
         Some(Vec::new())
+    );
+    // Deselecting a whole member directory drops the member cleanly.
+    assert_eq!(
+        rebase_deselect_for_member(&dir, &ws[1], &["packages/alpha/".into()]),
+        None
+    );
+    assert_eq!(
+        rebase_deselect_for_member(&dir, &ws[1], &["packages".into()]),
+        None
+    );
+    assert_eq!(
+        rebase_deselect_for_member(
+            &dir,
+            &ws[1],
+            &["packages/alpha/tests/test_a.py::test_x".into()]
+        ),
+        Some(vec!["tests/test_a.py::test_x".into()])
     );
     // Basename-only `test_*.py` must not admit `test_resources/helper.py` as a root test.
     let res_dir = std::env::temp_dir().join(format!("ryjin_ws_basename_{}", std::process::id()));
@@ -235,7 +259,7 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
     std::fs::create_dir_all(exc_dir.join("tests")).unwrap();
     std::fs::write(
         exc_dir.join("pyproject.toml"),
-        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/skipme\"]\n",
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/skip-*\"]\n",
     )
     .unwrap();
     std::fs::write(
@@ -243,8 +267,9 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
         "[project]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
+    std::fs::create_dir_all(exc_dir.join("packages/skip-a")).unwrap();
     std::fs::write(
-        exc_dir.join("packages/skipme/test_skip.py"),
+        exc_dir.join("packages/skip-a/test_skip.py"),
         "def test_s(): assert False\n",
     )
     .unwrap();
@@ -257,13 +282,15 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
         members: ws_exc,
         exc_set,
         py_file_pats: py_pats,
-    } = discover_uv_workspace_internal(&exc_dir, &[], &[], None)
+    } = discover_uv_workspace_internal(&exc_dir, &[], None, &[], None)
         .unwrap()
         .unwrap();
     assert!(
         ws_exc[0]
             .extra_ignores
-            .contains(&"packages/skipme".to_string())
+            .contains(&"packages/skip-a".to_string()),
+        "expected concrete expanded exclude dir in root ignores, got {:?}",
+        ws_exc[0].extra_ignores
     );
     assert_eq!(
         route_paths_to_members_with_opts(
@@ -274,6 +301,16 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
             &py_pats
         ),
         vec![(1, Vec::new())]
+    );
+    assert_eq!(
+        route_paths_to_members_detailed(
+            &exc_dir,
+            &ws_exc,
+            &["packages/alpha".into()],
+            &exc_set,
+            &py_pats
+        ),
+        vec![(1, Vec::new(), true)]
     );
     let _ = std::fs::remove_dir_all(&exc_dir);
     let _ = std::fs::remove_dir_all(&dir);

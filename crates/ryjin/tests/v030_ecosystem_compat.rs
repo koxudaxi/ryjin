@@ -652,3 +652,550 @@ fn new_cli_flags_stay_native_end_to_end() {
         "--no-cov-on-fail must suppress coverage report emission"
     );
 }
+
+#[test]
+fn basetemp_root_is_rejected_without_deleting_existing_files() {
+    let repo = TempRepo::new("basetemp_guard");
+    repo.write("gw0/sentinel.txt", "keep-me");
+    repo.write("tests/test_ok.py", "def test_ok():\n    assert True\n");
+    let out = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--basetemp=.",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(!out.status.success(), "expected --basetemp=. to fail");
+    assert_eq!(
+        fs::read_to_string(repo.path.join("gw0/sentinel.txt")).unwrap(),
+        "keep-me"
+    );
+}
+
+#[test]
+fn effective_python_files_ignore_glob_and_explicit_hazard_audit() {
+    let repo = TempRepo::new("pyfiles_glob_hazard");
+    repo.write("other.ini", "[pytest]\npython_files = check_*.py\n");
+    repo.write("tests/check_a.py", "def test_a():\n    assert False\n");
+    repo.write("tests/test_b.py", "def test_b():\n    assert True\n");
+
+    let k_out = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "other.ini",
+        "-k",
+        "test_a",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        !k_out.status.success(),
+        "expected failing check_a.py to run"
+    );
+    assert_eq!(parse_summary(&k_out.stdout)["failed"].as_u64(), Some(1));
+
+    let aff_out = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "other.ini",
+        "--affected",
+        "tests/check_a.py",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(!aff_out.status.success(), "affected check_a.py must fail");
+    assert_eq!(parse_summary(&aff_out.stdout)["failed"].as_u64(), Some(1));
+
+    // Python `fnmatch`: `tests/**/test_bad.py` does NOT ignore `tests/test_bad.py`.
+    let g_repo = TempRepo::new("fnmatch_ignore_glob");
+    g_repo.write(
+        "tests/test_bad.py",
+        "def test_special():\n    assert False\n",
+    );
+    g_repo.write("tests/test_ok.py", "def test_ok():\n    assert True\n");
+    let g_out = g_repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--ignore-glob=tests/**/test_bad.py",
+        "-k",
+        "special",
+        "--llm",
+        "--python",
+        &g_repo.python,
+    ]);
+    assert!(
+        !g_out.status.success(),
+        "tests/**/test_bad.py must not match tests/test_bad.py"
+    );
+    assert_eq!(parse_summary(&g_out.stdout)["failed"].as_u64(), Some(1));
+
+    // Explicit file outside `python_files` still receives process-global hazard audit.
+    let h_repo = TempRepo::new("explicit_hazard");
+    h_repo.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\npython_files = [\"other*.py\"]\n",
+    );
+    h_repo.write(
+        "test_env.py",
+        "def test_env(monkeypatch):\n    monkeypatch.setenv('RYJIN_EXPLICIT_TEST', '1')\n    assert True\n",
+    );
+    let h_out = h_repo.run(&[
+        "--cold",
+        "-n",
+        "2",
+        "--llm",
+        "--python",
+        &h_repo.python,
+        "test_env.py",
+    ]);
+    assert!(
+        h_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&h_out.stdout),
+        String::from_utf8_lossy(&h_out.stderr),
+    );
+    let h_sum = parse_summary(&h_out.stdout);
+    assert_ne!(
+        h_sum["backend"].as_str(),
+        Some("pep734-subinterp"),
+        "expected process isolation for explicit test_env.py: {h_sum}"
+    );
+}
+
+#[test]
+fn coverage_config_errors_multiline_source_and_testpaths_scope() {
+    let repo = TempRepo::new("cov_cfg_scope");
+    repo.write("pkg/__init__.py", "");
+    repo.write("pkg/used.py", "def add(a, b):\n    return a + b\n");
+    repo.write("other.py", "def unused():\n    return 99\n");
+    repo.write(
+        "tests/test_used.py",
+        "def test_add():\n    from pkg.used import add\n    assert add(1, 2) == 3\n",
+    );
+
+    // Missing `--cov-config` must fail instead of silently disabling fail_under/source.
+    let missing = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov",
+        "--cov-config=nosuch.ini",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(!missing.status.success());
+
+    // Multiline INI `source =` restricts coverage to `pkg`.
+    repo.write(
+        "cov_multi.ini",
+        "[run]\nsource =\n    pkg\n[report]\nfail_under = 100\n",
+    );
+    let multi = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov",
+        "--cov-config=cov_multi.ini",
+        "--cov-report=json:cov_multi.json",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        multi.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&multi.stdout),
+        String::from_utf8_lossy(&multi.stderr),
+    );
+    assert_eq!(
+        parse_summary(&multi.stdout)["cov_pct"].as_f64(),
+        Some(100.0)
+    );
+    let multi_json: Value =
+        serde_json::from_str(&fs::read_to_string(repo.path.join("cov_multi.json")).unwrap())
+            .unwrap();
+    assert!(multi_json["files"].get("pkg/used.py").is_some());
+    assert!(multi_json["files"].get("other.py").is_none());
+
+    // Config-only `fail_under` prints the configured threshold on failure.
+    repo.write(
+        "cov_fail.ini",
+        "[run]\nsource =\n    pkg\n    other.py\n[report]\nfail_under = 95\n",
+    );
+    let fail_cfg = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov",
+        "--cov-config=cov_fail.ini",
+        "--python",
+        &repo.python,
+    ]);
+    assert_eq!(fail_cfg.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&fail_cfg.stderr).contains("95.0%"),
+        "expected effective fail_under threshold in stderr: {}",
+        String::from_utf8_lossy(&fail_cfg.stderr)
+    );
+
+    // Broad `python_files = *.py` with `testpaths = tests` still tracks `app.py` for coverage and `--expect-red`.
+    let tp = TempRepo::new("cov_testpaths");
+    tp.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\npython_files = [\"*.py\"]\ntestpaths = [\"tests\"]\n",
+    );
+    tp.write("app.py", "def compute(x):\n    return x + 1\n");
+    tp.write(
+        "tests/case.py",
+        "from app import compute\ndef test_compute():\n    assert compute(1) == 999\n",
+    );
+    let red_out = tp.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--expect-red",
+        "--llm",
+        "--python",
+        &tp.python,
+    ]);
+    assert!(
+        red_out.status.success(),
+        "expected valid_red when app.py is exercised: stdout={} stderr={}",
+        String::from_utf8_lossy(&red_out.stdout),
+        String::from_utf8_lossy(&red_out.stderr),
+    );
+    assert_eq!(
+        parse_summary(&red_out.stdout)["red_status"].as_str(),
+        Some("valid_red")
+    );
+    tp.write(
+        "tests/case.py",
+        "from app import compute\ndef test_compute():\n    assert compute(1) == 2\n",
+    );
+    let cov_out = tp.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov",
+        "--cov-report=json:cov_tp.json",
+        "--llm",
+        "--python",
+        &tp.python,
+    ]);
+    assert!(cov_out.status.success());
+    let cov_json: Value =
+        serde_json::from_str(&fs::read_to_string(tp.path.join("cov_tp.json")).unwrap()).unwrap();
+    assert!(
+        cov_json["files"].get("app.py").is_some(),
+        "expected app.py in coverage files: {cov_json}"
+    );
+    assert!(
+        cov_json["files"].get("tests/case.py").is_none(),
+        "expected collected test file tests/case.py excluded from coverage: {cov_json}"
+    );
+}
+
+#[test]
+fn plugin_identity_autoload_opt_out_hypothesis_terminal_and_cacheprovider() {
+    let repo = TempRepo::new("plugin_regressions");
+    repo.write("tests/test_plain.py", "def test_ok():\n    assert True\n");
+
+    // `-p no:terminal` succeeds without `-q` error.
+    let no_term = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-p",
+        "no:terminal",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        no_term.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&no_term.stdout),
+        String::from_utf8_lossy(&no_term.stderr),
+    );
+
+    // `-p no:cacheprovider` must not create `.pytest_cache` on failing or passing runs.
+    let cp_repo = TempRepo::new("no_cacheprovider");
+    cp_repo.write("tests/test_fail.py", "def test_fail():\n    assert False\n");
+    let no_cp_fail = cp_repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-p",
+        "no:cacheprovider",
+        "--llm",
+        "--python",
+        &cp_repo.python,
+    ]);
+    assert!(!no_cp_fail.status.success());
+    assert!(
+        !cp_repo.path.join(".pytest_cache").exists(),
+        "-p no:cacheprovider must not create .pytest_cache on failure"
+    );
+    cp_repo.write("tests/test_fail.py", "def test_ok():\n    assert True\n");
+    let no_cp_pass = cp_repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-p",
+        "no:cacheprovider",
+        "--llm",
+        "--python",
+        &cp_repo.python,
+    ]);
+    assert!(no_cp_pass.status.success());
+    assert!(
+        !cp_repo.path.join(".pytest_cache").exists(),
+        "-p no:cacheprovider must not create .pytest_cache on pass"
+    );
+
+    // Caller `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` suppresses automatic `[pytest11]` loading.
+    let site_dir = repo.path.join("auto_site");
+    fs::create_dir_all(site_dir.join("boom_plug-0.1.0.dist-info")).unwrap();
+    fs::write(
+        site_dir.join("boom_plug.py"),
+        "raise RuntimeError('should not autoload')\n",
+    )
+    .unwrap();
+    fs::write(
+        site_dir.join("boom_plug-0.1.0.dist-info/entry_points.txt"),
+        "[pytest11]\nboom_plug = boom_plug\n",
+    )
+    .unwrap();
+    let no_auto = repo.run_with_env(
+        &["--cold", "-n", "1", "--llm", "--python", &repo.python],
+        &[
+            ("PYTHONPATH", site_dir.to_str().unwrap()),
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
+        ],
+    );
+    assert!(
+        no_auto.status.success(),
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 must block autoload: stdout={} stderr={}",
+        String::from_utf8_lossy(&no_auto.stdout),
+        String::from_utf8_lossy(&no_auto.stderr),
+    );
+
+    // Empty `pytest.ini` stops `addopts` discovery before `pyproject.toml`.
+    let ini_repo = TempRepo::new("empty_pytest_ini");
+    ini_repo.write("pytest.ini", "");
+    ini_repo.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\naddopts = \"-p missing_ryjin_plugin\"\n",
+    );
+    ini_repo.write("tests/test_ok.py", "def test_ok():\n    assert True\n");
+    let ini_out = ini_repo.run(&["--cold", "-n", "1", "--llm", "--python", &ini_repo.python]);
+    assert!(
+        ini_out.status.success(),
+        "empty pytest.ini must stop pyproject addopts discovery: stdout={} stderr={}",
+        String::from_utf8_lossy(&ini_out.stdout),
+        String::from_utf8_lossy(&ini_out.stderr),
+    );
+
+    // Optional checks when AnyIO / Hypothesis are installed in the test interpreter.
+    let probe = Command::new(&repo.python)
+        .args(["-c", "import importlib.util as u; print(int(u.find_spec('anyio') is not None), int(u.find_spec('hypothesis') is not None))"])
+        .output()
+        .unwrap();
+    let flags = String::from_utf8_lossy(&probe.stdout);
+    let mut parts = flags.split_whitespace();
+    let has_anyio = parts.next() == Some("1");
+    let has_hyp = parts.next() == Some("1");
+
+    if has_anyio {
+        let a_repo = TempRepo::new("anyio_alias");
+        a_repo.write(
+            "tests/test_anyio.py",
+            "def test_hasplugin(pytestconfig):\n    assert pytestconfig.pluginmanager.hasplugin('anyio')\n",
+        );
+        let a_out = a_repo.run(&[
+            "--cold",
+            "-n",
+            "1",
+            "-p",
+            "anyio",
+            "--llm",
+            "--python",
+            &a_repo.python,
+        ]);
+        assert!(
+            a_out.status.success(),
+            "-p anyio must not double-register: stdout={} stderr={}",
+            String::from_utf8_lossy(&a_out.stdout),
+            String::from_utf8_lossy(&a_out.stderr),
+        );
+    }
+    if has_hyp {
+        let hyp_repo = TempRepo::new("hyp_running_flag");
+        hyp_repo.write(
+            "tests/test_hyp_flag.py",
+            "import hypothesis.core\n\ndef test_flag():\n    assert hypothesis.core.running_under_pytest is True\n",
+        );
+        let h_out = hyp_repo.run(&["--cold", "-n", "1", "--llm", "--python", &hyp_repo.python]);
+        assert!(
+            h_out.status.success(),
+            "hypothesis.core.running_under_pytest must be True: stdout={} stderr={}",
+            String::from_utf8_lossy(&h_out.stdout),
+            String::from_utf8_lossy(&h_out.stderr),
+        );
+    }
+}
+
+#[test]
+fn workspace_explicit_config_keeps_member_relative_nodeids_and_lf() {
+    let repo = TempRepo::new("ws_cfg_nodeids");
+    repo.write(
+        "pyproject.toml",
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+    );
+    repo.write("custom.ini", "[pytest]\npython_files = test_*.py\n");
+    repo.write(
+        "packages/alpha/pyproject.toml",
+        "[project]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write(
+        "packages/alpha/test_alpha.py",
+        "def test_a():\n    assert False\n\ndef test_b():\n    assert True\n",
+    );
+    let out1 = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "custom.ini",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(!out1.status.success());
+    let s1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(
+        s1.contains("packages/alpha/test_alpha.py::test_a")
+            && !s1.contains("packages/alpha/packages/alpha/"),
+        "expected single-prefixed workspace node ID: {s1}"
+    );
+    let out2 = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-c",
+        "custom.ini",
+        "--lf",
+        "--lfnf=none",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(!out2.status.success());
+    assert_eq!(parse_summary(&out2.stdout)["failed"].as_u64(), Some(1));
+}
+
+#[test]
+fn user_worker_id_override_pins_and_loadscope_keeps_parametrize_together() {
+    let repo = TempRepo::new("user_wid_pin");
+    repo.write(
+        "conftest.py",
+        r#"
+import os, pathlib, pytest
+
+@pytest.fixture(scope="session")
+def worker_id():
+    with pathlib.Path("custom_wid_pids.txt").open("a", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\n")
+    return "custom-wid"
+"#,
+    );
+    repo.write(
+        "tests/test_a.py",
+        "import time\ndef test_a(worker_id):\n    time.sleep(0.03)\n    assert worker_id == 'custom-wid'\n",
+    );
+    repo.write(
+        "tests/test_b.py",
+        "import time\ndef test_b(worker_id):\n    time.sleep(0.03)\n    assert worker_id == 'custom-wid'\n",
+    );
+    repo.write("tests/test_c.py", "def test_c():\n    assert True\n");
+    repo.write("tests/test_d.py", "def test_d():\n    assert True\n");
+    let pin_out = repo.run(&[
+        "--cold",
+        "-n",
+        "2",
+        "--backend",
+        "fork",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        pin_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&pin_out.stdout),
+        String::from_utf8_lossy(&pin_out.stderr),
+    );
+    let pids: BTreeSet<String> = fs::read_to_string(repo.path.join("custom_wid_pids.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        pids.len(),
+        1,
+        "expected custom non-autouse session worker_id fixture pinned to one worker, got {pids:?}"
+    );
+
+    let ls = TempRepo::new("loadscope_param");
+    ls.write(
+        "tests/test_big.py",
+        r#"
+import os, pathlib, pytest
+
+PID_LOG = pathlib.Path("ls_pids.txt")
+
+@pytest.mark.parametrize("i", range(6000))
+def test_many(i):
+    if i % 500 == 0:
+        with PID_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
+    assert i >= 0
+"#,
+    );
+    let ls_out = ls.run(&[
+        "--cold",
+        "-n",
+        "2",
+        "--dist=loadscope",
+        "--backend",
+        "fork",
+        "--llm",
+        "--python",
+        &ls.python,
+    ]);
+    assert!(
+        ls_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ls_out.stdout),
+        String::from_utf8_lossy(&ls_out.stderr),
+    );
+    assert_eq!(parse_summary(&ls_out.stdout)["passed"].as_u64(), Some(6000));
+    let ls_pids: BTreeSet<String> = fs::read_to_string(ls.path.join("ls_pids.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        ls_pids.len(),
+        1,
+        "expected --dist=loadscope to keep one parametrized function on a single worker, got {ls_pids:?}"
+    );
+}
