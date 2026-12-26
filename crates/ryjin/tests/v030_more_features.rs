@@ -253,13 +253,20 @@ async def test_anyio_first(helper, anyio_backend):
     assert VAR.get() == "clean"
     VAR.set("dirty")
     if anyio_backend == "asyncio":
+        loop = asyncio.get_running_loop()
+        loop.set_debug(True)
+        loop.set_exception_handler(lambda _l, _c: None)
         asyncio.create_task(_bg_task())
         await asyncio.sleep(0)
     assert helper
 
 @pytest.mark.anyio
-async def test_anyio_second(helper):
+async def test_anyio_second(helper, anyio_backend):
     assert VAR.get() == "clean"
+    if anyio_backend == "asyncio":
+        loop = asyncio.get_running_loop()
+        assert loop.get_debug() is False
+        assert loop.get_exception_handler() is None
     assert helper
 "#,
         );
@@ -267,10 +274,13 @@ async def test_anyio_second(helper):
     if has_pytest_asyncio {
         content.push_str(
             r#"
+PREV_LOOPS = []
+
 @pytest.mark.asyncio
 async def test_asyncio_first(helper):
     assert VAR.get() == "clean"
     VAR.set("dirty")
+    PREV_LOOPS.append(asyncio.get_running_loop())
     asyncio.create_task(_bg_task())
     await asyncio.sleep(0)
     assert helper
@@ -278,10 +288,18 @@ async def test_asyncio_first(helper):
 @pytest.mark.asyncio
 async def test_asyncio_second(helper):
     assert VAR.get() == "clean"
+    assert len(PREV_LOOPS) == 1
+    assert PREV_LOOPS[0].is_closed() is True
     assert helper
 "#,
         );
     }
+    content.push_str(
+        r#"
+def test_after_async_saw_cancelled_tasks():
+    assert len(LEAKED_CANCELLED) >= 1
+"#,
+    );
     repo.write("pyproject.toml", "[project]\nname = \"async_demo\"\n");
     repo.write("tests/test_async.py", &content);
 
@@ -326,6 +344,96 @@ if "test_asyncio_first" in by_id:
     assert!(
         probe.status.success(),
         "async probe stderr={}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
+#[test]
+fn session_autouse_failure_is_cached_and_global_timeout_disables_bypass() {
+    let repo = TempRepo::new("sess_fail_timeout");
+    repo.write(
+        "tests/test_sess_fail.py",
+        r#"
+import pytest
+
+CALLS = []
+
+@pytest.fixture(scope="session", autouse=True)
+def failing_sess():
+    CALLS.append(1)
+    raise RuntimeError("boom_once")
+
+def test_one():
+    assert True
+
+def test_two():
+    assert True
+"#,
+    );
+    let out = repo.run(&["--cold", "-n", "1", "--llm", "--python", &repo.python]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let probe = Command::new(&repo.python)
+        .args([
+            "-c",
+            r#"
+import importlib.util, pathlib, sys, types
+spec = importlib.util.spec_from_file_location("zh", sys.argv[1])
+zh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(zh)
+
+# Verify failing session autouse fixture runs once and caches its exception.
+p = pathlib.Path(sys.argv[2])
+plan = zh._build_session_and_plan(p, ["tests"], None, None, [], 1)
+assert all(bool(plan["direct_single"][i]) for i in range(len(plan["all_items"])))
+import _pytest.outcomes as _po
+it0, it1 = plan["all_items"][0], plan["all_items"][1]
+dp0, dp1 = plan["direct_plans"][0], plan["direct_plans"][1]
+o0, _ = zh._run_direct_item(
+    it0, dp0, plan["cfg"], plan["sess"], None, it1, [], [], str(p),
+    False, False, False, 0.0, _po.Skipped, _po.XFailed,
+)
+o1, _ = zh._run_direct_item(
+    it1, dp1, plan["cfg"], plan["sess"], None, plan["sess"], [], [], str(p),
+    False, False, False, 0.0, _po.Skipped, _po.XFailed,
+)
+assert o0 == "failed" and o1 == "failed", (o0, o1)
+mod = it0.module
+assert len(mod.CALLS) == 1, f"expected 1 call, got {mod.CALLS}"
+
+# Verify global timeout ini / option detection.
+def _mk_cfg(opt_timeout=None, ini_timeout=""):
+    class _H:
+        def get_hookimpls(self):
+            return []
+    class _Hooks:
+        pytest_timeout_set_timer = _H()
+    class _Cfg:
+        hook = _Hooks()
+        option = types.SimpleNamespace(timeout=opt_timeout)
+        def getini(self, name):
+            if name == "timeout":
+                return ini_timeout
+            raise KeyError(name)
+    return _Cfg()
+
+assert zh._has_active_pytest_timeout(_mk_cfg()) is False
+assert zh._has_active_pytest_timeout(_mk_cfg(opt_timeout=0)) is False
+assert zh._has_active_pytest_timeout(_mk_cfg(opt_timeout=5)) is True
+assert zh._has_active_pytest_timeout(_mk_cfg(ini_timeout="2.5")) is True
+assert zh._has_active_pytest_timeout(_mk_cfg(ini_timeout="0")) is False
+"#,
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/zygote_host.py")
+                .to_string_lossy(),
+            &repo.path.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "probe stdout={} stderr={}",
+        String::from_utf8_lossy(&probe.stdout),
         String::from_utf8_lossy(&probe.stderr)
     );
 }

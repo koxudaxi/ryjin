@@ -2662,6 +2662,53 @@ def _is_plain_asyncio_backend(val: Any) -> bool:
     return isinstance(val, tuple) and len(val) == 2 and val[0] == "asyncio" and not val[1]
 
 
+async def _drain_cancelled_tasks(tasks: list[Any]) -> None:
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _drain_runner_pending_tasks(runner: Any, ctxvars_mod: Any) -> None:
+    loop = runner.get_loop()
+    if loop.is_closed():
+        return
+    pending = [tk for tk in asyncio.all_tasks(loop) if not tk.done()]
+    if not pending:
+        return
+    for tk in pending:
+        tk.cancel()
+    try:
+        runner.run(_drain_cancelled_tasks(pending), context=ctxvars_mod.Context())
+    except BaseException:
+        pass
+
+
+def _is_positive_or_invalid_timeout(raw: Any) -> bool:
+    if raw is None or raw is False:
+        return False
+    text = str(raw).strip()
+    if not text:
+        return False
+    try:
+        return float(text) > 0.0
+    except ValueError:
+        return True
+
+
+def _has_active_pytest_timeout(cfg: Any) -> bool:
+    if hasattr(cfg.hook, "pytest_timeout_set_timer") and cfg.hook.pytest_timeout_set_timer.get_hookimpls():
+        return True
+    if _is_positive_or_invalid_timeout(os.environ.get("PYTEST_TIMEOUT")):
+        return True
+    opt = getattr(cfg, "option", None)
+    if _is_positive_or_invalid_timeout(getattr(opt, "timeout", None)):
+        return True
+    try:
+        if _is_positive_or_invalid_timeout(cfg.getini("timeout")):
+            return True
+    except (ValueError, KeyError):
+        pass
+    return False
+
+
 def _compile_direct_item_plan(
     it: Any,
     cfg: Any,
@@ -2669,6 +2716,7 @@ def _compile_direct_item_plan(
     mod_p: Any,
     fm: Any = None,
 ) -> tuple[
+    bool,
     bool,
     bool,
     str,
@@ -2922,6 +2970,7 @@ def _compile_direct_item_plan(
     sanitized_prefix = re.sub(r"[\W]", "_", it.name)[:30]
     return (
         is_async_fn,
+        is_pytest_asyncio_coro,
         uses_tmp_path,
         sanitized_prefix,
         tuple(sess_autouse_steps),
@@ -2958,6 +3007,7 @@ def _run_direct_item(
         item_hit_project[0] = False
     (
         is_async_fn,
+        is_pytest_asyncio_coro,
         uses_tmp_path,
         sanitized_prefix,
         sess_autouse_steps,
@@ -2985,10 +3035,18 @@ def _run_direct_item(
             cached = getattr(s_fd, "cached_result", None)
             if cached is not None:
                 if len(cached) >= 3 and cached[2] is not None:
-                    raise cached[2][0]
+                    exc_info = cached[2]
+                    if isinstance(exc_info, tuple) and len(exc_info) == 2:
+                        exc_obj, exc_tb = exc_info
+                        raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
+                    raise exc_info
                 env_vals[s_name] = cached[0]
             else:
-                s_val = s_fn(*(env_vals[d] for d in s_deps))
+                try:
+                    s_val = s_fn(*(env_vals[d] for d in s_deps))
+                except BaseException as s_exc:
+                    s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
+                    raise
                 s_fd.cached_result = (s_val, None, None)
                 env_vals[s_name] = s_val
         if uses_tmp_path:
@@ -3004,28 +3062,43 @@ def _run_direct_item(
         target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
         if is_async_fn:
             import contextvars as _ctxvars
-            if async_runner_box is None:
-                async_runner_box = [None]
-            runner = async_runner_box[0]
-            if runner is None:
-                runner = asyncio.Runner()
-                runner.__enter__()
-                async_runner_box[0] = runner
-            try:
-                runner.run(target_fn(**call_kwargs), context=_ctxvars.Context())
-            finally:
-                loop = runner.get_loop()
-                pending = [tk for tk in asyncio.all_tasks(loop) if not tk.done()]
-                if pending:
-                    for tk in pending:
-                        tk.cancel()
+            if is_pytest_asyncio_coro:
+                with asyncio.Runner() as local_runner:
                     try:
-                        runner.run(
-                            asyncio.gather(*pending, return_exceptions=True),
-                            context=_ctxvars.Context(),
-                        )
-                    except BaseException:
+                        local_runner.run(target_fn(**call_kwargs), context=_ctxvars.Context())
+                    finally:
+                        _drain_runner_pending_tasks(local_runner, _ctxvars)
+            else:
+                if async_runner_box is None:
+                    async_runner_box = [None]
+                runner = async_runner_box[0]
+                if runner is not None and runner.get_loop().is_closed():
+                    try:
+                        runner.__exit__(None, None, None)
+                    except Exception:
                         pass
+                    runner = None
+                    async_runner_box[0] = None
+                if runner is None:
+                    runner = asyncio.Runner()
+                    runner.__enter__()
+                    async_runner_box[0] = runner
+                try:
+                    runner.run(target_fn(**call_kwargs), context=_ctxvars.Context())
+                finally:
+                    _drain_runner_pending_tasks(runner, _ctxvars)
+                    loop = runner.get_loop()
+                    if (
+                        loop.is_closed()
+                        or loop.get_exception_handler() is not None
+                        or loop.get_task_factory() is not None
+                        or loop.get_debug()
+                    ):
+                        try:
+                            runner.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                        async_runner_box[0] = None
         else:
             target_fn(**call_kwargs)
         t_call_end = time.perf_counter()
@@ -3376,6 +3449,8 @@ def _build_session_and_plan(
                 return True
             return False
 
+        pytest_timeout_active = _has_active_pytest_timeout(cfg)
+
         def has_any_direct_blocking_hook(hname: str) -> bool:
             for impl in getattr(cfg.hook, hname).get_hookimpls():
                 if _is_builtin_safe_hookimpl(impl):
@@ -3389,10 +3464,7 @@ def _build_session_and_plan(
                 if (
                     hname in ("pytest_runtest_protocol", "pytest_runtest_call")
                     and fmod == "pytest_timeout"
-                    and not (
-                        hasattr(cfg.hook, "pytest_timeout_set_timer")
-                        and cfg.hook.pytest_timeout_set_timer.get_hookimpls()
-                    )
+                    and not pytest_timeout_active
                 ):
                     continue
                 return True
