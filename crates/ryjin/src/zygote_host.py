@@ -3463,6 +3463,7 @@ def _build_session_and_plan(
             outer_hi: int = 0,
             slice_cases: int = 0,
             axes_names: tuple[tuple[str, ...], ...] = (),
+            axes_ids: tuple[tuple[str, ...], ...] = (),
             **kw: Any,
         ) -> None:
             super().__init__(name, parent=parent, **kw)
@@ -3475,6 +3476,7 @@ def _build_session_and_plan(
             self.outer_hi = outer_hi
             self.slice_cases = slice_cases
             self.axes_names = axes_names
+            self.axes_ids = axes_ids
 
         def runtest(self) -> None:
             pass
@@ -3662,6 +3664,8 @@ def _build_session_and_plan(
         fm = sess._fixturemanager
         raw_fmap = getattr(fm, "_arg2node2fixturedefs", getattr(fm, "_arg2fixturedefs", {}))
 
+        from _pytest.python import IdMaker as _SymIdMaker
+        _sym_im_has_func_name = "func_name" in inspect.signature(_SymIdMaker).parameters
         target_slice = 512 if in_subinterpreter else 1500
 
         def _symbolic_genfunctions(self: Any, name: str, funcobj: Any) -> Any:
@@ -3700,14 +3704,16 @@ def _build_session_and_plan(
             if hasattr(fm, "_getautousenames") and any(True for _ in fm._getautousenames(self)):
                 return orig_genfunctions(self, name, funcobj)
 
-            p_marks = [m for m in self.iter_markers(name="parametrize")] + [
-                m for m in reversed(rm) if getattr(m, "name", "") == "parametrize"
-            ]
+            # Match pytest's function -> class -> module marker order for canonical IDs.
+            p_marks = [
+                m for m in rm if getattr(m, "name", "") == "parametrize"
+            ] + list(self.iter_markers(name="parametrize"))
             if not p_marks:
                 return orig_genfunctions(self, name, funcobj)
 
             axes_names: list[tuple[str, ...]] = []
             axes_vals: list[list[Any]] = []
+            axes_ids: list[tuple[str, ...]] = []
             axis_multi: list[bool] = []
             seen_args: set[str] = set()
             bail_out = False
@@ -3761,8 +3767,24 @@ def _build_session_and_plan(
                         break
                 if not clean_vals:
                     return iter(())
+                psets = [
+                    ParameterSet(values=(tuple(v) if is_multi else (v,)), marks=(), id=None)
+                    for v in clean_vals
+                ]
+                im_kwargs: dict[str, Any] = {
+                    "argnames": an_tuple,
+                    "parametersets": psets,
+                    "idfn": None,
+                    "ids": None,
+                    "config": cfg,
+                    "nodeid": f"{self.nodeid}::{name}",
+                }
+                if _sym_im_has_func_name:
+                    im_kwargs["func_name"] = name
+                im = _SymIdMaker(**im_kwargs)
                 axes_names.append(an_tuple)
                 axes_vals.append(clean_vals)
+                axes_ids.append(tuple(str(x) for x in im.make_unique_parameterset_ids()))
                 axis_multi.append(is_multi)
 
             if bail_out:
@@ -3813,6 +3835,7 @@ def _build_session_and_plan(
                         outer_hi=o_hi,
                         slice_cases=(o_hi - o_lo) * inner_prod,
                         axes_names=tuple(axes_names),
+                        axes_ids=tuple(axes_ids),
                     )
                 )
             return iter(groups)
@@ -4454,40 +4477,15 @@ def _run_symbolic_group(
         if eff_rel and eff_rel in prev_lastfailed_set:
             cleared_out.add(eff_rel)
 
-    def _format_label(axis_vals: tuple[Any, ...]) -> str:
-        from _pytest.python import IdMaker
-        an_groups = getattr(vc, "axes_names", ()) or ()
-        vc_cfg = getattr(vc, "config", None)
-        vc_nodeid = getattr(vc, "nodeid", None)
-        im_params = inspect.signature(IdMaker).parameters
-        parts: list[str] = []
-        for idx_a, raw_val in enumerate(axis_vals):
-            sub_names = an_groups[idx_a] if idx_a < len(an_groups) else ()
-            axis_list = axes[idx_a] if idx_a < len(axes) else ()
-            val_idx = next((i for i, item in enumerate(axis_list) if item is raw_val), 0)
-            im_kwargs: dict[str, Any] = {
-                "argnames": sub_names or ("arg",),
-                "parametersets": [],
-                "idfn": None,
-                "ids": None,
-                "config": vc_cfg,
-                "nodeid": vc_nodeid,
-            }
-            if "func_name" in im_params:
-                im_kwargs["func_name"] = fn.__name__
-            im = IdMaker(**im_kwargs)
-            if am[idx_a]:
-                for idx_s, sv in enumerate(raw_val):
-                    an = sub_names[idx_s] if idx_s < len(sub_names) else f"arg{idx_s}"
-                    parts.append(str(im._idval(sv, an, val_idx)))
-            else:
-                an = sub_names[0] if sub_names else "arg"
-                parts.append(str(im._idval(raw_val, an, val_idx)))
-        return "-".join(parts)
+    ax_ids = vc.axes_ids
+    o_lo = vc.outer_lo
 
-    def _clear_label(axis_vals: tuple[Any, ...]) -> None:
+    def _format_idx_label(idx_tuple: tuple[int, ...]) -> str:
+        return "-".join(ax_ids[a][i] for a, i in enumerate(idx_tuple))
+
+    def _clear_label(idx_tuple: tuple[int, ...]) -> None:
         if prev_lastfailed_set is not None and cleared_out is not None:
-            nid = f"{vc.parent.nodeid}::{fn.__name__}[{_format_label(axis_vals)}]"
+            nid = f"{vc.parent.nodeid}::{fn.__name__}[{_format_idx_label(idx_tuple)}]"
             if nid in prev_lastfailed_set:
                 cleared_out.add(nid)
 
@@ -4495,7 +4493,7 @@ def _run_symbolic_group(
         if item_hit_project is not None:
             item_hit_project[0] = False
 
-    def rec_fail(axis_vals: tuple[Any, ...], exc: BaseException, stage: str = "call") -> None:
+    def rec_fail(idx_tuple: tuple[int, ...], exc: BaseException, stage: str = "call") -> None:
         nonlocal aborted
         tb = exc.__traceback__
         if llm and not llm_full_tb and root_real:
@@ -4504,7 +4502,7 @@ def _run_symbolic_group(
             longrepr = "".join(traceback.format_exception(type(exc), exc, tb))
         hit_proj = bool((item_hit_project and item_hit_project[0]) or (root_real and _tb_hits_project_code(tb, root_real)))
         entry: dict[str, Any] = {
-            "node_id": f"{vc.parent.nodeid}::{fn.__name__}[{_format_label(axis_vals)}]",
+            "node_id": f"{vc.parent.nodeid}::{fn.__name__}[{_format_idx_label(idx_tuple)}]",
             "duration_ms": 0.0,
             "stage": stage,
             "exc_type": type(exc).__name__,
@@ -4520,7 +4518,7 @@ def _run_symbolic_group(
     if anames is None and n_axes == 1:
         m0 = am[0]
         if c_cls is None and not m0:
-            for v0 in ax0:
+            for i0_rel, v0 in enumerate(ax0):
                 if check_abort and should_abort_fn is not None and should_abort_fn():
                     break
                 _reset_hit()
@@ -4530,24 +4528,24 @@ def _run_symbolic_group(
                     fn(v0)
                     passed += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except Skipped:
                     skipped += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except XFailed:
                     xfailed += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except BaseException as exc:
-                    rec_fail((v0,), exc)
+                    rec_fail((o_lo + i0_rel,), exc)
                 finally:
                     if t_call is not None:
                         t_call()
                 if aborted:
                     break
         elif c_cls is None and m0:
-            for v0 in ax0:
+            for i0_rel, v0 in enumerate(ax0):
                 if check_abort and should_abort_fn is not None and should_abort_fn():
                     break
                 _reset_hit()
@@ -4557,24 +4555,24 @@ def _run_symbolic_group(
                     fn(*v0)
                     passed += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except Skipped:
                     skipped += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except XFailed:
                     xfailed += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except BaseException as exc:
-                    rec_fail((v0,), exc)
+                    rec_fail((o_lo + i0_rel,), exc)
                 finally:
                     if t_call is not None:
                         t_call()
                 if aborted:
                     break
         elif c_cls is not None and not m0:
-            for v0 in ax0:
+            for i0_rel, v0 in enumerate(ax0):
                 if check_abort and should_abort_fn is not None and should_abort_fn():
                     break
                 _reset_hit()
@@ -4584,24 +4582,24 @@ def _run_symbolic_group(
                     fn(c_cls(), v0)
                     passed += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except Skipped:
                     skipped += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except XFailed:
                     xfailed += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except BaseException as exc:
-                    rec_fail((v0,), exc)
+                    rec_fail((o_lo + i0_rel,), exc)
                 finally:
                     if t_call is not None:
                         t_call()
                 if aborted:
                     break
         else:
-            for v0 in ax0:
+            for i0_rel, v0 in enumerate(ax0):
                 if check_abort and should_abort_fn is not None and should_abort_fn():
                     break
                 _reset_hit()
@@ -4611,17 +4609,17 @@ def _run_symbolic_group(
                     fn(c_cls(), *v0)
                     passed += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except Skipped:
                     skipped += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except XFailed:
                     xfailed += 1
                     if track_cleared:
-                        _clear_label((v0,))
+                        _clear_label((o_lo + i0_rel,))
                 except BaseException as exc:
-                    rec_fail((v0,), exc)
+                    rec_fail((o_lo + i0_rel,), exc)
                 finally:
                     if t_call is not None:
                         t_call()
@@ -4631,10 +4629,11 @@ def _run_symbolic_group(
         ax1 = axes[1]
         m0, m1 = am[0], am[1]
         if c_cls is None and not m0 and not m1:
-            for v0 in ax0:
+            for i0_rel, v0 in enumerate(ax0):
                 if aborted:
                     break
-                for v1 in ax1:
+                g0 = o_lo + i0_rel
+                for i1, v1 in enumerate(ax1):
                     if check_abort and should_abort_fn is not None and should_abort_fn():
                         aborted = True
                         break
@@ -4645,27 +4644,28 @@ def _run_symbolic_group(
                         fn(v0, v1)
                         passed += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except Skipped:
                         skipped += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except XFailed:
                         xfailed += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except BaseException as exc:
-                        rec_fail((v0, v1), exc)
+                        rec_fail((g0, i1), exc)
                     finally:
                         if t_call is not None:
                             t_call()
                     if aborted:
                         break
         elif c_cls is not None and not m0 and not m1:
-            for v0 in ax0:
+            for i0_rel, v0 in enumerate(ax0):
                 if aborted:
                     break
-                for v1 in ax1:
+                g0 = o_lo + i0_rel
+                for i1, v1 in enumerate(ax1):
                     if check_abort and should_abort_fn is not None and should_abort_fn():
                         aborted = True
                         break
@@ -4676,28 +4676,29 @@ def _run_symbolic_group(
                         fn(c_cls(), v0, v1)
                         passed += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except Skipped:
                         skipped += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except XFailed:
                         xfailed += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except BaseException as exc:
-                        rec_fail((v0, v1), exc)
+                        rec_fail((g0, i1), exc)
                     finally:
                         if t_call is not None:
                             t_call()
                     if aborted:
                         break
         else:
-            for v0 in ax0:
+            for i0_rel, v0 in enumerate(ax0):
                 if aborted:
                     break
+                g0 = o_lo + i0_rel
                 t0_part = tuple(v0) if m0 else (v0,)
-                for v1 in ax1:
+                for i1, v1 in enumerate(ax1):
                     if check_abort and should_abort_fn is not None and should_abort_fn():
                         aborted = True
                         break
@@ -4712,17 +4713,17 @@ def _run_symbolic_group(
                             fn(*args)
                         passed += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except Skipped:
                         skipped += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except XFailed:
                         xfailed += 1
                         if track_cleared:
-                            _clear_label((v0, v1))
+                            _clear_label((g0, i1))
                     except BaseException as exc:
-                        rec_fail((v0, v1), exc)
+                        rec_fail((g0, i1), exc)
                     finally:
                         if t_call is not None:
                             t_call()
@@ -4730,11 +4731,13 @@ def _run_symbolic_group(
                         break
     else:
         sub_axes = [ax0] + axes[1:]
-        for prod in itertools.product(*sub_axes):
+        for idx_prod in itertools.product(*(range(len(a)) for a in sub_axes)):
             if check_abort and should_abort_fn is not None and should_abort_fn():
                 break
+            global_idxs = (o_lo + idx_prod[0], *idx_prod[1:])
             flat: list[Any] = []
-            for idx_a, val in enumerate(prod):
+            for idx_a, pos_a in enumerate(idx_prod):
+                val = sub_axes[idx_a][pos_a]
                 if am[idx_a]:
                     flat.extend(val)
                 else:
@@ -4756,17 +4759,17 @@ def _run_symbolic_group(
                         fn(**kw)
                 passed += 1
                 if track_cleared:
-                    _clear_label(prod)
+                    _clear_label(global_idxs)
             except Skipped:
                 skipped += 1
                 if track_cleared:
-                    _clear_label(prod)
+                    _clear_label(global_idxs)
             except XFailed:
                 xfailed += 1
                 if track_cleared:
-                    _clear_label(prod)
+                    _clear_label(global_idxs)
             except BaseException as exc:
-                rec_fail(prod, exc)
+                rec_fail(global_idxs, exc)
             finally:
                 if t_call is not None:
                     t_call()
@@ -8253,7 +8256,7 @@ def _serve_loop(
     last_idle_check = time.monotonic()
 
     def _maybe_check_idle_edits(min_interval: float) -> None:
-        nonlocal manifest, manifest_gen, last_pep734_opts, last_idle_check
+        nonlocal manifest, manifest_gen, last_pep734_opts, last_pep734_key, last_idle_check
         now = time.monotonic()
         if (
             last_pep734_opts is None
@@ -8288,11 +8291,15 @@ def _serve_loop(
             safe_opts["zero_assert"] = [
                 z for z in safe_opts["zero_assert"] if z not in changed_rels
             ]
-            last_pep734_opts = safe_opts
             if _should_prefer_cow_fork(safe_opts["requested_backend"], _get_conftest_hooks()):
+                last_pep734_opts = None
+                last_pep734_key = None
                 return
             if any(_file_has_proc_global_hazard(fp) for fp in idle_changed):
+                last_pep734_opts = None
+                last_pep734_key = None
                 return
+            last_pep734_opts = safe_opts
             _start_bg_prewarm(manifest_gen, last_pep734_key, safe_opts)
         except Exception:
             pass
@@ -8539,6 +8546,8 @@ def _serve_loop(
                                 subinterp_pools.pop(cache_key, None)
 
                     if res is None:
+                        last_pep734_opts = None
+                        last_pep734_key = None
                         requested_backend = opts["requested_backend"]
                         use_spawn = _needs_spawn_backend(requested_backend)
                         mutating_snap = _is_mutating_inline_snapshot_mode(opts["inline_snapshot_mode"])

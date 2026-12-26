@@ -591,6 +591,111 @@ def test_one():
         Some(false),
         "expected hazard edit not to start background prewarm, got {hz}"
     );
+
+    // A subsequent benign edit must not re-arm prewarm on the hazard-bearing suite.
+    std::thread::sleep(Duration::from_millis(50));
+    repo.write(
+        "reg.py",
+        r#"
+REGISTRY = []
+
+def register(name):
+    def deco(fn):
+        if name in REGISTRY:
+            raise RuntimeError(f"duplicate registration: {name}")
+        REGISTRY.append(name)
+        return fn
+    return deco
+
+@register("alpha")
+def alpha():
+    return 3
+"#,
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let st_after_benign = repo.run(&["daemon", "status", "--python", &repo.python]);
+    let ab: Value = serde_json::from_slice(&st_after_benign.stdout).unwrap();
+    assert_eq!(
+        ab["bg_prewarm_ready"].as_bool(),
+        Some(false),
+        "expected disarmed daemon to stay idle after benign edit, got {ab}"
+    );
+    assert_eq!(
+        ab["bg_prewarm_running"].as_bool(),
+        Some(false),
+        "expected disarmed daemon not to start background prewarm, got {ab}"
+    );
+}
+
+#[test]
+fn symbolic_parametrize_canonical_ids_match_pytest_and_lf() {
+    let repo = TempRepo::new("sym_ids");
+    repo.write(
+        "tests/test_sym_ids.py",
+        r#"
+import pytest
+
+@pytest.mark.parametrize("a", [1, 2])
+@pytest.mark.parametrize("b", [3, 4])
+def test_stacked(a, b):
+    assert not (a == 2 and b == 3)
+
+@pytest.mark.parametrize("c", [5])
+class TestC:
+    @pytest.mark.parametrize("a", [1])
+    @pytest.mark.parametrize("b", [3])
+    def test_m(self, a, b, c):
+        assert False
+
+@pytest.mark.parametrize("x", ["a", "a"])
+def test_dup(x):
+    assert False
+
+OBJ = object()
+
+@pytest.mark.parametrize("o", [OBJ, OBJ])
+def test_obj(o):
+    assert False
+"#,
+    );
+    let r1 = repo.run(&["--cold", "-n", "1", "--llm", "--python", &repo.python]);
+    assert_eq!(r1.status.code(), Some(1));
+    let fail_ids: Vec<String> = parse_jsonl(&r1.stdout)
+        .into_iter()
+        .filter(|e| e["t"] == "fail")
+        .filter_map(|e| e["id"].as_str().map(str::to_string))
+        .collect();
+    for expected in [
+        "tests/test_sym_ids.py::test_stacked[3-2]",
+        "tests/test_sym_ids.py::TestC::test_m[3-1-5]",
+        "tests/test_sym_ids.py::test_dup[a0]",
+        "tests/test_sym_ids.py::test_dup[a1]",
+        "tests/test_sym_ids.py::test_obj[o0]",
+        "tests/test_sym_ids.py::test_obj[o1]",
+    ] {
+        assert!(
+            fail_ids.iter().any(|id| id == expected),
+            "missing {expected} in {fail_ids:?}"
+        );
+    }
+
+    // Re-running with --lf selects all 6 failing cases cleanly.
+    let r2 = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--lf",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert_eq!(r2.status.code(), Some(1));
+    let sum2 = parse_jsonl(&r2.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(sum2["passed"].as_u64(), Some(0));
+    assert_eq!(sum2["failed"].as_u64(), Some(6));
 }
 
 #[test]
