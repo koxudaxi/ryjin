@@ -67,6 +67,7 @@ _SECRET_SINGLE_TOKENS = frozenset({
     "secret",
     "password",
     "passwd",
+    "pwd",
     "apikey",
     "credential",
     "credentials",
@@ -124,6 +125,8 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def _is_secret_name(name: str) -> bool:
     if not name:
+        return False
+    if str(name).strip().upper() in ("PWD", "OLDPWD"):
         return False
     segs: list[str] = []
     for chunk in _NON_ALNUM_RE.split(str(name)):
@@ -5883,11 +5886,11 @@ def _append_direct_test_case(
 ) -> None:
     cap_out = ""
     cap_err = ""
-    if outcome != "passed" or junit_log_pass:
-        if devnull_out is not None and devnull_out.tell():
-            cap_out = devnull_out.getvalue()
-        if devnull_err is not None and devnull_err.tell():
-            cap_err = devnull_err.getvalue()
+    del junit_log_pass
+    if devnull_out is not None and devnull_out.tell():
+        cap_out = devnull_out.getvalue()
+    if devnull_err is not None and devnull_err.tell():
+        cap_err = devnull_err.getvalue()
     if outcome == "passed" and not cap_out and not cap_err:
         test_cases_out.append({
             "node_id": node_id,

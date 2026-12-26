@@ -178,6 +178,7 @@ def test_no_internal_env_leak():
         .arg(&repo.path)
         .args(["--cold", "-n", "1", "--python", &repo.python, "test_env.py"])
         .env_remove("RYJIN_TEST_PYTHON")
+        .env_remove("RYJIN_DAEMON")
         .stdin(Stdio::null())
         .output()
         .expect("failed to run ryjin");
@@ -250,11 +251,12 @@ fn pwd_is_not_redacted_while_db_pwd_and_api_token_remain_redacted() {
     repo.write("pyproject.toml", "[tool.pytest.ini_options]\n");
     let fake_pwd = repo.path.to_string_lossy().into_owned();
     let db_secret = "super_secret_db_pwd_value_99";
+    let smtp_secret = "super_secret_smtp_pwd_val_77";
     let api_secret = "super_secret_api_token_val_88";
     repo.write(
         "test_p.py",
         &format!(
-            "def test_bad():\n    raise AssertionError('path={fake_pwd}/test_p.py db={db_secret} tok={api_secret}')\n"
+            "def test_bad():\n    raise AssertionError('path={fake_pwd}/test_p.py db={db_secret} smtp={smtp_secret} tok={api_secret}')\n"
         ),
     );
 
@@ -274,6 +276,7 @@ fn pwd_is_not_redacted_while_db_pwd_and_api_token_remain_redacted() {
             ("PWD", &fake_pwd),
             ("OLDPWD", &fake_pwd),
             ("DB_PWD", db_secret),
+            ("SMTP_PWD", smtp_secret),
             ("API_TOKEN", api_secret),
         ],
     );
@@ -288,6 +291,10 @@ fn pwd_is_not_redacted_while_db_pwd_and_api_token_remain_redacted() {
         assert!(
             !text.contains(db_secret),
             "DB_PWD value leaked unredacted: {text}"
+        );
+        assert!(
+            !text.contains(smtp_secret),
+            "SMTP_PWD value leaked unredacted: {text}"
         );
         assert!(
             !text.contains(api_secret),
