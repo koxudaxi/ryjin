@@ -100,8 +100,15 @@ fn read_ini_section(path: &Path, allowed_sections: &[&str]) -> Option<toml::Tabl
     found_section.then_some(map)
 }
 
-fn extract_toml_pytest_table(t: &toml::Table, allow_root_pytest: bool) -> Option<toml::Table> {
-    if allow_root_pytest && let Some(pt) = t.get("pytest").and_then(toml::Value::as_table) {
+fn extract_toml_pytest_table(
+    t: &toml::Table,
+    allow_root_pytest: bool,
+    allow_pytest9: bool,
+) -> Option<toml::Table> {
+    if allow_root_pytest
+        && allow_pytest9
+        && let Some(pt) = t.get("pytest").and_then(toml::Value::as_table)
+    {
         return Some(pt.clone());
     }
     if let Some(pt) = t
@@ -112,14 +119,18 @@ fn extract_toml_pytest_table(t: &toml::Table, allow_root_pytest: bool) -> Option
         if let Some(ini_opts) = pt.get("ini_options").and_then(toml::Value::as_table) {
             return Some(ini_opts.clone());
         }
-        if !pt.is_empty() {
+        if allow_pytest9 && !pt.is_empty() {
             return Some(pt.clone());
         }
     }
     None
 }
 
-fn read_explicit_cfg_table(root: &Path, config_file: &Path) -> Option<toml::Table> {
+pub(crate) fn read_explicit_cfg_table_mode(
+    root: &Path,
+    config_file: &Path,
+    allow_pytest9: bool,
+) -> Option<toml::Table> {
     let full = if config_file.is_absolute() {
         config_file.to_path_buf()
     } else {
@@ -129,18 +140,27 @@ fn read_explicit_cfg_table(root: &Path, config_file: &Path) -> Option<toml::Tabl
     if is_pyproject {
         let s = std::fs::read_to_string(&full).ok()?;
         let t = toml::from_str::<toml::Table>(&s).ok()?;
-        extract_toml_pytest_table(&t, false)
+        extract_toml_pytest_table(&t, false, allow_pytest9)
     } else if full.extension().and_then(|e| e.to_str()) == Some("toml") {
         let s = std::fs::read_to_string(&full).ok()?;
         let t = toml::from_str::<toml::Table>(&s).ok()?;
-        extract_toml_pytest_table(&t, true)
+        extract_toml_pytest_table(&t, true, allow_pytest9)
     } else {
         read_ini_section(&full, &["pytest", "tool:pytest"])
     }
 }
 
-/// Select the single active pytest configuration table following pytest precedence.
-fn read_active_cfg_table_mode(root: &Path, allow_pytest_toml: bool) -> Option<toml::Table> {
+fn read_explicit_cfg_table(root: &Path, config_file: &Path) -> Option<toml::Table> {
+    let allow_pytest9 =
+        crate::pytest_config::pytest_major_at_least_9(root, Some(config_file), None);
+    read_explicit_cfg_table_mode(root, config_file, allow_pytest9)
+}
+
+/// Select the single active pytest configuration file and table following pytest precedence.
+pub(crate) fn read_active_cfg_path_and_table_mode(
+    root: &Path,
+    allow_pytest_toml: bool,
+) -> (Option<PathBuf>, Option<toml::Table>) {
     const FILES: &[(&str, &str)] = &[
         ("pytest.toml", "pytest"),
         (".pytest.toml", "pytest"),
@@ -165,8 +185,8 @@ fn read_active_cfg_table_mode(root: &Path, allow_pytest_toml: bool) -> Option<to
             let Ok(t) = toml::from_str::<toml::Table>(&s) else {
                 continue;
             };
-            if let Some(tbl) = extract_toml_pytest_table(&t, false) {
-                return Some(tbl);
+            if let Some(tbl) = extract_toml_pytest_table(&t, false, allow_pytest_toml) {
+                return (Some(path), Some(tbl));
             }
         } else if name.ends_with(".toml") {
             let tbl = std::fs::read_to_string(&path)
@@ -174,14 +194,21 @@ fn read_active_cfg_table_mode(root: &Path, allow_pytest_toml: bool) -> Option<to
                 .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
                 .and_then(|t| t.get(section).and_then(toml::Value::as_table).cloned())
                 .unwrap_or_default();
-            return Some(tbl);
+            return (Some(path), Some(tbl));
         } else if name.contains("pytest.") {
-            return Some(read_ini_section(&path, &["pytest", "tool:pytest"]).unwrap_or_default());
+            return (
+                Some(path.clone()),
+                Some(read_ini_section(&path, &["pytest", "tool:pytest"]).unwrap_or_default()),
+            );
         } else if let Some(tbl) = read_ini_section(&path, &[section]) {
-            return Some(tbl);
+            return (Some(path), Some(tbl));
         }
     }
-    None
+    (None, None)
+}
+
+fn read_active_cfg_table_mode(root: &Path, allow_pytest_toml: bool) -> Option<toml::Table> {
+    read_active_cfg_path_and_table_mode(root, allow_pytest_toml).1
 }
 
 pub fn python_supports_pytest_toml(root: &Path, python: Option<&Path>) -> bool {
@@ -537,8 +564,27 @@ pub fn read_config_from_explicit_file(
     config_file: &Path,
     override_ini: &[String],
 ) -> LastFailedConfig {
+    let allow_pytest9 =
+        crate::pytest_config::pytest_major_at_least_9(root, Some(config_file), None);
+    let env_val = std::env::var("PYTEST_ADDOPTS").ok();
+    read_config_from_explicit_file_mode(
+        root,
+        config_file,
+        override_ini,
+        env_val.as_deref(),
+        allow_pytest9,
+    )
+}
+
+pub fn read_config_from_explicit_file_mode(
+    root: &Path,
+    config_file: &Path,
+    override_ini: &[String],
+    pytest_addopts: Option<&str>,
+    allow_pytest9: bool,
+) -> LastFailedConfig {
     let mut cfg = LastFailedConfig::default();
-    let active = read_explicit_cfg_table(root, config_file);
+    let active = read_explicit_cfg_table_mode(root, config_file, allow_pytest9);
     let cfg_str = |k| {
         active
             .as_ref()
@@ -551,10 +597,9 @@ pub fn read_config_from_explicit_file(
     if let Some(s) = cfg_str("last_failed_no_failures") {
         set_lfnf(&mut cfg, &s);
     }
-    let env_val = std::env::var("PYTEST_ADDOPTS").ok();
     let mut env_overrides = Vec::new();
     let mut env_toks = Vec::new();
-    if let Some(ref env_raw) = env_val {
+    if let Some(env_raw) = pytest_addopts {
         env_toks = split_addopts(env_raw);
         let mut tmp_cfg = LastFailedConfig::default();
         apply_addopts(&mut tmp_cfg, &env_toks, &mut env_overrides);
@@ -685,11 +730,74 @@ pub fn load_lastfailed_with_opts(
         .unwrap_or_default()
 }
 
+/// Return true if `rel_posix` (relative to `base_for_rel`) is matched by `--ignore`
+/// or `--ignore-glob` (resolved against `invocation_root`).
+pub fn is_rel_ignored(
+    invocation_root: &Path,
+    base_for_rel: &Path,
+    rel_posix: &str,
+    ignores: &[String],
+    ignore_globs: &[String],
+) -> bool {
+    let norm_rel = rel_posix.trim_start_matches("./").replace('\\', "/");
+    let full = base_for_rel.join(&norm_rel);
+    let abs_full = std::path::absolute(&full)
+        .unwrap_or(full)
+        .to_string_lossy()
+        .replace('\\', "/");
+    for ig in ignores {
+        let ig_path = Path::new(ig.trim());
+        let abs_ig = if ig_path.is_absolute() {
+            std::path::absolute(ig_path).unwrap_or_else(|_| ig_path.to_path_buf())
+        } else {
+            std::path::absolute(invocation_root.join(ig_path))
+                .unwrap_or_else(|_| invocation_root.join(ig_path))
+        }
+        .to_string_lossy()
+        .replace('\\', "/");
+        let abs_ig = abs_ig.trim_end_matches('/');
+        if !abs_ig.is_empty() && (abs_full == abs_ig || abs_full.starts_with(&format!("{abs_ig}/")))
+        {
+            return true;
+        }
+    }
+    for g in ignore_globs {
+        let trimmed = g.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let abs_pat = if Path::new(trimmed).is_absolute() {
+            std::path::absolute(Path::new(trimmed)).unwrap_or_else(|_| PathBuf::from(trimmed))
+        } else {
+            std::path::absolute(invocation_root.join(trimmed))
+                .unwrap_or_else(|_| invocation_root.join(trimmed))
+        }
+        .to_string_lossy()
+        .replace('\\', "/");
+        if fnmatch_str(&abs_pat, &abs_full) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn plan_last_failed(
     root: &Path,
     targets: &[String],
     prev: &BTreeSet<String>,
     lfnf: &str,
+) -> LastFailedPlan {
+    plan_last_failed_for_roots(root, root, targets, prev, lfnf, &[], &[])
+}
+
+pub fn plan_last_failed_for_roots(
+    invocation_root: &Path,
+    lf_root: &Path,
+    targets: &[String],
+    prev: &BTreeSet<String>,
+    lfnf: &str,
+    ignores: &[String],
+    ignore_globs: &[String],
 ) -> LastFailedPlan {
     let fallback = || {
         if lfnf == "none" {
@@ -701,11 +809,12 @@ pub fn plan_last_failed(
     if prev.is_empty() {
         return fallback();
     }
-    let nt: Vec<String> = targets.iter().map(|t| norm_rel(Some(root), t)).collect();
+    let nt: Vec<String> = targets.iter().map(|t| norm_rel(Some(lf_root), t)).collect();
     let (mut files, mut nodeids) = (BTreeSet::new(), BTreeSet::new());
     for entry in prev {
         let norm = normalize_nodeid(entry);
         let rel = norm.split_once("::").map_or(norm.as_str(), |(f, _)| f);
+        let abs_file = lf_root.join(rel);
         let hit = nt.is_empty()
             || nt.iter().any(|t| {
                 t.is_empty()
@@ -722,8 +831,19 @@ pub fn plan_last_failed(
                                 .is_some_and(|r| r.starts_with('/'))
                     }
             });
-        if hit && root.join(rel).is_file() {
-            files.insert(rel.to_string());
+        if hit
+            && abs_file.is_file()
+            && !is_rel_ignored(invocation_root, lf_root, rel, ignores, ignore_globs)
+        {
+            let target_path = if lf_root == invocation_root {
+                rel.to_string()
+            } else {
+                abs_file
+                    .strip_prefix(invocation_root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| abs_file.to_string_lossy().replace('\\', "/"))
+            };
+            files.insert(target_path);
             nodeids.insert(norm);
         }
     }
@@ -1039,5 +1159,17 @@ mod tests {
             vec!["check_*.py".to_string()]
         );
         let _ = std::fs::remove_dir_all(&d);
+
+        let d8 = tmp("native_tbl_gate");
+        std::fs::write(
+            d8.join("pyproject.toml"),
+            "[tool.pytest]\npython_files = [\"alt_*.py\"]\n",
+        )
+        .unwrap();
+        assert!(read_active_cfg_path_and_table_mode(&d8, false).1.is_none());
+        let (p9, tbl9) = read_active_cfg_path_and_table_mode(&d8, true);
+        assert_eq!(p9.as_deref(), Some(d8.join("pyproject.toml").as_path()));
+        assert!(tbl9.is_some());
+        let _ = std::fs::remove_dir_all(&d8);
     }
 }

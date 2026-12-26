@@ -53,7 +53,33 @@ fn to_rel_posix(root: &Path, path: &Path) -> String {
     }
 }
 
+fn matches_explicit_config(root: &Path, rel_posix: &str, explicit_cfg: Option<&Path>) -> bool {
+    let Some(cf) = explicit_cfg else {
+        return false;
+    };
+    let abs_cf = if cf.is_absolute() {
+        std::path::absolute(cf).unwrap_or_else(|_| cf.to_path_buf())
+    } else {
+        std::path::absolute(root.join(cf)).unwrap_or_else(|_| root.join(cf))
+    };
+    let abs_rel =
+        std::path::absolute(root.join(rel_posix)).unwrap_or_else(|_| root.join(rel_posix));
+    abs_cf == abs_rel
+        || std::fs::canonicalize(&abs_cf)
+            .ok()
+            .zip(std::fs::canonicalize(&abs_rel).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
 pub fn requires_full_suite_fallback(root: &Path, changed_paths: &[PathBuf]) -> bool {
+    requires_full_suite_fallback_with_cfg(root, changed_paths, None)
+}
+
+pub fn requires_full_suite_fallback_with_cfg(
+    root: &Path,
+    changed_paths: &[PathBuf],
+    explicit_config: Option<&Path>,
+) -> bool {
     for cpath in changed_paths {
         let rel = to_rel_posix(root, cpath);
         let abs = if cpath.is_absolute() {
@@ -61,7 +87,11 @@ pub fn requires_full_suite_fallback(root: &Path, changed_paths: &[PathBuf]) -> b
         } else {
             root.join(cpath)
         };
-        if is_config_or_root_conftest_rel(&rel) || !abs.is_file() || !rel.ends_with(".py") {
+        if is_config_or_root_conftest_rel(&rel)
+            || matches_explicit_config(root, &rel, explicit_config)
+            || !abs.is_file()
+            || !rel.ends_with(".py")
+        {
             return true;
         }
     }
@@ -109,6 +139,14 @@ fn run_git_nul_list(root: &Path, args: &[&str]) -> Option<Vec<String>> {
 }
 
 pub fn collect_git_affected_files(root: &Path, base_ref: Option<&str>) -> GitDiffOutcome {
+    collect_git_affected_files_with_cfg(root, base_ref, None)
+}
+
+pub fn collect_git_affected_files_with_cfg(
+    root: &Path,
+    base_ref: Option<&str>,
+    explicit_config: Option<&Path>,
+) -> GitDiffOutcome {
     let inside = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(root)
@@ -165,7 +203,9 @@ pub fn collect_git_affected_files(root: &Path, base_ref: Option<&str>) -> GitDif
         {
             continue;
         }
-        if is_config_or_root_conftest_rel(&rel) {
+        if is_config_or_root_conftest_rel(&rel)
+            || matches_explicit_config(root, &rel, explicit_config)
+        {
             force_full_suite = true;
             changed_files.push(PathBuf::from(&rel));
         } else if rel.ends_with(".py") {
@@ -275,17 +315,30 @@ pub fn unlink_stale_pycs_for_paths(root: &Path, paths: &[PathBuf]) {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DepGraphCache {
     python_files: Vec<String>,
+    #[serde(default)]
+    testpaths: Option<Vec<String>>,
     nodes: Vec<ModuleNode>,
 }
 
+fn rel_in_testpaths(rel_posix: &str, testpaths: Option<&[String]>) -> bool {
+    let Some(tps) = testpaths.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    tps.iter().any(|raw| {
+        let tp = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        tp.is_empty() || tp == "." || rel_posix == tp || rel_posix.starts_with(&format!("{tp}/"))
+    })
+}
+
 pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<AffectedSummary> {
-    compute_affected_tests_with_patterns(root, changed_paths, None)
+    compute_affected_tests_with_patterns(root, changed_paths, None, None)
 }
 
 pub fn compute_affected_tests_with_patterns(
     root: &Path,
     changed_paths: &[PathBuf],
     python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
 ) -> Result<AffectedSummary> {
     let t0 = Instant::now();
     unlink_stale_pycs_for_paths(root, changed_paths);
@@ -295,13 +348,14 @@ pub fn compute_affected_tests_with_patterns(
         None => crate::lastfailed::read_active_python_files(root)
             .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
     };
+    let tp_owned: Option<Vec<String>> = testpaths.filter(|v| !v.is_empty()).map(|v| v.to_vec());
     let profile = RuntimeProfile::from(PythonVersion::PY313);
 
     let cache_path = root.join(".ryjin_cache").join("dep_graph_v1.json");
     let cached_map: FxHashMap<String, ModuleNode> = std::fs::read(&cache_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<DepGraphCache>(&bytes).ok())
-        .filter(|c| c.python_files == py_pats)
+        .filter(|c| c.python_files == py_pats && c.testpaths == tp_owned)
         .map(|c| {
             c.nodes
                 .into_iter()
@@ -325,9 +379,18 @@ pub fn compute_affected_tests_with_patterns(
                 }
                 unlink_stale_pyc_for_file(path);
             }
-            parse_module_node(root, path, rel_path, mtime_ns, size, profile, &py_pats)
-                .ok()
-                .map(|n| (n, false))
+            parse_module_node(
+                root,
+                path,
+                rel_path,
+                mtime_ns,
+                size,
+                profile,
+                &py_pats,
+                tp_owned.as_deref(),
+            )
+            .ok()
+            .map(|n| (n, false))
         })
         .collect();
 
@@ -355,6 +418,7 @@ pub fn compute_affected_tests_with_patterns(
         }
         if let Ok(encoded) = serde_json::to_vec(&DepGraphCache {
             python_files: py_pats.clone(),
+            testpaths: tp_owned.clone(),
             nodes: nodes.clone(),
         }) {
             let _ = std::fs::write(&cache_path, encoded);
@@ -530,6 +594,7 @@ pub fn discover_all_project_python_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_module_node(
     _root: &Path,
     path: &Path,
@@ -538,11 +603,13 @@ fn parse_module_node(
     size: u64,
     profile: RuntimeProfile,
     py_pats: &[String],
+    testpaths: Option<&[String]>,
 ) -> Result<ModuleNode> {
     let (module_name, is_package) = module_name_from_rel_path(&rel_path);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_conftest = file_name == "conftest.py";
     let is_test_file = !is_conftest
+        && rel_in_testpaths(&rel_path, testpaths)
         && crate::lastfailed::matches_pytest_python_files_path(path, &rel_path, file_name, py_pats);
     let conftest_dir = is_conftest.then(|| {
         Path::new(&rel_path)

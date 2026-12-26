@@ -173,12 +173,24 @@ pub fn validate_and_prepare_basetemp(root: &Path, raw_bt: &Path) -> Result<PathB
             raw_bt.display()
         );
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&abs_bt) {
-        if meta.file_type().is_dir() {
-            std::fs::remove_dir_all(&abs_bt)?;
-        } else {
-            std::fs::remove_file(&abs_bt)?;
+    for anc in abs_bt.ancestors().skip(1) {
+        if let Ok(meta) = std::fs::metadata(anc)
+            && !meta.is_dir()
+        {
+            bail!(
+                "basetemp ancestor `{}` exists and is not a directory",
+                anc.display()
+            );
         }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&abs_bt) {
+        if !meta.file_type().is_dir() {
+            bail!(
+                "basetemp `{}` exists and is not a directory",
+                raw_bt.display()
+            );
+        }
+        std::fs::remove_dir_all(&abs_bt)?;
     }
     std::fs::create_dir_all(&abs_bt)?;
     #[cfg(unix)]

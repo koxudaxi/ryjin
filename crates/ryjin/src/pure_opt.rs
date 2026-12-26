@@ -618,6 +618,7 @@ pub struct PruneAuditSummary {
     pub has_empty_snapshot_call: bool,
     pub uses_inline_snapshot: bool,
     pub has_async_tests: bool,
+    pub uses_hypothesis: bool,
 }
 
 pub fn audit_and_prune_test_files(
@@ -667,11 +668,37 @@ pub fn audit_and_prune_test_files_full(
     markexpr: Option<&str>,
     python_files: Option<&[String]>,
 ) -> PruneAuditSummary {
+    let default_mark = read_pyproject_default_markexpr(root);
+    audit_and_prune_test_files_scoped(
+        root,
+        targets,
+        ignores,
+        ignore_globs,
+        keyword,
+        markexpr,
+        default_mark.as_deref(),
+        python_files,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn audit_and_prune_test_files_scoped(
+    root: &Path,
+    targets: &[String],
+    ignores: &[String],
+    ignore_globs: &[String],
+    keyword: Option<&str>,
+    markexpr: Option<&str>,
+    default_markexpr: Option<&str>,
+    python_files: Option<&[String]>,
+    targets_are_explicit: bool,
+) -> PruneAuditSummary {
     let t0 = Instant::now();
     let norecurse = read_norecursedirs(root);
     let effective_mark = markexpr
         .map(ToOwned::to_owned)
-        .or_else(|| read_pyproject_default_markexpr(root));
+        .or_else(|| default_markexpr.map(ToOwned::to_owned));
     let kw_expr = keyword.and_then(parse_filter_expr);
     let mk_expr = effective_mark.as_deref().and_then(parse_filter_expr);
 
@@ -731,7 +758,9 @@ pub fn audit_and_prune_test_files_full(
     let mut all_py = Vec::new();
     for sroot in search_roots {
         if sroot.is_file() {
-            explicit_files.insert(sroot.clone());
+            if targets_are_explicit {
+                explicit_files.insert(sroot.clone());
+            }
             all_py.push(sroot);
             continue;
         }
@@ -816,6 +845,7 @@ pub fn audit_and_prune_test_files_full(
         has_empty_snapshot_call: bool,
         uses_inline_snapshot: bool,
         has_async_tests: bool,
+        uses_hypothesis: bool,
     }
 
     let py_pats: Vec<String> = match python_files {
@@ -933,6 +963,7 @@ pub fn audit_and_prune_test_files_full(
             let uses_inline_snapshot = (keep_test || is_conftest)
                 && (src.contains("inline_snapshot") || src.contains("inline-snapshot"));
             let has_async_tests = (keep_test || is_conftest) && src.contains("async def ");
+            let uses_hypothesis = (keep_test || is_conftest) && src.contains("hypothesis");
 
             Some(FileAudit {
                 rel,
@@ -945,6 +976,7 @@ pub fn audit_and_prune_test_files_full(
                 has_empty_snapshot_call,
                 uses_inline_snapshot,
                 has_async_tests,
+                uses_hypothesis,
             })
         })
         .collect();
@@ -957,6 +989,7 @@ pub fn audit_and_prune_test_files_full(
     let mut has_empty_snapshot_call = false;
     let mut uses_inline_snapshot = false;
     let mut has_async_tests = false;
+    let mut uses_hypothesis = false;
 
     for a in audits {
         if a.zero_assert && !has_explicit_node_ids {
@@ -973,6 +1006,9 @@ pub fn audit_and_prune_test_files_full(
         }
         if a.has_async_tests {
             has_async_tests = true;
+        }
+        if a.uses_hypothesis {
+            uses_hypothesis = true;
         }
         if a.is_conftest && a.proc_global_hazard {
             requires_process_isolation = true;
@@ -1000,6 +1036,7 @@ pub fn audit_and_prune_test_files_full(
             has_empty_snapshot_call,
             uses_inline_snapshot,
             has_async_tests,
+            uses_hypothesis,
         };
     }
 
@@ -1015,6 +1052,7 @@ pub fn audit_and_prune_test_files_full(
         has_empty_snapshot_call,
         uses_inline_snapshot,
         has_async_tests,
+        uses_hypothesis,
     }
 }
 
@@ -1645,11 +1683,12 @@ pub fn semantic_hash_source(src: &str) -> Result<String> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct GreenSemCache {
-    files: FxHashMap<String, String>,
+    #[serde(default)]
+    scopes: FxHashMap<String, FxHashMap<String, String>>,
 }
 
 fn green_cache_path(root: &Path) -> PathBuf {
-    root.join(".ryjin_cache").join("sem_green_v1.json")
+    root.join(".ryjin_cache").join("sem_green_v2.json")
 }
 
 fn load_green_cache(root: &Path) -> GreenSemCache {
@@ -1674,9 +1713,19 @@ pub enum EarlyCutoffOutcome {
 }
 
 pub fn check_semantic_early_cutoff(root: &Path, changed_files: &[PathBuf]) -> EarlyCutoffOutcome {
+    let doctest_active = project_uses_doctest(root);
+    check_semantic_early_cutoff_scoped(root, changed_files, "default", doctest_active)
+}
+
+pub fn check_semantic_early_cutoff_scoped(
+    root: &Path,
+    changed_files: &[PathBuf],
+    scope_key: &str,
+    doctest_active: bool,
+) -> EarlyCutoffOutcome {
     let t0 = Instant::now();
     let cache = load_green_cache(root);
-    let doctest_active = project_uses_doctest(root);
+    let scoped = cache.scopes.get(scope_key);
     let mut semantically_changed = Vec::new();
     let mut computed_hashes = Vec::new();
 
@@ -1700,7 +1749,7 @@ pub fn check_semantic_early_cutoff(root: &Path, changed_files: &[PathBuf]) -> Ea
             semantically_changed.push(cf.clone());
             continue;
         };
-        if cache.files.get(&rel) != Some(&new_hash) {
+        if scoped.and_then(|m| m.get(&rel)) != Some(&new_hash) {
             semantically_changed.push(cf.clone());
         }
         computed_hashes.push((rel, new_hash));
@@ -1725,12 +1774,17 @@ pub fn check_semantic_early_cutoff(root: &Path, changed_files: &[PathBuf]) -> Ea
 }
 
 pub fn record_green_hashes(root: &Path, hashes: &[(String, String)]) {
+    record_green_hashes_scoped(root, "default", hashes);
+}
+
+pub fn record_green_hashes_scoped(root: &Path, scope_key: &str, hashes: &[(String, String)]) {
     if hashes.is_empty() {
         return;
     }
     let mut cache = load_green_cache(root);
+    let entry = cache.scopes.entry(scope_key.to_string()).or_default();
     for (rel, h) in hashes {
-        cache.files.insert(rel.clone(), h.clone());
+        entry.insert(rel.clone(), h.clone());
     }
     let path = green_cache_path(root);
     if let Some(p) = path.parent() {

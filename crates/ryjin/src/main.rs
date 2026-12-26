@@ -4,7 +4,7 @@ use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
     affected, cli_flags, collector, coverage, daemon, dev, diff_cov, doctor, durations, lastfailed,
-    pure_opt, red_green, reports, runner, snapshot, uv_workspace, watch,
+    pure_opt, pytest_config, red_green, reports, runner, snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -153,7 +153,57 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
 
     let start_epoch_ms = reports::current_epoch_ms();
     let timestamp_iso = reports::format_iso8601_utc(start_epoch_ms);
-    let report_opts = reports::read_configured_report_options(root, &cfg.override_ini);
+    let mut cfg_eff = cfg.clone();
+    if let Some(cand) = cfg_eff.diff_cov_positional_candidate.take() {
+        let is_path_like =
+            root.join(&cand).exists() || cand.ends_with(".py") || cand.contains("::");
+        if is_path_like {
+            cfg_eff.paths.push(cand);
+        } else {
+            cfg_eff.diff_cov = Some(Some(cand));
+        }
+    }
+    let mut eff_cov_sources_cfg = cfg_eff.cov_sources.clone();
+    let mut eff_cov_fail_under = cfg_eff.cov_fail_under;
+    if cfg_eff.cov {
+        let branch_from_cfg = coverage::apply_cov_config_defaults(
+            root,
+            cfg_eff.cov_config.as_deref(),
+            &mut eff_cov_sources_cfg,
+            &mut eff_cov_fail_under,
+        )?;
+        if branch_from_cfg {
+            if cfg_eff.expect_red {
+                anyhow::bail!("--expect-red cannot be combined with branch coverage passthrough");
+            }
+            let (_root_override, python, jb_runner_script, pytest_args) =
+                cli::strip_ryjin_flags_for_passthrough(raw_args);
+            let py = cfg_eff.python.as_deref().or(python.as_deref());
+            let status = daemon::run_passthrough_pytest(
+                root,
+                py,
+                &pytest_args,
+                jb_runner_script.as_deref(),
+            )?;
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            return Ok(());
+        }
+    }
+    if let Some(ref raw_bt) = cfg_eff.basetemp {
+        cfg_eff.basetemp = Some(cli_flags::validate_and_prepare_basetemp(root, raw_bt)?);
+    }
+    let cfg = &cfg_eff;
+
+    let settings = pytest_config::resolve_active_settings(
+        root,
+        cfg.config_file.as_deref(),
+        &cfg.override_ini,
+        cfg.python.as_deref(),
+        raw_args,
+    );
+    let report_opts = settings.report_options.clone();
     let resolve_report_path = |p: PathBuf| {
         if p.is_absolute() { p } else { root.join(p) }
     };
@@ -190,44 +240,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         Ok(())
     };
 
-    let mut cfg_eff = cfg.clone();
-    if let Some(cand) = cfg_eff.diff_cov_positional_candidate.take() {
-        let is_path_like =
-            root.join(&cand).exists() || cand.ends_with(".py") || cand.contains("::");
-        if is_path_like {
-            cfg_eff.paths.push(cand);
-        } else {
-            cfg_eff.diff_cov = Some(Some(cand));
-        }
-    }
-    if let Some(ref raw_bt) = cfg_eff.basetemp {
-        cfg_eff.basetemp = Some(cli_flags::validate_and_prepare_basetemp(root, raw_bt)?);
-    }
-    let cfg = &cfg_eff;
-
-    let mut eff_cov_sources_cfg = cfg.cov_sources.clone();
-    let mut eff_cov_fail_under = cfg.cov_fail_under;
-    if cfg.cov {
-        coverage::apply_cov_config_defaults(
-            root,
-            cfg.cov_config.as_deref(),
-            &mut eff_cov_sources_cfg,
-            &mut eff_cov_fail_under,
-        )?;
-    }
-
-    let lf_opts = if let Some(ref cf) = cfg.config_file {
-        lastfailed::read_config_from_explicit_file(root, cf, &cfg.override_ini)
-    } else {
-        lastfailed::read_config_for_runner(root, &cfg.override_ini, cfg.python.as_deref())
-    };
+    let lf_opts = settings.lastfailed_cfg.clone();
+    let lf_root = settings.effective_rootdir.as_path();
     let allow_pytest_cache = !lastfailed::is_cacheprovider_disabled(&lf_opts, &cfg.plugins);
-    let active_py_files = lastfailed::read_active_python_files_for_runner(
-        root,
-        cfg.config_file.as_deref(),
-        &cfg.override_ini,
-        cfg.python.as_deref(),
-    );
+    let active_py_files = settings.python_files.clone();
     let eff_maxfail = cfg.maxfail.or(lf_opts.maxfail);
     let eff_lf = cfg.last_failed || lf_opts.last_failed;
     let eff_ff = cfg.failed_first || lf_opts.failed_first;
@@ -236,10 +252,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         .clone()
         .unwrap_or(lf_opts.last_failed_no_failures);
     if cfg.cache_clear || lf_opts.cache_clear {
-        lastfailed::clear_caches_with_opts(root, &lf_opts.cache_dir, allow_pytest_cache);
+        lastfailed::clear_caches_with_opts(lf_root, &lf_opts.cache_dir, allow_pytest_cache);
     }
     let prev_lastfailed =
-        lastfailed::load_lastfailed_with_opts(root, &lf_opts.cache_dir, allow_pytest_cache);
+        lastfailed::load_lastfailed_with_opts(lf_root, &lf_opts.cache_dir, allow_pytest_cache);
 
     let effective_backend = runner::resolve_effective_backend(&cfg.backend, cfg.subinterp);
     let user_paths_was_empty = cfg.paths.is_empty();
@@ -272,7 +288,11 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     };
     if affected_active {
         if cfg.affected_from_git && cfg.affected.is_empty() {
-            let gd = affected::collect_git_affected_files(root, None);
+            let gd = affected::collect_git_affected_files_with_cfg(
+                root,
+                None,
+                cfg.config_file.as_deref(),
+            );
             if gd.git_available && !gd.force_full_suite && gd.changed_files.is_empty() {
                 return emit_zero_tests(
                     "ryjin: 0 tests affected (no changed Python or config files)",
@@ -285,7 +305,11 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             && affected::is_git_revision(root, &cfg.affected[0].to_string_lossy())
         {
             let rev = cfg.affected[0].to_string_lossy();
-            let gd = affected::collect_git_affected_files(root, Some(&rev));
+            let gd = affected::collect_git_affected_files_with_cfg(
+                root,
+                Some(&rev),
+                cfg.config_file.as_deref(),
+            );
             if gd.git_available && !gd.force_full_suite && gd.changed_files.is_empty() {
                 return emit_zero_tests(
                     &format!("ryjin: 0 tests affected relative to {rev}"),
@@ -296,13 +320,17 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             force_full_suite = gd.force_full_suite;
         } else {
             changed_files = cfg.affected.clone();
-            force_full_suite = affected::requires_full_suite_fallback(root, &changed_files);
+            force_full_suite = affected::requires_full_suite_fallback_with_cfg(
+                root,
+                &changed_files,
+                cfg.config_file.as_deref(),
+            );
         }
         affected::unlink_stale_pycs_for_paths(root, &changed_files);
     }
 
     let mut workspace_mode = false;
-    let mut ws_pending_green: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
+    let mut ws_pending_green: Vec<uv_workspace::PendingGreenEntry> = Vec::new();
     let mut graph_ms = 0.0;
     let mut pending_green_hashes: Vec<(String, String)> = Vec::new();
     let can_record_green = user_paths_was_empty
@@ -321,6 +349,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         uv_workspace::try_execute_workspace(&uv_workspace::WorkspaceExecParams {
             root,
             cfg,
+            raw_args,
             effective_backend,
             effective_inline_snapshot: effective_inline_snapshot.as_deref(),
             eff_maxfail,
@@ -391,7 +420,12 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                     elapsed_ms: 0.0,
                 }
             } else {
-                pure_opt::check_semantic_early_cutoff(root, &changed_files)
+                pure_opt::check_semantic_early_cutoff_scoped(
+                    root,
+                    &changed_files,
+                    &settings.scope_key,
+                    settings.doctest_active,
+                )
             };
             match cutoff {
                 EarlyCutoffOutcome::CutoffHit {
@@ -427,15 +461,23 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                     ..
                 } => {
                     pending_green_hashes = computed_hashes;
-                    let aff = affected::compute_affected_tests_with_patterns(
+                    let mut aff = affected::compute_affected_tests_with_patterns(
                         root,
                         &semantically_changed,
                         Some(&active_py_files),
+                        settings.testpaths.as_deref(),
                     )?;
+                    aff.affected_test_files.retain(|tf| {
+                        !lastfailed::is_rel_ignored(root, root, tf, &cfg.ignores, &cfg.ignore_globs)
+                    });
                     graph_ms = aff.elapsed_ms;
                     if aff.affected_test_files.is_empty() {
                         if can_record_green && !aff.fallback_full_suite {
-                            pure_opt::record_green_hashes(root, &pending_green_hashes);
+                            pure_opt::record_green_hashes_scoped(
+                                root,
+                                &settings.scope_key,
+                                &pending_green_hashes,
+                            );
                         }
                         return emit_zero_tests(
                             &format!(
@@ -453,8 +495,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
 
         match runner::execute_single_suite(&runner::SuiteRunInput {
             root,
+            lf_root,
             cfg,
             targets: &targets,
+            targets_are_explicit: !affected_active && !cfg.paths.is_empty(),
             extra_ignores: &[],
             cov_sources: &eff_cov_sources_cfg,
             effective_backend,
@@ -468,6 +512,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cache_dir: &lf_opts.cache_dir,
             allow_pytest_cache,
             python_files: Some(&active_py_files),
+            default_markexpr: settings.default_markexpr.as_deref(),
             force_rootdir: None,
             prev_lastfailed: &prev_lastfailed,
             error_context: "Worker error",
@@ -522,11 +567,11 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
 
     if failed == 0 && !maxfail_reached {
         if workspace_mode {
-            for (m_root, hashes) in &ws_pending_green {
-                pure_opt::record_green_hashes(m_root, hashes);
+            for (m_root, sk, hashes) in &ws_pending_green {
+                pure_opt::record_green_hashes_scoped(m_root, sk, hashes);
             }
         } else if can_record_green && !pending_green_hashes.is_empty() {
-            pure_opt::record_green_hashes(root, &pending_green_hashes);
+            pure_opt::record_green_hashes_scoped(root, &settings.scope_key, &pending_green_hashes);
         }
     }
 

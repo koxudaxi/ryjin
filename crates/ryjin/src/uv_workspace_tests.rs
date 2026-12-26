@@ -213,6 +213,14 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
         None
     );
     assert_eq!(
+        rebase_deselect_for_member(&dir, &ws[1], &["packages/a".into()]),
+        None
+    );
+    assert_eq!(
+        rebase_deselect_for_member(&dir, &ws[1], &["packages/alpha/tests/".into()]),
+        Some(vec!["tests/".into()])
+    );
+    assert_eq!(
         rebase_deselect_for_member(
             &dir,
             &ws[1],
@@ -220,6 +228,27 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
         ),
         Some(vec!["tests/test_a.py::test_x".into()])
     );
+    assert!(member_excluded_by_ignore_globs(
+        &dir,
+        &ws[1],
+        &["packages/alph?".into()],
+        false,
+        false,
+    ));
+    assert!(!member_excluded_by_ignore_globs(
+        &dir,
+        &ws[1],
+        &["packages/alph?".into()],
+        true,
+        false,
+    ));
+    assert!(!member_excluded_by_ignore_globs(
+        &dir,
+        &ws[1],
+        &["packages/alph?".into()],
+        false,
+        true,
+    ));
     // Basename-only `test_*.py` must not admit `test_resources/helper.py` as a root test.
     let res_dir = std::env::temp_dir().join(format!("ryjin_ws_basename_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&res_dir);

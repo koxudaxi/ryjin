@@ -74,18 +74,141 @@ pub fn save_cov_cache(root: &Path, current: &FxHashMap<String, Vec<u32>>) {
     }
 }
 
+/// Normalize a coverage `source` entry (filesystem path or import module name)
+/// to a root-relative POSIX path when it refers to a path inside `root`.
+pub fn normalize_cov_source(root: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return ".".to_string();
+    }
+    let mut cleaned = trimmed;
+    while let Some(rest) = cleaned
+        .strip_prefix("./")
+        .or_else(|| cleaned.strip_prefix(".\\"))
+    {
+        cleaned = rest;
+    }
+    if cleaned.is_empty() {
+        return ".".to_string();
+    }
+    let is_abs = Path::new(trimmed).is_absolute();
+    let cand = if is_abs {
+        PathBuf::from(trimmed)
+    } else {
+        root.join(cleaned)
+    };
+    if is_abs || cand.exists() {
+        if let Ok(rel) = cand.strip_prefix(root) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            let s = s.trim_end_matches('/');
+            return if s.is_empty() {
+                ".".to_string()
+            } else {
+                s.to_string()
+            };
+        }
+        if let (Ok(c_cand), Ok(c_root)) =
+            (std::fs::canonicalize(&cand), std::fs::canonicalize(root))
+            && let Ok(rel) = c_cand.strip_prefix(&c_root)
+        {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            let s = s.trim_end_matches('/');
+            return if s.is_empty() {
+                ".".to_string()
+            } else {
+                s.to_string()
+            };
+        }
+        if let (Ok(a_cand), Ok(a_root)) = (std::path::absolute(&cand), std::path::absolute(root))
+            && let Ok(rel) = a_cand.strip_prefix(&a_root)
+        {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            let s = s.trim_end_matches('/');
+            return if s.is_empty() {
+                ".".to_string()
+            } else {
+                s.to_string()
+            };
+        }
+    }
+    let norm = cleaned.trim_end_matches(['/', '\\']).replace('\\', "/");
+    if norm.is_empty() {
+        ".".to_string()
+    } else {
+        norm
+    }
+}
+
+fn parse_cov_ini_bool(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn read_cov_toml_branch(doc: &toml::Value) -> bool {
+    doc.get("tool")
+        .and_then(|t| t.get("coverage"))
+        .and_then(|c| c.get("run"))
+        .and_then(|r| r.get("branch"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn detect_default_cov_branch(root: &Path) -> bool {
+    for (name, allowed) in [
+        (".coveragerc", &["run", "coverage:run"][..]),
+        ("setup.cfg", &["coverage:run"][..]),
+        ("tox.ini", &["coverage:run"][..]),
+    ] {
+        let p = root.join(name);
+        let Ok(txt) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let mut section = String::new();
+        for line in txt.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with(['#', ';']) {
+                continue;
+            }
+            if let Some(h) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = h.trim().to_ascii_lowercase();
+                continue;
+            }
+            if allowed.contains(&section.as_str())
+                && let Some(pos) = t.find(['=', ':'])
+                && t[..pos].trim().eq_ignore_ascii_case("branch")
+            {
+                return parse_cov_ini_bool(&t[pos + 1..]);
+            }
+        }
+    }
+    let pp = root.join("pyproject.toml");
+    if let Ok(txt) = std::fs::read_to_string(&pp)
+        && let Ok(doc) = toml::from_str::<toml::Value>(&txt)
+    {
+        return read_cov_toml_branch(&doc);
+    }
+    false
+}
+
+/// Apply coverage configuration defaults and normalize `cov_sources`.
+/// Returns `Ok(true)` when branch coverage is enabled by configuration.
 pub fn apply_cov_config_defaults(
     root: &Path,
     cov_config: Option<&Path>,
     cov_sources: &mut Vec<String>,
     cov_fail_under: &mut Option<f64>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    for s in cov_sources.iter_mut() {
+        *s = normalize_cov_source(root, s);
+    }
     let Some(cfg_path) = cov_config else {
-        return Ok(());
+        return Ok(detect_default_cov_branch(root));
     };
     let raw = cfg_path.to_string_lossy();
     if raw == "/dev/null" || raw.eq_ignore_ascii_case("NUL") {
-        return Ok(());
+        return Ok(false);
     }
     let full = if cfg_path.is_absolute() {
         cfg_path.to_path_buf()
@@ -99,6 +222,7 @@ pub fn apply_cov_config_defaults(
             anyhow::anyhow!("invalid TOML in --cov-config `{}`: {e}", full.display())
         })?;
         let cov_tbl = doc.get("tool").and_then(|t| t.get("coverage"));
+        let branch_enabled = read_cov_toml_branch(&doc);
         if cov_sources.is_empty()
             && let Some(src) = cov_tbl
                 .and_then(|c| c.get("run"))
@@ -107,15 +231,16 @@ pub fn apply_cov_config_defaults(
             if let Some(arr) = src.as_array() {
                 cov_sources.extend(
                     arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .filter(|s| !s.trim().is_empty()),
+                        .filter_map(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| normalize_cov_source(root, s)),
                 );
             } else if let Some(s) = src.as_str() {
                 cov_sources.extend(
                     s.split([',', '\n'])
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string),
+                        .map(|s| normalize_cov_source(root, s)),
                 );
             }
         }
@@ -136,8 +261,9 @@ pub fn apply_cov_config_defaults(
                 ),
             }
         }
-        return Ok(());
+        return Ok(branch_enabled);
     }
+    let mut branch_enabled = false;
     let mut section = String::new();
     let mut in_section = false;
     let mut lines = txt.lines().peekable();
@@ -193,7 +319,9 @@ pub fn apply_cov_config_defaults(
                 break;
             }
         }
-        if (section == "run" || section == "coverage:run")
+        if (section == "run" || section == "coverage:run") && key == "branch" {
+            branch_enabled = parse_cov_ini_bool(&val);
+        } else if (section == "run" || section == "coverage:run")
             && key == "source"
             && cov_sources.is_empty()
         {
@@ -201,7 +329,7 @@ pub fn apply_cov_config_defaults(
                 val.split([',', ' ', '\t', '\n'])
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                    .map(|s| normalize_cov_source(root, s)),
             );
         } else if (section == "report" || section == "coverage:report")
             && key == "fail_under"
@@ -216,7 +344,7 @@ pub fn apply_cov_config_defaults(
             *cov_fail_under = Some(pct);
         }
     }
-    Ok(())
+    Ok(branch_enabled)
 }
 
 pub fn dyn_reach_cache_path(root: &Path) -> std::path::PathBuf {

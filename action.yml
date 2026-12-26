@@ -435,6 +435,7 @@ runs:
         def _venv_candidates(base: Path) -> list[Path]:
             return [
                 base / ".venv/Scripts/python.exe",
+                base / ".venv-314t/Scripts/python.exe",
                 base / "venv/Scripts/python.exe",
                 base / ".venv/bin/python",
                 base / ".venv-314t/bin/python",

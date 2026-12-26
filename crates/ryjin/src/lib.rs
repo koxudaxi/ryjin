@@ -12,6 +12,7 @@ pub mod lastfailed;
 pub mod prefetch;
 pub mod progress;
 pub mod pure_opt;
+pub mod pytest_config;
 pub mod red_green;
 pub mod reports;
 pub mod runner;

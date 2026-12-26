@@ -138,8 +138,10 @@ pub fn build_report_cases(resp: &Value) -> Vec<reports::TestCaseRecord> {
 
 pub struct SuiteRunInput<'a> {
     pub root: &'a Path,
+    pub lf_root: &'a Path,
     pub cfg: &'a RunConfig,
     pub targets: &'a [String],
+    pub targets_are_explicit: bool,
     pub extra_ignores: &'a [String],
     pub cov_sources: &'a [String],
     pub effective_backend: &'a str,
@@ -153,6 +155,7 @@ pub struct SuiteRunInput<'a> {
     pub cache_dir: &'a str,
     pub allow_pytest_cache: bool,
     pub python_files: Option<&'a [String]>,
+    pub default_markexpr: Option<&'a str>,
     pub force_rootdir: Option<&'a Path>,
     pub prev_lastfailed: &'a BTreeSet<String>,
     pub error_context: &'a str,
@@ -173,14 +176,24 @@ pub enum SuiteRunOutcome {
 pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome> {
     let cfg = input.cfg;
     let mut targets = input.targets.to_vec();
+    let mut targets_are_explicit = input.targets_are_explicit;
     let mut lf_active = false;
     let mut lf_nodeids: Vec<String> = Vec::new();
+    let mut all_ignores = cfg.ignores.clone();
+    for ig in input.extra_ignores {
+        if !all_ignores.contains(ig) {
+            all_ignores.push(ig.clone());
+        }
+    }
     if input.eff_lf {
-        match lastfailed::plan_last_failed(
+        match lastfailed::plan_last_failed_for_roots(
             input.root,
+            input.lf_root,
             &targets,
             input.prev_lastfailed,
             input.eff_lfnf,
+            &all_ignores,
+            &cfg.ignore_globs,
         ) {
             lastfailed::LastFailedPlan::DeselectAll => {
                 return Ok(SuiteRunOutcome::DeselectedByLastFailed);
@@ -192,6 +205,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
                 targets = target_files;
                 lf_nodeids = nodeids;
                 lf_active = true;
+                targets_are_explicit = false;
             }
             lastfailed::LastFailedPlan::RunAll => {}
         }
@@ -199,21 +213,16 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         lf_nodeids = input.prev_lastfailed.iter().cloned().collect();
     }
 
-    let mut all_ignores = cfg.ignores.clone();
-    for ig in input.extra_ignores {
-        if !all_ignores.contains(ig) {
-            all_ignores.push(ig.clone());
-        }
-    }
-
-    let audit = pure_opt::audit_and_prune_test_files_full(
+    let audit = pure_opt::audit_and_prune_test_files_scoped(
         input.root,
         &targets,
         &all_ignores,
         &cfg.ignore_globs,
         cfg.keyword.as_deref(),
         cfg.markexpr.as_deref(),
+        input.default_markexpr,
         input.python_files,
+        targets_are_explicit,
     );
     if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
         return Ok(SuiteRunOutcome::PrunedAll {
@@ -303,6 +312,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         "has_empty_snapshot_call": audit.has_empty_snapshot_call,
         "uses_inline_snapshot": audit.uses_inline_snapshot,
         "has_async_tests": audit.has_async_tests,
+        "uses_hypothesis": audit.uses_hypothesis,
         "snapshot_update": cfg.snapshot_update,
         "snapshot_warn_unused": cfg.snapshot_warn_unused,
         "snapshot_details": cfg.snapshot_details,
@@ -366,7 +376,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     }
     if !resp["timed_out"].as_bool().unwrap_or(false) {
         lastfailed::save_lastfailed_from_response_with_opts(
-            input.root,
+            input.lf_root,
             input.cache_dir,
             input.prev_lastfailed,
             &resp,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shlex
 import stat
@@ -262,7 +263,7 @@ def test_action_cache_partitions_by_python_identity_and_runner_supports_py39(
     assert py_id._extract_python_override("--cold --python /opt/py314t tests/") == "/opt/py314t"
     assert py_id._extract_python_override('-n 2 --python="/opt/py313"') == "/opt/py313"
     assert py_id._extract_python_override("tests/ -- --python /ignored") is None
-    assert py_id._candidate_python("--python /opt/py314t tests/") == "/opt/py314t"
+    assert py_id._candidate_python("--python /opt/py314t tests/") == os.path.abspath("/opt/py314t")
 
     # Ancestor uv workspace `.venv-314t` is discovered from a member directory.
     ws_root = tmp_path / "ws"

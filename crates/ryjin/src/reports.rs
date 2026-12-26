@@ -184,7 +184,9 @@ fn read_config_addopts_tokens(root: &Path) -> Option<Vec<String>> {
     None
 }
 
-fn extract_report_paths_from_tokens(tokens: &[String]) -> (Option<PathBuf>, Option<PathBuf>) {
+pub(crate) fn extract_report_paths_from_tokens(
+    tokens: &[String],
+) -> (Option<PathBuf>, Option<PathBuf>) {
     let mut junitxml = None;
     let mut ctrf = None;
     let mut i = 0usize;

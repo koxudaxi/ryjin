@@ -1,7 +1,55 @@
 //! Path and CLI-filter rebasing helpers for isolated `[tool.uv.workspace]` member runs.
 
 use crate::uv_workspace::WorkspaceMember;
+use globset::GlobSet;
 use std::path::Path;
+
+const REBASE_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+    ".ryjin_cache",
+    ".pytest_cache",
+];
+
+pub(crate) fn collect_excluded_dirs(
+    ws_root: &Path,
+    dir: &Path,
+    max_depth: usize,
+    exc_set: &GlobSet,
+    out: &mut Vec<String>,
+) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if REBASE_SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(ws_root) else {
+            continue;
+        };
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        if exc_set.is_match(&rel_posix) {
+            out.push(rel_posix);
+            continue;
+        }
+        collect_excluded_dirs(ws_root, &path, max_depth - 1, exc_set, out);
+    }
+}
 
 pub(crate) fn rebase_probes_for_member(ws_root: &Path, probes: &[String]) -> Vec<String> {
     probes
@@ -97,7 +145,63 @@ pub(crate) fn rebase_ignores_for_member(
     Some(out)
 }
 
-/// Rebase `--deselect` prefixes into a member's relative namespace.
+/// Return true when an `--ignore-glob` pattern matches a non-root member directory or any
+/// ancestor directory strictly below `ws_root`, unless the member was explicitly targeted.
+pub(crate) fn member_excluded_by_ignore_globs(
+    ws_root: &Path,
+    member: &WorkspaceMember,
+    ignore_globs: &[String],
+    has_explicit_targets: bool,
+    explicit_member_dir: bool,
+) -> bool {
+    if member.rel_path == "."
+        || has_explicit_targets
+        || explicit_member_dir
+        || ignore_globs.is_empty()
+    {
+        return false;
+    }
+    let abs_pats: Vec<String> = ignore_globs
+        .iter()
+        .filter_map(|g| {
+            let trimmed = g.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = Path::new(trimmed);
+            let abs = if p.is_absolute() {
+                std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+            } else {
+                std::path::absolute(ws_root.join(p)).unwrap_or_else(|_| ws_root.join(p))
+            };
+            Some(abs.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+    if abs_pats.is_empty() {
+        return false;
+    }
+    let ws_abs = std::path::absolute(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    let mut cur = std::path::absolute(&member.root).unwrap_or_else(|_| member.root.clone());
+    loop {
+        if cur == ws_abs {
+            break;
+        }
+        let cur_posix = cur.to_string_lossy().replace('\\', "/");
+        if abs_pats
+            .iter()
+            .any(|pat| crate::lastfailed::fnmatch_str(pat, &cur_posix))
+        {
+            return true;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    false
+}
+
+/// Rebase `--deselect` prefixes into a member's relative namespace while preserving
+/// pytest's string-prefix matching semantics and trailing separators.
 /// Returns `None` when a prefix deselects the entire member.
 pub(crate) fn rebase_deselect_for_member(
     ws_root: &Path,
@@ -106,26 +210,34 @@ pub(crate) fn rebase_deselect_for_member(
 ) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for raw in deselect {
-        let (p, suf) = raw
-            .split_once("::")
-            .map_or((raw.as_str(), None), |(a, b)| (a, Some(b)));
-        let norm = normalize_target_against_root(ws_root, p);
-        if suf.is_none()
-            && (norm.is_empty()
-                || norm == "."
-                || (member.rel_path != "."
-                    && (norm == member.rel_path
-                        || member.rel_path.starts_with(&format!("{norm}/")))))
-        {
+        let mut norm = raw.replace('\\', "/");
+        if let Some(p) = Path::new(&norm).is_absolute().then_some(norm.clone()) {
+            let abs_p = Path::new(&p);
+            if let Ok(rel) = abs_p.strip_prefix(ws_root) {
+                norm = rel.to_string_lossy().replace('\\', "/");
+            } else if let Ok(canon_root) = std::fs::canonicalize(ws_root)
+                && let Ok(rel) = abs_p.strip_prefix(&canon_root)
+            {
+                norm = rel.to_string_lossy().replace('\\', "/");
+            }
+        }
+        let mut clean = norm.as_str();
+        while let Some(rest) = clean.strip_prefix("./") {
+            clean = rest;
+        }
+        if clean.is_empty() {
             return None;
         }
         if member.rel_path == "." {
-            out.push(raw.clone());
-        } else if let Some(rest) = norm.strip_prefix(&format!("{}/", member.rel_path)) {
-            out.push(match suf {
-                Some(s) => format!("{rest}::{s}"),
-                None => rest.to_string(),
-            });
+            out.push(clean.to_string());
+        } else {
+            let member_ns = format!("{}/", member.rel_path);
+            if member_ns.starts_with(clean) {
+                return None;
+            }
+            if let Some(rest) = clean.strip_prefix(&member_ns) {
+                out.push(rest.to_string());
+            }
         }
     }
     Some(out)

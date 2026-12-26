@@ -6,10 +6,12 @@ use crate::cli::RunConfig;
 use crate::daemon;
 use crate::lastfailed;
 use crate::pure_opt::{self, EarlyCutoffOutcome};
+use crate::pytest_config;
 use crate::runner::{self, SuiteRunInput, SuiteRunOutcome};
 use crate::uv_workspace_rebase::{
-    normalize_target_against_root, prefix_rel_path, rebase_deselect_for_member,
-    rebase_ignores_for_member, rebase_probes_for_member,
+    collect_excluded_dirs, member_excluded_by_ignore_globs, normalize_target_against_root,
+    prefix_rel_path, rebase_deselect_for_member, rebase_ignores_for_member,
+    rebase_probes_for_member,
 };
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -43,6 +45,7 @@ pub struct WorkspaceMember {
 pub struct WorkspaceExecParams<'a> {
     pub root: &'a Path,
     pub cfg: &'a RunConfig,
+    pub raw_args: &'a [String],
     pub effective_backend: &'a str,
     pub effective_inline_snapshot: Option<&'a str>,
     pub eff_maxfail: Option<usize>,
@@ -61,11 +64,15 @@ pub struct WorkspaceExecParams<'a> {
 pub struct WorkspacePlanItem {
     pub member: WorkspaceMember,
     pub targets: Vec<String>,
+    pub targets_are_explicit: bool,
     pub explicit_member_dir: bool,
     pub pending_green: Vec<(String, String)>,
+    pub scope_key: String,
     pub graph_ms: f64,
     pub can_record_member_green: bool,
 }
+
+pub type PendingGreenEntry = (PathBuf, String, Vec<(String, String)>);
 
 pub enum WorkspaceOutcome {
     EarlyExit {
@@ -78,7 +85,7 @@ pub enum WorkspaceOutcome {
     Executed {
         resp: Value,
         graph_ms: f64,
-        pending_green: Vec<(PathBuf, Vec<(String, String)>)>,
+        pending_green: Vec<PendingGreenEntry>,
     },
 }
 
@@ -216,40 +223,6 @@ struct DiscoveredWorkspace {
     members: Vec<WorkspaceMember>,
     exc_set: GlobSet,
     py_file_pats: Vec<String>,
-}
-
-fn collect_excluded_dirs(
-    ws_root: &Path,
-    dir: &Path,
-    max_depth: usize,
-    exc_set: &GlobSet,
-    out: &mut Vec<String>,
-) {
-    if max_depth == 0 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if WORKSPACE_SKIP_DIRS.contains(&name.as_str()) {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(ws_root) else {
-            continue;
-        };
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if exc_set.is_match(&rel_posix) {
-            out.push(rel_posix);
-            continue;
-        }
-        collect_excluded_dirs(ws_root, &path, max_depth - 1, exc_set, out);
-    }
 }
 
 pub fn discover_uv_workspace_for_run(
@@ -771,6 +744,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
     let WorkspaceExecParams {
         root,
         cfg,
+        raw_args,
         effective_backend,
         effective_inline_snapshot,
         eff_maxfail,
@@ -785,6 +759,14 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         t_wall,
     } = *params;
 
+    let resolved_ws_cfg: Option<PathBuf> = cfg.config_file.as_ref().map(|cf| {
+        if cf.is_absolute() {
+            cf.clone()
+        } else {
+            root.join(cf)
+        }
+    });
+
     let Some(DiscoveredWorkspace {
         members,
         exc_set,
@@ -792,7 +774,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
     }) = discover_uv_workspace_internal(
         root,
         &cfg.paths,
-        cfg.config_file.as_deref(),
+        resolved_ws_cfg.as_deref(),
         &cfg.override_ini,
         cfg.python.as_deref(),
     )?
@@ -801,7 +783,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
     };
 
     let mut plan_items: Vec<WorkspacePlanItem> = Vec::new();
-    let mut deferred_seed_green: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
+    let mut deferred_seed_green: Vec<PendingGreenEntry> = Vec::new();
     let mut cutoff_checked = 0usize;
     let mut total_graph_ms = 0.0;
 
@@ -844,8 +826,10 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 plan_items.push(WorkspacePlanItem {
                     member: m,
                     targets: Vec::new(),
+                    targets_are_explicit: false,
                     explicit_member_dir: false,
                     pending_green: Vec::new(),
+                    scope_key: String::new(),
                     graph_ms: 0.0,
                     can_record_member_green: false,
                 });
@@ -855,9 +839,17 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             let mut force_all_members = false;
             let mut seed_targets: BTreeMap<usize, Vec<String>> = BTreeMap::new();
             let mut seed_hashes: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
+            let mut seed_scopes: BTreeMap<usize, String> = BTreeMap::new();
             let mut seed_record: BTreeMap<usize, bool> = BTreeMap::new();
             for (idx, inner_files) in owned_changes {
                 let m = &members[idx];
+                let m_settings = pytest_config::resolve_active_settings(
+                    &m.root,
+                    resolved_ws_cfg.as_deref(),
+                    &cfg.override_ini,
+                    cfg.python.as_deref(),
+                    raw_args,
+                );
                 let cutoff = if cfg.expect_red {
                     EarlyCutoffOutcome::NeedsExecution {
                         semantically_changed: inner_files.clone(),
@@ -865,7 +857,12 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                         elapsed_ms: 0.0,
                     }
                 } else {
-                    pure_opt::check_semantic_early_cutoff(&m.root, &inner_files)
+                    pure_opt::check_semantic_early_cutoff_scoped(
+                        &m.root,
+                        &inner_files,
+                        &m_settings.scope_key,
+                        m_settings.doctest_active,
+                    )
                 };
                 match cutoff {
                     EarlyCutoffOutcome::CutoffHit { checked_files, .. } => {
@@ -876,16 +873,11 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                         computed_hashes,
                         ..
                     } => {
-                        let m_py_files = lastfailed::read_active_python_files_for_runner(
-                            &m.root,
-                            cfg.config_file.as_deref(),
-                            &cfg.override_ini,
-                            cfg.python.as_deref(),
-                        );
                         let mut aff = affected::compute_affected_tests_with_patterns(
                             &m.root,
                             &semantically_changed,
-                            Some(&m_py_files),
+                            Some(&m_settings.python_files),
+                            m_settings.testpaths.as_deref(),
                         )?;
                         if !m.extra_ignores.is_empty() {
                             aff.affected_test_files.retain(|tf| {
@@ -901,6 +893,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                         active_seeds.insert(idx);
                         seed_targets.insert(idx, aff.affected_test_files);
                         seed_hashes.insert(idx, computed_hashes);
+                        seed_scopes.insert(idx, m_settings.scope_key);
                         seed_record.insert(idx, !aff.fallback_full_suite);
                     }
                 }
@@ -938,16 +931,19 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                         && seed_record.get(&idx).copied().unwrap_or(false)
                         && let Some(hs) = seed_hashes.remove(&idx)
                         && !hs.is_empty()
+                        && let Some(sk) = seed_scopes.remove(&idx)
                     {
-                        deferred_seed_green.push((m.root.clone(), hs));
+                        deferred_seed_green.push((m.root.clone(), sk, hs));
                     }
                     continue;
                 }
                 plan_items.push(WorkspacePlanItem {
                     member: m,
                     targets,
+                    targets_are_explicit: false,
                     explicit_member_dir: false,
                     pending_green: seed_hashes.remove(&idx).unwrap_or_default(),
+                    scope_key: seed_scopes.remove(&idx).unwrap_or_default(),
                     graph_ms: total_graph_ms,
                     can_record_member_green: allow_green_hash_record
                         && is_seed
@@ -959,11 +955,14 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         for (idx, targets, explicit_member_dir) in
             route_paths_to_members_detailed(root, &members, &cfg.paths, &exc_set, &py_file_pats)
         {
+            let has_explicit = !targets.is_empty();
             plan_items.push(WorkspacePlanItem {
                 member: members[idx].clone(),
                 targets,
+                targets_are_explicit: has_explicit,
                 explicit_member_dir,
                 pending_green: Vec::new(),
+                scope_key: String::new(),
                 graph_ms: 0.0,
                 can_record_member_green: false,
             });
@@ -971,8 +970,8 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
     }
 
     if plan_items.is_empty() {
-        for (m_root, hashes) in &deferred_seed_green {
-            pure_opt::record_green_hashes(m_root, hashes);
+        for (m_root, sk, hashes) in &deferred_seed_green {
+            pure_opt::record_green_hashes_scoped(m_root, sk, hashes);
         }
         let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
         return Ok(Some(WorkspaceOutcome::EarlyExit {
@@ -1026,6 +1025,15 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             break;
         }
         let m = &item.member;
+        if member_excluded_by_ignore_globs(
+            root,
+            m,
+            &cfg.ignore_globs,
+            item.targets_are_explicit,
+            item.explicit_member_dir,
+        ) {
+            continue;
+        }
         let Some(rebased_ignores) = rebase_ignores_for_member(
             root,
             m,
@@ -1055,11 +1063,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 }
             })
             .collect();
-        if let Some(ref cf) = cfg.config_file
-            && !cf.is_absolute()
-        {
-            member_cfg.config_file = Some(root.join(cf));
-        }
+        member_cfg.config_file = resolved_ws_cfg.clone();
         if let Some(ref bt) = cfg.basetemp {
             let base = if bt.is_absolute() {
                 bt.clone()
@@ -1075,15 +1079,14 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         }
         member_cfg.deselect = rebased_deselect;
         member_cfg.probes = rebase_probes_for_member(root, &cfg.probes);
-        let lf_opts = if let Some(ref cf) = member_cfg.config_file {
-            lastfailed::read_config_from_explicit_file(&m.root, cf, &member_cfg.override_ini)
-        } else {
-            lastfailed::read_config_for_runner(
-                &m.root,
-                &member_cfg.override_ini,
-                member_cfg.python.as_deref(),
-            )
-        };
+        let m_settings = pytest_config::resolve_active_settings(
+            &m.root,
+            member_cfg.config_file.as_deref(),
+            &member_cfg.override_ini,
+            member_cfg.python.as_deref(),
+            raw_args,
+        );
+        let lf_opts = m_settings.lastfailed_cfg.clone();
         let allow_pytest_cache =
             !lastfailed::is_cacheprovider_disabled(&lf_opts, &member_cfg.plugins);
         if member_cfg.cache_clear || lf_opts.cache_clear {
@@ -1107,19 +1110,14 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 l.saturating_sub(accum_failed)
             }
         });
-        let member_py_files = lastfailed::read_active_python_files_for_runner(
-            &m.root,
-            member_cfg.config_file.as_deref(),
-            &member_cfg.override_ini,
-            member_cfg.python.as_deref(),
-        );
-        let force_rootdir =
-            (member_cfg.config_file.is_some() && m.rel_path != ".").then_some(m.root.as_path());
+        let force_rootdir = (m.rel_path != ".").then_some(m.root.as_path());
         let err_ctx = format!("Worker error in workspace member `{}`", m.rel_path);
         let outcome = runner::execute_single_suite(&SuiteRunInput {
             root: &m.root,
+            lf_root: &m.root,
             cfg: &member_cfg,
             targets: &item.targets,
+            targets_are_explicit: item.targets_are_explicit,
             extra_ignores: &m.extra_ignores,
             cov_sources: &[],
             effective_backend,
@@ -1132,7 +1130,8 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             track_dyn_reach: cfg.cov || !changed_files.is_empty(),
             cache_dir: &lf_opts.cache_dir,
             allow_pytest_cache,
-            python_files: Some(&member_py_files),
+            python_files: Some(&m_settings.python_files),
+            default_markexpr: m_settings.default_markexpr.as_deref(),
             force_rootdir,
             prev_lastfailed: &prev_lf,
             error_context: &err_ctx,
@@ -1148,7 +1147,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         let m_failed = part["failed"].as_u64().unwrap_or(0) as usize;
         accum_failed += m_failed;
         if item.can_record_member_green && m_failed == 0 && !item.pending_green.is_empty() {
-            pending_green.push((m.root.clone(), item.pending_green));
+            pending_green.push((m.root.clone(), item.scope_key, item.pending_green));
         }
         merge_member_response(&m.rel_path, &part, &mut agg);
         members_ran.push(m.rel_path.clone());
