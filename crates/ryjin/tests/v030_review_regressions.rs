@@ -939,17 +939,39 @@ fn branch_passthrough_constraints_implicit_cov_positional_and_llm_diagnostics() 
         );
     }
 
-    // Missing `pytest-cov` with `branch = true` returns an error instead of line-only coverage.
+    // Missing `pytest-cov` with `branch = true` falls back to native branch coverage.
     let no_cov = TempRepo::new("branch_missing_pytest_cov");
     no_cov.write(".coveragerc", "[run]\nsource = pkg\nbranch = true\n");
     no_cov.write("pkg/__init__.py", "");
-    no_cov.write("pkg/mod.py", "def f(): return 1\n");
-    no_cov.write("tests/test_ok.py", "def test_ok(): assert True\n");
+    no_cov.write(
+        "pkg/mod.py",
+        "def f(x):\n    if x:\n        return 1\n    return 2\n",
+    );
+    no_cov.write(
+        "tests/test_ok.py",
+        "from pkg.mod import f\ndef test_ok():\n    assert f(True) == 1\n",
+    );
     let has_cov = has_module(&no_cov.python, "pytest_cov");
     if !has_cov {
-        let out = no_cov.run(&["--cold", "-n", "1", "--cov", "--python", &no_cov.python]);
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("pytest-cov"));
+        let out = no_cov.run(&[
+            "--cold",
+            "-n",
+            "1",
+            "--cov",
+            "--cov-report=json:cov.json",
+            "--python",
+            &no_cov.python,
+        ]);
+        assert!(
+            out.status.success(),
+            "native branch fallback must succeed without pytest-cov: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(no_cov.path.join("cov.json")).unwrap())
+                .unwrap();
+        assert_eq!(doc["meta"]["branch_coverage"], true);
     }
 }
 

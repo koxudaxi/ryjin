@@ -182,6 +182,7 @@ def test_command_builders_preserve_addopts_by_default(tmp_path: Path) -> None:
         targets=["tests"],
     )
     assert "--cold" not in ry_warm
+    assert "--warm" in ry_warm
     assert "addopts=" not in ry_warm
     assert "--cov" in ry_warm
     assert f"--cov-report=json:{cov}" in ry_warm

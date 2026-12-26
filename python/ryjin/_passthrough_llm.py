@@ -152,6 +152,11 @@ class _PassthroughLlmRecorder:
     def pytest_runtest_logreport(self, report: Any) -> None:
         when = getattr(report, "when", "call")
         outcome = getattr(report, "outcome", "")
+        if type(report).__name__ == "SubtestReport":
+            if outcome == "failed" or getattr(report, "failed", False):
+                self.failed += 1
+                self._emit_fail(report, when)
+            return
         if when == "call":
             self.executed += 1
             if outcome == "passed":

@@ -9,7 +9,7 @@ use crate::daemon;
 use crate::diff_cov;
 use crate::reports;
 use anyhow::{Result, bail};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -412,15 +412,14 @@ pub fn run_branch_coverage_passthrough(
                     "branch coverage passthrough did not produce coverage data required for --diff-cov: {e}"
                 )
             })?;
-            let summary = coverage::build_coverage_summary_scoped(
+            let summary = coverage::analyze_coverage_with_branches(
                 root,
                 &raw_cov,
-                &cov_resolved.sources,
-                &cov_resolved.omit,
-                cov_resolved.effective_run_include(),
-                &cov_resolved.report_include,
+                &FxHashMap::default(),
+                cov_resolved,
                 &FxHashSet::default(),
-            );
+            )
+            .summary;
             let base_opt = cfg.diff_cov.as_ref().and_then(|o| o.as_deref());
             let (label, changed_lines) = diff_cov::collect_changed_lines(root, base_opt)?;
             let dc = diff_cov::build_diff_coverage_summary(&summary, &label, &changed_lines);

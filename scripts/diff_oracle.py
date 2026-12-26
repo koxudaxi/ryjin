@@ -283,6 +283,8 @@ def build_ryjin_command(
     ]
     if cold:
         cmd.append("--cold")
+    else:
+        cmd.append("--warm")
     if ignore_addopts:
         cmd.extend(["-o", "addopts="])
     if check_cov and cov_json_path is not None:

@@ -570,3 +570,130 @@ fn workspace_explicit_member_dir_and_separate_ignore_namespaces() {
     let sum = parse_summary(&out.stdout);
     assert_eq!(sum["passed"].as_u64(), Some(2));
 }
+
+#[test]
+fn native_extra_cli_args_and_passthrough_subtest_counts() {
+    let repo = TempRepo::new("extra_args_subtests");
+    repo.write(
+        "stub_opt_plugin.py",
+        r#"
+def pytest_addoption(parser):
+    for name, kw in (
+        ("--asyncio-mode", {"action": "store", "default": None}),
+        ("--reuse-db", {"action": "store_true", "default": False}),
+        ("--ds", {"action": "store", "default": None}),
+    ):
+        try:
+            parser.addoption(name, **kw)
+        except ValueError:
+            pass
+"#,
+    );
+    repo.write(
+        "tests/test_opts.py",
+        r#"
+def test_forwarded_options(request):
+    assert request.config.getoption("--log-cli-level") == "INFO"
+    assert request.config.getoption("--asyncio-mode") == "auto"
+    assert request.config.getoption("--reuse-db") is True
+    assert request.config.getoption("--ds") == "proj.settings"
+"#,
+    );
+    let fwd = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-p",
+        "stub_opt_plugin",
+        "--log-cli-level=INFO",
+        "--asyncio-mode=auto",
+        "--reuse-db",
+        "--ds=proj.settings",
+        "--llm",
+        "--python",
+        &repo.python,
+        "tests/test_opts.py",
+    ]);
+    assert_eq!(
+        fwd.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&fwd.stdout),
+        String::from_utf8_lossy(&fwd.stderr)
+    );
+    let fwd_sum = parse_summary(&fwd.stdout);
+    assert_eq!(fwd_sum["execution_mode"].as_str(), Some("native"));
+    assert_eq!(fwd_sum["passed"].as_u64(), Some(1));
+
+    let has_subtests = Command::new(&repo.python)
+        .args([
+            "-c",
+            "import pytest; raise SystemExit(0 if int(pytest.__version__.split('.')[0]) >= 9 else 1)",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if has_subtests {
+        repo.write(
+            "tests/test_sub_pass.py",
+            r#"
+def test_two_passing_subtests(subtests):
+    for i in (1, 2):
+        with subtests.test(i=i):
+            assert i > 0
+"#,
+        );
+        let sp = repo.run(&[
+            "-s",
+            "--llm",
+            "--python",
+            &repo.python,
+            "tests/test_sub_pass.py",
+        ]);
+        assert_eq!(
+            sp.status.code(),
+            Some(0),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&sp.stdout),
+            String::from_utf8_lossy(&sp.stderr)
+        );
+        let sp_sum = parse_summary(&sp.stdout);
+        assert_eq!(sp_sum["execution_mode"].as_str(), Some("passthrough"));
+        assert_eq!(sp_sum["selected"].as_u64(), Some(1));
+        assert_eq!(sp_sum["executed"].as_u64(), Some(1));
+        assert_eq!(sp_sum["passed"].as_u64(), Some(1));
+        assert_eq!(sp_sum["failed"].as_u64(), Some(0));
+
+        repo.write(
+            "tests/test_sub_fail.py",
+            r#"
+def test_mixed_subtests(subtests):
+    with subtests.test(i=1):
+        assert True
+    with subtests.test(i=2):
+        assert False, "subtest boom"
+"#,
+        );
+        let sf = repo.run(&[
+            "-s",
+            "--llm",
+            "--python",
+            &repo.python,
+            "tests/test_sub_fail.py",
+        ]);
+        assert_eq!(
+            sf.status.code(),
+            Some(1),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&sf.stdout),
+            String::from_utf8_lossy(&sf.stderr)
+        );
+        let sf_evs = parse_jsonl(&sf.stdout);
+        assert!(sf_evs.iter().any(|e| e["t"] == "fail"), "{sf_evs:?}");
+        let sf_sum = sf_evs.iter().rev().find(|e| e["t"] == "summary").unwrap();
+        assert_eq!(sf_sum["selected"].as_u64(), Some(1));
+        assert_eq!(sf_sum["executed"].as_u64(), Some(1));
+        assert_eq!(sf_sum["passed"].as_u64(), Some(0));
+        assert_eq!(sf_sum["failed"].as_u64(), Some(2));
+    }
+}
