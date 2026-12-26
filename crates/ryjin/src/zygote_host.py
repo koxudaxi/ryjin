@@ -3032,6 +3032,12 @@ class _RyjinBuiltinFlagsPlugin:
             ("timeout", "per-test execution timeout in seconds (consolidated pytest-timeout)", "string", None),
             ("timeout_method", "timeout mechanism: signal or thread (consolidated pytest-timeout)", "string", None),
             ("timeout_func_only", "apply timeout only to test call phase (consolidated pytest-timeout)", "bool", False),
+            ("junit_family", "emit XML for schema: xunit1, xunit2, or legacy", "string", "xunit2"),
+            ("junit_suite_name", "test suite name for JUnit XML output", "string", "pytest"),
+            ("junit_logging", "write captured log messages to JUnit report", "string", "no"),
+            ("junit_log_passing_tests", "write captured output for passing tests in JUnit report", "bool", True),
+            ("junit_duration_report", "duration reporting mode for JUnit report", "string", "total"),
+            ("junit_xunit1", "deprecated JUnit XML compatibility option", "bool", False),
         ):
             try:
                 parser.addini(ini_name, ini_help, type=ini_type, default=ini_default)

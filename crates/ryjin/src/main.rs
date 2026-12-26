@@ -3,9 +3,9 @@ use clap::{Parser, Subcommand};
 use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, cli_flags, collector, cov_passthrough, coverage, daemon, dev, diff_cov, doctor,
-    durations, lastfailed, pure_opt, pytest_config, red_green, reports, runner, snapshot,
-    uv_workspace, watch,
+    affected, cli_flags, collector, cov_config, cov_passthrough, coverage, daemon, dev, diff_cov,
+    doctor, durations, init_cmd, lastfailed, pure_opt, pytest_config, red_green, reports, runner,
+    snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -216,13 +216,18 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cfg_eff.cov_fail_under,
         )?;
         if cov_resolved.branch_enabled {
-            return cov_passthrough::run_branch_coverage_passthrough(
-                root,
-                &cfg_eff,
-                raw_args,
-                &cov_resolved,
-                t_wall,
-            );
+            if !cfg_eff.cov_branch
+                && cov_config::python_has_pytest_cov(root, cfg_eff.python.as_deref())
+            {
+                return cov_passthrough::run_branch_coverage_passthrough(
+                    root,
+                    &cfg_eff,
+                    raw_args,
+                    &cov_resolved,
+                    t_wall,
+                );
+            }
+            cfg_eff.cov_branch = true;
         }
     }
     let eff_cov_sources_cfg = cov_resolved.sources.clone();
@@ -675,19 +680,35 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         }
         coverage::save_cov_cache(root, &raw_cov);
         let collected_tests = runner::extract_collected_test_files(&resp);
-        let summary = coverage::build_coverage_summary_scoped(
+        let raw_branches = if cfg.cov_branch {
+            coverage::extract_branch_arcs_from_response(&resp)
+        } else {
+            Default::default()
+        };
+        let mut eff_cov_cfg = cov_resolved.clone();
+        eff_cov_cfg.branch_enabled = cfg.cov_branch;
+        let branch_rep = coverage::analyze_coverage_with_branches(
             root,
             &raw_cov,
-            &eff_cov_sources_cfg,
-            &cov_resolved.omit,
-            cov_resolved.effective_run_include(),
-            &cov_resolved.report_include,
+            &raw_branches,
+            &eff_cov_cfg,
             &collected_tests,
         );
-        cov_pct_opt = Some(summary.percent);
-        cov_term = coverage::emit_coverage_reports(root, &summary, &cfg.cov_reports, cfg.llm)?;
+        let summary = branch_rep.summary.clone();
+        let eff_pct = if branch_rep.branch_enabled {
+            branch_rep.combined_percent
+        } else {
+            summary.percent
+        };
+        cov_pct_opt = Some(eff_pct);
+        cov_term = coverage::emit_coverage_reports_with_branches(
+            root,
+            &branch_rep,
+            &cfg.cov_reports,
+            cfg.llm,
+        )?;
         if let Some(threshold) = eff_cov_fail_under
-            && summary.percent + f64::EPSILON < threshold
+            && eff_pct + f64::EPSILON < threshold
         {
             cov_fail_under_failed = true;
         }
@@ -810,23 +831,17 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     Ok(())
 }
 
-fn run_doctor_compat_stub(root: &Path, json_out: bool) -> Result<()> {
-    // INTEGRATION_HOOK: swap body to `doctor::run_doctor_compat(root, json_out)`
-    let rep = doctor::run_doctor(root)?;
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
-    } else {
-        doctor::print_doctor_report(&rep);
-    }
+fn run_doctor_compat_cmd(root: &Path, json_out: bool) -> Result<()> {
+    let rep = doctor::run_doctor_compat(root, None)?;
+    doctor::print_doctor_compat(&rep, json_out);
     Ok(())
 }
 
-fn run_init_stub(root: &Path, agents: bool, claude: bool, codex: bool) -> Result<()> {
-    // INTEGRATION_HOOK: swap body to `init_cmd::run_init(root, agents, claude, codex)`
-    println!(
-        "ryjin init: root={} (agents={agents}, claude={claude}, codex={codex})",
-        root.display()
-    );
+fn run_init_cmd(root: &Path, agents: bool, claude: bool, codex: bool) -> Result<()> {
+    let written = init_cmd::run_init(root, agents, claude, codex)?;
+    for path in written {
+        println!("ryjin init: updated {}", path.display());
+    }
     Ok(())
 }
 
@@ -910,7 +925,7 @@ fn run_main(cli: Cli) -> Result<()> {
         }
         Commands::Doctor { json, compat } => {
             if compat {
-                run_doctor_compat_stub(&default_root, json)?;
+                run_doctor_compat_cmd(&default_root, json)?;
             } else {
                 let rep = doctor::run_doctor(&default_root)?;
                 if json {
@@ -925,7 +940,7 @@ fn run_main(cli: Cli) -> Result<()> {
             claude,
             codex,
         } => {
-            run_init_stub(&default_root, agents, claude, codex)?;
+            run_init_cmd(&default_root, agents, claude, codex)?;
         }
         Commands::Plan { json, args } => {
             daemon::daemon_mgmt::handle_plan_command(&default_root, json, args)?;
