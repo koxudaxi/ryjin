@@ -1278,6 +1278,7 @@ def _partition_fine_lpt_units(
     sym_units: list[tuple[str, Any, int]],
     w_eff: int,
     dominant_thresh: int,
+    front_units: list[tuple[str, Any]] | None = None,
 ) -> tuple[list[tuple[str, Any]], int]:
     durations, dur_mtime_ns = _load_unit_durations_with_mtime(root)
 
@@ -1314,7 +1315,7 @@ def _partition_fine_lpt_units(
             std_units.append(("std", chunk))
 
     std_units.sort(key=lambda u: (-sum(_est_item_ms(i) for i in u[1]), -len(u[1])))
-    units: list[tuple[str, Any]] = list(std_units)
+    units: list[tuple[str, Any]] = list(front_units or ()) + list(std_units)
     for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
         units.append(("sym", idx))
     return units, dur_mtime_ns
@@ -1384,6 +1385,8 @@ def _make_timeout_response(
         "exec_ms": round((time.perf_counter() - t_exec0) * 1000.0, 2),
         "sym_cases": sym_cases,
         "direct_cases": direct_cases,
+        "maxfail_reached": False,
+        "cleared_lastfailed": [],
     }
     if force_daemon_exit:
         res["_force_daemon_exit"] = True
@@ -2516,6 +2519,267 @@ def _run_item_with_retry(
     return retries_used, flaky_inc
 
 
+_BLOCKED_DIRECT_MARKERS = frozenset({
+    "skip", "skipif", "xfail", "timeout", "usefixtures", "filterwarnings", "flaky",
+})
+_BLOCKED_CLS_HOOKS = (
+    "setup_class", "teardown_class", "setup_method", "teardown_method", "setUp", "tearDown",
+)
+_BLOCKED_MOD_HOOKS = (
+    "setup_module", "teardown_module", "setup_function", "teardown_function",
+    "setUpModule", "tearDownModule",
+)
+
+
+def _compile_direct_item_plan(
+    it: Any,
+    cfg: Any,
+    cls_p: Any,
+    mod_p: Any,
+) -> tuple[bool, str, tuple[tuple[str, Any, tuple[str, ...]], ...], tuple[str, ...]] | None:
+    """Compile a direct-call plan for a plain sync test with direct params, `tmp_path`,
+    and pure `scope='function'` fixtures. Returns `None` if standard protocol is required."""
+    import unittest as _ut
+    from _pytest.python import Function
+
+    if type(it) is not Function:
+        return None
+    fn = getattr(it, "obj", None)
+    if fn is None:
+        return None
+    raw_fn = fn.__func__ if inspect.ismethod(fn) else fn
+    if not inspect.isfunction(raw_fn):
+        return None
+    if (
+        inspect.iscoroutinefunction(fn)
+        or inspect.isasyncgenfunction(fn)
+        or inspect.isgeneratorfunction(fn)
+        or inspect.iscoroutinefunction(raw_fn)
+        or inspect.isasyncgenfunction(raw_fn)
+        or inspect.isgeneratorfunction(raw_fn)
+        or hasattr(fn, "is_hypothesis_test")
+        or hasattr(raw_fn, "is_hypothesis_test")
+        or getattr(fn, "patchings", None)
+        or getattr(raw_fn, "patchings", None)
+        or (raw_fn.__code__.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
+    ):
+        return None
+    if any(m.name in _BLOCKED_DIRECT_MARKERS for m in it.iter_markers()):
+        return None
+    if cls_p is not None:
+        cobj = cls_p.obj
+        if (isinstance(cobj, type) and issubclass(cobj, _ut.TestCase)) or any(
+            hasattr(cobj, h) for h in _BLOCKED_CLS_HOOKS
+        ):
+            return None
+    if mod_p is not None:
+        mobj = mod_p.obj
+        if any(hasattr(mobj, h) for h in _BLOCKED_MOD_HOOKS):
+            return None
+
+    fi = getattr(it, "_fixtureinfo", None)
+    if fi is None or set(fi.initialnames) != set(fi.argnames):
+        return None
+
+    cs = getattr(it, "callspec", None)
+    pkeys = set(cs.params.keys()) if cs else set()
+    name2fds = fi.name2fixturedefs
+    has_tmp_factory = hasattr(cfg, "_tmp_path_factory")
+    uses_tmp_path = False
+    topo_steps: list[tuple[str, Any, tuple[str, ...]]] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+
+    def _resolve(k: str) -> bool:
+        nonlocal uses_tmp_path
+        if k in visited:
+            return True
+        if k in visiting:
+            return False
+        fds = name2fds.get(k)
+        if not fds:
+            return False
+        fd = fds[-1]
+        ffn = fd.func
+        if k in pkeys:
+            if ffn.__name__ == "get_direct_param_fixture_func" and fd.params is None:
+                visited.add(k)
+                return True
+            return False
+        if k == "tmp_path":
+            if (
+                ffn.__module__ == "_pytest.tmpdir"
+                and ffn.__name__ == "tmp_path"
+                and fd.params is None
+                and has_tmp_factory
+            ):
+                uses_tmp_path = True
+                visited.add(k)
+                return True
+            return False
+        if k == "request":
+            return False
+        if fd.scope != "function" or fd.params is not None:
+            return False
+        if getattr(fd, "_autouse", False) or getattr(fd, "unittest", False):
+            return False
+        if ffn.__name__ == "get_direct_param_fixture_func":
+            return False
+        if not inspect.isfunction(ffn):
+            return False
+        if (getattr(ffn, "__module__", "") or "").startswith("_pytest."):
+            return False
+        if getattr(ffn, "patchings", None):
+            return False
+        unwrapped = inspect.unwrap(ffn)
+        if (
+            inspect.isgeneratorfunction(ffn)
+            or inspect.iscoroutinefunction(ffn)
+            or inspect.isasyncgenfunction(ffn)
+            or inspect.isgeneratorfunction(unwrapped)
+            or inspect.iscoroutinefunction(unwrapped)
+            or inspect.isasyncgenfunction(unwrapped)
+        ):
+            return False
+        fcode = ffn.__code__
+        if fcode.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
+            return False
+        if fcode.co_kwonlyargcount != 0:
+            return False
+        fd_argnames = tuple(fd.argnames)
+        if len(fd_argnames) != fcode.co_argcount:
+            return False
+        if "request" in fd_argnames or "self" in fd_argnames or k in fd_argnames:
+            return False
+        if fcode.co_argcount > 0 and fcode.co_varnames[0] == "self":
+            return False
+        visiting.add(k)
+        for dep in fd_argnames:
+            if not _resolve(dep):
+                visiting.discard(k)
+                return False
+        visiting.discard(k)
+        visited.add(k)
+        topo_steps.append((k, ffn, fd_argnames))
+        return True
+
+    for a in fi.argnames:
+        if not _resolve(a):
+            return None
+    sanitized_prefix = re.sub(r"[\W]", "_", it.name)[:30]
+    return (uses_tmp_path, sanitized_prefix, tuple(topo_steps), tuple(fi.argnames))
+
+
+def _run_direct_item(
+    it: Any,
+    direct_plan: tuple[bool, str, tuple[tuple[str, Any, tuple[str, ...]], ...], tuple[str, ...]],
+    cfg: Any,
+    sess: Any,
+    cls_p: Any,
+    nxt: Any,
+    s_direct: list[tuple[Any, tuple[str, ...]]],
+    t_direct: list[tuple[Any, tuple[str, ...]]],
+    root_real: str,
+    llm: bool,
+    llm_full_tb: bool,
+    capture_locals: bool,
+    t_it0: float,
+    Skipped: Any,
+    XFailed: Any,
+) -> tuple[str, dict[str, Any] | None]:
+    if sess._setupstate.stack:
+        sess._setupstate.teardown_exact(sess)
+    uses_tmp_path, sanitized_prefix, topo_steps, item_argnames = direct_plan
+    params = it.callspec.params if hasattr(it, "callspec") else {}
+    env_vals = dict(params)
+    in_setup = True
+    item_failed = False
+    created_tmp = None
+    outcome = "passed"
+    fail_entry: dict[str, Any] | None = None
+    try:
+        for sfn, sargs in s_direct:
+            sfn(item=it) if "item" in sargs else sfn()
+        if uses_tmp_path:
+            created_tmp = cfg._tmp_path_factory.mktemp(sanitized_prefix, numbered=True)
+            env_vals["tmp_path"] = created_tmp
+        for fx_name, fx_fn, fx_deps in topo_steps:
+            env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
+        in_setup = False
+        call_kwargs = {a: env_vals[a] for a in item_argnames}
+        if cls_p is not None:
+            getattr(cls_p.obj(), it.originalname)(**call_kwargs)
+        else:
+            it.obj(**call_kwargs)
+    except Skipped:
+        outcome = "skipped"
+    except XFailed:
+        outcome = "xfailed"
+    except BaseException as exc:
+        outcome = "failed"
+        item_failed = True
+        tb = exc.__traceback__
+        msg = (
+            _format_llm_traceback(type(exc), exc, tb, root_real)
+            if (llm and not llm_full_tb)
+            else "".join(traceback.format_exception(type(exc), exc, tb))
+        )
+        if in_setup:
+            msg = f"error_setup: {msg}"
+        fail_entry = {
+            "node_id": it.nodeid,
+            "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
+            "longrepr": msg,
+        }
+        if capture_locals:
+            fail_entry["locals"] = _extract_tb_locals(tb, root_real)
+    finally:
+        try:
+            for tfn, targs in t_direct:
+                kw = {}
+                if "item" in targs:
+                    kw["item"] = it
+                if "nextitem" in targs:
+                    kw["nextitem"] = nxt
+                tfn(**kw) if kw else tfn()
+        finally:
+            if (
+                created_tmp is not None
+                and not item_failed
+                and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
+            ):
+                shutil.rmtree(created_tmp, ignore_errors=True)
+    return outcome, fail_entry
+
+
+def _teardown_session_safely(
+    cfg: Any,
+    sess: Any,
+    last_item: Any,
+    build_fail_entry_fn: Any,
+    failures: list[dict[str, Any]],
+) -> None:
+    if not sess._setupstate.stack:
+        return
+    from _pytest.runner import CallInfo
+
+    td_call = CallInfo.from_call(
+        lambda: sess._setupstate.teardown_exact(None),
+        when="teardown",
+    )
+    if td_call.excinfo is not None:
+        rep_item = last_item if last_item is not None else sess
+        try:
+            rep = cfg.hook.pytest_runtest_makereport(item=rep_item, call=td_call)
+            failures.append(build_fail_entry_fn(rep, prefix_txt="error_teardown: ", track_pending=False))
+        except Exception:
+            failures.append({
+                "node_id": getattr(rep_item, "nodeid", "<teardown>"),
+                "duration_ms": round(float(getattr(td_call, "duration", 0.0) or 0.0) * 1000.0, 2),
+                "longrepr": f"error_teardown: {td_call.excinfo.getrepr()}",
+            })
+
+
 def _build_session_and_plan(
     root: Path,
     targets: list[str],
@@ -2545,6 +2809,10 @@ def _build_session_and_plan(
     only_rerun: list[str] | None = None,
     snapshot_warn_unused: bool = False,
     snapshot_details: bool = False,
+    maxfail: int | None = None,
+    lf_active: bool = False,
+    ff_active: bool = False,
+    lf_nodeids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Collect once in a fresh Session and build the fixture-scope execution plan."""
     t_col0 = time.perf_counter()
@@ -2565,7 +2833,7 @@ def _build_session_and_plan(
 
     _install_zero_assert_bypass(root, set(zero_assert_files))
 
-    cli_args: list[str] = ["-p", "no:junitxml"]
+    cli_args: list[str] = ["-p", "no:junitxml", "-p", "no:lfplugin"]
     # `faulthandler` refuses initialization inside sub-interpreters.
     if in_subinterpreter:
         cli_args.extend(["-p", "no:faulthandler"])
@@ -2656,6 +2924,9 @@ def _build_session_and_plan(
             ],
         )
         cfg._do_configure()
+        eff_maxfail = int(maxfail) if maxfail is not None else max(0, int(cfg.getvalue("maxfail") or 0))
+        if maxfail is not None:
+            cfg.option.maxfail = eff_maxfail
         cfg.pluginmanager.register(detector_plugin, "ryjin_subinterp_cext_detector")
         syrupy_loaded = bool(cfg.pluginmanager.hasplugin("syrupy"))
 
@@ -2720,6 +2991,8 @@ def _build_session_and_plan(
             "pytest_runtest_logstart",
             "pytest_runtest_logfinish",
             "pytest_report_teststatus",
+            "pytest_fixture_setup",
+            "pytest_fixture_post_finalizer",
         )
 
         _, m_b = extract_direct_hooks("pytest_collection_modifyitems", set())
@@ -2743,6 +3016,8 @@ def _build_session_and_plan(
             and not eff_mark
             and not has_explicit_node_id
             and randomly_seed is None
+            and not lf_active
+            and not ff_active
         )
 
         sess = pytest.Session.from_config(cfg)
@@ -2921,7 +3196,27 @@ def _build_session_and_plan(
             "cfg": cfg,
             "sess": sess,
             "collect_ms": collect_ms,
+            "eff_maxfail": eff_maxfail,
         }
+
+    root_real = os.path.realpath(str(root))
+    lf_set = set(lf_nodeids or ())
+    lf_file_set = {nid.replace("\\", "/") for nid in lf_set if "::" not in nid}
+
+    def _item_in_lf(it: Any) -> bool:
+        if not lf_set:
+            return False
+        return (
+            it.nodeid in lf_set
+            or _normalize_rel_posix(str(it.path), root_real) in lf_file_set
+        )
+
+    if lf_active and lf_set:
+        previously_failed = [it for it in sess.items if _item_in_lf(it)]
+        previously_passed = [it for it in sess.items if not _item_in_lf(it)]
+        if previously_failed:
+            cfg.hook.pytest_deselected(items=previously_passed)
+            sess.items[:] = previously_failed
 
     # Re-audit hooks after collection so conftest-defined hooks are always observed.
     s_direct: list[tuple[Any, tuple[str, ...]]] = []
@@ -3022,6 +3317,7 @@ def _build_session_and_plan(
     has_hypothesis = False
     used_custom_session_fixture = autouse_custom_session
     direct_single = [False] * len(all_items)
+    direct_plans: list[Any] = [None] * len(all_items)
     item_retry_policies: list[tuple[int, float]] = [(0, 0.0)] * len(all_items)
     sym_units: list[tuple[str, Any, int]] = []
     pinned_w0: list[int] = []
@@ -3043,33 +3339,16 @@ def _build_session_and_plan(
         if fn is not None and hasattr(fn, "is_hypothesis_test"):
             has_hypothesis = True
 
-        if (not emit_test_cases) and pol[0] == 0 and hook_direct_ok and type(it) is Function and fn is not None:
-            if not (
-                inspect.iscoroutinefunction(fn)
-                or inspect.isasyncgenfunction(fn)
-                or inspect.isgeneratorfunction(fn)
-                or hasattr(fn, "is_hypothesis_test")
-            ):
-                if not any(m.name in ("skip", "skipif", "xfail", "timeout", "usefixtures", "filterwarnings", "flaky") for m in it.iter_markers()):
-                    cls_p = it.getparent(Class)
-                    c_ok = True
-                    if cls_p is not None and any(hasattr(cls_p.obj, h) for h in ("setup_class", "teardown_class", "setup_method", "teardown_method", "setUp", "tearDown")):
-                        c_ok = False
-                    fi = getattr(it, "_fixtureinfo", None)
-                    if c_ok and fi is not None:
-                        cs = getattr(it, "callspec", None)
-                        pkeys = set(cs.params.keys()) if cs else set()
-                        if set(fi.names_closure).issubset(pkeys) and all(
-                            fd.func.__name__ == "get_direct_param_fixture_func"
-                            for k in fi.names_closure
-                            for fd in fi.name2fixturedefs.get(k, ())
-                        ):
-                            direct_single[idx] = True
-                            direct_single_total += 1
-
-        fnames = set(getattr(it, "fixturenames", ()))
         cls_parent = it.getparent(Class)
         mod_parent = it.getparent(Module)
+        if (not emit_test_cases) and pol[0] == 0 and hook_direct_ok and type(it) is Function:
+            dp = _compile_direct_item_plan(it, cfg, cls_parent, mod_parent)
+            if dp is not None:
+                direct_single[idx] = True
+                direct_plans[idx] = dp
+                direct_single_total += 1
+
+        fnames = set(getattr(it, "fixturenames", ()))
         if non_autouse_session and (fnames & non_autouse_session):
             used_custom_session_fixture = True
             pinned_w0.append(idx)
@@ -3097,7 +3376,6 @@ def _build_session_and_plan(
     # When sharding (`shard_n > 1`) or seeding (`randomly_seed is not None`), keep
     # scope buckets and per-file buckets atomic so shards form an exact partition
     # independent of `n_workers` and locked files keep declaration order.
-    root_real = os.path.realpath(str(root))
     shard_m = shard[0] if shard is not None else 1
     shard_n = shard[1] if shard is not None else 1
     w_eff = max(1, n_workers)
@@ -3140,6 +3418,86 @@ def _build_session_and_plan(
                 w_val += 25.0 if item_is_async[idx_i] else 1.0
         return w_val
 
+    ff_front_units: list[tuple[str, Any]] = []
+    if ff_active and lf_set and not (syrupy_loaded and snapshot_update) and not mutating_inline_snapshot:
+        if pinned_w0:
+            pinned_lf = [
+                i for i in pinned_w0
+                if _item_in_lf(all_items[i])
+                and _normalize_rel_posix(str(all_items[i].path), root_real) not in locked_rel_set
+            ]
+            if pinned_lf:
+                pinned_lf_set = set(pinned_lf)
+                pinned_w0 = pinned_lf + [i for i in pinned_w0 if i not in pinned_lf_set]
+
+        ff_stateful_units: list[list[int]] = []
+        kept_stateful: dict[Any, list[int]] = {}
+        for sk, idxs in stateful_buckets.items():
+            if any(_item_in_lf(all_items[i]) for i in idxs):
+                has_locked = any(
+                    _normalize_rel_posix(str(all_items[i].path), root_real) in locked_rel_set
+                    for i in idxs
+                )
+                if has_locked:
+                    ff_stateful_units.append(list(idxs))
+                else:
+                    ff_stateful_units.append(
+                        [i for i in idxs if _item_in_lf(all_items[i])]
+                        + [i for i in idxs if not _item_in_lf(all_items[i])]
+                    )
+            else:
+                kept_stateful[sk] = idxs
+        stateful_buckets = kept_stateful
+
+        ff_pulled: list[int] = []
+        kept_stateless: dict[Any, list[int]] = {}
+        for sk, idxs in stateless_cls_buckets.items():
+            has_locked = any(
+                _normalize_rel_posix(str(all_items[i].path), root_real) in locked_rel_set
+                for i in idxs
+            )
+            if has_locked:
+                if any(_item_in_lf(all_items[i]) for i in idxs):
+                    ff_stateful_units.append(list(idxs))
+                else:
+                    kept_stateless[sk] = idxs
+            else:
+                rem: list[int] = []
+                for i in idxs:
+                    if _item_in_lf(all_items[i]):
+                        ff_pulled.append(i)
+                    else:
+                        rem.append(i)
+                if rem:
+                    kept_stateless[sk] = rem
+        stateless_cls_buckets = kept_stateless
+
+        free_by_file_tmp: dict[Any, list[int]] = {}
+        for i in free_std:
+            free_by_file_tmp.setdefault(all_items[i].path, []).append(i)
+        new_free_std: list[int] = []
+        for fpath, f_idxs in free_by_file_tmp.items():
+            is_locked_file = _normalize_rel_posix(str(fpath), root_real) in locked_rel_set
+            if is_locked_file:
+                if any(_item_in_lf(all_items[i]) for i in f_idxs):
+                    ff_stateful_units.append(list(f_idxs))
+                else:
+                    new_free_std.extend(f_idxs)
+            else:
+                for i in f_idxs:
+                    if _item_in_lf(all_items[i]):
+                        ff_pulled.append(i)
+                    else:
+                        new_free_std.append(i)
+        free_std = new_free_std
+
+        if ff_pulled:
+            csz = max(1, min(16, (len(ff_pulled) + w_eff - 1) // w_eff))
+            for pos_f in range(0, len(ff_pulled), csz):
+                ff_front_units.append(("std", ff_pulled[pos_f : pos_f + csz]))
+        for b_idxs in ff_stateful_units:
+            ff_front_units.append(("std", b_idxs))
+
     lpt_repartition_ctx: dict[str, Any] | None = None
     durations_mtime_ns = 0
     tagged_units: list[tuple[str, Any, bool]] = []
@@ -3155,7 +3513,10 @@ def _build_session_and_plan(
             else:
                 by_dir.setdefault(dstr, []).append(idx)
         pinned_w0 = new_pinned
-        for _, d_idxs in by_dir.items():
+        dir_items = list(by_dir.values())
+        if ff_active and lf_set:
+            dir_items.sort(key=lambda idxs: 0 if any(_item_in_lf(all_items[i]) for i in idxs) else 1)
+        for d_idxs in dir_items:
             tagged_units.append(("std", d_idxs, True))
     elif mutating_inline_snapshot:
         # Keep every test in a file on one worker so inline-snapshot write-backs never race.
@@ -3169,7 +3530,10 @@ def _build_session_and_plan(
             else:
                 by_file.setdefault(pstr, []).append(idx)
         pinned_w0 = new_pinned
-        for _, f_idxs in by_file.items():
+        file_items = list(by_file.values())
+        if ff_active and lf_set:
+            file_items.sort(key=lambda idxs: 0 if any(_item_in_lf(all_items[i]) for i in idxs) else 1)
+        for f_idxs in file_items:
             tagged_units.append(("std", f_idxs, True))
     elif use_fine_lpt:
         free_by_file: dict[Any, list[int]] = {}
@@ -3189,6 +3553,7 @@ def _build_session_and_plan(
             "sym_units": list(sym_units),
             "w_eff": w_eff,
             "dominant_thresh": dominant_thresh,
+            "front_units": ff_front_units,
         }
         units, durations_mtime_ns = _partition_fine_lpt_units(
             root=root,
@@ -3202,6 +3567,7 @@ def _build_session_and_plan(
             sym_units=sym_units,
             w_eff=w_eff,
             dominant_thresh=dominant_thresh,
+            front_units=ff_front_units,
         )
     else:
         for _, idxs in stateful_buckets.items():
@@ -3229,6 +3595,8 @@ def _build_session_and_plan(
         tagged_units.sort(key=lambda u: len(u[1]), reverse=True)
         for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
             tagged_units.append(("sym", idx, False))
+        if ff_front_units:
+            tagged_units = [(uk, up, True) for uk, up in ff_front_units] + tagged_units
 
     if shard_n > 1:
         shard_groups: list[tuple[float, str, str, Any, bool]] = []
@@ -3266,7 +3634,9 @@ def _build_session_and_plan(
     if randomly_seed is not None:
         rng = random.Random(randomly_seed)
         shuffled_units: list[tuple[str, Any, bool]] = []
-        for ukind, upayload, is_sf in tagged_units:
+        front_kept: list[tuple[str, Any, bool]] = []
+        n_ff_front = len(ff_front_units) if ff_front_units else 0
+        for pos_u, (ukind, upayload, is_sf) in enumerate(tagged_units):
             if ukind == "std" and not is_sf:
                 has_locked = any(
                     _normalize_rel_posix(str(all_items[i].path), root_real) in locked_rel_set
@@ -3276,9 +3646,12 @@ def _build_session_and_plan(
                     new_idxs = list(upayload)
                     rng.shuffle(new_idxs)
                     upayload = new_idxs
-            shuffled_units.append((ukind, upayload, is_sf))
+            if pos_u < n_ff_front:
+                front_kept.append((ukind, upayload, is_sf))
+            else:
+                shuffled_units.append((ukind, upayload, is_sf))
         rng.shuffle(shuffled_units)
-        tagged_units = shuffled_units
+        tagged_units = front_kept + shuffled_units
 
     if lpt_repartition_ctx is None:
         units = [(ukind, upayload) for ukind, upayload, _ in tagged_units]
@@ -3310,6 +3683,8 @@ def _build_session_and_plan(
         "units": units,
         "pinned_w0": pinned_w0,
         "direct_single": direct_single,
+        "direct_plans": direct_plans,
+        "eff_maxfail": eff_maxfail,
         "item_retry_policies": item_retry_policies,
         "compiled_only_rerun": compiled_only_rerun,
         "syrupy_loaded": syrupy_loaded,
@@ -3341,6 +3716,11 @@ def _run_symbolic_group(
     llm: bool = False,
     llm_full_tb: bool = False,
     capture_locals: bool = False,
+    should_abort_fn: Any = None,
+    on_fail_fn: Any = None,
+    prev_lastfailed_set: set[str] | None = None,
+    cleared_out: set[str] | None = None,
+    rel_vc: str = "",
 ) -> tuple[int, int, int, list[dict[str, Any]]]:
     from _pytest.outcomes import Skipped, XFailed
 
@@ -3355,8 +3735,22 @@ def _run_symbolic_group(
     skipped = 0
     xfailed = 0
     fails: list[dict[str, Any]] = []
+    check_abort = should_abort_fn is not None or on_fail_fn is not None
+    aborted = False
+    track_cleared = bool(prev_lastfailed_set) and cleared_out is not None
+    if track_cleared and prev_lastfailed_set is not None and cleared_out is not None:
+        eff_rel = rel_vc or (_normalize_rel_posix(str(vc.path), root_real) if root_real else "")
+        if eff_rel and eff_rel in prev_lastfailed_set:
+            cleared_out.add(eff_rel)
+
+    def _clear_label(label: str) -> None:
+        if prev_lastfailed_set is not None and cleared_out is not None:
+            nid = f"{vc.parent.nodeid}::{fn.__name__}[{label}]"
+            if nid in prev_lastfailed_set:
+                cleared_out.add(nid)
 
     def rec_fail(label: str, exc: BaseException) -> None:
+        nonlocal aborted
         tb = exc.__traceback__
         if llm and not llm_full_tb and root_real:
             longrepr = _format_llm_traceback(type(exc), exc, tb, root_real)
@@ -3370,114 +3764,187 @@ def _run_symbolic_group(
         if capture_locals and root_real:
             entry["locals"] = _extract_tb_locals(tb, root_real)
         fails.append(entry)
+        if on_fail_fn is not None and on_fail_fn(1):
+            aborted = True
 
     if anames is None and n_axes == 1:
         m0 = am[0]
         if c_cls is None and not m0:
             for v0 in ax0:
+                if check_abort and should_abort_fn is not None and should_abort_fn():
+                    break
                 try:
                     if s_call is not None:
                         s_call()
                     fn(v0)
                     passed += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except Skipped:
                     skipped += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except XFailed:
                     xfailed += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except BaseException as exc:
                     rec_fail(repr(v0), exc)
                 finally:
                     if t_call is not None:
                         t_call()
+                if aborted:
+                    break
         elif c_cls is None and m0:
             for v0 in ax0:
+                if check_abort and should_abort_fn is not None and should_abort_fn():
+                    break
                 try:
                     if s_call is not None:
                         s_call()
                     fn(*v0)
                     passed += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except Skipped:
                     skipped += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except XFailed:
                     xfailed += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except BaseException as exc:
                     rec_fail(repr(v0), exc)
                 finally:
                     if t_call is not None:
                         t_call()
+                if aborted:
+                    break
         elif c_cls is not None and not m0:
             for v0 in ax0:
+                if check_abort and should_abort_fn is not None and should_abort_fn():
+                    break
                 try:
                     if s_call is not None:
                         s_call()
                     fn(c_cls(), v0)
                     passed += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except Skipped:
                     skipped += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except XFailed:
                     xfailed += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except BaseException as exc:
                     rec_fail(repr(v0), exc)
                 finally:
                     if t_call is not None:
                         t_call()
+                if aborted:
+                    break
         else:
             for v0 in ax0:
+                if check_abort and should_abort_fn is not None and should_abort_fn():
+                    break
                 try:
                     if s_call is not None:
                         s_call()
                     fn(c_cls(), *v0)
                     passed += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except Skipped:
                     skipped += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except XFailed:
                     xfailed += 1
+                    if track_cleared:
+                        _clear_label(repr(v0))
                 except BaseException as exc:
                     rec_fail(repr(v0), exc)
                 finally:
                     if t_call is not None:
                         t_call()
+                if aborted:
+                    break
     elif anames is None and n_axes == 2:
         ax1 = axes[1]
         m0, m1 = am[0], am[1]
         if c_cls is None and not m0 and not m1:
             for v0 in ax0:
+                if aborted:
+                    break
                 for v1 in ax1:
+                    if check_abort and should_abort_fn is not None and should_abort_fn():
+                        aborted = True
+                        break
                     try:
                         if s_call is not None:
                             s_call()
                         fn(v0, v1)
                         passed += 1
+                        if track_cleared:
+                            _clear_label(f"{v0!r}-{v1!r}")
                     except Skipped:
                         skipped += 1
+                        if track_cleared:
+                            _clear_label(f"{v0!r}-{v1!r}")
                     except XFailed:
                         xfailed += 1
+                        if track_cleared:
+                            _clear_label(f"{v0!r}-{v1!r}")
                     except BaseException as exc:
                         rec_fail(f"{v0!r}-{v1!r}", exc)
                     finally:
                         if t_call is not None:
                             t_call()
+                    if aborted:
+                        break
         elif c_cls is not None and not m0 and not m1:
             for v0 in ax0:
+                if aborted:
+                    break
                 for v1 in ax1:
+                    if check_abort and should_abort_fn is not None and should_abort_fn():
+                        aborted = True
+                        break
                     try:
                         if s_call is not None:
                             s_call()
                         fn(c_cls(), v0, v1)
                         passed += 1
+                        if track_cleared:
+                            _clear_label(f"{v0!r}-{v1!r}")
                     except Skipped:
                         skipped += 1
+                        if track_cleared:
+                            _clear_label(f"{v0!r}-{v1!r}")
                     except XFailed:
                         xfailed += 1
+                        if track_cleared:
+                            _clear_label(f"{v0!r}-{v1!r}")
                     except BaseException as exc:
                         rec_fail(f"{v0!r}-{v1!r}", exc)
                     finally:
                         if t_call is not None:
                             t_call()
+                    if aborted:
+                        break
         else:
             for v0 in ax0:
+                if aborted:
+                    break
                 t0_part = tuple(v0) if m0 else (v0,)
                 for v1 in ax1:
+                    if check_abort and should_abort_fn is not None and should_abort_fn():
+                        aborted = True
+                        break
                     args = t0_part + (tuple(v1) if m1 else (v1,))
                     try:
                         if s_call is not None:
@@ -3487,18 +3954,28 @@ def _run_symbolic_group(
                         else:
                             fn(*args)
                         passed += 1
+                        if track_cleared:
+                            _clear_label(repr(args))
                     except Skipped:
                         skipped += 1
+                        if track_cleared:
+                            _clear_label(repr(args))
                     except XFailed:
                         xfailed += 1
+                        if track_cleared:
+                            _clear_label(repr(args))
                     except BaseException as exc:
                         rec_fail(repr(args), exc)
                     finally:
                         if t_call is not None:
                             t_call()
+                    if aborted:
+                        break
     else:
         sub_axes = [ax0] + axes[1:]
         for prod in itertools.product(*sub_axes):
+            if check_abort and should_abort_fn is not None and should_abort_fn():
+                break
             flat: list[Any] = []
             for idx_a, val in enumerate(prod):
                 if am[idx_a]:
@@ -3520,15 +3997,23 @@ def _run_symbolic_group(
                     else:
                         fn(**kw)
                 passed += 1
+                if track_cleared:
+                    _clear_label(repr(flat))
             except Skipped:
                 skipped += 1
+                if track_cleared:
+                    _clear_label(repr(flat))
             except XFailed:
                 xfailed += 1
+                if track_cleared:
+                    _clear_label(repr(flat))
             except BaseException as exc:
                 rec_fail(repr(flat), exc)
             finally:
                 if t_call is not None:
                     t_call()
+            if aborted:
+                break
 
     return passed, skipped, xfailed, fails
 
@@ -3553,6 +4038,12 @@ def _execute_shard_in_current_subinterp(
     cov_sources: list[str] | None = None,
     emit_progress: Any = None,
     prog_q: Any = None,
+    maxfail_limit: int | None = None,
+    abort_mv: Any = None,
+    fail_q: Any = None,
+    shared_check_abort: Any = None,
+    shared_report_fail: Any = None,
+    prev_lastfailed: list[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Runs inside a `PEP 734` sub-interpreter (or `inproc-serial` / `--dap`) with isolated
     `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=4`)."""
@@ -3570,12 +4061,21 @@ def _execute_shard_in_current_subinterp(
     root_real = os.path.realpath(str(root))
     cfg = plan["cfg"]
     sess = plan["sess"]
+    sess.testsfailed = 0
+    sess.shouldfail = False
+    sess.shouldstop = False
     parent_base = plan["parent_base"]
     all_items = plan["all_items"]
     units = plan["units"]
     n_units = len(units)
     pinned_w0 = plan["pinned_w0"]
     direct_single = plan["direct_single"]
+    direct_plans = plan.get("direct_plans") or [None] * len(all_items)
+    eff_maxfail = max(0, int(maxfail_limit if maxfail_limit is not None else plan.get("eff_maxfail", 0)))
+    maxfail_reached = False
+    prev_lf_set: set[str] = set(prev_lastfailed) if prev_lastfailed else set()
+    cleared_lastfailed: set[str] = set()
+    last_item_box: list[Any] = [None]
     item_retry_policies = plan.get("item_retry_policies") or [(0, 0.0)] * len(all_items)
     compiled_only_rerun = plan.get("compiled_only_rerun") or []
     s_direct = plan["s_direct"]
@@ -3653,6 +4153,50 @@ def _execute_shard_in_current_subinterp(
             pending_fail_refs[(report.nodeid, getattr(report, "when", "call"))] = entry
         return entry
 
+    def _check_abort() -> bool:
+        nonlocal maxfail_reached
+        if maxfail_reached:
+            return True
+        if eff_maxfail <= 0:
+            return False
+        if abort_mv is not None:
+            if abort_mv[0] != 0:
+                maxfail_reached = True
+                return True
+            return False
+        if shared_check_abort is not None:
+            if shared_check_abort():
+                maxfail_reached = True
+                return True
+            return False
+        if len(failures) >= eff_maxfail:
+            maxfail_reached = True
+            return True
+        return False
+
+    def _record_final_failure(delta: int) -> bool:
+        nonlocal maxfail_reached
+        if delta <= 0 or eff_maxfail <= 0:
+            return False
+        if abort_mv is not None and fail_q is not None:
+            cur = int(fail_q.get())
+            nxt = cur
+            try:
+                nxt = cur + int(delta)
+                if nxt >= eff_maxfail:
+                    abort_mv[0] = 1
+                    maxfail_reached = True
+            finally:
+                fail_q.put(nxt)
+            return maxfail_reached
+        if shared_report_fail is not None:
+            if shared_report_fail(int(delta)):
+                maxfail_reached = True
+            return maxfail_reached
+        if len(failures) >= eff_maxfail:
+            maxfail_reached = True
+        return maxfail_reached
+
     class Rec:
         def __init__(self) -> None:
             self.active: dict[str, Any] | None = None
@@ -3676,6 +4220,7 @@ def _execute_shard_in_current_subinterp(
                     failures.append(_build_fail_entry(report, track_pending=False))
                     if prog_batcher is not None:
                         prog_batcher.record(failed=1, file=active_test_rel[0])
+                    _record_final_failure(1)
                 elif report.skipped:
                     counts[1] += 1
                     if prog_batcher is not None:
@@ -3698,6 +4243,7 @@ def _execute_shard_in_current_subinterp(
                     failures.append(_build_fail_entry(report))
                     if prog_batcher is not None:
                         prog_batcher.record(failed=1, file=active_test_rel[0])
+                    _record_final_failure(1)
             elif report.when == "setup" and report.skipped:
                 counts[1] += 1
                 if prog_batcher is not None:
@@ -3706,6 +4252,7 @@ def _execute_shard_in_current_subinterp(
                 failures.append(_build_fail_entry(report, prefix_txt=f"error_{report.when}: "))
                 if prog_batcher is not None:
                     prog_batcher.record(failed=1, file=active_test_rel[0])
+                _record_final_failure(1)
 
         def pytest_exception_interact(self, node: Any, call: Any, report: Any) -> None:
             if on_exception is not None and report.failed:
@@ -3750,63 +4297,57 @@ def _execute_shard_in_current_subinterp(
     def run_std_indices(indices: list[int], next_after_unit: Any = None) -> None:
         nonlocal reruns_total, flaky_total
         for pos_i, k in enumerate(indices):
+            if _check_abort():
+                break
             it = all_items[k]
+            last_item_box[0] = it
             rel_it = _normalize_rel_posix(str(it.path), root_real)
             active_test_rel[0] = rel_it
             if update_env_test and rel_it != last_env_rel[0]:
                 os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_it
                 last_env_rel[0] = rel_it
             t_it0 = time.perf_counter()
+            prev_fail_len = len(failures)
+            prev_ok_total = counts[0] + counts[1] + counts[2]
             try:
-                if direct_single[k]:
-                    if sess._setupstate.stack:
-                        sess._setupstate.teardown_exact(sess)
-                    params = it.callspec.params if hasattr(it, "callspec") else {}
+                if direct_single[k] and direct_plans[k] is not None:
                     cls_p = it.getparent(Class)
                     nxt = all_items[indices[pos_i + 1]] if pos_i + 1 < len(indices) else next_after_unit
-                    try:
-                        for sfn, sargs in s_direct:
-                            sfn(item=it) if "item" in sargs else sfn()
-                        if cls_p is not None:
-                            getattr(cls_p.obj(), it.originalname)(**params)
-                        else:
-                            it.obj(**params)
+                    outcome, fail_entry = _run_direct_item(
+                        it=it,
+                        direct_plan=direct_plans[k],
+                        cfg=cfg,
+                        sess=sess,
+                        cls_p=cls_p,
+                        nxt=nxt,
+                        s_direct=s_direct,
+                        t_direct=t_direct,
+                        root_real=root_real,
+                        llm=llm,
+                        llm_full_tb=llm_full_tb,
+                        capture_locals=capture_locals,
+                        t_it0=t_it0,
+                        Skipped=Skipped,
+                        XFailed=XFailed,
+                    )
+                    if outcome == "passed":
                         counts[0] += 1
                         if prog_batcher is not None:
                             prog_batcher.record(passed=1, file=rel_it)
-                    except Skipped:
+                    elif outcome == "skipped":
                         counts[1] += 1
                         if prog_batcher is not None:
                             prog_batcher.record(skipped=1, file=rel_it)
-                    except XFailed:
+                    elif outcome == "xfailed":
                         counts[2] += 1
                         if prog_batcher is not None:
                             prog_batcher.record(skipped=1, file=rel_it)
-                    except BaseException as exc:
-                        tb = exc.__traceback__
-                        msg = (
-                            _format_llm_traceback(type(exc), exc, tb, root_real)
-                            if (llm and not llm_full_tb)
-                            else "".join(traceback.format_exception(type(exc), exc, tb))
-                        )
-                        fail_entry: dict[str, Any] = {
-                            "node_id": it.nodeid,
-                            "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
-                            "longrepr": msg,
-                        }
-                        if capture_locals:
-                            fail_entry["locals"] = _extract_tb_locals(tb, root_real)
-                        failures.append(fail_entry)
+                    else:
+                        if fail_entry is not None:
+                            failures.append(fail_entry)
                         if prog_batcher is not None:
                             prog_batcher.record(failed=1, file=rel_it)
-                    finally:
-                        for tfn, targs in t_direct:
-                            kw = {}
-                            if "item" in targs:
-                                kw["item"] = it
-                            if "nextitem" in targs:
-                                kw["nextitem"] = nxt
-                            tfn(**kw) if kw else tfn()
+                        _record_final_failure(1)
                 else:
                     nxt_idx = indices[pos_i + 1] if pos_i + 1 < len(indices) else None
                     if nxt_idx is not None:
@@ -3834,11 +4375,20 @@ def _execute_shard_in_current_subinterp(
                         )
                         reruns_total += r_inc
                         flaky_total += f_inc
+                        n_new_fails = len(failures) - prev_fail_len
+                        if n_new_fails > 0:
+                            _record_final_failure(n_new_fails)
                     else:
                         cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
             finally:
                 dt_ms = (time.perf_counter() - t_it0) * 1000.0
                 file_durations_ms[rel_it] = file_durations_ms.get(rel_it, 0.0) + dt_ms
+                if prev_lf_set:
+                    if rel_it in prev_lf_set:
+                        cleared_lastfailed.add(rel_it)
+                    if len(failures) == prev_fail_len and (counts[0] + counts[1] + counts[2]) > prev_ok_total:
+                        if it.nodeid in prev_lf_set:
+                            cleared_lastfailed.add(it.nodeid)
 
     def _next_after_unit(next_u_idx: int) -> Any:
         if next_u_idx < 0 or next_u_idx >= n_units:
@@ -3851,18 +4401,20 @@ def _execute_shard_in_current_subinterp(
 
     try:
         pending_u_idx: int | None = None
-        if wid == 0 and pinned_w0:
+        if wid == 0 and pinned_w0 and not _check_abort():
             pending_u_idx = work_q.get()
             run_std_indices(pinned_w0, _next_after_unit(pending_u_idx))
             if prog_batcher is not None:
                 prog_batcher.flush(force=True)
 
-        if pending_u_idx is None:
+        if _check_abort():
+            curr_u_idx = -1
+        elif pending_u_idx is None:
             curr_u_idx = work_q.get()
         else:
             curr_u_idx = pending_u_idx
 
-        while curr_u_idx >= 0:
+        while curr_u_idx >= 0 and not _check_abort():
             next_u_idx = work_q.get()
             if curr_u_idx < n_units:
                 ukind, upayload = units[curr_u_idx]
@@ -3870,6 +4422,7 @@ def _execute_shard_in_current_subinterp(
                     if sess._setupstate.stack:
                         sess._setupstate.teardown_exact(sess)
                     vc = all_items[upayload]
+                    last_item_box[0] = vc
                     rel_vc = _normalize_rel_posix(str(vc.path), root_real)
                     active_test_rel[0] = rel_vc
                     if update_env_test and rel_vc != last_env_rel[0]:
@@ -3884,6 +4437,11 @@ def _execute_shard_in_current_subinterp(
                         llm=llm,
                         llm_full_tb=llm_full_tb,
                         capture_locals=capture_locals,
+                        should_abort_fn=_check_abort if eff_maxfail > 0 else None,
+                        on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
+                        prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
+                        cleared_out=cleared_lastfailed if prev_lf_set else None,
+                        rel_vc=rel_vc,
                     )
                     file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
                         (time.perf_counter() - t_sym0) * 1000.0
@@ -3910,9 +4468,11 @@ def _execute_shard_in_current_subinterp(
                 if devnull_err.tell():
                     devnull_err.seek(0)
                     devnull_err.truncate(0)
+            if _check_abort():
+                break
             curr_u_idx = next_u_idx
 
-        sess._setupstate.teardown_exact(None)
+        _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
     finally:
         if prog_batcher is not None:
             prog_batcher.flush(force=True)
@@ -3946,6 +4506,8 @@ def _execute_shard_in_current_subinterp(
         "reruns": reruns_total,
         "flaky": flaky_total,
         "test_cases": test_cases,
+        "maxfail_reached": bool(maxfail_reached),
+        "cleared_lastfailed": sorted(cleared_lastfailed),
     }
 
 
@@ -4005,6 +4567,10 @@ else:
             only_rerun=list(_ryjin_only_rerun),
             snapshot_warn_unused=bool(_ryjin_snapshot_warn_unused),
             snapshot_details=bool(_ryjin_snapshot_details),
+            maxfail=_ryjin_maxfail,
+            lf_active=bool(_ryjin_lf_active),
+            ff_active=bool(_ryjin_ff_active),
+            lf_nodeids=list(_ryjin_lf_nodeids),
         )
         if _RYJIN_PLAN["collection_failed"]:
             _cfg = _RYJIN_PLAN["cfg"]
@@ -4017,6 +4583,7 @@ else:
                 "ok": True,
                 "collection_failed": True,
                 "collect_ms": _RYJIN_PLAN["collect_ms"],
+                "eff_maxfail": int(_RYJIN_PLAN.get("eff_maxfail", 0)),
             }))
         else:
             _tr = _RYJIN_PLAN["cfg"].pluginmanager.get_plugin("terminalreporter")
@@ -4027,6 +4594,7 @@ else:
                 "ok": True,
                 "collection_failed": False,
                 "collect_ms": _RYJIN_PLAN["collect_ms"],
+                "eff_maxfail": int(_RYJIN_PLAN.get("eff_maxfail", 0)),
                 "n_units": len(_RYJIN_PLAN["units"]),
                 "has_pinned_w0": bool(_RYJIN_PLAN["pinned_w0"]),
                 "has_custom_sessionfinish": bool(_RYJIN_PLAN["has_custom_sessionfinish"]),
@@ -4049,27 +4617,35 @@ _SUBINTERP_RUN_SNIPPET = """
 import pickle as _pkl
 import zygote_host as _zh
 # Never run `_ensure_unconfigure()` concurrently across 3.14t sub-interpreter threads.
-_res = _zh._execute_shard_in_current_subinterp(
-    plan=_RYJIN_PLAN,
-    root=_RYJIN_ROOT,
-    wid=int(_ryjin_wid),
-    work_q=_ryjin_work_q,
-    enable_cov=bool(_ryjin_use_cov),
-    finalize_session=False,
-    track_dyn_reach=bool(_ryjin_track_dyn_reach),
-    llm=bool(_ryjin_llm),
-    llm_full_tb=bool(_ryjin_llm_full_tb),
-    capture_locals=bool(_ryjin_locals),
-    probes=list(_ryjin_probes),
-    probe_vars=list(_ryjin_probe_vars),
-    max_hits=int(_ryjin_max_hits),
-    snapshot_update=bool(_ryjin_snapshot_update),
-    emit_test_cases=bool(_ryjin_emit_test_cases),
-    cov_sources=list(_ryjin_cov_sources),
-    prog_q=_ryjin_prog_q,
-)
-_ryjin_last_failed = len(_res["failures"])
-_ryjin_res_q.put(_pkl.dumps(_res, protocol=5))
+try:
+    _res = _zh._execute_shard_in_current_subinterp(
+        plan=_RYJIN_PLAN,
+        root=_RYJIN_ROOT,
+        wid=int(_ryjin_wid),
+        work_q=_ryjin_work_q,
+        enable_cov=bool(_ryjin_use_cov),
+        finalize_session=False,
+        track_dyn_reach=bool(_ryjin_track_dyn_reach),
+        llm=bool(_ryjin_llm),
+        llm_full_tb=bool(_ryjin_llm_full_tb),
+        capture_locals=bool(_ryjin_locals),
+        probes=list(_ryjin_probes),
+        probe_vars=list(_ryjin_probe_vars),
+        max_hits=int(_ryjin_max_hits),
+        snapshot_update=bool(_ryjin_snapshot_update),
+        emit_test_cases=bool(_ryjin_emit_test_cases),
+        cov_sources=list(_ryjin_cov_sources),
+        prog_q=_ryjin_prog_q,
+        maxfail_limit=int(_ryjin_maxfail),
+        abort_mv=_ryjin_abort_mv,
+        fail_q=_ryjin_fail_q,
+        prev_lastfailed=list(_ryjin_prev_lastfailed),
+    )
+    _ryjin_last_failed = len(_res["failures"])
+    _ryjin_res_q.put(_pkl.dumps(_res, protocol=5))
+finally:
+    _ryjin_abort_mv = None
+    _ryjin_fail_q = None
 """
 
 _SUBINTERP_FINALIZE_SNIPPET = """
@@ -4110,6 +4686,7 @@ class SubInterpreterPlanPool:
         sym_cases: int,
         direct_cases: int,
         total_cases: int = 0,
+        eff_maxfail: int = 0,
     ) -> None:
         self.root = root
         self.root_real = os.path.realpath(str(root))
@@ -4122,6 +4699,7 @@ class SubInterpreterPlanPool:
         self.sym_cases = sym_cases
         self.direct_cases = direct_cases
         self.total_cases = total_cases
+        self.eff_maxfail = eff_maxfail
         self.closed = False
 
     @classmethod
@@ -4153,6 +4731,10 @@ class SubInterpreterPlanPool:
         only_rerun: list[str] | None = None,
         snapshot_warn_unused: bool = False,
         snapshot_details: bool = False,
+        maxfail: int | None = None,
+        lf_active: bool = False,
+        ff_active: bool = False,
+        lf_nodeids: list[str] | None = None,
     ) -> tuple[SubInterpreterPlanPool | None, dict[str, Any] | None, str | None]:
         """Creates and boots `PEP 734` sub-interpreters with serialized `i0` initialization.
         Returns `(pool, collection_error_response, fallback_reason)`."""
@@ -4197,6 +4779,10 @@ class SubInterpreterPlanPool:
             "_ryjin_only_rerun": tuple(only_rerun or ()),
             "_ryjin_snapshot_warn_unused": snapshot_warn_unused,
             "_ryjin_snapshot_details": snapshot_details,
+            "_ryjin_maxfail": maxfail,
+            "_ryjin_lf_active": bool(lf_active),
+            "_ryjin_ff_active": bool(ff_active),
+            "_ryjin_lf_nodeids": tuple(lf_nodeids or ()),
             "_ryjin_boot_q": boot_q,
         }
 
@@ -4250,6 +4836,8 @@ class SubInterpreterPlanPool:
                     "exec_ms": 0.0,
                     "sym_cases": 0,
                     "direct_cases": 0,
+                    "maxfail_reached": False,
+                    "cleared_lastfailed": [],
                 }, None
 
             n_units = int(meta0["n_units"])
@@ -4285,6 +4873,7 @@ class SubInterpreterPlanPool:
                 sym_cases=int(meta0["sym_cases"]),
                 direct_cases=int(meta0["direct_cases"]),
                 total_cases=int(meta0.get("total_cases", 0)),
+                eff_maxfail=int(meta0.get("eff_maxfail", 0)),
             )
             return pool, None, None
         except BaseException as exc:
@@ -4318,6 +4907,7 @@ class SubInterpreterPlanPool:
         cov_sources: list[str] | None = None,
         emit_progress: Any = None,
         plan_hit: bool = False,
+        prev_lastfailed: list[str] | None = None,
     ) -> dict[str, Any]:
         assert _pep734_ci is not None
         active_interps = list(self.interps)
@@ -4358,6 +4948,8 @@ class SubInterpreterPlanPool:
                 "exec_ms": 0.0,
                 "sym_cases": 0,
                 "direct_cases": 0,
+                "maxfail_reached": False,
+                "cleared_lastfailed": [],
             }
 
         _safe_emit(
@@ -4373,6 +4965,16 @@ class SubInterpreterPlanPool:
         t_exec0 = time.perf_counter()
         work_q = _pep734_ci.create_queue()
         res_q = _pep734_ci.create_queue()
+        eff_maxfail = self.eff_maxfail
+        abort_buf: bytearray | None = None
+        abort_mv: memoryview | None = None
+        fail_count_q: Any = None
+        if eff_maxfail > 0:
+            abort_buf = bytearray(8)
+            abort_mv = memoryview(abort_buf)
+            fail_count_q = _pep734_ci.create_queue()
+            fail_count_q.put(0)
+        prev_lf_tup = tuple(prev_lastfailed or ())
         prog_q: Any = None
         prog_thread: threading.Thread | None = None
         if emit_progress is not None:
@@ -4413,6 +5015,8 @@ class SubInterpreterPlanPool:
         tot_reruns = 0
         tot_flaky = 0
         all_failures: list[dict[str, Any]] = []
+        any_maxfail = False
+        merged_cleared_lf: set[str] = set()
         cov_sources_tup = tuple(cov_sources or ())
 
         spool_env = _SubprocessSpoolEnv(
@@ -4420,6 +5024,7 @@ class SubInterpreterPlanPool:
             enable_cov=enable_cov,
             active=(enable_cov or track_dyn_reach),
         )
+        timed_out_flag = False
         try:
             with spool_env:
                 def _drive(interp: Any, wid: int) -> None:
@@ -4440,6 +5045,10 @@ class SubInterpreterPlanPool:
                             _ryjin_emit_test_cases=bool(emit_test_cases),
                             _ryjin_cov_sources=cov_sources_tup,
                             _ryjin_prog_q=prog_q,
+                            _ryjin_maxfail=eff_maxfail,
+                            _ryjin_abort_mv=abort_mv,
+                            _ryjin_fail_q=fail_count_q,
+                            _ryjin_prev_lastfailed=prev_lf_tup,
                         )
                         interp.exec(_SUBINTERP_RUN_SNIPPET)
                     except BaseException as exc:
@@ -4459,6 +5068,7 @@ class SubInterpreterPlanPool:
                         if rem > 0.0:
                             t.join(timeout=rem)
                     if any(t.is_alive() for t in threads):
+                        timed_out_flag = True
                         return _make_timeout_response(
                             backend_label="pep734-subinterp",
                             actual_workers=n_active,
@@ -4484,6 +5094,8 @@ class SubInterpreterPlanPool:
                     tot_skip += int(part["skipped"])
                     tot_reruns += int(part.get("reruns", 0))
                     tot_flaky += int(part.get("flaky", 0))
+                    any_maxfail = any_maxfail or bool(part.get("maxfail_reached", False))
+                    merged_cleared_lf.update(part.get("cleared_lastfailed") or ())
                     all_failures.extend(part["failures"])
                     for fn, lines in part["cov"].items():
                         merged_cov.setdefault(fn, set()).update(lines)
@@ -4511,6 +5123,11 @@ class SubInterpreterPlanPool:
 
                 spool_env.merge_into(merged_cov, merged_dyn_reach)
         finally:
+            if not timed_out_flag and abort_mv is not None:
+                try:
+                    abort_mv.release()
+                except BufferError:
+                    pass
             if prog_q is not None:
                 try:
                     prog_q.put(None)
@@ -4527,6 +5144,7 @@ class SubInterpreterPlanPool:
         probes_out = _finalize_probes(all_probes, max_hits)
         durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
         exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
+        maxfail_reached = any_maxfail or (eff_maxfail > 0 and len(all_failures) >= eff_maxfail)
         return {
             "ok": True,
             "backend_used": "pep734-subinterp",
@@ -4549,6 +5167,8 @@ class SubInterpreterPlanPool:
             "exec_ms": exec_ms,
             "sym_cases": self.sym_cases,
             "direct_cases": self.direct_cases,
+            "maxfail_reached": bool(maxfail_reached),
+            "cleared_lastfailed": sorted(merged_cleared_lf),
         }
 
     def close(self) -> None:
@@ -4644,6 +5264,8 @@ def _execute_plan_spawned(
             "exec_ms": 0.0,
             "sym_cases": 0,
             "direct_cases": 0,
+            "maxfail_reached": False,
+            "cleared_lastfailed": [],
         }
 
     cfg = plan["cfg"]
@@ -4690,6 +5312,8 @@ def _execute_plan_spawned(
             "exec_ms": 0.0,
             "sym_cases": 0,
             "direct_cases": 0,
+            "maxfail_reached": False,
+            "cleared_lastfailed": [],
         }
 
     pinned_nodeids = [all_items[i].nodeid for i in pinned_w0]
@@ -4718,6 +5342,11 @@ def _execute_plan_spawned(
     q_lock = threading.Lock()
     finish_lock = threading.Lock()
     next_unit = [0]
+    eff_maxfail = int(plan.get("eff_maxfail", 0) or 0)
+    shared_failures = [0]
+    maxfail_triggered = [False]
+    tmp_dir = tempfile.mkdtemp(prefix="ryjin_spawn_")
+    abort_flag_path = os.path.join(tmp_dir, "abort.flag")
     stop_srv = threading.Event()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
@@ -4755,6 +5384,23 @@ def _execute_plan_spawned(
                         else:
                             idx = -1
                     conn.sendall(struct.pack("!i", idx))
+                elif op == ord("X"):
+                    raw_d = _read_exact_buf(conn, buf, 4)
+                    (delta,) = struct.unpack("!I", raw_d)
+                    aborted_now = False
+                    if eff_maxfail > 0:
+                        with q_lock:
+                            shared_failures[0] += int(delta)
+                            if shared_failures[0] >= eff_maxfail:
+                                if not maxfail_triggered[0]:
+                                    maxfail_triggered[0] = True
+                                    try:
+                                        Path(abort_flag_path).write_bytes(b"1")
+                                    except OSError:
+                                        pass
+                                next_unit[0] = len(unit_nodeids)
+                                aborted_now = True
+                    conn.sendall(b"\x01" if aborted_now else b"\x00")
                 elif op == ord("F"):
                     finish_lock.acquire()
                     holds_finish = True
@@ -4805,12 +5451,17 @@ def _execute_plan_spawned(
     acc_thread = threading.Thread(target=_accept_loop, daemon=True)
     acc_thread.start()
 
-    tmp_dir = tempfile.mkdtemp(prefix="ryjin_spawn_")
     spec_path = os.path.join(tmp_dir, "spawn_spec.json")
     spec = {
         "root": str(root),
         "q_port": q_port,
         "q_token": q_token,
+        "abort_flag_path": abort_flag_path,
+        "maxfail": opts["maxfail"],
+        "lf_active": bool(opts["lf_active"]),
+        "ff_active": bool(opts["ff_active"]),
+        "lf_nodeids": list(opts["lf_nodeids"]),
+        "prev_lastfailed": list(opts["prev_lastfailed"]),
         "expected_nodeids": [it.nodeid for it in all_items],
         "pinned_nodeids": pinned_nodeids,
         "unit_nodeids": unit_nodeids,
@@ -4874,6 +5525,8 @@ def _execute_plan_spawned(
     tot_skip = 0
     tot_reruns = 0
     tot_flaky = 0
+    any_maxfail = False
+    merged_cleared_lf: set[str] = set()
     timed_out_resp: dict[str, Any] | None = None
     host_script = str(Path(__file__).resolve())
 
@@ -4957,6 +5610,8 @@ def _execute_plan_spawned(
                     tot_skip += int(part["skipped"])
                     tot_reruns += int(part.get("reruns", 0))
                     tot_flaky += int(part.get("flaky", 0))
+                    any_maxfail = any_maxfail or bool(part.get("maxfail_reached", False))
+                    merged_cleared_lf.update(part.get("cleared_lastfailed") or ())
                     all_failures.extend(part["failures"])
                     for fn, lines in part["cov"].items():
                         merged_cov.setdefault(fn, set()).update(lines)
@@ -4993,6 +5648,11 @@ def _execute_plan_spawned(
     probes_out = _finalize_probes(all_probes, max_hits)
     durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
+    maxfail_reached = (
+        any_maxfail
+        or maxfail_triggered[0]
+        or (eff_maxfail > 0 and len(all_failures) >= eff_maxfail)
+    )
     return {
         "ok": True,
         "backend_used": backend_label,
@@ -5015,6 +5675,8 @@ def _execute_plan_spawned(
         "exec_ms": exec_ms,
         "sym_cases": plan["sym_cases"],
         "direct_cases": plan["direct_cases"],
+        "maxfail_reached": bool(maxfail_reached),
+        "cleared_lastfailed": sorted(merged_cleared_lf),
     }
 
 
@@ -5062,6 +5724,10 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         only_rerun=list(spec.get("only_rerun") or ()),
         snapshot_warn_unused=bool(spec.get("snapshot_warn_unused", False)),
         snapshot_details=bool(spec.get("snapshot_details", False)),
+        maxfail=spec.get("maxfail"),
+        lf_active=bool(spec.get("lf_active", False)),
+        ff_active=bool(spec.get("ff_active", False)),
+        lf_nodeids=list(spec.get("lf_nodeids") or ()),
     )
     if plan["collection_failed"]:
         raise RuntimeError("collection failed inside spawn worker")
@@ -5121,6 +5787,31 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             return struct.unpack("!i", _recv_exact(4))[0]
 
     serialize_finish = bool(spec.get("serialize_sessionfinish", False))
+    abort_flag_path = str(spec.get("abort_flag_path") or "")
+    aborted_local = [False]
+    eff_maxfail = int(plan.get("eff_maxfail", 0) or 0)
+
+    def _spawn_check_abort() -> bool:
+        if aborted_local[0]:
+            return True
+        if abort_flag_path and os.path.exists(abort_flag_path):
+            aborted_local[0] = True
+            return True
+        return False
+
+    def _spawn_report_fail(delta: int) -> bool:
+        if aborted_local[0]:
+            return True
+        try:
+            conn.sendall(b"X" + struct.pack("!I", int(delta)))
+            if _recv_exact(1) == b"\x01":
+                aborted_local[0] = True
+                return True
+        except (OSError, EOFError):
+            aborted_local[0] = True
+            return True
+        return False
+
     emit_spawn_prog = None
     if spec.get("stream_progress"):
         def _emit_spawn_prog(ev: dict[str, Any]) -> None:
@@ -5149,6 +5840,10 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             emit_test_cases=bool(spec.get("emit_test_cases", False)),
             cov_sources=list(spec.get("cov_sources") or ()),
             emit_progress=emit_spawn_prog,
+            maxfail_limit=eff_maxfail,
+            shared_check_abort=_spawn_check_abort if eff_maxfail > 0 else None,
+            shared_report_fail=_spawn_report_fail if eff_maxfail > 0 else None,
+            prev_lastfailed=list(spec.get("prev_lastfailed") or ()),
         )
         if serialize_finish:
             conn.sendall(b"F")
@@ -5200,6 +5895,7 @@ def _execute_plan_forked(
     cov_sources: list[str] | None = None,
     emit_progress: Any = None,
     plan_hit: bool = False,
+    prev_lastfailed: list[str] | None = None,
 ) -> dict[str, Any]:
     t_exec0 = time.perf_counter()
     root_real = os.path.realpath(str(root))
@@ -5234,6 +5930,8 @@ def _execute_plan_forked(
             "exec_ms": 0.0,
             "sym_cases": 0,
             "direct_cases": 0,
+            "maxfail_reached": False,
+            "cleared_lastfailed": [],
         }
 
     from _pytest.outcomes import Skipped, XFailed
@@ -5246,6 +5944,9 @@ def _execute_plan_forked(
     units = plan["units"]
     pinned_w0 = plan["pinned_w0"]
     direct_single = plan["direct_single"]
+    direct_plans = plan.get("direct_plans") or [None] * len(all_items)
+    eff_maxfail = int(plan.get("eff_maxfail", 0) or 0)
+    prev_lf_set: set[str] = set(prev_lastfailed) if prev_lastfailed else set()
     item_retry_policies = plan.get("item_retry_policies") or [(0, 0.0)] * len(all_items)
     compiled_only_rerun = plan.get("compiled_only_rerun") or []
     s_direct = plan["s_direct"]
@@ -5286,6 +5987,8 @@ def _execute_plan_forked(
             "exec_ms": 0.0,
             "sym_cases": 0,
             "direct_cases": 0,
+            "maxfail_reached": False,
+            "cleared_lastfailed": [],
         }
 
     # Do not fork if OS lacks fork or background threads exist (`Threads > 1`).
@@ -5344,6 +6047,8 @@ def _execute_plan_forked(
                                 emit_test_cases=emit_test_cases,
                                 cov_sources=cov_sources,
                                 emit_progress=emit_progress,
+                                maxfail_limit=eff_maxfail,
+                                prev_lastfailed=prev_lf_set,
                             )
                         )
                     except BaseException as exc:
@@ -5385,6 +6090,8 @@ def _execute_plan_forked(
                     emit_test_cases=emit_test_cases,
                     cov_sources=cov_sources,
                     emit_progress=emit_progress,
+                    maxfail_limit=eff_maxfail,
+                    prev_lastfailed=prev_lf_set,
                 )
 
             merged_cov_s: dict[str, set[int]] = {k: set(v) for k, v in part["cov"].items()}
@@ -5419,6 +6126,8 @@ def _execute_plan_forked(
             "exec_ms": part["ms"],
             "sym_cases": plan["sym_cases"],
             "direct_cases": plan["direct_cases"],
+            "maxfail_reached": bool(part.get("maxfail_reached", False)),
+            "cleared_lastfailed": list(part.get("cleared_lastfailed") or ()),
         }
 
     call_setup = (
@@ -5448,7 +6157,8 @@ def _execute_plan_forked(
         },
     )
     shm = mmap.mmap(-1, 64)
-    shm.write(struct.pack("i", 0))
+    # Layout: 0..4 next unit index, 4..8 shared failure count, 8 abort flag byte.
+    shm.write(b"\x00" * 12)
     shm.seek(0)
 
     tmp_dir = tempfile.mkdtemp(prefix="ryjin_run_")
@@ -5472,6 +6182,8 @@ def _execute_plan_forked(
     tot_skip = 0
     tot_reruns = 0
     tot_flaky = 0
+    any_maxfail = False
+    merged_cleared_lf: set[str] = set()
     all_failures: list[dict[str, Any]] = []
     merged_cov: dict[str, set[int]] = {}
     merged_dyn_reach: dict[str, set[str]] = {}
@@ -5580,8 +6292,14 @@ def _execute_plan_forked(
                         failures: list[dict[str, Any]] = []
                         reruns_total = 0
                         flaky_total = 0
+                        maxfail_reached = False
+                        cleared_lastfailed: set[str] = set()
+                        last_item_box: list[Any] = [None]
                         test_cases: list[dict[str, Any]] = []
                         pending_fail_refs: dict[tuple[str, str], dict[str, Any]] = {}
+                        sess.testsfailed = 0
+                        sess.shouldfail = False
+                        sess.shouldstop = False
 
                         def _build_fail_entry(report: Any, prefix_txt: str = "", track_pending: bool = True) -> dict[str, Any]:
                             raw_txt = getattr(report, "longreprtext", None) or str(report.longrepr)
@@ -5598,6 +6316,35 @@ def _execute_plan_forked(
                             if track_pending:
                                 pending_fail_refs[(report.nodeid, getattr(report, "when", "call"))] = entry
                             return entry
+
+                        def _check_abort() -> bool:
+                            nonlocal maxfail_reached
+                            if maxfail_reached:
+                                return True
+                            if eff_maxfail > 0 and shm[8] != 0:
+                                maxfail_reached = True
+                                return True
+                            return False
+
+                        def _record_final_failure(delta: int) -> bool:
+                            nonlocal maxfail_reached
+                            if delta <= 0 or eff_maxfail <= 0:
+                                return False
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                            try:
+                                shm.seek(4)
+                                cur = struct.unpack("i", shm.read(4))[0]
+                                nxt = cur + int(delta)
+                                shm.seek(4)
+                                shm.write(struct.pack("i", nxt))
+                                if nxt >= eff_maxfail:
+                                    shm[8] = 1
+                                    shm.seek(0)
+                                    shm.write(struct.pack("i", len(units)))
+                                    maxfail_reached = True
+                            finally:
+                                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                            return maxfail_reached
 
                         class Rec:
                             def __init__(self) -> None:
@@ -5622,6 +6369,7 @@ def _execute_plan_forked(
                                         failures.append(_build_fail_entry(report, track_pending=False))
                                         if prog_batcher is not None:
                                             prog_batcher.record(failed=1, file=active_test_rel[0])
+                                        _record_final_failure(1)
                                     elif report.skipped:
                                         counts[1] += 1
                                         if prog_batcher is not None:
@@ -5644,6 +6392,7 @@ def _execute_plan_forked(
                                         failures.append(_build_fail_entry(report))
                                         if prog_batcher is not None:
                                             prog_batcher.record(failed=1, file=active_test_rel[0])
+                                        _record_final_failure(1)
                                 elif report.when == "setup" and report.skipped:
                                     counts[1] += 1
                                     if prog_batcher is not None:
@@ -5652,6 +6401,7 @@ def _execute_plan_forked(
                                     failures.append(_build_fail_entry(report, prefix_txt=f"error_{report.when}: "))
                                     if prog_batcher is not None:
                                         prog_batcher.record(failed=1, file=active_test_rel[0])
+                                    _record_final_failure(1)
 
                             def pytest_exception_interact(self, node: Any, call: Any, report: Any) -> None:
                                 if not report.failed or getattr(call, "excinfo", None) is None:
@@ -5686,6 +6436,8 @@ def _execute_plan_forked(
                         devnull_err = io.StringIO()
 
                         def claim_unit() -> int:
+                            if eff_maxfail > 0 and shm[8] != 0:
+                                return len(units)
                             fcntl.flock(lock_fd, fcntl.LOCK_EX)
                             try:
                                 shm.seek(0)
@@ -5709,74 +6461,68 @@ def _execute_plan_forked(
                         def run_std_indices(indices: list[int], unit_next: Any = None) -> None:
                             nonlocal reruns_total, flaky_total
                             for pos_i, k in enumerate(indices):
+                                if _check_abort():
+                                    break
                                 it = all_items[k]
+                                last_item_box[0] = it
                                 rel_it = _normalize_rel_posix(str(it.path), root_real)
                                 active_test_rel[0] = rel_it
                                 if update_env_test and rel_it != last_env_rel[0]:
                                     os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_it
                                     last_env_rel[0] = rel_it
                                 t_it0 = time.perf_counter()
+                                prev_fail_len = len(failures)
+                                prev_ok_total = counts[0] + counts[1] + counts[2]
                                 try:
-                                    if direct_single[k]:
-                                        if sess._setupstate.stack:
-                                            sess._setupstate.teardown_exact(sess)
-                                        params = it.callspec.params if hasattr(it, "callspec") else {}
+                                    if direct_single[k] and direct_plans[k] is not None:
                                         cls_p = it.getparent(Class)
                                         nxt = all_items[indices[pos_i + 1]] if pos_i + 1 < len(indices) else unit_next
                                         orig_out, orig_err = sys.stdout, sys.stderr
                                         sys.stdout, sys.stderr = devnull_out, devnull_err
                                         try:
-                                            for sfn, sargs in s_direct:
-                                                sfn(item=it) if "item" in sargs else sfn()
-                                            if cls_p is not None:
-                                                getattr(cls_p.obj(), it.originalname)(**params)
-                                            else:
-                                                it.obj(**params)
+                                            outcome, fail_entry = _run_direct_item(
+                                                it=it,
+                                                direct_plan=direct_plans[k],
+                                                cfg=cfg,
+                                                sess=sess,
+                                                cls_p=cls_p,
+                                                nxt=nxt,
+                                                s_direct=s_direct,
+                                                t_direct=t_direct,
+                                                root_real=root_real,
+                                                llm=llm,
+                                                llm_full_tb=llm_full_tb,
+                                                capture_locals=capture_locals,
+                                                t_it0=t_it0,
+                                                Skipped=Skipped,
+                                                XFailed=XFailed,
+                                            )
+                                        finally:
+                                            sys.stdout, sys.stderr = orig_out, orig_err
+                                            if devnull_out.tell():
+                                                devnull_out.seek(0)
+                                                devnull_out.truncate(0)
+                                            if devnull_err.tell():
+                                                devnull_err.seek(0)
+                                                devnull_err.truncate(0)
+                                        if outcome == "passed":
                                             counts[0] += 1
                                             if prog_batcher is not None:
                                                 prog_batcher.record(passed=1, file=rel_it)
-                                        except Skipped:
+                                        elif outcome == "skipped":
                                             counts[1] += 1
                                             if prog_batcher is not None:
                                                 prog_batcher.record(skipped=1, file=rel_it)
-                                        except XFailed:
+                                        elif outcome == "xfailed":
                                             counts[2] += 1
                                             if prog_batcher is not None:
                                                 prog_batcher.record(skipped=1, file=rel_it)
-                                        except BaseException as exc:
-                                            tb = exc.__traceback__
-                                            msg = (
-                                                _format_llm_traceback(type(exc), exc, tb, root_real)
-                                                if (llm and not llm_full_tb)
-                                                else "".join(traceback.format_exception(type(exc), exc, tb))
-                                            )
-                                            fail_entry: dict[str, Any] = {
-                                                "node_id": it.nodeid,
-                                                "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
-                                                "longrepr": msg,
-                                            }
-                                            if capture_locals:
-                                                fail_entry["locals"] = _extract_tb_locals(tb, root_real)
-                                            failures.append(fail_entry)
+                                        else:
+                                            if fail_entry is not None:
+                                                failures.append(fail_entry)
                                             if prog_batcher is not None:
                                                 prog_batcher.record(failed=1, file=rel_it)
-                                        finally:
-                                            try:
-                                                for tfn, targs in t_direct:
-                                                    kw = {}
-                                                    if "item" in targs:
-                                                        kw["item"] = it
-                                                    if "nextitem" in targs:
-                                                        kw["nextitem"] = nxt
-                                                    tfn(**kw) if kw else tfn()
-                                            finally:
-                                                sys.stdout, sys.stderr = orig_out, orig_err
-                                                if devnull_out.tell():
-                                                    devnull_out.seek(0)
-                                                    devnull_out.truncate(0)
-                                                if devnull_err.tell():
-                                                    devnull_err.seek(0)
-                                                    devnull_err.truncate(0)
+                                            _record_final_failure(1)
                                     else:
                                         fnames = getattr(it, "fixturenames", ())
                                         uses_pytester = "pytester" in fnames or "testdir" in fnames
@@ -5810,27 +6556,37 @@ def _execute_plan_forked(
                                             )
                                             reruns_total += r_inc
                                             flaky_total += f_inc
+                                            n_new_fails = len(failures) - prev_fail_len
+                                            if n_new_fails > 0:
+                                                _record_final_failure(n_new_fails)
                                         else:
                                             cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
                                 finally:
                                     dt_ms = (time.perf_counter() - t_it0) * 1000.0
                                     file_durations_ms[rel_it] = file_durations_ms.get(rel_it, 0.0) + dt_ms
+                                    if prev_lf_set:
+                                        if rel_it in prev_lf_set:
+                                            cleared_lastfailed.add(rel_it)
+                                        if len(failures) == prev_fail_len and (counts[0] + counts[1] + counts[2]) > prev_ok_total:
+                                            if it.nodeid in prev_lf_set:
+                                                cleared_lastfailed.add(it.nodeid)
 
                         pending_u: int | None = None
-                        if w == 0 and pinned_w0:
+                        if w == 0 and pinned_w0 and not _check_abort():
                             pending_u = claim_unit()
                             run_std_indices(pinned_w0, next_after_unit(pending_u))
                             if prog_batcher is not None:
                                 prog_batcher.flush(force=True)
 
-                        curr_u = claim_unit() if pending_u is None else pending_u
-                        while curr_u < len(units):
+                        curr_u = len(units) if _check_abort() else (claim_unit() if pending_u is None else pending_u)
+                        while curr_u < len(units) and not _check_abort():
                             next_u = claim_unit()
                             ukind, upayload = units[curr_u]
                             if ukind == "sym":
                                 if sess._setupstate.stack:
                                     sess._setupstate.teardown_exact(sess)
                                 vc = all_items[upayload]
+                                last_item_box[0] = vc
                                 rel_vc = _normalize_rel_posix(str(vc.path), root_real)
                                 active_test_rel[0] = rel_vc
                                 if update_env_test and rel_vc != last_env_rel[0]:
@@ -5848,6 +6604,11 @@ def _execute_plan_forked(
                                         llm=llm,
                                         llm_full_tb=llm_full_tb,
                                         capture_locals=capture_locals,
+                                        should_abort_fn=_check_abort if eff_maxfail > 0 else None,
+                                        on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
+                                        prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
+                                        cleared_out=cleared_lastfailed if prev_lf_set else None,
+                                        rel_vc=rel_vc,
                                     )
                                     counts[0] += p_a
                                     counts[1] += s_a
@@ -5876,9 +6637,11 @@ def _execute_plan_forked(
                                 run_std_indices(upayload, next_after_unit(next_u))
                             if prog_batcher is not None:
                                 prog_batcher.flush(force=True)
+                            if _check_abort():
+                                break
                             curr_u = next_u
 
-                        sess._setupstate.teardown_exact(None)
+                        _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
                         if prog_batcher is not None:
                             prog_batcher.flush(force=True)
                         if probe_mgr is not None:
@@ -5926,6 +6689,8 @@ def _execute_plan_forked(
                                 reruns_total,
                                 flaky_total,
                                 test_cases,
+                                bool(maxfail_reached),
+                                sorted(cleared_lastfailed),
                             ))
                         )
                         os._exit(0)
@@ -6047,7 +6812,22 @@ def _execute_plan_forked(
                         )
                         continue
                     try:
-                        p_c, s_c, x_c, f_l, ch, dr, fdurs, cprobes, csnaps, creruns, cflaky, ctcs = pickle.loads(p_w.read_bytes())
+                        (
+                            p_c,
+                            s_c,
+                            x_c,
+                            f_l,
+                            ch,
+                            dr,
+                            fdurs,
+                            cprobes,
+                            csnaps,
+                            creruns,
+                            cflaky,
+                            ctcs,
+                            c_maxfail,
+                            c_cleared_lf,
+                        ) = pickle.loads(p_w.read_bytes())
                     except Exception as exc:
                         worker_errors.append(f"worker {w} (pid={pid}) wrote invalid result: {exc}")
                         continue
@@ -6055,6 +6835,8 @@ def _execute_plan_forked(
                     tot_skip += s_c + x_c
                     tot_reruns += creruns
                     tot_flaky += cflaky
+                    any_maxfail = any_maxfail or bool(c_maxfail)
+                    merged_cleared_lf.update(c_cleared_lf or ())
                     all_failures.extend(f_l)
                     for fn, lines in ch.items():
                         merged_cov.setdefault(fn, set()).update(lines)
@@ -6094,6 +6876,7 @@ def _execute_plan_forked(
                 os.rmdir(tmp_dir)
         except OSError:
             pass
+        shm_aborted = bool(eff_maxfail > 0 and shm[8] != 0)
         shm.close()
 
     if timed_out_resp is not None:
@@ -6112,6 +6895,7 @@ def _execute_plan_forked(
     probes_out = _finalize_probes(all_probes, max_hits)
     durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
+    maxfail_reached = any_maxfail or shm_aborted or (eff_maxfail > 0 and len(all_failures) >= eff_maxfail)
     return {
         "ok": True,
         "backend_used": backend_label,
@@ -6134,6 +6918,8 @@ def _execute_plan_forked(
         "exec_ms": exec_ms,
         "sym_cases": plan["sym_cases"],
         "direct_cases": plan["direct_cases"],
+        "maxfail_reached": bool(maxfail_reached),
+        "cleared_lastfailed": sorted(merged_cleared_lf),
     }
 
 
@@ -6297,6 +7083,12 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
     only_rerun = list(req.get("only_rerun") or [])
     snapshot_warn_unused = bool(req.get("snapshot_warn_unused", False))
     snapshot_details = bool(req.get("snapshot_details", False))
+    raw_maxfail = req.get("maxfail")
+    maxfail = max(0, int(raw_maxfail)) if raw_maxfail is not None else None
+    lf_active = bool(req.get("lf_active", False))
+    ff_active = bool(req.get("ff_active", False))
+    lf_nodeids: list[str] = list(req.get("lf_nodeids") or [])
+    prev_lastfailed: list[str] = list(req.get("prev_lastfailed") or [])
     mutating_snap = _is_mutating_inline_snapshot_mode(inline_snapshot_mode)
     return {
         "targets": list(req.get("targets") or []),
@@ -6335,9 +7127,13 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "only_rerun": only_rerun,
         "snapshot_warn_unused": snapshot_warn_unused,
         "snapshot_details": snapshot_details,
+        "maxfail": maxfail,
+        "lf_active": lf_active,
+        "ff_active": ff_active,
+        "lf_nodeids": lf_nodeids,
+        "prev_lastfailed": prev_lastfailed,
         "disable_direct_call": (
-            llm
-            or capture_locals
+            llm_full_tb
             or bool(probes)
             or (resolved_seed is not None)
             or snapshot_update
@@ -6491,6 +7287,10 @@ def _serve_loop(
                         tuple(opts["only_rerun"]),
                         opts["snapshot_warn_unused"],
                         opts["snapshot_details"],
+                        opts["maxfail"],
+                        opts["lf_active"],
+                        opts["ff_active"],
+                        tuple(opts["lf_nodeids"]),
                         opts["requested_backend"] == "spawn",
                     )
                     use_pep734 = (
@@ -6535,6 +7335,10 @@ def _serve_loop(
                                 only_rerun=opts["only_rerun"],
                                 snapshot_warn_unused=opts["snapshot_warn_unused"],
                                 snapshot_details=opts["snapshot_details"],
+                                maxfail=opts["maxfail"],
+                                lf_active=opts["lf_active"],
+                                ff_active=opts["ff_active"],
+                                lf_nodeids=opts["lf_nodeids"],
                             )
                             if col_err_resp is not None:
                                 res = col_err_resp
@@ -6568,6 +7372,7 @@ def _serve_loop(
                                 cov_sources=opts["cov_sources"],
                                 emit_progress=emit_progress,
                                 plan_hit=plan_hit,
+                                prev_lastfailed=opts["prev_lastfailed"],
                             )
                             if res.get("timed_out"):
                                 subinterp_pools.pop(cache_key, None)
@@ -6611,6 +7416,10 @@ def _serve_loop(
                                 only_rerun=opts["only_rerun"],
                                 snapshot_warn_unused=opts["snapshot_warn_unused"],
                                 snapshot_details=opts["snapshot_details"],
+                                maxfail=opts["maxfail"],
+                                lf_active=opts["lf_active"],
+                                ff_active=opts["ff_active"],
+                                lf_nodeids=opts["lf_nodeids"],
                             )
                             res = _execute_plan_spawned(
                                 root,
@@ -6667,6 +7476,10 @@ def _serve_loop(
                                     only_rerun=opts["only_rerun"],
                                     snapshot_warn_unused=opts["snapshot_warn_unused"],
                                     snapshot_details=opts["snapshot_details"],
+                                    maxfail=opts["maxfail"],
+                                    lf_active=opts["lf_active"],
+                                    ff_active=opts["ff_active"],
+                                    lf_nodeids=opts["lf_nodeids"],
                                 )
                                 if (
                                     not plan["collection_failed"]
@@ -6694,6 +7507,7 @@ def _serve_loop(
                                 cov_sources=opts["cov_sources"],
                                 emit_progress=emit_progress,
                                 plan_hit=plan_hit,
+                                prev_lastfailed=opts["prev_lastfailed"],
                             )
                         if fallback_reason:
                             res["fallback_reason"] = fallback_reason
@@ -6814,6 +7628,10 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 only_rerun=opts["only_rerun"],
                 snapshot_warn_unused=opts["snapshot_warn_unused"],
                 snapshot_details=opts["snapshot_details"],
+                maxfail=opts["maxfail"],
+                lf_active=opts["lf_active"],
+                ff_active=opts["ff_active"],
+                lf_nodeids=opts["lf_nodeids"],
             )
             if col_err_resp is not None:
                 res = col_err_resp
@@ -6840,6 +7658,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     cov_sources=opts["cov_sources"],
                     emit_progress=emit_progress,
                     plan_hit=False,
+                    prev_lastfailed=opts["prev_lastfailed"],
                 )
             else:
                 fallback_reason = fb_err
@@ -6886,6 +7705,10 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 only_rerun=opts["only_rerun"],
                 snapshot_warn_unused=opts["snapshot_warn_unused"],
                 snapshot_details=opts["snapshot_details"],
+                maxfail=opts["maxfail"],
+                lf_active=opts["lf_active"],
+                ff_active=opts["ff_active"],
+                lf_nodeids=opts["lf_nodeids"],
             )
             if use_spawn:
                 res = _execute_plan_spawned(
@@ -6916,6 +7739,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     cov_sources=opts["cov_sources"],
                     emit_progress=emit_progress,
                     plan_hit=False,
+                    prev_lastfailed=opts["prev_lastfailed"],
                 )
             if fallback_reason:
                 res["fallback_reason"] = fallback_reason
@@ -7250,6 +8074,10 @@ class DapDebugServer:
                 benchmark_skip=opts["benchmark_skip"],
                 benchmark_only=opts["benchmark_only"],
                 disable_direct_call=True,
+                maxfail=opts["maxfail"],
+                lf_active=opts["lf_active"],
+                ff_active=opts["ff_active"],
+                lf_nodeids=opts["lf_nodeids"],
             )
             self.scan_loaded_modules()
             if plan["collection_failed"]:
@@ -7292,6 +8120,7 @@ class DapDebugServer:
                 max_hits=opts["max_hits"],
                 on_exception=self.on_exception_interact,
                 cov_sources=opts["cov_sources"],
+                prev_lastfailed=opts["prev_lastfailed"],
             )
             self._exit_code = 1 if part["failures"] else 0
         except Exception as exc:
