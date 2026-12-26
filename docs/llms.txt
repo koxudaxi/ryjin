@@ -25,7 +25,7 @@
 
 ## Docs
 
-- [Overview](https://ryjin.koxudaxi.dev/): ⚡️ ryjin (Rust + Python + Raijin) is a fast drop-in pytest and unittest execution engine built on heki
+- [Overview](https://ryjin.koxudaxi.dev/): ⚡️ ryjin is an extremely fast drop-in pytest and unittest test runner with built-in parallel execution and coverage, written in Rust
 
 ## Start
 

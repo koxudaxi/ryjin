@@ -4,10 +4,7 @@
   <img src="assets/ryjin-banner.png" alt="The ryjin banner, a snake encircled by thunder drums and lightning bolts" width="480">
 </p>
 
-⚡️ **ryjin** (**R**ust + P**y**thon + **Raijin**) is a fast drop-in `pytest` and `unittest`
-execution engine built on [heki](https://github.com/koxudaxi/heki). It ships as a standalone native
-wheel with zero extra plugin dependencies and uses `pytest` installed in your project environment
-(or install both together with `pip install "ryjin[pytest]"` / `uvx --with pytest ryjin`).
+⚡️ **ryjin** is an extremely fast drop-in `pytest` and `unittest` test runner with built-in parallel execution and coverage, written in Rust.
 
 <p><a class="md-button md-button--primary" href="getting-started/">Getting Started</a> <a class="md-button" href="debugging/">Debugging</a> <a class="md-button" href="coding-agents/">Coding Agents</a> <a class="md-button" href="cli-reference/">CLI Reference</a></p>
 
@@ -17,14 +14,15 @@ wheel with zero extra plugin dependencies and uses `pytest` installed in your pr
     <img alt="Benchmarks comparing ryjin and pytest -n auto --cov across pypa/packaging, pallets/click, and fastapi/fastapi" src="assets/benchmark-light.svg" width="720">
   </picture>
 </p>
-<p align="center"><i>Best of 3 wall-clock runs on Apple M6 (12 cores, <code>-n auto</code>, Python 3.14.10) with line coverage enabled (<code>--cov-config=/dev/null</code>) and <code>DIFFS = 0</code> verified by <code>diff_oracle.py</code>. On Python 3.14+, <code>coverage.py</code> defaults to <code>COVERAGE_CORE=sysmon</code>. <b>Cold CI vs <code>COVERAGE_CORE=sysmon</code></b>: <b>3.3x</b> faster on <code>pypa/packaging</code> (3.50s vs 11.67s; 5.0x vs <code>COVERAGE_CORE=ctrace</code> at 17.61s), <b>5.4x</b> on <code>pallets/click</code> (0.49s vs 2.64s; 7.5x vs <code>ctrace</code> at 3.69s), and <b>1.3x</b> on <code>fastapi/fastapi</code> (8.47s vs 11.24s; 1.6x vs <code>ctrace</code> at 13.49s). <b>Warm local iteration</b>: <b>1.89s</b> (6.2x vs <code>sysmon</code>, 9.3x vs <code>ctrace</code>) on <code>packaging</code>, <b>0.25s</b> (10.6x vs <code>sysmon</code>, 14.9x vs <code>ctrace</code>) on <code>click</code>, and <b>6.20s</b> (1.8x vs <code>sysmon</code>, 2.2x vs <code>ctrace</code>) on <code>fastapi</code>. See <a href="comparison.md">Comparison &amp; benchmarks</a>.</i></p>
+<p align="center"><i>Measuring parallel test execution with line coverage across <code>packaging</code>, <code>click</code>, and <code>fastapi</code> (<a href="comparison.md">methodology &amp; benchmarks</a>).</i></p>
 
 - ⚡️ **Fast parallel execution** with fixture-scope grouping, direct sync and function-scoped `asyncio` calls, and a warm daemon with clean background prewarming
 - 🐍 **Drop-in `pytest` & `unittest` compatibility** — unknown flags, `--pdb`, `-s`, and custom plugins pass straight through, with isolated daemons across parallel `git worktree` checkouts
 - 🧩 **One binary instead of a plugin stack** — `xdist`, `cov`, `diff-cov`, `testmon`, `split`, `timeout`, `randomly`, `rerunfailures`, `env`/`dotenv`, `junitxml`, `ctrf`, and `[tool.uv.workspace]` built in
 - 📸 **Parallel-safe snapshots** via zero-dependency `ryjin.snapshot`, atomic AST patching, and `syrupy` / [inline-snapshot](https://15r10nk.github.io/inline-snapshot/) coexistence
 - 🤖 **Built for coding agents & parallel `git worktree` workflows** with compact `--llm --locals` JSONL, `--expect-red` TDD validation, `--require-tests`, `ryjin init`, `ryjin daemon list` / `stop --all`, and `RyjinCapability`
-- 🔬 **No-edit live probing & DAP** via `sys.monitoring` (`--probe`, `ryjin watch --dap`, `ryjin dev`, `ryjin attach`)
+- 🔬 **No-edit live probing & DAP** (`--probe`, `ryjin watch --dap`, `ryjin dev`, `ryjin attach`) without inserting `print()` statements or restarting running apps
+- 🧬 **Modern Python 3.11–3.15 & free-threading ready** — built on [PEP 669](https://peps.python.org/pep-0669/) (3.12+ `sys.monitoring` low-overhead coverage, probes, and DAP; 3.11 `sys.settrace` fallback for coverage and probes), [PEP 734](https://peps.python.org/pep-0734/) (3.14+ sub-interpreters), [PEP 768](https://peps.python.org/pep-0768/) (3.14+ `sys.remote_exec` live attach), [PEP 703](https://peps.python.org/pep-0703/) (`3.14t`/`3.15t` free-threaded Python), and [PEP 810](https://peps.python.org/pep-0810/) (3.15 `lazy import` static analysis)
 
 ## 🚀 Quick start
 

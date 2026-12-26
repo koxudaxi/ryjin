@@ -3776,6 +3776,50 @@ def _patch_starlette_testclient(tc_mod: Any) -> bool:
 
     tc_cls._portal_factory = _fast_portal_factory
     tr_cls.handle_request = _fast_handle_request
+    orig_enter = getattr(tc_cls, "__enter__", None)
+    _anyio_mod = getattr(tc_mod, "anyio", None)
+    _stapled_cls = getattr(tc_mod, "StapledObjectStream", None)
+    if (
+        callable(orig_enter)
+        and _anyio_mod is not None
+        and _stapled_cls is not None
+        and all(hasattr(tc_cls, attr) for attr in ("lifespan", "wait_startup", "wait_shutdown"))
+    ):
+        import math as _math
+
+        def _fast_enter(self: Any) -> Any:
+            if (
+                not _FAST_ASGI_WORKER_ACTIVE
+                or getattr(self, "portal", None) is not None
+                or getattr(self, "async_backend", None) != {"backend": "asyncio", "backend_options": {}}
+                or not hasattr(self, "_transport")
+            ):
+                return orig_enter(self)
+            with contextlib.ExitStack() as stack:
+                self.portal = portal = stack.enter_context(_fast_asgi_cached_portal())
+
+                @stack.callback
+                def reset_portal() -> None:
+                    self.portal = None
+
+                send = _anyio_mod.create_memory_object_stream(_math.inf)
+                receive = _anyio_mod.create_memory_object_stream(_math.inf)
+                for channel in (*send, *receive):
+                    stack.callback(channel.close)
+                self.stream_send = _stapled_cls(*send)
+                self.stream_receive = _stapled_cls(*receive)
+                self.task = portal.start_task_soon(self.lifespan)
+                portal.call(self.wait_startup)
+
+                @stack.callback
+                def wait_shutdown() -> None:
+                    portal.call(self.wait_shutdown)
+
+                stack.callback(self._transport.close)
+                self.exit_stack = stack.pop_all()
+            return self
+
+        tc_cls.__enter__ = _fast_enter
     tc_mod._ryjin_fast_asgi_patched = True
     return True
 
@@ -4679,6 +4723,15 @@ def _split_nodeid_for_junit(nodeid: str, path: str, root_real: str) -> tuple[str
     return (file_rel, classname, name)
 
 
+def _split_collect_nodeid_for_junit(nodeid: str, path: str, root_real: str) -> tuple[str, str]:
+    if "::" not in nodeid:
+        rel = nodeid.replace("\\", "/") if nodeid else (_normalize_rel_posix(path, root_real) if path else "")
+        mod = rel[:-3] if rel.endswith(".py") else rel
+        return ("", mod.replace("/", "."))
+    _, classname, name = _split_nodeid_for_junit(nodeid, path, root_real)
+    return (classname, name)
+
+
 def _extract_skip_reason(report: Any) -> str:
     lr = getattr(report, "longrepr", None)
     if isinstance(lr, tuple) and len(lr) == 3:
@@ -4752,7 +4805,11 @@ def _record_attempt_report(
     if when == "setup":
         if report.skipped:
             state["setup_skipped"] = True
-            state["setup_skip_msg"] = _extract_skip_reason(report)
+            if hasattr(report, "wasxfail"):
+                state["call_was_xfail"] = True
+                state["setup_skip_msg"] = str(getattr(report, "wasxfail", "") or "").removeprefix("reason: ")
+            else:
+                state["setup_skip_msg"] = _extract_skip_reason(report)
         elif report.failed:
             state["setup_failed"] = True
             raw_txt = f"error_setup: {getattr(report, 'longreprtext', None) or str(report.longrepr)}"
@@ -4762,10 +4819,10 @@ def _record_attempt_report(
         state["call_outcome"] = report.outcome
         if hasattr(report, "wasxfail") and report.outcome in ("skipped", "xfailed"):
             state["call_was_xfail"] = True
-            state["call_skip_msg"] = str(getattr(report, "wasxfail", "") or "")
+            state["call_skip_msg"] = str(getattr(report, "wasxfail", "") or "").removeprefix("reason: ")
         elif report.outcome == "xfailed":
             state["call_was_xfail"] = True
-            state["call_skip_msg"] = str(getattr(report, "wasxfail", "") or "")
+            state["call_skip_msg"] = str(getattr(report, "wasxfail", "") or "").removeprefix("reason: ")
         elif report.outcome == "skipped":
             state["call_skip_msg"] = _extract_skip_reason(report)
         elif report.failed or report.outcome not in ("passed", "skipped", "xfailed"):
@@ -4976,7 +5033,10 @@ def _run_item_with_retry(
             first_entry, first_raw, first_exc, _ = final_state["attempt_failures"][0]
             longrepr_val = first_entry.get("longrepr") or first_raw
             msg = first_exc or _extract_short_failure_message(first_raw)
-        elif outcome in ("skipped", "xfailed"):
+        elif outcome == "xfailed":
+            msg = final_state["call_skip_msg"] or final_state["setup_skip_msg"]
+            longrepr_val = ""
+        elif outcome == "skipped":
             skip_msg = final_state["call_skip_msg"] or final_state["setup_skip_msg"]
             msg = skip_msg
             longrepr_val = skip_msg
@@ -4988,7 +5048,7 @@ def _run_item_with_retry(
             "file": file_rel,
             "classname": classname,
             "name": name,
-            "status": "skipped" if outcome == "xfailed" else outcome,
+            "status": outcome,
             "duration_ms": dur_ms,
             "retries": retries_used,
             "flaky": bool(flaky_inc),
@@ -5339,6 +5399,7 @@ def _compile_direct_item_plan(
         if not _resolve(a):
             return None
     sanitized_prefix = re.sub(r"[\W]", "_", it.name)[:30]
+    has_item_filterwarnings = it.get_closest_marker("filterwarnings") is not None
     return (
         is_async_fn,
         is_pytest_asyncio_coro,
@@ -5349,6 +5410,7 @@ def _compile_direct_item_plan(
         tuple(fi.argnames),
         has_anyio_param,
         anyio_backend_val,
+        has_item_filterwarnings,
     )
 
 
@@ -5682,6 +5744,59 @@ def _pytest8_warnings_context(ini_filters: Any, cmdline_filters: Any) -> Any:
         yield
 
 
+def _compile_base_warning_filters(cfg: Any) -> list[Any] | None:
+    if (
+        cfg is None
+        or bool(getattr(sys.flags, "context_aware_warnings", 0))
+        or not cfg.pluginmanager.hasplugin("warnings")
+    ):
+        return None
+    import pytest as _pt
+    from _pytest.config import apply_warning_filters
+
+    pywarn = getattr(cfg.option, "pythonwarnings", None) or ()
+    ini_warn = cfg.getini("filterwarnings") if hasattr(cfg, "getini") else ()
+    with warnings.catch_warnings():
+        if not sys.warnoptions:
+            warnings.filterwarnings("always", category=DeprecationWarning)
+            warnings.filterwarnings("always", category=PendingDeprecationWarning)
+        removed_in_9 = getattr(_pt, "PytestRemovedIn9Warning", None)
+        if removed_in_9 is not None:
+            warnings.filterwarnings("error", category=removed_in_9)
+        apply_warning_filters(ini_warn or (), pywarn or ())
+        return list(warnings.filters)
+
+
+@contextlib.contextmanager
+def _fast_direct_warnings_context(
+    cfg: Any,
+    item: Any,
+    base_warn_filters: list[Any] | None,
+    has_item_filterwarnings: bool,
+) -> Any:
+    if (
+        has_item_filterwarnings
+        or base_warn_filters is None
+        or bool(getattr(sys.flags, "context_aware_warnings", 0))
+    ):
+        if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
+            yield
+            return
+        with _configured_warnings_context(cfg, item=item):
+            yield
+        return
+    saved = warnings.filters[:]
+    if saved != base_warn_filters:
+        warnings.filters[:] = base_warn_filters
+        warnings._filters_mutated()
+    try:
+        yield
+    finally:
+        if warnings.filters != saved:
+            warnings.filters[:] = saved
+            warnings._filters_mutated()
+
+
 @contextlib.contextmanager
 def _configured_warnings_context(cfg: Any, item: Any = None) -> Any:
     if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
@@ -5726,6 +5841,7 @@ def _run_direct_item(
     item_hit_project: list[bool] | None = None,
     async_runner_box: list[Any] | None = None,
     record_phase_fn: Any = None,
+    base_warn_filters: list[Any] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     if sess._setupstate.stack:
         sess._setupstate.teardown_exact(sess)
@@ -5741,6 +5857,7 @@ def _run_direct_item(
         item_argnames,
         has_anyio_param,
         anyio_backend_val,
+        has_item_filterwarnings,
     ) = direct_plan
     params = it.callspec.params if hasattr(it, "callspec") else {}
     env_vals = dict(params)
@@ -5868,7 +5985,7 @@ def _run_direct_item(
         if record_phase_fn is not None:
             record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
 
-    with _configured_warnings_context(cfg, item=it):
+    with _fast_direct_warnings_context(cfg, it, base_warn_filters, has_item_filterwarnings):
         try:
             with outer_timeout_ctx:
                 if use_thread_timeout and not t_func_only and t_sec is not None:
@@ -6214,6 +6331,7 @@ def _build_session_and_plan(
     subinterp_cext_errors: list[str] = []
     collect_failures: list[dict[str, Any]] = []
     collect_skipped_box = [0]
+    collect_skipped_cases: list[dict[str, Any]] = []
     sess_ref: list[Any] = [None]
 
     class _CollectionMonitor:
@@ -6222,6 +6340,26 @@ def _build_session_and_plan(
         def pytest_collectreport(self, report: Any) -> None:
             if report.skipped:
                 collect_skipped_box[0] += 1
+                raw_nid = getattr(report, "nodeid", "") or ""
+                loc = getattr(report, "location", None)
+                loc_file = str(loc[0]) if isinstance(loc, tuple) and len(loc) >= 1 and loc[0] else ""
+                c_cls, c_name = _split_collect_nodeid_for_junit(raw_nid, loc_file, root_real)
+                skip_txt = getattr(report, "longreprtext", None) or str(getattr(report, "longrepr", "") or "")
+                collect_skipped_cases.append({
+                    "node_id": raw_nid,
+                    "file": "",
+                    "classname": c_cls,
+                    "name": c_name,
+                    "status": "skipped",
+                    "duration_ms": round(float(getattr(report, "duration", 0.0) or 0.0) * 1000.0, 2),
+                    "retries": 0,
+                    "flaky": False,
+                    "message": "collection skipped",
+                    "trace": _scrub_secrets_in_text(skip_txt) if skip_txt else None,
+                    "stdout": None,
+                    "stderr": None,
+                    "rerun_traces": [],
+                })
             elif report.failed:
                 txt = getattr(report, "longreprtext", None) or str(report.longrepr)
                 exc_name = _extract_exc_type_from_report(report, txt, "collect")
@@ -6375,12 +6513,47 @@ def _build_session_and_plan(
                 or getattr(plug, "_ryjin_internal_token", None) is _INTERNAL_PLUGIN_TOKEN
             )
 
+        def _is_codspeed_active(cfg_obj: Any) -> bool:
+            if os.environ.get("CODSPEED_ENV") is not None:
+                return True
+            try:
+                return bool(cfg_obj.getoption("--codspeed", default=False))
+            except Exception:
+                return False
+
+        def _is_logfire_tracing_active(cfg_obj: Any) -> bool:
+            try:
+                if cfg_obj.getoption("--no-logfire", default=False):
+                    return False
+                if cfg_obj.getoption("--logfire", default=False):
+                    return True
+                try:
+                    if cfg_obj.getini("logfire"):
+                        return True
+                except Exception:
+                    pass
+                if os.environ.get("CI", "").lower() in ("true", "1") and bool(os.environ.get("LOGFIRE_TOKEN")):
+                    return True
+                return False
+            except Exception:
+                return True
+
+        codspeed_active = _is_codspeed_active(cfg)
+        logfire_tracing_active = _is_logfire_tracing_active(cfg)
+
         def extract_direct_hooks(hname: str, allowed_args: set[str]) -> tuple[list[tuple[Any, tuple[str, ...]]], list[str]]:
             direct_fns: list[tuple[Any, tuple[str, ...]]] = []
             blocking: list[str] = []
             for impl in getattr(cfg.hook, hname).get_hookimpls():
                 pname = impl.plugin_name or ""
                 if _is_builtin_safe_hookimpl(impl):
+                    continue
+                fmod = getattr(impl.function, "__module__", "") or ""
+                if (
+                    (not codspeed_active)
+                    and hname == "pytest_collection_modifyitems"
+                    and fmod == "pytest_codspeed.plugin"
+                ):
                     continue
                 if impl.hookwrapper or impl.wrapper or not set(impl.argnames).issubset(allowed_args):
                     blocking.append(f"{hname}:{pname}")
@@ -6417,6 +6590,18 @@ def _build_session_and_plan(
                     and fmod == "_hypothesis_pytestplugin"
                 ):
                     continue
+                if (
+                    (not codspeed_active)
+                    and hname == "pytest_sessionfinish"
+                    and fmod == "pytest_codspeed.plugin"
+                ):
+                    continue
+                if (
+                    (not logfire_tracing_active)
+                    and hname == "pytest_sessionfinish"
+                    and fmod == "logfire._internal.integrations.pytest"
+                ):
+                    continue
                 return True
             return False
 
@@ -6443,6 +6628,14 @@ def _build_session_and_plan(
                     and fmod == "pytest_timeout"
                     and not pytest_timeout_active
                 ):
+                    continue
+                if (
+                    (not codspeed_active)
+                    and hname == "pytest_runtest_protocol"
+                    and fmod == "pytest_codspeed.plugin"
+                ):
+                    continue
+                if (not logfire_tracing_active) and fmod == "logfire._internal.integrations.pytest":
                     continue
                 return True
             return False
@@ -7400,6 +7593,7 @@ def _build_session_and_plan(
         "t_direct": t_direct,
         "zero_arg_setup": zero_arg_setup,
         "zero_arg_teardown": zero_arg_teardown,
+        "base_direct_warn_filters": _compile_base_warning_filters(cfg),
         "has_hypothesis": has_hypothesis,
         "hyp_plugin_loaded": bool(cfg.pluginmanager.hasplugin("hypothesispytest")),
         "has_custom_sessionfinish": has_custom_sessionfinish or mutating_inline_snapshot or serialize_syrupy_update,
@@ -7407,6 +7601,7 @@ def _build_session_and_plan(
         "can_reuse_subinterp_plan": can_reuse_subinterp_plan,
         "collect_ms": collect_ms,
         "collect_skipped": collect_skipped_box[0],
+        "collect_skipped_cases": collect_skipped_cases,
         "sym_cases": sym_cases_total,
         "direct_cases": sym_cases_total + direct_single_total,
         "total_cases": len(all_items) - len(sym_units) + sym_cases_total,
@@ -7997,6 +8192,7 @@ def _execute_shard_in_current_subinterp(
     pinned_w0 = plan["pinned_w0"]
     direct_single = plan["direct_single"]
     direct_plans = plan.get("direct_plans") or [None] * len(all_items)
+    base_direct_warn_filters = plan.get("base_direct_warn_filters")
     eff_maxfail = max(0, int(maxfail_limit if maxfail_limit is not None else plan.get("eff_maxfail", 0)))
     maxfail_reached = False
     local_reported_failures = 0
@@ -8071,7 +8267,11 @@ def _execute_shard_in_current_subinterp(
     failures: list[dict[str, Any]] = []
     reruns_total = 0
     flaky_total = 0
-    test_cases: list[dict[str, Any]] = []
+    test_cases: list[dict[str, Any]] = (
+        [dict(tc) for tc in (plan.get("collect_skipped_cases") or ())]
+        if (emit_test_cases and wid == 0)
+        else []
+    )
     pending_fail_refs: dict[tuple[str, str], dict[str, Any]] = {}
     async_runner_box: list[Any] = [None]
     phase_durations: list[tuple[float, str, str]] = []
@@ -8313,6 +8513,7 @@ def _execute_shard_in_current_subinterp(
                         item_hit_project=item_hit_project,
                         async_runner_box=async_runner_box,
                         record_phase_fn=_phase_cb,
+                        base_warn_filters=base_direct_warn_filters,
                     )
                     if outcome == "passed":
                         counts[0] += 1
@@ -8681,6 +8882,7 @@ else:
                 "direct_cases": _RYJIN_PLAN["direct_cases"],
                 "total_cases": _RYJIN_PLAN["total_cases"],
                 "collected_test_files": list(_RYJIN_PLAN.get("collected_test_files") or ()),
+                "collect_skipped_cases": list(_RYJIN_PLAN.get("collect_skipped_cases") or ()),
                 "import_cov": _imp_cov,
                 "import_branches": _imp_br,
                 "collection_data_files": _col_data,
@@ -8784,6 +8986,7 @@ class SubInterpreterPlanPool:
         import_cov: dict[str, set[int]] | None = None,
         import_branches: dict[str, set[tuple[int, int]]] | None = None,
         collection_data_files: dict[str, tuple[int, int]] | None = None,
+        collect_skipped_cases: list[dict[str, Any]] | None = None,
     ) -> None:
         self.root = root
         self.root_real = os.path.realpath(str(root))
@@ -8799,6 +9002,7 @@ class SubInterpreterPlanPool:
         self.eff_maxfail = eff_maxfail
         self.requested_workers = requested_workers
         self.collected_test_files = list(collected_test_files or ())
+        self.collect_skipped_cases = [dict(tc) for tc in (collect_skipped_cases or ())]
         self.import_cov: dict[str, set[int]] = {k: set(v) for k, v in (import_cov or {}).items()}
         self.import_branches: dict[str, set[tuple[int, int]]] = {
             k: set(v) for k, v in (import_branches or {}).items()
@@ -9073,6 +9277,7 @@ class SubInterpreterPlanPool:
                 import_cov=imp_cov_0,
                 import_branches=imp_br_0,
                 collection_data_files=col_data_0,
+                collect_skipped_cases=list(meta0.get("collect_skipped_cases") or ()),
             )
             return pool, None, None
         except BaseException as exc:
@@ -9155,7 +9360,7 @@ class SubInterpreterPlanPool:
                 "file_durations_ms": {},
                 "reruns": 0,
                 "flaky": 0,
-                "test_cases": [],
+                "test_cases": [dict(tc) for tc in self.collect_skipped_cases] if emit_test_cases else [],
                 "collect_ms": self.collect_ms,
                 "exec_ms": 0.0,
                 "sym_cases": 0,
@@ -9558,7 +9763,7 @@ def _execute_plan_spawned(
             "file_durations_ms": {},
             "reruns": 0,
             "flaky": 0,
-            "test_cases": [],
+            "test_cases": [dict(tc) for tc in (plan.get("collect_skipped_cases") or ())] if opts["emit_test_cases"] else [],
             "collect_ms": plan["collect_ms"],
             "exec_ms": 0.0,
             "sym_cases": 0,
@@ -10295,6 +10500,7 @@ def _execute_plan_forked(
     pinned_w0 = plan["pinned_w0"]
     direct_single = plan["direct_single"]
     direct_plans = plan.get("direct_plans") or [None] * len(all_items)
+    base_direct_warn_filters = plan.get("base_direct_warn_filters")
     eff_maxfail = int(plan.get("eff_maxfail", 0) or 0)
     prev_lf_set: set[str] = set(prev_lastfailed) if prev_lastfailed else set()
     item_retry_policies = plan.get("item_retry_policies") or [(0, 0.0)] * len(all_items)
@@ -10339,7 +10545,7 @@ def _execute_plan_forked(
             "file_durations_ms": {},
             "reruns": 0,
             "flaky": 0,
-            "test_cases": [],
+            "test_cases": [dict(tc) for tc in (plan.get("collect_skipped_cases") or ())] if emit_test_cases else [],
             "collect_ms": plan["collect_ms"],
             "exec_ms": 0.0,
             "sym_cases": 0,
@@ -10716,7 +10922,11 @@ def _execute_plan_forked(
                         maxfail_reached = False
                         cleared_lastfailed: set[str] = set()
                         last_item_box: list[Any] = [None]
-                        test_cases: list[dict[str, Any]] = []
+                        test_cases: list[dict[str, Any]] = (
+                            [dict(tc) for tc in (plan.get("collect_skipped_cases") or ())]
+                            if (emit_test_cases and w == 0)
+                            else []
+                        )
                         pending_fail_refs: dict[tuple[str, str], dict[str, Any]] = {}
                         async_runner_box: list[Any] = [None]
                         phase_durations: list[tuple[float, str, str]] = []
@@ -10973,6 +11183,7 @@ def _execute_plan_forked(
                                                 item_hit_project=item_hit_project,
                                                 async_runner_box=async_runner_box,
                                                 record_phase_fn=_phase_cb,
+                                                base_warn_filters=base_direct_warn_filters,
                                             )
                                         finally:
                                             sys.stdout, sys.stderr = orig_out, orig_err

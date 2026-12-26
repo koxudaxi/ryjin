@@ -111,7 +111,11 @@ fn junitxml_and_ctrf_parallel_aggregation_and_early_cutoff() {
     repo.write("pkg/mod.py", "def inc(x: int) -> int:\n    return x + 1\n");
     repo.write(
         "tests/test_alpha.py",
-        "import sys, pytest\nfrom pkg.mod import inc\n\ndef test_pass_with_io():\n    print('alpha-out')\n    print('alpha-err', file=sys.stderr)\n    assert inc(1) == 2\n\n@pytest.mark.skip(reason='skip-reason')\ndef test_skipped():\n    pass\n",
+        "import sys, pytest\nfrom pkg.mod import inc\n\ndef test_pass_with_io():\n    print('alpha-out')\n    print('alpha-err', file=sys.stderr)\n    assert inc(1) == 2\n\n@pytest.mark.skip(reason='skip-reason')\ndef test_skipped():\n    pass\n\n@pytest.mark.xfail(reason='known-xfail')\ndef test_xfailed():\n    assert False\n",
+    );
+    repo.write(
+        "tests/test_mod_skip.py",
+        "import pytest\npytest.skip('mod-skip', allow_module_level=True)\n",
     );
     repo.write(
         "tests/test_beta.py",
@@ -138,9 +142,22 @@ fn junitxml_and_ctrf_parallel_aggregation_and_early_cutoff() {
 
     let xml = fs::read_to_string(&junit).expect("junit.xml must be written");
     assert!(xml.contains(r#"name="custom-suite""#), "xml={xml}");
-    assert!(xml.contains(r#"tests="3""#), "xml={xml}");
+    assert!(xml.contains(r#"tests="5""#), "xml={xml}");
     assert!(xml.contains(r#"failures="1""#), "xml={xml}");
-    assert!(xml.contains(r#"skipped="1""#), "xml={xml}");
+    assert!(xml.contains(r#"skipped="3""#), "xml={xml}");
+    assert!(
+        xml.contains(r#"<skipped type="pytest.xfail" message="known-xfail"></skipped>"#),
+        "xml={xml}"
+    );
+    assert!(
+        xml.contains(r#"<testcase classname="" name="tests.test_mod_skip""#),
+        "xml={xml}"
+    );
+    assert!(
+        xml.contains(r#"<skipped type="pytest.skip" message="collection skipped">"#),
+        "xml={xml}"
+    );
+    assert!(xml.contains("mod-skip"), "xml={xml}");
     assert!(xml.contains("<failure "), "xml={xml}");
     assert!(xml.contains("beta-out"), "xml={xml}");
     assert!(
@@ -154,11 +171,11 @@ fn junitxml_and_ctrf_parallel_aggregation_and_early_cutoff() {
         ctrf_val["results"]["tool"]["version"],
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(ctrf_val["results"]["summary"]["tests"], 3);
+    assert_eq!(ctrf_val["results"]["summary"]["tests"], 5);
     assert_eq!(ctrf_val["results"]["summary"]["passed"], 1);
     assert_eq!(ctrf_val["results"]["summary"]["failed"], 1);
-    assert_eq!(ctrf_val["results"]["summary"]["skipped"], 1);
-    assert_eq!(ctrf_val["results"]["tests"].as_array().unwrap().len(), 3);
+    assert_eq!(ctrf_val["results"]["summary"]["skipped"], 3);
+    assert_eq!(ctrf_val["results"]["tests"].as_array().unwrap().len(), 5);
 
     // Fix failure and run once to seed green semantic hashes for early cutoff check.
     repo.write(

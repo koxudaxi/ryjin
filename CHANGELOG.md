@@ -41,7 +41,7 @@ All notable changes to ryjin are documented here. The format follows
 - Clean background `SubInterpreterPlanPool` prewarming in the warm daemon on idle file edits
   (never performing partial `sys.modules.pop`, always joining the prewarm thread before `os.fork()`).
 - Line-level diff coverage with `--diff-cov [REF]` and `--diff-cov-fail-under <PCT>` (terminal and
-  compact `--llm` summary fields, exiting `2` when below threshold).
+  compact `--llm` summary fields, exiting `1` when below threshold).
 - Isolated `[tool.uv.workspace]` monorepo execution (`uv_workspace.rs`) with ancestor `.venv`
   resolution, member dependency propagation under `--affected`, and unified coverage, durations,
   JUnit XML, CTRF, and `--llm` aggregation.
