@@ -5745,7 +5745,11 @@ def _pytest8_warnings_context(ini_filters: Any, cmdline_filters: Any) -> Any:
 
 
 def _compile_base_warning_filters(cfg: Any) -> list[Any] | None:
-    if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
+    if (
+        cfg is None
+        or bool(getattr(sys.flags, "context_aware_warnings", 0))
+        or not cfg.pluginmanager.hasplugin("warnings")
+    ):
         return None
     import pytest as _pt
     from _pytest.config import apply_warning_filters
@@ -5770,7 +5774,11 @@ def _fast_direct_warnings_context(
     base_warn_filters: list[Any] | None,
     has_item_filterwarnings: bool,
 ) -> Any:
-    if has_item_filterwarnings or base_warn_filters is None:
+    if (
+        has_item_filterwarnings
+        or base_warn_filters is None
+        or bool(getattr(sys.flags, "context_aware_warnings", 0))
+    ):
         if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
             yield
             return
