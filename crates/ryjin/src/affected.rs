@@ -272,17 +272,31 @@ pub fn unlink_stale_pycs_for_paths(root: &Path, paths: &[PathBuf]) {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DepGraphCache {
+    python_files: Vec<String>,
+    nodes: Vec<ModuleNode>,
+}
+
 pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<AffectedSummary> {
     let t0 = Instant::now();
     unlink_stale_pycs_for_paths(root, changed_paths);
     let py_files = discover_all_project_python_files(root);
+    let py_pats = crate::lastfailed::read_active_python_files(root)
+        .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
     let profile = RuntimeProfile::from(PythonVersion::PY313);
 
     let cache_path = root.join(".ryjin_cache").join("dep_graph_v1.json");
     let cached_map: FxHashMap<String, ModuleNode> = std::fs::read(&cache_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<ModuleNode>>(&bytes).ok())
-        .map(|vec| vec.into_iter().map(|n| (n.rel_path.clone(), n)).collect())
+        .and_then(|bytes| serde_json::from_slice::<DepGraphCache>(&bytes).ok())
+        .filter(|c| c.python_files == py_pats)
+        .map(|c| {
+            c.nodes
+                .into_iter()
+                .map(|n| (n.rel_path.clone(), n))
+                .collect()
+        })
         .unwrap_or_default();
 
     let outcomes: Vec<Option<(ModuleNode, bool)>> = py_files
@@ -300,7 +314,7 @@ pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<
                 }
                 unlink_stale_pyc_for_file(path);
             }
-            parse_module_node(root, path, rel_path, mtime_ns, size, profile)
+            parse_module_node(root, path, rel_path, mtime_ns, size, profile, &py_pats)
                 .ok()
                 .map(|n| (n, false))
         })
@@ -328,7 +342,10 @@ pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<
         if let Some(parent) = cache_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(encoded) = serde_json::to_vec(&nodes) {
+        if let Ok(encoded) = serde_json::to_vec(&DepGraphCache {
+            python_files: py_pats.clone(),
+            nodes: nodes.clone(),
+        }) {
             let _ = std::fs::write(&cache_path, encoded);
         }
     }
@@ -509,13 +526,13 @@ fn parse_module_node(
     mtime_ns: u128,
     size: u64,
     profile: RuntimeProfile,
+    py_pats: &[String],
 ) -> Result<ModuleNode> {
     let (module_name, is_package) = module_name_from_rel_path(&rel_path);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_conftest = file_name == "conftest.py";
     let is_test_file = !is_conftest
-        && ((file_name.starts_with("test_") && file_name.ends_with(".py"))
-            || file_name.ends_with("_test.py"));
+        && crate::lastfailed::matches_pytest_python_files(&rel_path, file_name, py_pats);
     let conftest_dir = is_conftest.then(|| {
         Path::new(&rel_path)
             .parent()

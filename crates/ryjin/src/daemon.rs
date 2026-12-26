@@ -378,7 +378,7 @@ fn exchange_framed_streaming<S: Read + Write, F: FnMut(&Value)>(
     }
 }
 
-fn synthesize_timeout_response(timeout_sec: f64) -> Value {
+pub(crate) fn synthesize_timeout_response(timeout_sec: f64) -> Value {
     json!({
         "ok": true,
         "timed_out": true,
@@ -504,6 +504,46 @@ pub fn send_rpc_endpoint_streaming<F: FnMut(&Value)>(
             }
         }
     }
+}
+
+pub fn send_rpc_with_restart<F: FnMut(&Value)>(
+    root: &Path,
+    python: Option<&Path>,
+    payload: &Value,
+    timeout_sec: Option<f64>,
+    on_progress: &mut F,
+) -> Result<Value> {
+    let deadline = timeout_sec.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
+    let (ep, _, _) = ensure_daemon(root, python)?;
+    let first = send_rpc_endpoint_streaming(&ep, payload, timeout_sec, on_progress);
+    if let Ok(ref v) = first
+        && v["restart_daemon"].as_bool() == Some(true)
+    {
+        let rem_before = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+            if rem <= 0.0 {
+                return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
+            }
+            Some(rem)
+        } else {
+            None
+        };
+        let (ep2, _, _) = ensure_daemon(root, python)?;
+        let (rem_timeout, retry_payload) = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+            if rem <= 0.0 {
+                return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
+            }
+            let mut p = payload.clone();
+            p["timeout_sec"] = json!(rem);
+            (Some(rem), p)
+        } else {
+            let _ = rem_before;
+            (None, payload.clone())
+        };
+        return send_rpc_endpoint_streaming(&ep2, &retry_payload, rem_timeout, on_progress);
+    }
+    first
 }
 
 pub fn send_rpc_endpoint(

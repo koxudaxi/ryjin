@@ -244,7 +244,10 @@ def test_runner_shlex_splitting(tmp_path: Path) -> None:
     assert out_file.read_text(encoding="utf-8") == '["tests\\\\test_app.py", "-k=foo bar", "--root=C:\\\\my repo"]'
 
 
-def test_action_cache_partitions_by_python_identity_and_runner_supports_py39() -> None:
+def test_action_cache_partitions_by_python_identity_and_runner_supports_py39(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     text = (ROOT / "action.yml").read_text(encoding="utf-8")
     assert "steps.python-id.outputs.python-key" in text
     assert text.count("steps.python-id.outputs.python-key") >= 2
@@ -254,6 +257,28 @@ def test_action_cache_partitions_by_python_identity_and_runner_supports_py39() -
     assert key.startswith(f"{sys.implementation.name}-{sys.version_info[0]}.{sys.version_info[1]}.")
     assert key.endswith(("-gil0", "-gil1"))
     assert py_id._probe_python_key(None) == "unknown-python"
+
+    # Explicit --python overrides take precedence over .venv and PATH.
+    assert py_id._extract_python_override("--cold --python /opt/py314t tests/") == "/opt/py314t"
+    assert py_id._extract_python_override('-n 2 --python="/opt/py313"') == "/opt/py313"
+    assert py_id._extract_python_override("tests/ -- --python /ignored") is None
+    assert py_id._candidate_python("--python /opt/py314t tests/") == "/opt/py314t"
+
+    # Ancestor uv workspace `.venv-314t` is discovered from a member directory.
+    ws_root = tmp_path / "ws"
+    member = ws_root / "packages" / "alpha"
+    member.mkdir(parents=True)
+    (ws_root / "pyproject.toml").write_text(
+        '[tool.uv.workspace]\nmembers = ["packages/*"]\n',
+        encoding="utf-8",
+    )
+    ws_py = ws_root / ".venv-314t" / "bin" / "python"
+    ws_py.parent.mkdir(parents=True)
+    ws_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    ws_py.chmod(0o755)
+    monkeypatch.chdir(member)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    assert py_id._candidate_python("") == str(ws_py.resolve())
 
 
 def test_installer_detects_musl_loader_bytes(tmp_path: Path) -> None:

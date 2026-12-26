@@ -14,6 +14,7 @@ const DEFAULT_CACHE_DIR: &str = ".pytest_cache";
 pub struct LastFailedConfig {
     pub cache_dir: String,
     pub last_failed_no_failures: String,
+    pub lfnf_explicit: bool,
     pub maxfail: Option<usize>,
     pub last_failed: bool,
     pub failed_first: bool,
@@ -25,6 +26,7 @@ impl Default for LastFailedConfig {
         Self {
             cache_dir: DEFAULT_CACHE_DIR.into(),
             last_failed_no_failures: "all".into(),
+            lfnf_explicit: false,
             maxfail: None,
             last_failed: false,
             failed_first: false,
@@ -96,8 +98,8 @@ fn read_ini_section(path: &Path, allowed_sections: &[&str]) -> Option<toml::Tabl
     found_section.then_some(map)
 }
 
-/// Select the single active pytest configuration table following pytest 9.2 precedence.
-fn read_active_cfg_table(root: &Path) -> Option<toml::Table> {
+/// Select the single active pytest configuration table following pytest precedence.
+fn read_active_cfg_table_mode(root: &Path, allow_pytest_toml: bool) -> Option<toml::Table> {
     const FILES: &[(&str, &str)] = &[
         ("pytest.toml", "pytest"),
         (".pytest.toml", "pytest"),
@@ -108,6 +110,9 @@ fn read_active_cfg_table(root: &Path) -> Option<toml::Table> {
         ("setup.cfg", "tool:pytest"),
     ];
     for &(name, section) in FILES {
+        if !allow_pytest_toml && matches!(name, "pytest.toml" | ".pytest.toml") {
+            continue;
+        }
         let path = root.join(name);
         if !path.is_file() {
             continue;
@@ -124,12 +129,12 @@ fn read_active_cfg_table(root: &Path) -> Option<toml::Table> {
                 .and_then(|v| v.get("pytest"))
                 .and_then(toml::Value::as_table)
             {
-                return Some(
-                    pt.get("ini_options")
-                        .and_then(toml::Value::as_table)
-                        .unwrap_or(pt)
-                        .clone(),
-                );
+                if let Some(ini_opts) = pt.get("ini_options").and_then(toml::Value::as_table) {
+                    return Some(ini_opts.clone());
+                }
+                if !pt.is_empty() {
+                    return Some(pt.clone());
+                }
             }
         } else if name.ends_with(".toml") {
             let tbl = std::fs::read_to_string(&path)
@@ -147,8 +152,66 @@ fn read_active_cfg_table(root: &Path) -> Option<toml::Table> {
     None
 }
 
-pub fn read_active_python_files(root: &Path) -> Option<Vec<String>> {
-    let val = read_active_cfg_table(root)?.get("python_files")?.clone();
+pub fn python_supports_pytest_toml(root: &Path, python: Option<&Path>) -> bool {
+    if !root.join("pytest.toml").is_file() && !root.join(".pytest.toml").is_file() {
+        return true;
+    }
+    let py = crate::daemon::resolve_python(root, python);
+    let mut cmd = std::process::Command::new(&py);
+    crate::daemon::configure_python_child_env(&mut cmd, &py);
+    cmd.args(["-c", "import pytest; print(pytest.__version__.split('.')[0])"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        })
+        .is_some_and(|major| major >= 9)
+}
+
+pub fn matches_pytest_python_files(rel_posix: &str, name: &str, patterns: &[String]) -> bool {
+    for raw in patterns {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        let Ok(glob) = globset::GlobBuilder::new(pat)
+            .literal_separator(true)
+            .build()
+        else {
+            continue;
+        };
+        let matcher = glob.compile_matcher();
+        if pat.contains('/') {
+            if matcher.is_match(rel_posix) {
+                return true;
+            }
+        } else if matcher.is_match(name) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn read_active_python_files_with_overrides(
+    root: &Path,
+    override_ini: &[String],
+    allow_pytest_toml: bool,
+) -> Option<Vec<String>> {
+    for (k, v) in override_ini.iter().rev().filter_map(|o| o.split_once('=')) {
+        if k.trim() == "python_files" {
+            let items: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+            if !items.is_empty() {
+                return Some(items);
+            }
+        }
+    }
+    let val = read_active_cfg_table_mode(root, allow_pytest_toml)?
+        .get("python_files")?
+        .clone();
     let items: Vec<String> = match val.as_array() {
         Some(a) => a
             .iter()
@@ -164,13 +227,18 @@ pub fn read_active_python_files(root: &Path) -> Option<Vec<String>> {
     (!items.is_empty()).then_some(items)
 }
 
+pub fn read_active_python_files(root: &Path) -> Option<Vec<String>> {
+    read_active_python_files_with_overrides(root, &[], true)
+}
+
 fn set_lfnf(cfg: &mut LastFailedConfig, raw: &str) {
     if matches!(raw.trim(), "all" | "none") {
         cfg.last_failed_no_failures = raw.trim().into();
+        cfg.lfnf_explicit = true;
     }
 }
 
-fn apply_addopts(cfg: &mut LastFailedConfig, toks: &[String]) {
+fn apply_addopts(cfg: &mut LastFailedConfig, toks: &[String], env_overrides: &mut Vec<String>) {
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i].as_str();
@@ -187,24 +255,31 @@ fn apply_addopts(cfg: &mut LastFailedConfig, toks: &[String]) {
                 set_lfnf(cfg, v);
                 i += 1;
             }
+            ("-o" | "--override-ini", Some(v)) => {
+                env_overrides.push(v.to_string());
+                i += 1;
+            }
             _ if t.starts_with("--maxfail=") => {
                 cfg.maxfail = t[10..].trim().parse().ok().or(cfg.maxfail)
             }
             _ if t.starts_with("--lfnf=") => set_lfnf(cfg, &t[7..]),
             _ if t.starts_with("--last-failed-no-failures=") => set_lfnf(cfg, &t[26..]),
+            _ if t.starts_with("--override-ini=") => env_overrides.push(t[15..].to_string()),
+            _ if t.starts_with("-o") && t.len() > 2 => env_overrides.push(t[2..].to_string()),
             _ => {}
         }
         i += 1;
     }
 }
 
-pub fn read_config_with_env(
+pub fn read_config_full(
     root: &Path,
     override_ini: &[String],
     pytest_addopts: Option<&str>,
+    allow_pytest_toml: bool,
 ) -> LastFailedConfig {
     let mut cfg = LastFailedConfig::default();
-    let active = read_active_cfg_table(root);
+    let active = read_active_cfg_table_mode(root, allow_pytest_toml);
     let cfg_str = |k| {
         active
             .as_ref()
@@ -217,8 +292,19 @@ pub fn read_config_with_env(
     if let Some(s) = cfg_str("last_failed_no_failures") {
         set_lfnf(&mut cfg, &s);
     }
+    let mut env_overrides = Vec::new();
+    let mut env_toks = Vec::new();
+    if let Some(env_raw) = pytest_addopts {
+        env_toks = split_addopts(env_raw);
+        let mut tmp_cfg = LastFailedConfig::default();
+        apply_addopts(&mut tmp_cfg, &env_toks, &mut env_overrides);
+    }
     let mut ov_addopts = None;
-    for (k, v) in override_ini.iter().filter_map(|o| o.split_once('=')) {
+    for (k, v) in env_overrides
+        .iter()
+        .chain(override_ini.iter())
+        .filter_map(|o| o.split_once('='))
+    {
         match k.trim() {
             "cache_dir" if !v.trim().is_empty() => cfg.cache_dir = v.trim().into(),
             "last_failed_no_failures" => set_lfnf(&mut cfg, v),
@@ -233,18 +319,37 @@ pub fn read_config_with_env(
             None => v.as_str().map(split_addopts).unwrap_or_default(),
         })
     });
+    let mut ignored_ov = Vec::new();
     if let Some(t) = file_toks {
-        apply_addopts(&mut cfg, &t);
+        apply_addopts(&mut cfg, &t, &mut ignored_ov);
     }
-    if let Some(env_raw) = pytest_addopts {
-        apply_addopts(&mut cfg, &split_addopts(env_raw));
+    if !env_toks.is_empty() {
+        apply_addopts(&mut cfg, &env_toks, &mut ignored_ov);
     }
     cfg
 }
 
+pub fn read_config_with_env(
+    root: &Path,
+    override_ini: &[String],
+    pytest_addopts: Option<&str>,
+) -> LastFailedConfig {
+    read_config_full(root, override_ini, pytest_addopts, true)
+}
+
+pub fn read_config_for_runner(
+    root: &Path,
+    override_ini: &[String],
+    python: Option<&Path>,
+) -> LastFailedConfig {
+    let allow_toml = python_supports_pytest_toml(root, python);
+    let env_val = std::env::var("PYTEST_ADDOPTS").ok();
+    read_config_full(root, override_ini, env_val.as_deref(), allow_toml)
+}
+
 pub fn read_config(root: &Path, override_ini: &[String]) -> LastFailedConfig {
     let env_val = std::env::var("PYTEST_ADDOPTS").ok();
-    read_config_with_env(root, override_ini, env_val.as_deref())
+    read_config_full(root, override_ini, env_val.as_deref(), true)
 }
 
 fn norm_rel(root: Option<&Path>, raw: &str) -> String {
@@ -451,11 +556,42 @@ mod tests {
         assert!(c2.last_failed && !c2.failed_first);
 
         // PYTEST_ADDOPTS layers after config file addopts.
-        let c_env = read_config_with_env(&d, &[], Some("--lf --lfnf=all"));
+        let c_env = read_config_with_env(&d, &[], Some("--lf --lfnf=all -o cache_dir=.env_c"));
         assert!(c_env.last_failed && c_env.failed_first);
         assert_eq!(c_env.last_failed_no_failures, "all");
+        assert_eq!(c_env.cache_dir, ".env_c");
         assert_eq!(c_env.maxfail, Some(2));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn config_skips_empty_native_tool_pytest_and_handles_pytest8_mode() {
+        let d_nat = tmp("empty_tool_pytest");
+        std::fs::write(d_nat.join("pyproject.toml"), "[tool.pytest]\n").unwrap();
+        std::fs::write(
+            d_nat.join("tox.ini"),
+            "[pytest]\naddopts = --lf --lfnf=none\n",
+        )
+        .unwrap();
+        let c_nat = read_config_full(&d_nat, &[], None, true);
+        assert!(c_nat.last_failed);
+        assert_eq!(c_nat.last_failed_no_failures, "none");
+        assert!(c_nat.lfnf_explicit);
+        let _ = std::fs::remove_dir_all(&d_nat);
+
+        let d_p8 = tmp("pytest8_toml");
+        std::fs::write(d_p8.join("pytest.toml"), "[pytest]\naddopts = \"--lf --lfnf=none\"\n").unwrap();
+        std::fs::write(d_p8.join("pytest.ini"), "[pytest]\ncache_dir = .ini_c\n").unwrap();
+        let c_p8 = read_config_full(&d_p8, &[], None, false);
+        assert!(!c_p8.last_failed);
+        assert!(!c_p8.lfnf_explicit);
+        assert_eq!(c_p8.cache_dir, ".ini_c");
+        let _ = std::fs::remove_dir_all(&d_p8);
+
+        assert!(matches_pytest_python_files("tests/test_a.py", "test_a.py", &["test_*.py".into()]));
+        assert!(!matches_pytest_python_files("test_resources/helper.py", "helper.py", &["test_*.py".into()]));
+        assert!(matches_pytest_python_files("checks/check_env.py", "check_env.py", &["check_*.py".into()]));
+        assert!(matches_pytest_python_files("checks/foo.py", "foo.py", &["checks/*.py".into()]));
     }
 
     #[test]

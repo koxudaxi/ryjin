@@ -146,7 +146,6 @@ pub fn run_watch_cycle(root: &Path, opts: &WatchOptions, changed: &[PathBuf]) ->
         }
     }
 
-    let (ep, _, _) = daemon::ensure_daemon(root, opts.python.as_deref())?;
     let req = json!({
         "cmd": "run",
         "targets": targets,
@@ -162,7 +161,10 @@ pub fn run_watch_cycle(root: &Path, opts: &WatchOptions, changed: &[PathBuf]) ->
         "warnings": [],
         "zero_assert_files": [],
     });
-    let resp = daemon::send_rpc_endpoint(&ep, &req, None)?;
+    let resp = daemon::send_rpc_with_restart(root, opts.python.as_deref(), &req, None, &mut |_| {})?;
+    if !resp["ok"].as_bool().unwrap_or(false) {
+        anyhow::bail!("ryjin watch worker error: {resp}");
+    }
     let passed = resp["passed"].as_u64().unwrap_or(0);
     let failed = resp["failed"].as_u64().unwrap_or(0);
     let skipped = resp["skipped"].as_u64().unwrap_or(0);

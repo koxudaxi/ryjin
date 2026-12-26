@@ -761,6 +761,8 @@ pub fn audit_and_prune_test_files_with_ignores(
         has_async_tests: bool,
     }
 
+    let py_pats = crate::lastfailed::read_active_python_files(root)
+        .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
     let audits: Vec<FileAudit> = all_py
         .par_iter()
         .filter_map(|path| {
@@ -778,8 +780,8 @@ pub fn audit_and_prune_test_files_with_ignores(
             }
             let fname = path.file_name()?.to_str()?;
             let is_conftest = fname == "conftest.py";
-            let is_test = (fname.starts_with("test_") && fname.ends_with(".py"))
-                || fname.ends_with("_test.py");
+            let is_test = !is_conftest
+                && crate::lastfailed::matches_pytest_python_files(&rel, fname, &py_pats);
             let src = read_source(path).ok()?;
             let parsed = parse_module(&src).ok();
 

@@ -202,7 +202,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     }
     let cfg = &cfg_eff;
 
-    let lf_opts = lastfailed::read_config(root, &cfg.override_ini);
+    let lf_opts = lastfailed::read_config_for_runner(root, &cfg.override_ini, cfg.python.as_deref());
     let eff_maxfail = cfg.maxfail.or(lf_opts.maxfail);
     let eff_lf = cfg.last_failed || lf_opts.last_failed;
     let eff_ff = cfg.failed_first || lf_opts.failed_first;

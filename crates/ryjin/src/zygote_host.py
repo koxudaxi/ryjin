@@ -14,6 +14,7 @@ import asyncio
 import configparser
 import contextlib
 import dis
+import fnmatch
 import gc
 import heapq
 import hmac
@@ -110,15 +111,32 @@ def _is_first_party_file(filename: str | None, root_real: str) -> bool:
     return not _is_excluded_rel_parts(rel_posix)
 
 
+_ACTIVE_PYTHON_FILES: tuple[str, ...] = ("test_*.py", "*_test.py")
+_COLLECTED_TEST_RELS: set[str] = set()
+
+
 def _is_test_rel_path(rel_posix: str) -> bool:
+    if rel_posix in _COLLECTED_TEST_RELS:
+        return True
     parts = rel_posix.split("/")
     fname = parts[-1]
-    return (
+    if (
         fname == "conftest.py"
         or (fname.startswith("test_") and fname.endswith(".py"))
         or fname.endswith("_test.py")
         or any(p in ("tests", "testing") for p in parts[:-1])
-    )
+    ):
+        return True
+    for pat in _ACTIVE_PYTHON_FILES:
+        clean = pat.strip()
+        if not clean:
+            continue
+        if "/" in clean:
+            if fnmatch.fnmatchcase(rel_posix, clean):
+                return True
+        elif fnmatch.fnmatchcase(fname, clean):
+            return True
+    return False
 
 
 def _is_project_code_rel(rel_posix: str) -> bool:
@@ -1549,16 +1567,42 @@ def _split_ini_linelist(raw: Any) -> list[str]:
     return [line for line in items if line and not line.startswith("#") and not line.startswith(";")]
 
 
+def _pytest_major_version() -> int:
+    try:
+        import pytest
+        return int(str(pytest.__version__).split(".", 1)[0])
+    except Exception:
+        return 9
+
+
 def _parse_env_config(root: Path, override_ini: list[str] | None = None) -> tuple[list[str], list[str], bool]:
     """Parse `env_files`, `env`, and `env_override_existing_values` from pytest config and `-o` overrides."""
     env_files: list[str] = []
     env_lines: list[str] = []
     override_existing = False
+    allow_pytest_toml = _pytest_major_version() >= 9
 
     for cfg_name in _CONFIG_FILES:
+        if not allow_pytest_toml and cfg_name in ("pytest.toml", ".pytest.toml"):
+            continue
         cp_path = root / cfg_name
         if not cp_path.is_file():
             continue
+        if cfg_name in ("pytest.toml", ".pytest.toml"):
+            try:
+                import tomllib
+                data = tomllib.loads(cp_path.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                break
+            pytest_tbl = data.get("pytest", {})
+            if isinstance(pytest_tbl, dict):
+                if "env_files" in pytest_tbl:
+                    env_files = _split_ini_linelist(pytest_tbl.get("env_files"))
+                if "env" in pytest_tbl:
+                    env_lines = _split_ini_linelist(pytest_tbl.get("env"))
+                if "env_override_existing_values" in pytest_tbl:
+                    override_existing = _parse_ini_bool(pytest_tbl.get("env_override_existing_values"))
+            break
         if cfg_name == "pyproject.toml":
             try:
                 import tomllib
@@ -1570,17 +1614,15 @@ def _parse_env_config(root: Path, override_ini: list[str] | None = None) -> tupl
                 continue
             ini_opts = pytest_tbl.get("ini_options")
             has_ini_opts = isinstance(ini_opts, dict)
-            tables = [t for t in (ini_opts if has_ini_opts else None, pytest_tbl) if isinstance(t, dict)]
-            if not has_ini_opts and not any(k in pytest_tbl for k in ("env", "env_files", "env_override_existing_values", "addopts", "testpaths", "markers", "python_files")):
+            if not has_ini_opts and not pytest_tbl:
                 continue
-            for tbl in tables:
-                if not env_files and "env_files" in tbl:
-                    env_files = _split_ini_linelist(tbl.get("env_files"))
-                if not env_lines and "env" in tbl:
-                    env_lines = _split_ini_linelist(tbl.get("env"))
-                if "env_override_existing_values" in tbl:
-                    override_existing = _parse_ini_bool(tbl.get("env_override_existing_values"))
-                    break
+            tbl = ini_opts if has_ini_opts else pytest_tbl
+            if "env_files" in tbl:
+                env_files = _split_ini_linelist(tbl.get("env_files"))
+            if "env" in tbl:
+                env_lines = _split_ini_linelist(tbl.get("env"))
+            if "env_override_existing_values" in tbl:
+                override_existing = _parse_ini_bool(tbl.get("env_override_existing_values"))
             break
         section = "tool:pytest" if cfg_name == "setup.cfg" else "pytest"
         parser = configparser.ConfigParser(interpolation=None, strict=False)
@@ -3166,6 +3208,28 @@ def _compile_direct_item_plan(
     )
 
 
+@contextlib.contextmanager
+def _pytest8_warnings_context(ini_filters: Any, cmdline_filters: Any) -> Any:
+    import warnings as _w
+    from _pytest.config import apply_warning_filters
+
+    with _w.catch_warnings():
+        apply_warning_filters(ini_filters or (), cmdline_filters or ())
+        yield
+
+
+def _configured_warnings_context(cfg: Any) -> Any:
+    if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
+        return contextlib.nullcontext()
+    pywarn = getattr(cfg.option, "pythonwarnings", None)
+    ini_warn = cfg.getini("filterwarnings") if hasattr(cfg, "getini") else ()
+    if not pywarn and not ini_warn:
+        return contextlib.nullcontext()
+    if hasattr(cfg, "_catch_configured_warnings"):
+        return cfg._catch_configured_warnings(record=False)
+    return _pytest8_warnings_context(ini_warn, pywarn)
+
+
 def _run_direct_item(
     it: Any,
     direct_plan: tuple[Any, ...],
@@ -3213,15 +3277,7 @@ def _run_direct_item(
     t_setup0 = t_it0
     t_call0: float | None = None
     t_call_end: float | None = None
-    cfg_has_warnings = bool(
-        getattr(cfg.option, "pythonwarnings", None)
-        or (hasattr(cfg, "getini") and cfg.getini("filterwarnings"))
-    )
-    warn_ctx = (
-        cfg._catch_configured_warnings(record=False)
-        if cfg_has_warnings and hasattr(cfg, "_catch_configured_warnings")
-        else contextlib.nullcontext()
-    )
+    warn_ctx = _configured_warnings_context(cfg)
     try:
         with warn_ctx:
             for sfn, sargs in s_direct:
@@ -3971,6 +4027,13 @@ def _build_session_and_plan(
         }
 
     root_real = os.path.realpath(str(root))
+    global _ACTIVE_PYTHON_FILES, _COLLECTED_TEST_RELS
+    try:
+        cfg_py_files = tuple(str(p) for p in (cfg.getini("python_files") or ()) if str(p).strip())
+    except Exception:
+        cfg_py_files = ()
+    _ACTIVE_PYTHON_FILES = cfg_py_files or ("test_*.py", "*_test.py")
+    _COLLECTED_TEST_RELS = {_normalize_rel_posix(str(it.path), root_real) for it in sess.items}
     lf_set = set(lf_nodeids or ())
     lf_file_set = {nid.replace("\\", "/") for nid in lf_set if "::" not in nid}
 
@@ -4605,18 +4668,7 @@ def _run_symbolic_group(
             item_hit_project[0] = False
 
     vc_cfg = getattr(vc, "config", None)
-    vc_has_warnings = bool(
-        vc_cfg is not None
-        and (
-            getattr(vc_cfg.option, "pythonwarnings", None)
-            or (hasattr(vc_cfg, "getini") and vc_cfg.getini("filterwarnings"))
-        )
-    )
-    sym_warn_ctx = (
-        vc_cfg._catch_configured_warnings(record=False)
-        if vc_has_warnings and hasattr(vc_cfg, "_catch_configured_warnings")
-        else contextlib.nullcontext()
-    )
+    sym_warn_ctx = _configured_warnings_context(vc_cfg)
 
     def rec_fail(idx_tuple: tuple[int, ...], exc: BaseException, stage: str = "call") -> None:
         nonlocal aborted
@@ -8453,9 +8505,9 @@ def _serve_loop(
             )
             if not idle_changed:
                 return
+            _unlink_stale_pycs(idle_changed)
             if _harvest_bg_prewarm(install_if_match=False):
                 _abort_wedged_daemon(None)
-            _unlink_stale_pycs(idle_changed)
             _evict_all_first_party_modules(root)
             plan_cache.clear()
             _close_all_subinterp_pools()
@@ -8550,6 +8602,7 @@ def _serve_loop(
                     )
                     evicted: list[str] = []
                     if changed_files:
+                        _unlink_stale_pycs(changed_files)
                         if _harvest_bg_prewarm(install_if_match=False):
                             _abort_wedged_daemon(conn)
                         evicted = _evict_changed_first_party_modules(root, manifest, new_manifest)

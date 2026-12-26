@@ -168,18 +168,92 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
     );
     assert_eq!(probes[1], "alpha.service:run");
 
-    // Ignores rebase into member coordinates and skip members excluded completely.
+    // Ignores rebase into member coordinates and skip members excluded completely when no explicit targets exist.
     assert_eq!(
-        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha/tests/test_bad.py".into()]),
+        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha/tests/test_bad.py".into()], &[]),
         Some(vec!["tests/test_bad.py".into()])
     );
     assert_eq!(
-        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha".into()]),
+        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha".into()], &[]),
         None
     );
     assert_eq!(
-        rebase_ignores_for_member(&dir, &ws[1], &["packages".into()]),
+        rebase_ignores_for_member(&dir, &ws[1], &["packages".into()], &[]),
         None
     );
+    // Explicit target beneath an ignored member or file overrides the ancestor ignore.
+    assert_eq!(
+        rebase_ignores_for_member(
+            &dir,
+            &ws[1],
+            &["packages/alpha".into(), "packages/alpha/tests".into()],
+            &["tests/test_bad.py::test_bad".into()],
+        ),
+        Some(Vec::new())
+    );
+    // Basename-only `test_*.py` must not admit `test_resources/helper.py` as a root test.
+    let res_dir = std::env::temp_dir().join(format!("ryjin_ws_basename_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&res_dir);
+    std::fs::create_dir_all(res_dir.join("packages/alpha/tests")).unwrap();
+    std::fs::create_dir_all(res_dir.join("test_resources")).unwrap();
+    std::fs::write(
+        res_dir.join("pyproject.toml"),
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        res_dir.join("packages/alpha/pyproject.toml"),
+        "[project]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(res_dir.join("test_resources/helper.py"), "X = 1\n").unwrap();
+    let ws_res = discover_uv_workspace(&res_dir).unwrap().unwrap();
+    assert_eq!(ws_res.len(), 1);
+    assert_eq!(ws_res[0].rel_path, "packages/alpha");
+    // Explicit root target outside `python_files` still retains the root member.
+    std::fs::write(res_dir.join("explicit_case.py"), "def test_x(): assert True\n").unwrap();
+    let ws_exp =
+        discover_uv_workspace_for_run(&res_dir, &["explicit_case.py".into()], &[], None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(ws_exp[0].rel_path, ".");
+    let _ = std::fs::remove_dir_all(&res_dir);
+
+    // Excluded directories under `packages` are ignored when routing ancestor directory targets.
+    let exc_dir = std::env::temp_dir().join(format!("ryjin_ws_excroute_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&exc_dir);
+    std::fs::create_dir_all(exc_dir.join("packages/alpha")).unwrap();
+    std::fs::create_dir_all(exc_dir.join("packages/skipme")).unwrap();
+    std::fs::create_dir_all(exc_dir.join("tests")).unwrap();
+    std::fs::write(
+        exc_dir.join("pyproject.toml"),
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/skipme\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        exc_dir.join("packages/alpha/pyproject.toml"),
+        "[project]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        exc_dir.join("packages/skipme/test_skip.py"),
+        "def test_s(): assert False\n",
+    )
+    .unwrap();
+    std::fs::write(
+        exc_dir.join("tests/test_root.py"),
+        "def test_r(): assert True\n",
+    )
+    .unwrap();
+    let (ws_exc, exc_set, py_pats) =
+        discover_uv_workspace_internal(&exc_dir, &[], &[], None)
+            .unwrap()
+            .unwrap();
+    assert!(ws_exc[0].extra_ignores.contains(&"packages/skipme".to_string()));
+    assert_eq!(
+        route_paths_to_members_with_opts(&exc_dir, &ws_exc, &["packages".into()], &exc_set, &py_pats),
+        vec![(1, Vec::new())]
+    );
+    let _ = std::fs::remove_dir_all(&exc_dir);
     let _ = std::fs::remove_dir_all(&dir);
 }

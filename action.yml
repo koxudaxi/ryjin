@@ -377,6 +377,8 @@ runs:
       if: inputs.cache == 'true'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        RYJIN_ARGS: ${{ inputs.args }}
       run: |
         if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; sys.exit(0)" >/dev/null 2>&1; then
           PY_BIN="python3"
@@ -387,6 +389,8 @@ runs:
         from __future__ import annotations
 
         import os
+        import re
+        import shlex
         import shutil
         import subprocess
         from pathlib import Path
@@ -396,15 +400,60 @@ runs:
             return any(part.lower() == "pre-commit" for part in Path(path_str).parts)
 
 
-        def _candidate_python() -> str | None:
+        def _extract_python_override(raw_args: str) -> str | None:
+            if not raw_args.strip():
+                return None
+            try:
+                toks = shlex.split(raw_args, posix=os.name != "nt")
+            except ValueError:
+                return None
+            for i, tok in enumerate(toks):
+                if tok == "--":
+                    break
+                if tok == "--python" and i + 1 < len(toks):
+                    return toks[i + 1].strip("\"'")
+                if tok.startswith("--python="):
+                    return tok[9:].strip("\"'")
+            return None
+
+
+        def _has_uv_workspace(pyproject: Path) -> bool:
+            try:
+                txt = pyproject.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return False
+            try:
+                import tomllib  # type: ignore[import-not-found]
+                data = tomllib.loads(txt)
+                return isinstance(data.get("tool", {}).get("uv", {}).get("workspace"), dict)
+            except ImportError:
+                return bool(re.search(r"(?m)^\[tool\.uv\.workspace\s*\]", txt))
+            except Exception:
+                return False
+
+
+        def _venv_candidates(base: Path) -> list[Path]:
+            return [
+                base / ".venv/Scripts/python.exe",
+                base / "venv/Scripts/python.exe",
+                base / ".venv/bin/python",
+                base / ".venv-314t/bin/python",
+                base / "venv/bin/python",
+                base / ".venv/bin/python3",
+                base / "venv/bin/python3",
+            ]
+
+
+        def _candidate_python(raw_args: str = "") -> str | None:
+            explicit = _extract_python_override(raw_args)
+            if explicit:
+                p = Path(explicit)
+                if p.parent != Path(""):
+                    return os.path.abspath(str(p))
+                found = shutil.which(explicit)
+                return os.path.abspath(found) if found else explicit
             cwd = Path.cwd()
-            for rel in (
-                ".venv/bin/python",
-                ".venv/Scripts/python.exe",
-                "venv/bin/python",
-                "venv/Scripts/python.exe",
-            ):
-                cand = cwd / rel
+            for cand in _venv_candidates(cwd):
                 if cand.is_file() and os.access(cand, os.X_OK):
                     return os.path.abspath(str(cand))
             venv = os.environ.get("VIRTUAL_ENV")
@@ -413,6 +462,13 @@ runs:
                     cand = Path(venv) / rel
                     if cand.is_file() and os.access(cand, os.X_OK):
                         return os.path.abspath(str(cand))
+            for anc in list(cwd.parents):
+                pp = anc / "pyproject.toml"
+                if pp.is_file() and _has_uv_workspace(pp):
+                    for cand in _venv_candidates(anc):
+                        if cand.is_file() and os.access(cand, os.X_OK):
+                            return os.path.abspath(str(cand))
+                    break
             for name in ("python3", "python"):
                 found = shutil.which(name)
                 if found and not _is_pre_commit_env(found):
@@ -438,7 +494,7 @@ runs:
             return "unknown-python"
 
 
-        key = _probe_python_key(_candidate_python())
+        key = _probe_python_key(_candidate_python(os.environ.get("RYJIN_ARGS", "")))
         github_output = os.environ.get("GITHUB_OUTPUT")
         if github_output:
             with open(github_output, "a", encoding="utf-8") as fh:

@@ -164,6 +164,10 @@ fn run_git_checked(root: &Path, args: &[&str]) -> Result<String> {
             "diff.mnemonicPrefix=false",
             "-c",
             "diff.noprefix=false",
+            "-c",
+            "diff.srcPrefix=a/",
+            "-c",
+            "diff.dstPrefix=b/",
         ])
         .args(args)
         .current_dir(root)
@@ -709,6 +713,8 @@ diff --git a/src/pkg/old.py b/src/pkg/old.py
         ));
         git(&["config", "diff.mnemonicPrefix", "false"]);
         git(&["config", "diff.noprefix", "true"]);
+        git(&["config", "diff.srcPrefix", "old/"]);
+        git(&["config", "diff.dstPrefix", "new/"]);
         let (_lbl2, changed_np) = collect_changed_lines(&dir, None).unwrap();
         assert!(matches!(
             changed_np.get("src/calc.py"),

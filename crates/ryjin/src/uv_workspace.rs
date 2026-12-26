@@ -204,6 +204,27 @@ fn collect_candidate_dirs(root: &Path, dir: &Path, max_depth: usize, out: &mut V
 }
 
 pub fn discover_uv_workspace(root: &Path) -> Result<Option<Vec<WorkspaceMember>>> {
+    discover_uv_workspace_for_run(root, &[], &[], None)
+}
+
+pub fn discover_uv_workspace_for_run(
+    root: &Path,
+    explicit_paths: &[String],
+    override_ini: &[String],
+    python: Option<&Path>,
+) -> Result<Option<Vec<WorkspaceMember>>> {
+    Ok(
+        discover_uv_workspace_internal(root, explicit_paths, override_ini, python)?
+            .map(|(members, _, _)| members),
+    )
+}
+
+fn discover_uv_workspace_internal(
+    root: &Path,
+    explicit_paths: &[String],
+    override_ini: &[String],
+    python: Option<&Path>,
+) -> Result<Option<(Vec<WorkspaceMember>, GlobSet, Vec<String>)>> {
     let pyproject_path = root.join("pyproject.toml");
     if !pyproject_path.is_file() {
         return Ok(None);
@@ -275,11 +296,32 @@ pub fn discover_uv_workspace(root: &Path) -> Result<Option<Vec<WorkspaceMember>>
     }
     members.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let descendant_rels: Vec<String> = members.iter().map(|m| m.rel_path.clone()).collect();
-    let py_file_pats = lastfailed::read_active_python_files(root)
-        .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
-    let py_files_set = compile_glob_set(&py_file_pats)?;
-    if root_has_own_tests(root, root, 64, &descendant_rels, &exc_set, &py_files_set) {
+    let allow_toml = lastfailed::python_supports_pytest_toml(root, python);
+    let py_file_pats =
+        lastfailed::read_active_python_files_with_overrides(root, override_ini, allow_toml)
+            .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
+    let explicit_root_target = explicit_paths.iter().any(|raw| {
+        let path_part = raw.split_once("::").map_or(raw.as_str(), |(a, _)| a);
+        let norm = normalize_target_against_root(root, path_part);
+        if norm.is_empty() || norm == "." || Path::new(&norm).is_absolute() {
+            return false;
+        }
+        let in_desc = descendant_rels.iter().any(|m| {
+            norm == *m || norm.starts_with(&format!("{m}/")) || m.starts_with(&format!("{norm}/"))
+        });
+        !in_desc && !exc_set.is_match(&norm) && root.join(&norm).exists()
+    });
+    if explicit_root_target
+        || root_has_own_tests(root, root, 64, &descendant_rels, &exc_set, &py_file_pats)
+    {
         let (name, deps) = parse_member_metadata(root);
+        let mut root_ignores = descendant_rels;
+        for pat in &exclude_pats {
+            let norm = pat.trim().trim_end_matches('/').replace('\\', "/");
+            if !norm.is_empty() && !root_ignores.contains(&norm) {
+                root_ignores.push(norm);
+            }
+        }
         members.insert(
             0,
             WorkspaceMember {
@@ -287,11 +329,11 @@ pub fn discover_uv_workspace(root: &Path) -> Result<Option<Vec<WorkspaceMember>>
                 rel_path: ".".to_string(),
                 root: root.to_path_buf(),
                 deps,
-                extra_ignores: descendant_rels,
+                extra_ignores: root_ignores,
             },
         );
     }
-    Ok(Some(members))
+    Ok(Some((members, exc_set, py_file_pats)))
 }
 
 fn root_has_own_tests(
@@ -300,7 +342,7 @@ fn root_has_own_tests(
     max_depth: usize,
     descendant_rels: &[String],
     exc_set: &GlobSet,
-    py_files_set: &GlobSet,
+    py_file_pats: &[String],
 ) -> bool {
     if max_depth == 0 {
         return false;
@@ -333,7 +375,7 @@ fn root_has_own_tests(
                 max_depth - 1,
                 descendant_rels,
                 exc_set,
-                py_files_set,
+                py_file_pats,
             ) {
                 return true;
             }
@@ -341,19 +383,9 @@ fn root_has_own_tests(
             let rel_posix = path
                 .strip_prefix(ws_root)
                 .ok()
-                .map(|r| r.to_string_lossy().replace('\\', "/"));
-            let matches_cfg = py_files_set.is_match(&name)
-                || rel_posix
-                    .as_deref()
-                    .is_some_and(|rp| py_files_set.is_match(rp));
-            if matches_cfg {
-                return true;
-            }
-            if let Some(rp) = rel_posix
-                && (rp.starts_with("tests/")
-                    || rp.starts_with("testing/")
-                    || rp.starts_with("test/"))
-            {
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| name.clone());
+            if lastfailed::matches_pytest_python_files(&rel_posix, &name, py_file_pats) {
                 return true;
             }
         }
@@ -381,23 +413,51 @@ fn rebase_probes_for_member(ws_root: &Path, probes: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn target_covered_by_ignore(target_file: &str, ignore_rel: &str) -> bool {
+    target_file == ignore_rel || target_file.starts_with(&format!("{ignore_rel}/"))
+}
+
 fn rebase_ignores_for_member(
     ws_root: &Path,
     member: &WorkspaceMember,
     ignores: &[String],
+    explicit_targets: &[String],
 ) -> Option<Vec<String>> {
+    let target_files: Vec<String> = explicit_targets
+        .iter()
+        .map(|t| {
+            let f = t.split_once("::").map_or(t.as_str(), |(a, _)| a);
+            normalize_target_against_root(&member.root, f)
+        })
+        .collect();
+    let has_targets = !target_files.is_empty();
     let mut out = Vec::new();
     for raw in ignores {
         let norm = normalize_target_against_root(ws_root, raw);
         if norm.is_empty() || norm == "." {
-            return None;
+            if !has_targets {
+                return None;
+            }
+            continue;
         }
         if member.rel_path == "." {
-            out.push(norm);
+            if !target_files
+                .iter()
+                .any(|tf| target_covered_by_ignore(tf, &norm))
+            {
+                out.push(norm);
+            }
         } else if norm == member.rel_path || member.rel_path.starts_with(&format!("{norm}/")) {
-            return None;
+            if !has_targets {
+                return None;
+            }
         } else if let Some(rest) = norm.strip_prefix(&format!("{}/", member.rel_path)) {
-            out.push(rest.to_string());
+            if !target_files
+                .iter()
+                .any(|tf| target_covered_by_ignore(tf, rest))
+            {
+                out.push(rest.to_string());
+            }
         } else if Path::new(&norm).is_absolute() {
             out.push(norm);
         }
@@ -430,6 +490,18 @@ pub fn route_paths_to_members(
     ws_root: &Path,
     members: &[WorkspaceMember],
     paths: &[String],
+) -> Vec<(usize, Vec<String>)> {
+    let py_pats = lastfailed::read_active_python_files(ws_root)
+        .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
+    route_paths_to_members_with_opts(ws_root, members, paths, &GlobSet::empty(), &py_pats)
+}
+
+pub fn route_paths_to_members_with_opts(
+    ws_root: &Path,
+    members: &[WorkspaceMember],
+    paths: &[String],
+    exc_set: &GlobSet,
+    py_pats: &[String],
 ) -> Vec<(usize, Vec<String>)> {
     if paths.is_empty() {
         return (0..members.len()).map(|i| (i, Vec::new())).collect();
@@ -489,19 +561,8 @@ pub fn route_paths_to_members(
                     .filter(|m| m.rel_path != ".")
                     .map(|m| m.rel_path.clone())
                     .collect();
-                let py_pats = lastfailed::read_active_python_files(ws_root)
-                    .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
                 dir_abs.is_dir()
-                    && compile_glob_set(&py_pats).is_ok_and(|gs| {
-                        root_has_own_tests(
-                            ws_root,
-                            &dir_abs,
-                            64,
-                            &desc_rels,
-                            &GlobSet::empty(),
-                            &gs,
-                        )
-                    })
+                    && root_has_own_tests(ws_root, &dir_abs, 64, &desc_rels, exc_set, py_pats)
             };
             if include_root {
                 let target = match node_suffix {
@@ -745,7 +806,13 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         t_wall,
     } = *params;
 
-    let Some(members) = discover_uv_workspace(root)? else {
+    let Some((members, exc_set, py_file_pats)) = discover_uv_workspace_internal(
+        root,
+        &cfg.paths,
+        &cfg.override_ini,
+        cfg.python.as_deref(),
+    )?
+    else {
         return Ok(None);
     };
 
@@ -894,7 +961,13 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             }
         }
     } else {
-        for (idx, targets) in route_paths_to_members(root, &members, &cfg.paths) {
+        for (idx, targets) in route_paths_to_members_with_opts(
+            root,
+            &members,
+            &cfg.paths,
+            &exc_set,
+            &py_file_pats,
+        ) {
             plan_items.push(WorkspacePlanItem {
                 member: members[idx].clone(),
                 targets,
@@ -960,22 +1033,28 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             break;
         }
         let m = &item.member;
-        let Some(rebased_ignores) = rebase_ignores_for_member(root, m, &cfg.ignores) else {
+        let Some(rebased_ignores) =
+            rebase_ignores_for_member(root, m, &cfg.ignores, &item.targets)
+        else {
             continue;
         };
         let mut member_cfg = cfg.clone();
         member_cfg.ignores = rebased_ignores;
         member_cfg.probes = rebase_probes_for_member(root, &cfg.probes);
-        let lf_opts = lastfailed::read_config(&m.root, &member_cfg.override_ini);
+        let lf_opts = lastfailed::read_config_for_runner(
+            &m.root,
+            &member_cfg.override_ini,
+            member_cfg.python.as_deref(),
+        );
         if member_cfg.cache_clear || lf_opts.cache_clear {
             lastfailed::clear_caches(&m.root, &lf_opts.cache_dir);
         }
         let prev_lf = lastfailed::load_lastfailed(&m.root, &lf_opts.cache_dir);
         let member_eff_lfnf = member_cfg.last_failed_no_failures.as_deref().unwrap_or(
-            if lf_opts.last_failed_no_failures.is_empty() {
-                eff_lfnf
-            } else {
+            if lf_opts.lfnf_explicit {
                 lf_opts.last_failed_no_failures.as_str()
+            } else {
+                eff_lfnf
             },
         );
         let rem_maxfail = eff_maxfail.map(|l| {
