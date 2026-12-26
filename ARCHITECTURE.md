@@ -47,7 +47,7 @@ execution engine written in Rust and Python. It ships via `maturin` with `bindin
     - **Sub-interpreter backend (`PEP 734` `concurrent.interpreters`)**: Auto-selected on Python
       3.14+ with isolated-heap sub-interpreters (`allow_daemon_threads=True`), serialized startup
       imports, and disjoint `sys.monitoring` tool slots (`DEBUGGER_ID = 0`, `PROBE_TOOL_ID = 3`,
-      `COVERAGE_TOOL_ID = 4`).
+      `COVERAGE_TOOL_ID = 1`).
     - **Fork backend (`fork` / in-process serial fallback)**: Full C-extension and OS-global
       mutation compatibility across CPython 3.11-3.15 with fixture-scope grouping, session-fixture
       lookahead preservation, subprocess `.marshal` coverage spooling, built-in zero-overhead

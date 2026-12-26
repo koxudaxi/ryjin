@@ -327,7 +327,7 @@ def test_compute():
             && cold_lines.contains(&7),
         "expected import-time lines [1,2,3,7] in cold cov, got: {cold_lines:?}"
     );
-    let cold_arcs: Vec<Vec<u64>> = cold_resp["branch_arcs"]["pkg/calc.py"]
+    let cold_arcs: Vec<Vec<i64>> = cold_resp["branch_arcs"]["pkg/calc.py"]
         .as_array()
         .expect("missing pkg/calc.py branch_arcs")
         .iter()
@@ -335,7 +335,7 @@ def test_compute():
             a.as_array()
                 .unwrap()
                 .iter()
-                .map(|n| n.as_u64().unwrap())
+                .map(|n| n.as_i64().unwrap())
                 .collect()
         })
         .collect();
@@ -439,7 +439,7 @@ def test_compute():
         st_lines.contains(&8) && st_lines.contains(&10),
         "settrace lines: {st_lines:?}"
     );
-    let st_arcs: Vec<Vec<u64>> = st_resp["branch_arcs"]["pkg/calc.py"]
+    let st_arcs: Vec<Vec<i64>> = st_resp["branch_arcs"]["pkg/calc.py"]
         .as_array()
         .unwrap()
         .iter()
@@ -447,7 +447,7 @@ def test_compute():
             a.as_array()
                 .unwrap()
                 .iter()
-                .map(|n| n.as_u64().unwrap())
+                .map(|n| n.as_i64().unwrap())
                 .collect()
         })
         .collect();

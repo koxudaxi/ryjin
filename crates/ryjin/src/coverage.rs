@@ -3,7 +3,7 @@
 
 use crate::affected::discover_all_project_python_files;
 use crate::cov_exclude::{
-    ExcludeMatcher, evaluate_file_branches_with_dead_lines, range_is_excluded,
+    ExcludeMatcher, evaluate_file_branches_with_dead_lines_and_partial, range_is_excluded,
 };
 use anyhow::Result;
 use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt};
@@ -13,7 +13,6 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 pub use crate::cov_exclude::FileBranchCoverage;
@@ -204,7 +203,43 @@ struct StmtCollectCtx<'a> {
     out_hits: FxHashSet<u32>,
 }
 
+fn find_def_keyword_line(line_idx: &LineIndex, source: &str, after_line: u32, h_end: u32) -> u32 {
+    for ln in (after_line + 1)..=h_end {
+        if let Some(txt) = line_idx.line_text(source, ln) {
+            let trimmed = txt.trim_start();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                return ln;
+            }
+        }
+    }
+    h_end
+}
+
 impl StmtCollectCtx<'_> {
+    fn record_decorated_header(
+        &mut self,
+        decorators: &[heki_ast::raw_ast::Decorator],
+        start_line: u32,
+        h_start: u32,
+        h_end: u32,
+    ) {
+        if decorators.is_empty() {
+            self.record(start_line, h_start, h_end);
+            return;
+        }
+        let mut last_de = start_line;
+        for dec in decorators {
+            let ds = self.line_idx.line(dec.range().start().to_u32());
+            let de = self.line_idx.line(dec.range().end().to_u32());
+            last_de = last_de.max(de);
+            if !self.excluded(ds, de) {
+                self.record(ds, ds, de);
+            }
+        }
+        let kw_line = find_def_keyword_line(self.line_idx, self.source, last_de, h_end);
+        self.record(kw_line, kw_line, h_end);
+    }
+
     fn excluded(&self, start: u32, end: u32) -> bool {
         (start..=end).all(|ln| self.dead_tc_lines.contains(&ln))
             || range_is_excluded(self.line_idx, self.source, start, end, self.matcher)
@@ -236,7 +271,7 @@ impl StmtCollectCtx<'_> {
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
                     if !self.excluded(h_start, h_end) {
-                        self.record(start_line, h_start, h_end);
+                        self.record_decorated_header(&f.decorator_list, start_line, h_start, h_end);
                         self.collect(&f.body, true);
                     }
                 }
@@ -246,7 +281,7 @@ impl StmtCollectCtx<'_> {
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
                     if !self.excluded(h_start, h_end) {
-                        self.record(start_line, h_start, h_end);
+                        self.record_decorated_header(&c.decorator_list, start_line, h_start, h_end);
                         self.collect(&c.body, true);
                     }
                 }
@@ -363,6 +398,7 @@ impl StmtCollectCtx<'_> {
                                 (s, s)
                             });
                         if !self.excluded(cs, ch) {
+                            self.record(cs, cs, ch);
                             self.collect(&case.body, false);
                         }
                     }
@@ -377,33 +413,67 @@ impl StmtCollectCtx<'_> {
     }
 }
 
-fn is_source_file_in_scope(
-    rel: &str,
-    cov_sources: &[String],
-    collected_test_files: &FxHashSet<String>,
-) -> bool {
+fn is_test_rel_path(rel: &str, collected_test_files: &FxHashSet<String>) -> bool {
     if collected_test_files.contains(rel) {
-        return false;
+        return true;
     }
     let fname = Path::new(rel)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    if fname == "conftest.py"
+    fname == "conftest.py"
         || (fname.starts_with("test_") && fname.ends_with(".py"))
         || fname.ends_with("_test.py")
-        || rel.starts_with("tests/")
-        || rel.starts_with("testing/")
-    {
-        return false;
-    }
-    if cov_sources.is_empty() {
+        || rel
+            .split('/')
+            .rev()
+            .skip(1)
+            .any(|p| p == "tests" || p == "testing")
+}
+
+fn is_explicit_test_cov_source(norm: &str, collected_test_files: &FxHashSet<String>) -> bool {
+    if collected_test_files.contains(norm) {
         return true;
+    }
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.iter().any(|p| *p == "tests" || *p == "testing") {
+        return true;
+    }
+    let last = parts.last().copied().unwrap_or("");
+    if last == "conftest"
+        || last == "conftest.py"
+        || last.starts_with("test_")
+        || last.ends_with("_test")
+        || last.ends_with("_test.py")
+    {
+        return true;
+    }
+    if !norm.ends_with(".py") && norm.contains('.') {
+        return norm.split('.').any(|p| {
+            matches!(p, "tests" | "testing" | "conftest")
+                || p.starts_with("test_")
+                || p.ends_with("_test")
+        });
+    }
+    false
+}
+
+fn is_source_file_in_scope(
+    rel: &str,
+    cov_sources: &[String],
+    collected_test_files: &FxHashSet<String>,
+) -> bool {
+    let is_test = is_test_rel_path(rel, collected_test_files);
+    if cov_sources.is_empty() {
+        return !is_test;
     }
     cov_sources.iter().any(|src| {
         let norm = src.trim_end_matches('/').replace('\\', "/");
         if norm == "." || norm.is_empty() {
-            return true;
+            return !is_test;
+        }
+        if is_test && !is_explicit_test_cov_source(&norm, collected_test_files) {
+            return false;
         }
         let mod_path = norm.replace('.', "/");
         rel == norm
@@ -542,9 +612,7 @@ pub fn build_coverage_summary_scoped(
         omit: cov_omit.to_vec(),
         run_include: cov_run_include.to_vec(),
         report_include: cov_report_include.to_vec(),
-        exclude_patterns: crate::cov_exclude::default_exclude_patterns(),
-        fail_under: None,
-        branch_enabled: false,
+        ..ResolvedCovConfig::default()
     };
     analyze_coverage_with_branches(
         root,
@@ -564,6 +632,7 @@ pub fn analyze_coverage_with_branches(
     collected_test_files: &FxHashSet<String>,
 ) -> BranchCoverageSummary {
     let matcher = ExcludeMatcher::new(&cfg.exclude_patterns);
+    let partial_matcher = ExcludeMatcher::new(&cfg.partial_branch_patterns);
     let run_inc = cfg.effective_run_include();
     let all_py = resolve_cov_source_paths(root, &cfg.sources)
         .unwrap_or_else(|| discover_all_project_python_files(root));
@@ -630,12 +699,13 @@ pub fn analyze_coverage_with_branches(
 
             let branch_cov = cfg.branch_enabled.then(|| {
                 let arcs = raw_branch_arcs.get(&rel).map(Vec::as_slice).unwrap_or(&[]);
-                evaluate_file_branches_with_dead_lines(
+                evaluate_file_branches_with_dead_lines_and_partial(
                     rel.clone(),
                     parsed.suite(),
                     &line_idx,
                     &src,
                     &matcher,
+                    &partial_matcher,
                     &dead_tc_lines,
                     arcs,
                 )
@@ -704,497 +774,13 @@ pub fn analyze_coverage_with_branches(
     }
 }
 
-pub fn format_line_ranges(lines: &[u32]) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-    let mut parts = Vec::new();
-    let mut start = lines[0];
-    let mut prev = lines[0];
-    for &ln in &lines[1..] {
-        if ln == prev + 1 {
-            prev = ln;
-        } else {
-            if start == prev {
-                parts.push(start.to_string());
-            } else {
-                parts.push(format!("{start}-{prev}"));
-            }
-            start = ln;
-            prev = ln;
-        }
-    }
-    if start == prev {
-        parts.push(start.to_string());
-    } else {
-        parts.push(format!("{start}-{prev}"));
-    }
-    parts.join(", ")
-}
-
-fn render_term_inner(
-    summary: &CoverageSummary,
-    branch: Option<&BranchCoverageSummary>,
-    include_missing: bool,
-) -> String {
-    let mut out = String::new();
-    let name_w = summary
-        .files
-        .iter()
-        .map(|f| f.rel_path.len())
-        .max()
-        .unwrap_or(8)
-        .max(8);
-    let br_hdr = if branch.is_some() {
-        "  Branch  BrPart"
-    } else {
-        ""
-    };
-    let miss_hdr = if include_missing { "   Missing" } else { "" };
-    let _ = writeln!(
-        out,
-        "{:<width$}  Stmts   Miss{br_hdr}  Cover{miss_hdr}",
-        "Name",
-        width = name_w
-    );
-    let mut total_partial = 0usize;
-    for f in &summary.files {
-        let stmts = f.executable_lines.len();
-        let miss = f.missing_lines.len();
-        let (br_cols, pct) = if let Some(b) = branch {
-            let (nb, bp, cb) = b
-                .file_branches
-                .get(&f.rel_path)
-                .map(|x| (x.total_branches, x.partial_branches, x.covered_branches))
-                .unwrap_or((0, 0, 0));
-            total_partial += bp;
-            let denom = stmts + nb;
-            let p = if denom == 0 {
-                100.0
-            } else {
-                ((f.hit_lines.len() + cb) as f64 / denom as f64) * 100.0
-            };
-            (format!("  {nb:>6}  {bp:>6}"), p)
-        } else {
-            (String::new(), f.percent)
-        };
-        if include_missing {
-            let _ = writeln!(
-                out,
-                "{:<width$}  {:>5}  {:>5}{br_cols}  {:>5.1}%  {}",
-                f.rel_path,
-                stmts,
-                miss,
-                pct,
-                format_line_ranges(&f.missing_lines),
-                width = name_w
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "{:<width$}  {:>5}  {:>5}{br_cols}  {:>5.1}%",
-                f.rel_path,
-                stmts,
-                miss,
-                pct,
-                width = name_w
-            );
-        }
-    }
-    let total_miss = summary
-        .total_statements
-        .saturating_sub(summary.covered_statements);
-    let (tot_br, tot_pct) = match branch {
-        Some(b) => (
-            format!("  {:>6}  {:>6}", b.total_branches, total_partial),
-            b.combined_percent,
-        ),
-        None => (String::new(), summary.percent),
-    };
-    let _ = writeln!(
-        out,
-        "{:<width$}  {:>5}  {:>5}{tot_br}  {:>5.1}%",
-        "TOTAL",
-        summary.total_statements,
-        total_miss,
-        tot_pct,
-        width = name_w
-    );
-    out
-}
-
-pub fn render_term_report(summary: &CoverageSummary, include_missing: bool) -> String {
-    render_term_inner(summary, None, include_missing)
-}
-
-pub fn render_term_report_with_branches(
-    rep: &BranchCoverageSummary,
-    include_missing: bool,
-) -> String {
-    render_term_inner(
-        &rep.summary,
-        rep.branch_enabled.then_some(rep),
-        include_missing,
-    )
-}
-
-fn render_cobertura_inner(
-    summary: &CoverageSummary,
-    branch: Option<&BranchCoverageSummary>,
-) -> String {
-    let line_rate = if summary.total_statements == 0 {
-        1.0
-    } else {
-        summary.covered_statements as f64 / summary.total_statements as f64
-    };
-    let br_attr = |cov: usize, tot: usize| {
-        let rate = if tot == 0 {
-            1.0
-        } else {
-            cov as f64 / tot as f64
-        };
-        (
-            rate,
-            format!(r#" branches-valid="{tot}" branches-covered="{cov}" branch-rate="{rate:.4}""#),
-        )
-    };
-    let mut out = String::new();
-    let _ = writeln!(out, r#"<?xml version="1.0" ?>"#);
-    if let Some(b) = branch {
-        let (br_rate, attrs) = br_attr(b.covered_branches, b.total_branches);
-        let _ = writeln!(
-            out,
-            r#"<coverage version="0.3.0" lines-valid="{}" lines-covered="{}" line-rate="{:.4}"{attrs}>"#,
-            summary.total_statements, summary.covered_statements, line_rate
-        );
-        let _ = writeln!(out, "  <packages>");
-        let _ = writeln!(
-            out,
-            r#"    <package name="." line-rate="{:.4}" branch-rate="{:.4}">"#,
-            line_rate, br_rate
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            r#"<coverage version="0.1.0" lines-valid="{}" lines-covered="{}" line-rate="{:.4}">"#,
-            summary.total_statements, summary.covered_statements, line_rate
-        );
-        let _ = writeln!(out, "  <packages>");
-        let _ = writeln!(
-            out,
-            r#"    <package name="." line-rate="{:.4}">"#,
-            line_rate
-        );
-    }
-    let _ = writeln!(out, "      <classes>");
-    for f in &summary.files {
-        let rate = if f.executable_lines.is_empty() {
-            1.0
-        } else {
-            f.hit_lines.len() as f64 / f.executable_lines.len() as f64
-        };
-        let cls_br = branch.map_or_else(String::new, |b| {
-            let f_br_rate = match b.file_branches.get(&f.rel_path) {
-                Some(fb) if fb.total_branches > 0 => {
-                    fb.covered_branches as f64 / fb.total_branches as f64
-                }
-                _ => 1.0,
-            };
-            format!(r#" branch-rate="{f_br_rate:.4}""#)
-        });
-        let hit_set: FxHashSet<u32> = f.hit_lines.iter().copied().collect();
-        let _ = writeln!(
-            out,
-            r#"        <class name="{}" filename="{}" line-rate="{:.4}"{cls_br}>"#,
-            xml_escape(&f.rel_path),
-            xml_escape(&f.rel_path),
-            rate
-        );
-        let _ = writeln!(out, "          <lines>");
-        for &ln in &f.executable_lines {
-            let hits = u32::from(hit_set.contains(&ln));
-            let _ = writeln!(out, r#"            <line number="{ln}" hits="{hits}"/>"#);
-        }
-        let _ = writeln!(out, "          </lines>");
-        let _ = writeln!(out, "        </class>");
-    }
-    let _ = writeln!(out, "      </classes>");
-    let _ = writeln!(out, "    </package>");
-    let _ = writeln!(out, "  </packages>");
-    let _ = writeln!(out, "</coverage>");
-    out
-}
-
-pub fn render_cobertura_xml(summary: &CoverageSummary) -> String {
-    render_cobertura_inner(summary, None)
-}
-
-pub fn render_cobertura_xml_with_branches(rep: &BranchCoverageSummary) -> String {
-    render_cobertura_inner(&rep.summary, rep.branch_enabled.then_some(rep))
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-pub fn render_lcov(summary: &CoverageSummary) -> String {
-    let mut out = String::new();
-    for f in &summary.files {
-        let hit_set: FxHashSet<u32> = f.hit_lines.iter().copied().collect();
-        let _ = writeln!(out, "TN:");
-        let _ = writeln!(out, "SF:{}", f.rel_path);
-        for &ln in &f.executable_lines {
-            let hits = u32::from(hit_set.contains(&ln));
-            let _ = writeln!(out, "DA:{ln},{hits}");
-        }
-        let _ = writeln!(out, "LF:{}", f.executable_lines.len());
-        let _ = writeln!(out, "LH:{}", f.hit_lines.len());
-        let _ = writeln!(out, "end_of_record");
-    }
-    out
-}
-
-fn render_json_inner(
-    summary: &CoverageSummary,
-    branch: Option<&BranchCoverageSummary>,
-) -> Result<String> {
-    let mut files_map = BTreeMap::new();
-    for f in &summary.files {
-        if let Some(b) = branch {
-            let (nb, cb, mb_list) = b
-                .file_branches
-                .get(&f.rel_path)
-                .map(|x| {
-                    (
-                        x.total_branches,
-                        x.covered_branches,
-                        x.missing_branches.clone(),
-                    )
-                })
-                .unwrap_or((0, 0, Vec::new()));
-            let denom = f.executable_lines.len() + nb;
-            let pct = if denom == 0 {
-                100.0
-            } else {
-                ((f.hit_lines.len() + cb) as f64 / denom as f64) * 100.0
-            };
-            files_map.insert(
-                f.rel_path.clone(),
-                serde_json::json!({
-                    "executed_lines": f.hit_lines,
-                    "missing_lines": f.missing_lines,
-                    "missing_branches": mb_list,
-                    "summary": {
-                        "num_statements": f.executable_lines.len(),
-                        "covered_lines": f.hit_lines.len(),
-                        "missing_lines": f.missing_lines.len(),
-                        "num_branches": nb,
-                        "covered_branches": cb,
-                        "missing_branches": nb.saturating_sub(cb),
-                        "percent_covered": (pct * 100.0).round() / 100.0,
-                    }
-                }),
-            );
-        } else {
-            files_map.insert(
-                f.rel_path.clone(),
-                serde_json::json!({
-                    "executed_lines": f.hit_lines,
-                    "missing_lines": f.missing_lines,
-                    "summary": {
-                        "num_statements": f.executable_lines.len(),
-                        "covered_lines": f.hit_lines.len(),
-                        "missing_lines": f.missing_lines.len(),
-                        "percent_covered": (f.percent * 100.0).round() / 100.0,
-                    }
-                }),
-            );
-        }
-    }
-    let payload = if let Some(b) = branch {
-        serde_json::json!({
-            "meta": { "format": 1, "version": "0.3.0", "branch_coverage": true },
-            "totals": {
-                "num_statements": summary.total_statements,
-                "covered_lines": summary.covered_statements,
-                "missing_lines": summary.total_statements.saturating_sub(summary.covered_statements),
-                "num_branches": b.total_branches,
-                "covered_branches": b.covered_branches,
-                "missing_branches": b.total_branches.saturating_sub(b.covered_branches),
-                "percent_covered": (b.combined_percent * 100.0).round() / 100.0,
-            },
-            "files": files_map,
-        })
-    } else {
-        serde_json::json!({
-            "meta": { "format": 1, "version": "0.1.0" },
-            "totals": {
-                "num_statements": summary.total_statements,
-                "covered_lines": summary.covered_statements,
-                "missing_lines": summary.total_statements.saturating_sub(summary.covered_statements),
-                "percent_covered": (summary.percent * 100.0).round() / 100.0,
-            },
-            "files": files_map,
-        })
-    };
-    Ok(serde_json::to_string_pretty(&payload)?)
-}
-
-pub fn render_json_report(summary: &CoverageSummary) -> Result<String> {
-    render_json_inner(summary, None)
-}
-
-pub fn render_json_report_with_branches(rep: &BranchCoverageSummary) -> Result<String> {
-    render_json_inner(&rep.summary, rep.branch_enabled.then_some(rep))
-}
-
-fn emit_reports_inner(
-    root: &Path,
-    summary: &CoverageSummary,
-    branch: Option<&BranchCoverageSummary>,
-    specs: &[String],
-    suppress_term: bool,
-) -> Result<String> {
-    let mut term_out = String::new();
-    let effective_specs: Vec<String> = if specs.is_empty() {
-        vec!["term".to_string()]
-    } else {
-        specs.to_vec()
-    };
-    for spec in effective_specs {
-        let (kind, target) = match spec.split_once(':') {
-            Some((k, p)) => (k.trim(), Some(p.trim())),
-            None => (spec.trim(), None),
-        };
-        let resolve_dest = |default_name: &str| {
-            let rel = target.unwrap_or(default_name);
-            if Path::new(rel).is_absolute() {
-                Path::new(rel).to_path_buf()
-            } else {
-                root.join(rel)
-            }
-        };
-        match kind {
-            "term" if !suppress_term => {
-                term_out.push_str(&render_term_inner(summary, branch, false));
-            }
-            "term-missing" if !suppress_term => {
-                term_out.push_str(&render_term_inner(summary, branch, true));
-            }
-            "xml" => {
-                let dest = resolve_dest("coverage.xml");
-                if let Some(p) = dest.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::write(&dest, render_cobertura_inner(summary, branch))?;
-            }
-            "lcov" => {
-                let dest = resolve_dest("coverage.lcov");
-                if let Some(p) = dest.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::write(&dest, render_lcov(summary))?;
-            }
-            "json" => {
-                let dest = resolve_dest("coverage.json");
-                if let Some(p) = dest.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::write(&dest, render_json_inner(summary, branch)?)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(term_out)
-}
-
-/// Emit requested `--cov-report` outputs (writing files for `xml`, `lcov`, `json` and returning
-/// any terminal report string to display).
-pub fn emit_coverage_reports(
-    root: &Path,
-    summary: &CoverageSummary,
-    specs: &[String],
-    suppress_term: bool,
-) -> Result<String> {
-    emit_reports_inner(root, summary, None, specs, suppress_term)
-}
-
-pub fn emit_coverage_reports_with_branches(
-    root: &Path,
-    rep: &BranchCoverageSummary,
-    specs: &[String],
-    suppress_term: bool,
-) -> Result<String> {
-    emit_reports_inner(
-        root,
-        &rep.summary,
-        rep.branch_enabled.then_some(rep),
-        specs,
-        suppress_term,
-    )
-}
+pub use crate::cov_render::{
+    emit_coverage_reports, emit_coverage_reports_with_branches, format_line_ranges,
+    render_cobertura_xml, render_cobertura_xml_with_branches, render_json_report,
+    render_json_report_with_branches, render_lcov, render_term_report,
+    render_term_report_with_branches,
+};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_line_ranges_collapses_contiguous_runs() {
-        assert_eq!(format_line_ranges(&[]), "");
-        assert_eq!(format_line_ranges(&[3]), "3");
-        assert_eq!(format_line_ranges(&[1, 2, 3, 5, 7, 8]), "1-3, 5, 7-8");
-    }
-
-    #[test]
-    fn coverage_report_renderers_produce_valid_outputs() {
-        let summary = CoverageSummary {
-            total_statements: 4,
-            covered_statements: 3,
-            percent: 75.0,
-            files: vec![FileCoverage {
-                rel_path: "pkg/mod.py".to_string(),
-                executable_lines: vec![1, 2, 3, 4],
-                hit_lines: vec![1, 2, 4],
-                missing_lines: vec![3],
-                percent: 75.0,
-            }],
-        };
-        assert!(render_term_report(&summary, true).contains("75.0%"));
-        assert!(render_term_report(&summary, true).contains("3"));
-        assert!(render_cobertura_xml(&summary).contains(r#"line number="3" hits="0""#));
-        assert!(render_lcov(&summary).contains("DA:3,0"));
-        assert!(render_json_report(&summary).unwrap().contains("75.0"));
-    }
-
-    #[test]
-    fn build_coverage_summary_scopes_to_cov_sources() {
-        let dir = std::env::temp_dir().join(format!("ryjin_covsrc_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("pkg")).unwrap();
-        std::fs::create_dir_all(dir.join("pkg").join("tests")).unwrap();
-        std::fs::create_dir_all(dir.join("other")).unwrap();
-        std::fs::write(dir.join("pkg").join("mod_a.py"), "x = 1\ny = 2\n").unwrap();
-        std::fs::write(
-            dir.join("pkg").join("tests").join("test_a.py"),
-            "def test_ok():\n    assert True\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("other").join("unrelated.py"), "z = 3\n").unwrap();
-
-        let mut hits = FxHashMap::default();
-        hits.insert("pkg/mod_a.py".to_string(), vec![1]);
-        let summary = build_coverage_summary(&dir, &hits, &["pkg".to_string()]);
-        assert_eq!(summary.files.len(), 1);
-        assert_eq!(summary.files[0].rel_path, "pkg/mod_a.py");
-        assert_eq!(summary.total_statements, 2);
-        assert_eq!(summary.covered_statements, 1);
-        assert!((summary.percent - 50.0).abs() < 1e-6);
-        assert!(resolve_cov_source_paths(&dir, &[".".to_string()]).is_none());
-        assert!(resolve_cov_source_paths(&dir, &["missing_pkg".to_string()]).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "coverage_tests.rs"]
+mod tests;

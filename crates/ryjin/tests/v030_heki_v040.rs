@@ -70,16 +70,12 @@ async def calc(
     let mut hits: FxHashMap<String, Vec<u32>> = FxHashMap::default();
     hits.insert(
         "pkg/mod.py".to_string(),
-        vec![1, 3, 4, 11, 13, 15, 17, 19, 21],
+        vec![1, 3, 4, 8, 11, 13, 15, 17, 19, 21],
     );
     let cfg = cov_config::ResolvedCovConfig {
         sources: vec!["pkg".to_string()],
-        omit: Vec::new(),
-        run_include: Vec::new(),
-        report_include: Vec::new(),
-        exclude_patterns: ryjin::cov_exclude::default_exclude_patterns(),
-        fail_under: None,
         branch_enabled: true,
+        ..Default::default()
     };
     let summary = coverage::analyze_coverage_with_branches(
         &repo.path,

@@ -1094,6 +1094,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             targets_are_explicit: eff_explicit,
             extra_ignores: &m.extra_ignores,
             cov_sources: &[],
+            cov_paths: &[],
             effective_backend,
             effective_inline_snapshot: member_inline_snap.as_deref(),
             eff_maxfail: rem_maxfail,

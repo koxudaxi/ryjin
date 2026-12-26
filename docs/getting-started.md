@@ -69,7 +69,7 @@ $ ryjin plan -n 4 --shard 1/4
 
 ## Coverage
 
-Enable `sys.monitoring` coverage (`COVERAGE_TOOL_ID = 4`) with `--cov`:
+Enable `sys.monitoring` coverage (`COVERAGE_TOOL_ID = 1`) with `--cov`:
 
 ```console
 $ ryjin -n auto --cov

@@ -16,6 +16,18 @@ pub const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     r#"if __name__ == ['"]__main__['"]:"#,
 ];
 
+pub const DEFAULT_PARTIAL_BRANCH_PATTERNS: &[&str] = &[
+    r"(?i)pragma: no\s*branch",
+    r"^\s*while (?:True|1|False|0)\s*:",
+];
+
+pub fn default_partial_branch_patterns() -> Vec<String> {
+    DEFAULT_PARTIAL_BRANCH_PATTERNS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 pub fn default_exclude_patterns() -> Vec<String> {
     DEFAULT_EXCLUDE_PATTERNS
         .iter()
@@ -720,6 +732,7 @@ struct BranchCtx<'a> {
     line_idx: &'a LineIndex,
     source: &'a str,
     matcher: &'a ExcludeMatcher,
+    no_branch_matcher: &'a ExcludeMatcher,
     dead_tc_lines: &'a FxHashSet<u32>,
     out: Vec<DecisionPoint>,
 }
@@ -728,6 +741,10 @@ impl BranchCtx<'_> {
     fn excluded(&self, s: u32, e: u32) -> bool {
         (!self.dead_tc_lines.is_empty() && (s..=e).all(|ln| self.dead_tc_lines.contains(&ln)))
             || range_is_excluded(self.line_idx, self.source, s, e, self.matcher)
+    }
+
+    fn no_branch(&self, s: u32, e: u32) -> bool {
+        range_is_excluded(self.line_idx, self.source, s, e, self.no_branch_matcher)
     }
 
     fn hdr_end(&self, first: Option<&Stmt>, start: u32, end: u32) -> u32 {
@@ -882,7 +899,8 @@ impl BranchCtx<'_> {
                 Stmt::If(i) => {
                     let hdr_end = self.hdr_end(i.body.first(), start_line, end_line);
                     let is_tc = matches!(&*i.test, Expr::Name(n) if n.id.as_str() == "TYPE_CHECKING")
-                        || matches!(&*i.test, Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING");
+                        || matches!(&*i.test, Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING")
+                        || self.dead_tc_lines.contains(&start_line);
                     if self.excluded(start_line, hdr_end) {
                         if is_tc {
                             for cl in &i.elif_else_clauses {
@@ -891,13 +909,15 @@ impl BranchCtx<'_> {
                         }
                         continue;
                     }
-                    self.push_if(
-                        start_line,
-                        hdr_end,
-                        &i.body,
-                        i.elif_else_clauses.first(),
-                        next_expected,
-                    );
+                    if !self.no_branch(start_line, hdr_end) {
+                        self.push_if(
+                            start_line,
+                            hdr_end,
+                            &i.body,
+                            i.elif_else_clauses.first(),
+                            next_expected,
+                        );
+                    }
                     self.collect(&i.body);
                     for (ci, cl) in i.elif_else_clauses.iter().enumerate() {
                         let cs = self.line_idx.line(cl.range().start().to_u32());
@@ -906,7 +926,7 @@ impl BranchCtx<'_> {
                         if self.excluded(cs, ch) {
                             continue;
                         }
-                        if cl.test.is_some() {
+                        if cl.test.is_some() && !self.no_branch(cs, ch) {
                             self.push_if(
                                 cs,
                                 ch,
@@ -921,7 +941,9 @@ impl BranchCtx<'_> {
                 Stmt::For(f) => {
                     let hdr_end = self.hdr_end(f.body.first(), start_line, end_line);
                     if !self.excluded(start_line, hdr_end) {
-                        self.push_loop(start_line, hdr_end, &f.body, &f.orelse, next_expected);
+                        if !self.no_branch(start_line, hdr_end) {
+                            self.push_loop(start_line, hdr_end, &f.body, &f.orelse, next_expected);
+                        }
                         self.collect(&f.body);
                         self.collect(&f.orelse);
                     }
@@ -929,7 +951,9 @@ impl BranchCtx<'_> {
                 Stmt::While(w) => {
                     let hdr_end = self.hdr_end(w.body.first(), start_line, end_line);
                     if !self.excluded(start_line, hdr_end) {
-                        if !matches!(&*w.test, Expr::BooleanLiteral(b) if b.value) {
+                        if !self.no_branch(start_line, hdr_end)
+                            && !matches!(&*w.test, Expr::BooleanLiteral(b) if b.value)
+                        {
                             self.push_loop(start_line, hdr_end, &w.body, &w.orelse, next_expected);
                         }
                         self.collect(&w.body);
@@ -977,6 +1001,7 @@ impl BranchCtx<'_> {
                     if self.excluded(start_line, hdr_end) {
                         continue;
                     }
+                    let skip_match_br = self.no_branch(start_line, hdr_end);
                     let mut targets = Vec::new();
                     let mut has_wildcard = false;
                     for case in &m.cases {
@@ -997,14 +1022,14 @@ impl BranchCtx<'_> {
                         }
                         self.collect(&case.body);
                     }
-                    if !has_wildcard && !targets.is_empty() {
+                    if !skip_match_br && !has_wildcard && !targets.is_empty() {
                         targets.push(BranchTarget::OutsideRange {
                             excl_start: start_line,
                             excl_end: end_line,
                             expected_line: next_expected,
                         });
                     }
-                    if targets.len() >= 2 {
+                    if !skip_match_br && targets.len() >= 2 {
                         self.out.push(DecisionPoint {
                             decision_line: start_line,
                             from_start: start_line,
@@ -1048,10 +1073,35 @@ pub fn evaluate_file_branches_with_dead_lines(
     dead_tc_lines: &FxHashSet<u32>,
     observed_arcs: &[(u32, i32)],
 ) -> FileBranchCoverage {
+    let partial = ExcludeMatcher::new(&default_partial_branch_patterns());
+    evaluate_file_branches_with_dead_lines_and_partial(
+        rel_path,
+        stmts,
+        line_idx,
+        source,
+        matcher,
+        &partial,
+        dead_tc_lines,
+        observed_arcs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_file_branches_with_dead_lines_and_partial(
+    rel_path: String,
+    stmts: &[Stmt],
+    line_idx: &LineIndex,
+    source: &str,
+    matcher: &ExcludeMatcher,
+    no_branch_matcher: &ExcludeMatcher,
+    dead_tc_lines: &FxHashSet<u32>,
+    observed_arcs: &[(u32, i32)],
+) -> FileBranchCoverage {
     let mut ctx = BranchCtx {
         line_idx,
         source,
         matcher,
+        no_branch_matcher,
         dead_tc_lines,
         out: Vec::new(),
     };
@@ -1118,62 +1168,5 @@ pub fn evaluate_file_branches_with_dead_lines(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_exclude_matcher_handles_standard_coverage_patterns() {
-        let m = ExcludeMatcher::default();
-        assert!(m.is_excluded("    x = 1  # pragma: no cover"));
-        assert!(m.is_excluded("    x = 1  # pragma: NO COVER"));
-        assert!(m.is_excluded("    x = 1  # pragma: nocover"));
-        assert!(m.is_excluded("if TYPE_CHECKING:"));
-        assert!(m.is_excluded("if typing.TYPE_CHECKING:"));
-        assert!(m.is_excluded("if t.TYPE_CHECKING:"));
-        assert!(m.is_excluded("@overload"));
-        assert!(m.is_excluded("@typing.overload"));
-        assert!(m.is_excluded("@t.overload"));
-        assert!(m.is_excluded("    raise NotImplementedError('todo')"));
-        assert!(m.is_excluded("    ...   "));
-        assert!(m.is_excluded(r#"if __name__ == "__main__":"#));
-        assert!(m.is_excluded("if __name__ == '__main__':"));
-        assert!(!m.is_excluded("    return x + 1"));
-        assert!(!m.is_excluded("def foo(): ..."));
-    }
-
-    #[test]
-    fn custom_regex_features_work() {
-        let m = ExcludeMatcher::new(&[
-            r"def __repr__".into(),
-            r"class .*\bProtocol\):".into(),
-            r"(?i)debug_only\d{1,3}".into(),
-            r"if [^0] == 1:".into(),
-        ]);
-        assert!(m.is_excluded("    def __repr__(self) -> str:"));
-        assert!(m.is_excluded("class Foo(typing.Protocol):"));
-        assert!(!m.is_excluded("class Foo(MyProtocol):"));
-        assert!(m.is_excluded("if DEBUG_ONLY42:"));
-        assert!(m.is_excluded("if 2 == 1:"));
-        assert!(!m.is_excluded("if 0 == 1:"));
-    }
-
-    #[test]
-    fn multiline_if_internal_header_arc_does_not_cover_false_branch() {
-        let src = "def f(x):\n    if (\n        x > 0\n        and x < 3\n    ):\n        return 1\n    return 2\n";
-        let parsed = heki_ast::parse_module(src).unwrap();
-        let li = LineIndex::from_source(src);
-        let matcher = ExcludeMatcher::default();
-        let cov = evaluate_file_branches(
-            "m.py".into(),
-            parsed.suite(),
-            &li,
-            src,
-            &matcher,
-            &[(3, 4), (4, 6)],
-        );
-        assert_eq!(cov.total_branches, 2);
-        assert_eq!(cov.covered_branches, 1);
-        assert_eq!(cov.partial_branches, 1);
-        assert_eq!(cov.missing_branches, vec![(2, 7)]);
-    }
-}
+#[path = "cov_exclude_tests.rs"]
+mod tests;
