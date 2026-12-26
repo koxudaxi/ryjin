@@ -1,0 +1,320 @@
+//! Shared single-suite execution pipeline used by both single-repository runs
+//! and isolated `[tool.uv.workspace]` member runs.
+
+use crate::cli::{RandomlySeed, RunConfig};
+use crate::daemon;
+use crate::lastfailed;
+use crate::prefetch;
+use crate::progress::ProgressRenderer;
+use crate::pure_opt;
+use crate::reports;
+use anyhow::{Result, bail};
+use rustc_hash::FxHashMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+pub fn resolve_effective_backend(backend: &str, subinterp_flag: bool) -> &'static str {
+    if subinterp_flag || backend == "subinterp" {
+        "subinterp"
+    } else if backend == "spawn" {
+        "spawn"
+    } else if backend == "fork" {
+        "fork"
+    } else {
+        "auto"
+    }
+}
+
+pub fn extract_cov_file_lines(resp: &Value) -> FxHashMap<String, Vec<u32>> {
+    let mut out = FxHashMap::default();
+    if let Some(obj) = resp["cov_file_lines"].as_object() {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                let lines: Vec<u32> = arr
+                    .iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect();
+                out.insert(k.clone(), lines);
+            }
+        }
+    }
+    out
+}
+
+pub fn extract_dyn_reach(resp: &Value) -> FxHashMap<String, Vec<String>> {
+    let mut out = FxHashMap::default();
+    if let Some(obj) = resp["dyn_reach"].as_object() {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                let tests: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                    .collect();
+                if !tests.is_empty() {
+                    out.insert(k.clone(), tests);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn persist_unit_durations(root: &Path, resp: &Value) {
+    let Some(obj) = resp["file_durations_ms"].as_object() else {
+        return;
+    };
+    if obj.is_empty() {
+        return;
+    }
+    let path = root.join(".ryjin_cache").join("durations_v1.json");
+    let mut merged: BTreeMap<String, f64> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for (k, v) in obj {
+        if let Some(ms) = v.as_f64() {
+            merged.insert(k.clone(), ms);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&merged) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+pub fn build_report_cases(resp: &Value) -> Vec<reports::TestCaseRecord> {
+    let parsed_cases: Vec<reports::TestCaseRecord> = resp
+        .get("test_cases")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let has_non_empty_failures = resp["failures"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    if parsed_cases.is_empty()
+        && (has_non_empty_failures
+            || resp["timed_out"].as_bool().unwrap_or(false)
+            || resp["collection_error"].as_bool().unwrap_or(false))
+    {
+        return reports::synthesize_fallback_cases(resp);
+    }
+    if !has_non_empty_failures {
+        return parsed_cases;
+    }
+    let mut combined = parsed_cases;
+    let mut remaining_represented: HashMap<String, usize> = HashMap::new();
+    for case in &combined {
+        if matches!(case.status.as_str(), "failed" | "error") {
+            *remaining_represented
+                .entry(case.node_id.clone())
+                .or_insert(0) += 1;
+        }
+    }
+    for fallback in reports::synthesize_fallback_cases(resp) {
+        if let Some(count) = remaining_represented.get_mut(&fallback.node_id)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        combined.push(fallback);
+    }
+    combined
+}
+
+pub struct SuiteRunInput<'a> {
+    pub root: &'a Path,
+    pub cfg: &'a RunConfig,
+    pub targets: &'a [String],
+    pub extra_ignores: &'a [String],
+    pub cov_sources: &'a [String],
+    pub effective_backend: &'a str,
+    pub effective_inline_snapshot: Option<&'a str>,
+    pub eff_maxfail: Option<usize>,
+    pub eff_lf: bool,
+    pub eff_ff: bool,
+    pub eff_lfnf: &'a str,
+    pub emit_test_cases: bool,
+    pub track_dyn_reach: bool,
+    pub cache_dir: &'a str,
+    pub prev_lastfailed: &'a BTreeSet<String>,
+    pub error_context: &'a str,
+}
+
+pub enum SuiteRunOutcome {
+    DeselectedByLastFailed,
+    PrunedAll {
+        total_test_files: usize,
+        pruned_by_kleene: usize,
+    },
+    Executed {
+        resp: Value,
+        plan_cache_hit: bool,
+    },
+}
+
+pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome> {
+    let cfg = input.cfg;
+    let mut targets = input.targets.to_vec();
+    let mut lf_active = false;
+    let mut lf_nodeids: Vec<String> = Vec::new();
+    if input.eff_lf {
+        match lastfailed::plan_last_failed(
+            input.root,
+            &targets,
+            input.prev_lastfailed,
+            input.eff_lfnf,
+        ) {
+            lastfailed::LastFailedPlan::DeselectAll => {
+                return Ok(SuiteRunOutcome::DeselectedByLastFailed);
+            }
+            lastfailed::LastFailedPlan::Selected {
+                target_files,
+                nodeids,
+            } => {
+                targets = target_files;
+                lf_nodeids = nodeids;
+                lf_active = true;
+            }
+            lastfailed::LastFailedPlan::RunAll => {}
+        }
+    } else if input.eff_ff {
+        lf_nodeids = input.prev_lastfailed.iter().cloned().collect();
+    }
+
+    let mut all_ignores = cfg.ignores.clone();
+    for ig in input.extra_ignores {
+        if !all_ignores.contains(ig) {
+            all_ignores.push(ig.clone());
+        }
+    }
+
+    let audit = pure_opt::audit_and_prune_test_files_with_ignores(
+        input.root,
+        &targets,
+        &all_ignores,
+        cfg.keyword.as_deref(),
+        cfg.markexpr.as_deref(),
+    );
+    if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
+        return Ok(SuiteRunOutcome::PrunedAll {
+            total_test_files: audit.total_test_files,
+            pruned_by_kleene: audit.pruned_by_kleene,
+        });
+    }
+    let effective_targets = if audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty()
+    {
+        audit.surviving_test_files
+    } else {
+        targets
+    };
+
+    let dispatched_backend =
+        if input.effective_backend == "auto" && audit.requires_process_isolation {
+            "fork-heki"
+        } else {
+            input.effective_backend
+        };
+    let seed_val = cfg.randomly_seed.as_ref().map(|s| match s {
+        RandomlySeed::Seed(v) => json!(v),
+        RandomlySeed::Last => json!("last"),
+        RandomlySeed::Default => json!("default"),
+    });
+    let shard_val = cfg.shard.map(|(m, n)| json!([m, n]));
+    let progress_enabled = cfg.progress.is_enabled(cfg.llm);
+
+    let mut req_payload = json!({
+        "cmd": "run",
+        "targets": effective_targets,
+        "keyword": cfg.keyword,
+        "markexpr": cfg.markexpr,
+        "workers": cfg.workers,
+        "backend": dispatched_backend,
+        "cov": cfg.cov,
+        "cov_sources": input.cov_sources,
+        "stream_progress": progress_enabled,
+        "track_dyn_reach": input.track_dyn_reach,
+        "ignores": all_ignores,
+        "override_ini": cfg.override_ini,
+        "warnings": cfg.warnings,
+        "zero_assert_files": audit.zero_assert_files,
+        "stateful_order_locked_files": audit.stateful_order_locked_files,
+        "inline_snapshot_mode": input.effective_inline_snapshot,
+        "has_empty_snapshot_call": audit.has_empty_snapshot_call,
+        "uses_inline_snapshot": audit.uses_inline_snapshot,
+        "has_async_tests": audit.has_async_tests,
+        "snapshot_update": cfg.snapshot_update,
+        "snapshot_warn_unused": cfg.snapshot_warn_unused,
+        "snapshot_details": cfg.snapshot_details,
+        "emit_test_cases": input.emit_test_cases,
+        "reruns": cfg.reruns,
+        "reruns_delay": cfg.reruns_delay,
+        "only_rerun": cfg.only_rerun,
+        "timeout_sec": cfg.timeout_sec,
+        "shard": shard_val,
+        "randomly_seed": seed_val,
+    });
+    req_payload["llm"] = json!(cfg.llm);
+    req_payload["llm_full_tb"] = json!(cfg.llm_full_tb);
+    req_payload["locals"] = json!(cfg.locals);
+    req_payload["probes"] = json!(cfg.probes);
+    req_payload["probe_vars"] = json!(cfg.probe_vars);
+    req_payload["max_hits"] = json!(cfg.max_hits);
+    req_payload["benchmark_disable"] = json!(cfg.benchmark_disable);
+    req_payload["benchmark_skip"] = json!(cfg.benchmark_skip);
+    req_payload["benchmark_only"] = json!(cfg.benchmark_only);
+    req_payload["maxfail"] = json!(input.eff_maxfail);
+    req_payload["expect_red"] = json!(cfg.expect_red);
+    req_payload["lf_active"] = json!(lf_active);
+    req_payload["ff_active"] = json!(input.eff_ff && !lf_active);
+    req_payload["lf_nodeids"] = json!(lf_nodeids);
+    req_payload["prev_lastfailed"] =
+        json!(input.prev_lastfailed.iter().cloned().collect::<Vec<_>>());
+    req_payload["capture_durations"] = json!(cfg.durations.is_some());
+    req_payload["durations_n"] = json!(cfg.durations);
+    req_payload["durations_min"] = json!(cfg.durations_min);
+
+    let py_override = cfg.python.as_deref();
+    let starting_daemon = !cfg.cold && !daemon::endpoint_for(input.root, py_override).exists();
+    let _prefetch = (cfg.cold || starting_daemon).then(|| {
+        prefetch::spawn_cold_page_cache_prefetch(input.root, py_override, &effective_targets)
+    });
+    let mut progress = ProgressRenderer::new(cfg.progress, cfg.llm, cfg.quiet);
+    progress.begin_startup(starting_daemon);
+    let resp_res = if cfg.cold {
+        daemon::run_cold_once_streaming(
+            input.root,
+            py_override,
+            &req_payload,
+            cfg.timeout_sec,
+            &mut |ev| progress.handle_event(ev),
+        )
+    } else {
+        daemon::ensure_daemon(input.root, py_override).and_then(|(ep, _, _)| {
+            daemon::send_rpc_endpoint_streaming(&ep, &req_payload, cfg.timeout_sec, &mut |ev| {
+                progress.handle_event(ev)
+            })
+        })
+    };
+    progress.finish();
+    drop(_prefetch);
+    let resp = resp_res?;
+    if !resp["ok"].as_bool().unwrap_or(false) {
+        bail!("{}: {resp}", input.error_context);
+    }
+    if !resp["timed_out"].as_bool().unwrap_or(false) {
+        lastfailed::save_lastfailed_from_response(
+            input.root,
+            input.cache_dir,
+            input.prev_lastfailed,
+            &resp,
+        )?;
+    }
+    let plan_cache_hit = resp["plan_cache_hit"].as_bool().unwrap_or(false);
+    Ok(SuiteRunOutcome::Executed {
+        resp,
+        plan_cache_hit,
+    })
+}

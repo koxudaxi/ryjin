@@ -74,6 +74,11 @@ pub struct RunConfig {
     pub cov_sources: Vec<String>,
     pub cov_reports: Vec<String>,
     pub cov_fail_under: Option<f64>,
+    pub diff_cov: Option<Option<String>>,
+    pub diff_cov_positional_candidate: Option<String>,
+    pub diff_cov_fail_under: Option<f64>,
+    pub durations: Option<usize>,
+    pub durations_min: f64,
     pub cold: bool,
     pub affected: Vec<PathBuf>,
     pub affected_from_git: bool,
@@ -87,10 +92,16 @@ pub struct RunConfig {
     pub reruns_delay: f64,
     pub only_rerun: Vec<String>,
     pub timeout_sec: Option<f64>,
+    pub maxfail: Option<usize>,
+    pub last_failed: bool,
+    pub failed_first: bool,
+    pub last_failed_no_failures: Option<String>,
+    pub cache_clear: bool,
     pub shard: Option<(usize, usize)>,
     pub randomly_seed: Option<RandomlySeed>,
     pub llm: bool,
     pub llm_full_tb: bool,
+    pub expect_red: bool,
     pub quiet: bool,
     pub progress: crate::progress::ProgressMode,
     pub locals: bool,
@@ -123,6 +134,11 @@ impl Default for RunConfig {
             cov_sources: Vec::new(),
             cov_reports: Vec::new(),
             cov_fail_under: None,
+            diff_cov: None,
+            diff_cov_positional_candidate: None,
+            diff_cov_fail_under: None,
+            durations: None,
+            durations_min: 0.005,
             cold: false,
             affected: Vec::new(),
             affected_from_git: false,
@@ -136,10 +152,16 @@ impl Default for RunConfig {
             reruns_delay: 0.0,
             only_rerun: Vec::new(),
             timeout_sec: None,
+            maxfail: None,
+            last_failed: false,
+            failed_first: false,
+            last_failed_no_failures: None,
+            cache_clear: false,
             shard: None,
             randomly_seed: None,
             llm: false,
             llm_full_tb: false,
+            expect_red: false,
             quiet: false,
             progress: crate::progress::ProgressMode::Auto,
             locals: false,
@@ -215,6 +237,21 @@ fn parse_randomly_seed(raw: &str) -> Result<RandomlySeed> {
     }
 }
 
+fn parse_maxfail(raw: &str) -> Result<usize> {
+    raw.trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --maxfail integer `{raw}`"))
+}
+
+fn parse_lfnf(raw: &str) -> Result<String> {
+    let v = raw.trim();
+    if matches!(v, "all" | "none") {
+        Ok(v.to_string())
+    } else {
+        bail!("invalid --last-failed-no-failures `{v}`: expected all or none");
+    }
+}
+
 fn is_passthrough_exact_flag(arg: &str) -> bool {
     matches!(
         arg,
@@ -228,10 +265,6 @@ fn is_passthrough_exact_flag(arg: &str) -> bool {
             | "--doctest-modules"
             | "--collect-only"
             | "--co"
-            | "--lf"
-            | "--last-failed"
-            | "--ff"
-            | "--failed-first"
             | "--nf"
             | "--new-first"
             | "--sw"
@@ -241,7 +274,6 @@ fn is_passthrough_exact_flag(arg: &str) -> bool {
             | "--setup-show"
             | "--setup-plan"
             | "--setup-only"
-            | "--cache-clear"
             | "--cache-show"
     ) || arg.starts_with("--pdbcls")
         || arg.starts_with("--doctest-")
@@ -263,6 +295,7 @@ fn is_ryjin_only_flag_with_value(arg: &str) -> bool {
             | "--max-hits"
             | "--ctrf"
             | "--progress"
+            | "--diff-cov-fail-under"
     )
 }
 
@@ -273,6 +306,7 @@ fn is_ryjin_only_bool_flag(arg: &str) -> bool {
             | "--subinterp"
             | "--llm"
             | "--llm-full-tb"
+            | "--expect-red"
             | "--locals"
             | "--snapshot-update"
             | "--no-progress"
@@ -287,7 +321,23 @@ pub fn strip_ryjin_flags_for_passthrough(
     Option<PathBuf>,
     Vec<String>,
 ) {
-    let mut root_override = None;
+    let mut root_override: Option<PathBuf> = None;
+    let mut scan = 0usize;
+    while scan < raw.len() {
+        let tok = &raw[scan];
+        if tok == "--" {
+            break;
+        }
+        if tok == "--root" && scan + 1 < raw.len() {
+            root_override = Some(PathBuf::from(&raw[scan + 1]));
+            scan += 2;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--root=") {
+            root_override = Some(PathBuf::from(v));
+        }
+        scan += 1;
+    }
     let mut python = None;
     let mut jb_runner_script = None;
     let mut out = Vec::with_capacity(raw.len());
@@ -318,6 +368,23 @@ pub fn strip_ryjin_flags_for_passthrough(
             i += 1;
             continue;
         }
+        if arg == "--diff-cov" {
+            i += 1;
+            if i < raw.len() && !raw[i].starts_with('-') {
+                let cand = &raw[i];
+                let exists_at_root = root_override
+                    .as_ref()
+                    .is_some_and(|r| r.join(cand).exists());
+                let is_path_like = exists_at_root
+                    || std::path::Path::new(cand).exists()
+                    || cand.ends_with(".py")
+                    || cand.contains("::");
+                if !is_path_like {
+                    i += 1;
+                }
+            }
+            continue;
+        }
         if is_ryjin_only_bool_flag(arg) {
             i += 1;
             continue;
@@ -336,6 +403,8 @@ pub fn strip_ryjin_flags_for_passthrough(
             || arg.starts_with("--max-hits=")
             || arg.starts_with("--ctrf=")
             || arg.starts_with("--progress=")
+            || arg.starts_with("--diff-cov=")
+            || arg.starts_with("--diff-cov-fail-under=")
         {
             i += 1;
             continue;
@@ -380,17 +449,32 @@ fn is_benign_pytest_flag(arg: &str) -> bool {
             | "--verbose"
             | "--strict-markers"
             | "--strict-config"
-            | "-x"
-            | "--exitfirst"
             | "--no-header"
             | "--no-summary"
     ) || arg.starts_with("--color=")
-        || arg.starts_with("--maxfail=")
         || arg.starts_with("--tb=")
-        || arg.starts_with("--durations=")
-        || arg.starts_with("--durations-min=")
         || arg.starts_with("--show-capture=")
         || (arg.starts_with("-r") && arg.len() >= 2 && arg.len() <= 8)
+}
+
+fn build_passthrough_mode(raw: &[String]) -> Result<RunMode> {
+    if raw
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--expect-red")
+    {
+        bail!(
+            "--expect-red is not supported with pytest passthrough flags (such as --pdb, -s, or --inline-snapshot=review)"
+        );
+    }
+    let (root_override, python, jb_runner_script, pytest_args) =
+        strip_ryjin_flags_for_passthrough(raw);
+    Ok(RunMode::Passthrough {
+        root_override,
+        python,
+        pytest_args,
+        jb_runner_script,
+    })
 }
 
 pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
@@ -408,6 +492,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
     let mut splits: Option<usize> = None;
     let mut group: Option<usize> = None;
     let mut after_double_dash = false;
+    let mut affected_awaiting_files = false;
     let mut i = 0usize;
 
     while i < raw.len() {
@@ -423,24 +508,10 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             continue;
         }
         if arg.ends_with("_jb_pytest_runner.py") || is_passthrough_exact_flag(arg) {
-            let (root_override, python, jb_runner_script, pytest_args) =
-                strip_ryjin_flags_for_passthrough(raw);
-            return Ok(RunMode::Passthrough {
-                root_override,
-                python,
-                pytest_args,
-                jb_runner_script,
-            });
+            return build_passthrough_mode(raw);
         }
         if arg == "-p" || arg.starts_with("-p=") {
-            let (root_override, python, jb_runner_script, pytest_args) =
-                strip_ryjin_flags_for_passthrough(raw);
-            return Ok(RunMode::Passthrough {
-                root_override,
-                python,
-                pytest_args,
-                jb_runner_script,
-            });
+            return build_passthrough_mode(raw);
         }
 
         match arg {
@@ -460,14 +531,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             "--inline-snapshot" => {
                 let v = next_value(raw, &mut i, arg)?;
                 if v.split(',').any(|m| m.trim() == "review") {
-                    let (root_override, python, jb_runner_script, pytest_args) =
-                        strip_ryjin_flags_for_passthrough(raw);
-                    return Ok(RunMode::Passthrough {
-                        root_override,
-                        python,
-                        pytest_args,
-                        jb_runner_script,
-                    });
+                    return build_passthrough_mode(raw);
                 }
                 cfg.inline_snapshot = Some(v.to_string());
             }
@@ -520,6 +584,47 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     .map_err(|_| anyhow::anyhow!("invalid --cov-fail-under percentage"))?;
                 cfg.cov_fail_under = Some(v);
             }
+            "--diff-cov" => {
+                cfg.cov = true;
+                if cfg.diff_cov.is_none() {
+                    cfg.diff_cov = Some(None);
+                }
+                if i + 1 < raw.len() && !raw[i + 1].starts_with('-') {
+                    i += 1;
+                    cfg.diff_cov_positional_candidate = Some(raw[i].clone());
+                }
+            }
+            "--diff-cov-fail-under" => {
+                cfg.cov = true;
+                if cfg.diff_cov.is_none() {
+                    cfg.diff_cov = Some(None);
+                }
+                let v: f64 = next_value(raw, &mut i, arg)?
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --diff-cov-fail-under percentage"))?;
+                if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+                    bail!("--diff-cov-fail-under must be a finite percentage in [0, 100]");
+                }
+                cfg.diff_cov_fail_under = Some(v);
+            }
+            "--durations" => {
+                let raw_val = next_value(raw, &mut i, arg)?;
+                cfg.durations = Some(
+                    raw_val
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --durations integer `{raw_val}`"))?,
+                );
+            }
+            "--durations-min" => {
+                let raw_val = next_value(raw, &mut i, arg)?;
+                let v: f64 = raw_val
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --durations-min `{raw_val}`"))?;
+                if !v.is_finite() || v < 0.0 {
+                    bail!("--durations-min must be a non-negative finite number of seconds");
+                }
+                cfg.durations_min = v;
+            }
             "--timeout" => {
                 let v: f64 = next_value(raw, &mut i, arg)?
                     .parse()
@@ -529,6 +634,14 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 }
                 cfg.timeout_sec = Some(v);
             }
+            "-x" | "--exitfirst" => cfg.maxfail = Some(1),
+            "--maxfail" => cfg.maxfail = Some(parse_maxfail(next_value(raw, &mut i, arg)?)?),
+            "--lf" | "--last-failed" => cfg.last_failed = true,
+            "--ff" | "--failed-first" => cfg.failed_first = true,
+            "--lfnf" | "--last-failed-no-failures" => {
+                cfg.last_failed_no_failures = Some(parse_lfnf(next_value(raw, &mut i, arg)?)?);
+            }
+            "--cache-clear" => cfg.cache_clear = true,
             "--shard" => cfg.shard = Some(parse_shard(next_value(raw, &mut i, arg)?)?),
             "--splits" => {
                 let n: usize = next_value(raw, &mut i, arg)?
@@ -556,6 +669,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 cfg.llm = true;
                 cfg.llm_full_tb = true;
             }
+            "--expect-red" => cfg.expect_red = true,
             "-q" | "--quiet" => cfg.quiet = true,
             "--no-progress" => cfg.progress = crate::progress::ProgressMode::Never,
             "--progress" => {
@@ -600,6 +714,9 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 }
                 if cfg.affected.len() == start {
                     cfg.affected_from_git = true;
+                    affected_awaiting_files = true;
+                } else {
+                    affected_awaiting_files = false;
                 }
             }
             _ => {
@@ -628,14 +745,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     cfg.backend = v.to_string();
                 } else if let Some(v) = arg.strip_prefix("--inline-snapshot=") {
                     if v.split(',').any(|m| m.trim() == "review") {
-                        let (root_override, python, jb_runner_script, pytest_args) =
-                            strip_ryjin_flags_for_passthrough(raw);
-                        return Ok(RunMode::Passthrough {
-                            root_override,
-                            python,
-                            pytest_args,
-                            jb_runner_script,
-                        });
+                        return build_passthrough_mode(raw);
                     }
                     cfg.inline_snapshot = Some(v.to_string());
                 } else if let Some(v) = arg
@@ -673,6 +783,34 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                         .parse()
                         .map_err(|_| anyhow::anyhow!("invalid --cov-fail-under `{v}`"))?;
                     cfg.cov_fail_under = Some(pct);
+                } else if let Some(v) = arg.strip_prefix("--diff-cov=") {
+                    cfg.cov = true;
+                    cfg.diff_cov = Some((!v.trim().is_empty()).then(|| v.trim().to_string()));
+                } else if let Some(v) = arg.strip_prefix("--diff-cov-fail-under=") {
+                    cfg.cov = true;
+                    if cfg.diff_cov.is_none() {
+                        cfg.diff_cov = Some(None);
+                    }
+                    let pct: f64 = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --diff-cov-fail-under `{v}`"))?;
+                    if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                        bail!("--diff-cov-fail-under must be a finite percentage in [0, 100]");
+                    }
+                    cfg.diff_cov_fail_under = Some(pct);
+                } else if let Some(v) = arg.strip_prefix("--durations=") {
+                    cfg.durations = Some(
+                        v.parse()
+                            .map_err(|_| anyhow::anyhow!("invalid --durations `{v}`"))?,
+                    );
+                } else if let Some(v) = arg.strip_prefix("--durations-min=") {
+                    let secs: f64 = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --durations-min `{v}`"))?;
+                    if !secs.is_finite() || secs < 0.0 {
+                        bail!("--durations-min must be a non-negative finite number of seconds");
+                    }
+                    cfg.durations_min = secs;
                 } else if let Some(v) = arg.strip_prefix("--timeout=") {
                     let secs: f64 = v
                         .parse()
@@ -681,6 +819,13 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                         bail!("--timeout must be a positive finite number of seconds");
                     }
                     cfg.timeout_sec = Some(secs);
+                } else if let Some(v) = arg.strip_prefix("--maxfail=") {
+                    cfg.maxfail = Some(parse_maxfail(v)?);
+                } else if let Some(v) = arg
+                    .strip_prefix("--lfnf=")
+                    .or_else(|| arg.strip_prefix("--last-failed-no-failures="))
+                {
+                    cfg.last_failed_no_failures = Some(parse_lfnf(v)?);
                 } else if let Some(v) = arg.strip_prefix("--shard=") {
                     cfg.shard = Some(parse_shard(v)?);
                 } else if let Some(v) = arg.strip_prefix("--splits=") {
@@ -740,14 +885,10 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     // Accepted natively without triggering passthrough.
                 } else if arg.starts_with('-') {
                     // Unknown third-party pytest flag: forward transparently to single-process pytest.
-                    let (root_override, python, jb_runner_script, pytest_args) =
-                        strip_ryjin_flags_for_passthrough(raw);
-                    return Ok(RunMode::Passthrough {
-                        root_override,
-                        python,
-                        pytest_args,
-                        jb_runner_script,
-                    });
+                    return build_passthrough_mode(raw);
+                } else if affected_awaiting_files {
+                    cfg.affected.push(PathBuf::from(arg));
+                    cfg.affected_from_git = false;
                 } else {
                     cfg.paths.push(arg.to_string());
                 }
@@ -801,12 +942,23 @@ pub fn print_run_help() {
                --cov[=SRC]              Enable sys.monitoring coverage\n\
                --cov-report <SPEC>      term | term-missing | xml[:PATH] | lcov[:PATH] | json[:PATH]\n\
                --cov-fail-under <PCT>   Fail when total coverage is below PCT\n\
+               --diff-cov [REF]         Report coverage of changed executable lines (git diff)\n\
+               --diff-cov-fail-under <P> Fail when diff coverage is below P%\n\
+               --durations <N>          Show N slowest setup/call/teardown durations (0=all)\n\
+               --durations-min <SEC>    Minimal duration in seconds for --durations (default: 0.005)\n\
                --timeout <SEC>          Hard wall-clock execution timeout\n\
+           -x, --exitfirst              Exit instantly on first error or failed test\n\
+               --maxfail <N>            Exit after first N failures or errors (0 disables)\n\
+               --lf, --last-failed      Rerun only the tests that failed at the last run\n\
+               --ff, --failed-first     Run failed tests first, then the remaining tests\n\
+               --lfnf <all|none>        Action when no tests failed previously (alias: --last-failed-no-failures)\n\
+               --cache-clear            Remove all cache contents at start of test run\n\
                --shard <M/N>            Run 1-indexed shard M of N (duration-weighted)\n\
                --splits <N> --group <M> pytest-split compatible alias for --shard M/N\n\
                --randomly-seed <SEED>   Deterministic shuffle preserving stateful module order\n\
                --llm                    Compact JSONL with 1st-party frame elision and redaction\n\
                --llm-full-tb            Include full tracebacks in --llm mode\n\
+               --expect-red             Validate failing TDD test (exit 0 only on valid_red)\n\
                --locals                 Capture failure frame locals with zero re-execution\n\
                --probe <TARGET>         One-shot sys.monitoring probe (module:qualname or file.py:line)\n\
                --vars <CSV>             Limit --probe locals to listed variable names\n\
@@ -820,223 +972,5 @@ pub fn print_run_help() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_argv_routes_omitted_run_and_preserves_subcommands() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert_eq!(normalize_argv(s(&["ryjin"])), s(&["ryjin", "run"]));
-        assert_eq!(
-            normalize_argv(s(&["ryjin", "-k", "foo"])),
-            s(&["ryjin", "run", "-k", "foo"])
-        );
-        assert_eq!(
-            normalize_argv(s(&["ryjin", "--root", "/repo", "tests/"])),
-            s(&["ryjin", "--root", "/repo", "run", "tests/"])
-        );
-        assert_eq!(
-            normalize_argv(s(&["ryjin", "collect", "tests/"])),
-            s(&["ryjin", "collect", "tests/"])
-        );
-        assert_eq!(
-            normalize_argv(s(&["ryjin", "doctor", "--json"])),
-            s(&["ryjin", "doctor", "--json"])
-        );
-        assert_eq!(
-            normalize_argv(s(&["ryjin", "--version"])),
-            s(&["ryjin", "--version"])
-        );
-    }
-
-    #[test]
-    fn parse_run_args_detects_passthrough_flags_and_ide_runners() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        for case in [
-            vec!["--pdb", "tests/"],
-            vec!["-s", "-k", "foo"],
-            vec!["--capture=no"],
-            vec!["-p", "vscode_pytest", "tests/"],
-            vec!["/opt/pycharm/_jb_pytest_runner.py", "tests/test_a.py"],
-            vec!["--unknown-plugin-flag", "tests/"],
-        ] {
-            let mode = parse_run_args(&s(&case)).unwrap();
-            assert!(
-                matches!(mode, RunMode::Passthrough { .. }),
-                "expected passthrough for {case:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_run_args_handles_native_v010_flags() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        let mode = parse_run_args(&s(&[
-            "-n",
-            "auto",
-            "--cov",
-            "--cov-report=term-missing",
-            "--cov-report=xml:out.xml",
-            "--cov-fail-under",
-            "80",
-            "--timeout",
-            "2.5",
-            "--splits",
-            "4",
-            "--group",
-            "2",
-            "--randomly-seed",
-            "42",
-            "--llm",
-            "--locals",
-            "--probe",
-            "pkg.mod:fn",
-            "--vars",
-            "x,y",
-            "--max-hits",
-            "3",
-            "tests/",
-        ]))
-        .unwrap();
-        let RunMode::Native(cfg) = mode else {
-            panic!("expected native mode");
-        };
-        assert!(cfg.workers >= 1);
-        assert!(cfg.cov);
-        assert_eq!(cfg.cov_reports, vec!["term-missing", "xml:out.xml"]);
-        assert_eq!(cfg.cov_fail_under, Some(80.0));
-        assert_eq!(cfg.timeout_sec, Some(2.5));
-        assert_eq!(cfg.shard, Some((2, 4)));
-        assert_eq!(cfg.randomly_seed, Some(RandomlySeed::Seed(42)));
-        assert!(cfg.llm && cfg.locals);
-        assert_eq!(cfg.probes, vec!["pkg.mod:fn"]);
-        assert_eq!(cfg.probe_vars, vec!["x", "y"]);
-        assert_eq!(cfg.max_hits, 3);
-        assert_eq!(cfg.paths, vec!["tests/"]);
-    }
-
-    #[test]
-    fn parse_run_args_handles_report_rerun_and_snapshot_flags() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        let mode = parse_run_args(&s(&[
-            "--junitxml",
-            "reports/junit.xml",
-            "--ctrf=reports/ctrf.json",
-            "--reruns",
-            "2",
-            "--reruns-delay=0.25",
-            "--only-rerun",
-            "TimeoutError",
-            "--only-rerun=ConnectionReset",
-            "--snapshot-warn-unused",
-            "--snapshot-details",
-            "tests/",
-        ]))
-        .unwrap();
-        let RunMode::Native(cfg) = mode else {
-            panic!("expected native mode");
-        };
-        assert_eq!(cfg.junitxml, Some(PathBuf::from("reports/junit.xml")));
-        assert_eq!(cfg.ctrf, Some(PathBuf::from("reports/ctrf.json")));
-        assert_eq!(cfg.reruns, 2);
-        assert_eq!(cfg.reruns_delay, 0.25);
-        assert_eq!(cfg.only_rerun, vec!["TimeoutError", "ConnectionReset"]);
-        assert!(cfg.snapshot_warn_unused);
-        assert!(cfg.snapshot_details);
-
-        let eq_mode = parse_run_args(&s(&[
-            "--junit-xml=alt.xml",
-            "--ctrf",
-            "alt.json",
-            "--reruns=3",
-            "--reruns-delay",
-            "0",
-        ]))
-        .unwrap();
-        let RunMode::Native(eq_cfg) = eq_mode else {
-            panic!("expected native mode");
-        };
-        assert_eq!(eq_cfg.junitxml, Some(PathBuf::from("alt.xml")));
-        assert_eq!(eq_cfg.ctrf, Some(PathBuf::from("alt.json")));
-        assert_eq!(eq_cfg.reruns, 3);
-        assert_eq!(eq_cfg.reruns_delay, 0.0);
-    }
-
-    #[test]
-    fn parse_run_args_strips_ctrf_and_keeps_junitxml_on_passthrough() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        let mode = parse_run_args(&s(&[
-            "--pdb",
-            "--junitxml=out.xml",
-            "--ctrf",
-            "out.json",
-            "--ctrf=other.json",
-            "tests/",
-        ]))
-        .unwrap();
-        let RunMode::Passthrough { pytest_args, .. } = mode else {
-            panic!("expected passthrough mode");
-        };
-        assert!(pytest_args.contains(&"--junitxml=out.xml".to_string()));
-        assert!(!pytest_args.iter().any(|a| a.starts_with("--ctrf")));
-        assert!(!pytest_args.contains(&"out.json".to_string()));
-    }
-
-    #[test]
-    fn parse_run_args_rejects_invalid_rerun_flags() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        for bad in [
-            vec!["--reruns", "abc"],
-            vec!["--reruns=-1"],
-            vec!["--reruns-delay", "-0.5"],
-            vec!["--reruns-delay=NaN"],
-            vec!["--reruns-delay", "inf"],
-        ] {
-            assert!(
-                parse_run_args(&s(&bad)).is_err(),
-                "expected error for {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_run_args_handles_progress_quiet_and_default_workers() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert!(RunConfig::default().workers >= 1);
-
-        let RunMode::Native(cfg) = parse_run_args(&s(&["-q", "--progress=always"])).unwrap() else {
-            panic!("expected native mode");
-        };
-        assert!(cfg.quiet);
-        assert_eq!(cfg.progress, crate::progress::ProgressMode::Always);
-
-        let RunMode::Native(cfg_no) = parse_run_args(&s(&["--no-progress"])).unwrap() else {
-            panic!("expected native mode");
-        };
-        assert_eq!(cfg_no.progress, crate::progress::ProgressMode::Never);
-
-        let RunMode::Native(cfg_sep) = parse_run_args(&s(&["--progress", "never"])).unwrap() else {
-            panic!("expected native mode");
-        };
-        assert_eq!(cfg_sep.progress, crate::progress::ProgressMode::Never);
-
-        assert!(parse_run_args(&s(&["--progress=bogus"])).is_err());
-
-        let RunMode::Passthrough { pytest_args, .. } = parse_run_args(&s(&[
-            "--pdb",
-            "--progress",
-            "always",
-            "--progress=never",
-            "--no-progress",
-            "-q",
-            "tests/",
-        ]))
-        .unwrap() else {
-            panic!("expected passthrough mode");
-        };
-        assert!(pytest_args.contains(&"-q".to_string()));
-        assert!(!pytest_args.iter().any(|a| a.starts_with("--progress")));
-        assert!(!pytest_args.contains(&"--no-progress".to_string()));
-        assert!(!pytest_args.contains(&"always".to_string()));
-    }
-}
+#[path = "cli_tests.rs"]
+mod tests;

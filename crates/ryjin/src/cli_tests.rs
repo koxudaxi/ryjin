@@ -1,0 +1,423 @@
+use super::*;
+
+#[test]
+fn normalize_argv_routes_omitted_run_and_preserves_subcommands() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    assert_eq!(normalize_argv(s(&["ryjin"])), s(&["ryjin", "run"]));
+    assert_eq!(
+        normalize_argv(s(&["ryjin", "-k", "foo"])),
+        s(&["ryjin", "run", "-k", "foo"])
+    );
+    assert_eq!(
+        normalize_argv(s(&["ryjin", "--root", "/repo", "tests/"])),
+        s(&["ryjin", "--root", "/repo", "run", "tests/"])
+    );
+    assert_eq!(
+        normalize_argv(s(&["ryjin", "collect", "tests/"])),
+        s(&["ryjin", "collect", "tests/"])
+    );
+    assert_eq!(
+        normalize_argv(s(&["ryjin", "doctor", "--json"])),
+        s(&["ryjin", "doctor", "--json"])
+    );
+    assert_eq!(
+        normalize_argv(s(&["ryjin", "--version"])),
+        s(&["ryjin", "--version"])
+    );
+}
+
+#[test]
+fn parse_run_args_detects_passthrough_flags_and_ide_runners() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    for case in [
+        vec!["--pdb", "tests/"],
+        vec!["-s", "-k", "foo"],
+        vec!["--capture=no"],
+        vec!["-p", "vscode_pytest", "tests/"],
+        vec!["/opt/pycharm/_jb_pytest_runner.py", "tests/test_a.py"],
+        vec!["--unknown-plugin-flag", "tests/"],
+    ] {
+        let mode = parse_run_args(&s(&case)).unwrap();
+        assert!(
+            matches!(mode, RunMode::Passthrough { .. }),
+            "expected passthrough for {case:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_run_args_handles_native_v010_flags() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let mode = parse_run_args(&s(&[
+        "-n",
+        "auto",
+        "--cov",
+        "--cov-report=term-missing",
+        "--cov-report=xml:out.xml",
+        "--cov-fail-under",
+        "80",
+        "--timeout",
+        "2.5",
+        "--splits",
+        "4",
+        "--group",
+        "2",
+        "--randomly-seed",
+        "42",
+        "--llm",
+        "--locals",
+        "--probe",
+        "pkg.mod:fn",
+        "--vars",
+        "x,y",
+        "--max-hits",
+        "3",
+        "tests/",
+    ]))
+    .unwrap();
+    let RunMode::Native(cfg) = mode else {
+        panic!("expected native mode");
+    };
+    assert!(cfg.workers >= 1);
+    assert!(cfg.cov);
+    assert_eq!(cfg.cov_reports, vec!["term-missing", "xml:out.xml"]);
+    assert_eq!(cfg.cov_fail_under, Some(80.0));
+    assert_eq!(cfg.timeout_sec, Some(2.5));
+    assert_eq!(cfg.shard, Some((2, 4)));
+    assert_eq!(cfg.randomly_seed, Some(RandomlySeed::Seed(42)));
+    assert!(cfg.llm && cfg.locals);
+    assert_eq!(cfg.probes, vec!["pkg.mod:fn"]);
+    assert_eq!(cfg.probe_vars, vec!["x", "y"]);
+    assert_eq!(cfg.max_hits, 3);
+    assert_eq!(cfg.paths, vec!["tests/"]);
+}
+
+#[test]
+fn parse_run_args_handles_report_rerun_and_snapshot_flags() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let mode = parse_run_args(&s(&[
+        "--junitxml",
+        "reports/junit.xml",
+        "--ctrf=reports/ctrf.json",
+        "--reruns",
+        "2",
+        "--reruns-delay=0.25",
+        "--only-rerun",
+        "TimeoutError",
+        "--only-rerun=ConnectionReset",
+        "--snapshot-warn-unused",
+        "--snapshot-details",
+        "tests/",
+    ]))
+    .unwrap();
+    let RunMode::Native(cfg) = mode else {
+        panic!("expected native mode");
+    };
+    assert_eq!(cfg.junitxml, Some(PathBuf::from("reports/junit.xml")));
+    assert_eq!(cfg.ctrf, Some(PathBuf::from("reports/ctrf.json")));
+    assert_eq!(cfg.reruns, 2);
+    assert_eq!(cfg.reruns_delay, 0.25);
+    assert_eq!(cfg.only_rerun, vec!["TimeoutError", "ConnectionReset"]);
+    assert!(cfg.snapshot_warn_unused);
+    assert!(cfg.snapshot_details);
+
+    let eq_mode = parse_run_args(&s(&[
+        "--junit-xml=alt.xml",
+        "--ctrf",
+        "alt.json",
+        "--reruns=3",
+        "--reruns-delay",
+        "0",
+    ]))
+    .unwrap();
+    let RunMode::Native(eq_cfg) = eq_mode else {
+        panic!("expected native mode");
+    };
+    assert_eq!(eq_cfg.junitxml, Some(PathBuf::from("alt.xml")));
+    assert_eq!(eq_cfg.ctrf, Some(PathBuf::from("alt.json")));
+    assert_eq!(eq_cfg.reruns, 3);
+    assert_eq!(eq_cfg.reruns_delay, 0.0);
+}
+
+#[test]
+fn parse_run_args_strips_ctrf_and_keeps_junitxml_on_passthrough() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let mode = parse_run_args(&s(&[
+        "--pdb",
+        "--junitxml=out.xml",
+        "--ctrf",
+        "out.json",
+        "--ctrf=other.json",
+        "tests/",
+    ]))
+    .unwrap();
+    let RunMode::Passthrough { pytest_args, .. } = mode else {
+        panic!("expected passthrough mode");
+    };
+    assert!(pytest_args.contains(&"--junitxml=out.xml".to_string()));
+    assert!(!pytest_args.iter().any(|a| a.starts_with("--ctrf")));
+    assert!(!pytest_args.contains(&"out.json".to_string()));
+}
+
+#[test]
+fn parse_run_args_rejects_invalid_rerun_flags() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    for bad in [
+        vec!["--reruns", "abc"],
+        vec!["--reruns=-1"],
+        vec!["--reruns-delay", "-0.5"],
+        vec!["--reruns-delay=NaN"],
+        vec!["--reruns-delay", "inf"],
+    ] {
+        assert!(
+            parse_run_args(&s(&bad)).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_run_args_handles_progress_quiet_and_default_workers() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    assert!(RunConfig::default().workers >= 1);
+
+    let RunMode::Native(cfg) = parse_run_args(&s(&["-q", "--progress=always"])).unwrap() else {
+        panic!("expected native mode");
+    };
+    assert!(cfg.quiet);
+    assert_eq!(cfg.progress, crate::progress::ProgressMode::Always);
+
+    let RunMode::Native(cfg_no) = parse_run_args(&s(&["--no-progress"])).unwrap() else {
+        panic!("expected native mode");
+    };
+    assert_eq!(cfg_no.progress, crate::progress::ProgressMode::Never);
+
+    let RunMode::Native(cfg_sep) = parse_run_args(&s(&["--progress", "never"])).unwrap() else {
+        panic!("expected native mode");
+    };
+    assert_eq!(cfg_sep.progress, crate::progress::ProgressMode::Never);
+
+    assert!(parse_run_args(&s(&["--progress=bogus"])).is_err());
+
+    let RunMode::Passthrough { pytest_args, .. } = parse_run_args(&s(&[
+        "--pdb",
+        "--progress",
+        "always",
+        "--progress=never",
+        "--no-progress",
+        "-q",
+        "tests/",
+    ]))
+    .unwrap() else {
+        panic!("expected passthrough mode");
+    };
+    assert!(pytest_args.contains(&"-q".to_string()));
+    assert!(!pytest_args.iter().any(|a| a.starts_with("--progress")));
+    assert!(!pytest_args.contains(&"--no-progress".to_string()));
+    assert!(!pytest_args.contains(&"always".to_string()));
+}
+
+#[test]
+fn parse_run_args_handles_maxfail_lastfailed_and_cache_clear() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let RunMode::Native(c1) = parse_run_args(&s(&[
+        "-x",
+        "--lf",
+        "--ff",
+        "--lfnf=none",
+        "--cache-clear",
+        "tests/",
+    ]))
+    .unwrap() else {
+        panic!("expected native");
+    };
+    assert_eq!(c1.maxfail, Some(1));
+    assert!(c1.last_failed && c1.failed_first && c1.cache_clear);
+    assert_eq!(c1.last_failed_no_failures.as_deref(), Some("none"));
+
+    let RunMode::Native(c2) = parse_run_args(&s(&[
+        "--exitfirst",
+        "--maxfail=0",
+        "--last-failed",
+        "--failed-first",
+        "--lfnf",
+        "all",
+    ]))
+    .unwrap() else {
+        panic!("expected native");
+    };
+    assert_eq!(c2.maxfail, Some(0));
+    assert!(c2.last_failed && c2.failed_first);
+    assert_eq!(c2.last_failed_no_failures.as_deref(), Some("all"));
+
+    let RunMode::Native(c3) =
+        parse_run_args(&s(&["--maxfail", "2", "--last-failed-no-failures=none"])).unwrap()
+    else {
+        panic!("expected native");
+    };
+    assert_eq!(c3.maxfail, Some(2));
+    assert_eq!(c3.last_failed_no_failures.as_deref(), Some("none"));
+
+    for bad in [
+        vec!["--maxfail", "-1"],
+        vec!["--maxfail=abc"],
+        vec!["--maxfail=1.5"],
+        vec!["--maxfail"],
+        vec!["--lfnf=maybe"],
+        vec!["--last-failed-no-failures", "skip"],
+        vec!["--lfnf"],
+    ] {
+        assert!(
+            parse_run_args(&s(&bad)).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+
+    let RunMode::Passthrough { pytest_args, .. } = parse_run_args(&s(&[
+        "--pdb",
+        "-x",
+        "--exitfirst",
+        "--maxfail=3",
+        "--lf",
+        "--ff",
+        "--lfnf=none",
+        "--last-failed-no-failures",
+        "all",
+        "--cache-clear",
+        "tests/",
+    ]))
+    .unwrap() else {
+        panic!("expected passthrough");
+    };
+    for kept in [
+        "-x",
+        "--exitfirst",
+        "--maxfail=3",
+        "--lf",
+        "--ff",
+        "--lfnf=none",
+        "--last-failed-no-failures",
+        "all",
+        "--cache-clear",
+    ] {
+        assert!(pytest_args.contains(&kept.to_string()), "missing {kept}");
+    }
+}
+
+#[test]
+fn parse_run_args_handles_diff_cov_and_durations() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+    let RunMode::Native(c1) = parse_run_args(&s(&[
+        "--diff-cov",
+        "--diff-cov-fail-under=85.5",
+        "--durations",
+        "5",
+        "--durations-min=0.01",
+    ]))
+    .unwrap() else {
+        panic!("expected native");
+    };
+    assert!(c1.cov);
+    assert_eq!(c1.diff_cov, Some(None));
+    assert_eq!(c1.diff_cov_fail_under, Some(85.5));
+    assert_eq!(c1.durations, Some(5));
+    assert!((c1.durations_min - 0.01).abs() < 1e-9);
+
+    let RunMode::Native(c2) = parse_run_args(&s(&[
+        "--diff-cov=origin/main",
+        "--diff-cov-fail-under",
+        "90",
+        "--durations=0",
+        "--durations-min",
+        "0",
+    ]))
+    .unwrap() else {
+        panic!("expected native");
+    };
+    assert!(c2.cov);
+    assert_eq!(c2.diff_cov, Some(Some("origin/main".to_string())));
+    assert_eq!(c2.diff_cov_fail_under, Some(90.0));
+    assert_eq!(c2.durations, Some(0));
+    assert_eq!(c2.durations_min, 0.0);
+
+    let RunMode::Native(c3) = parse_run_args(&s(&["--diff-cov", "HEAD~1", "tests/"])).unwrap()
+    else {
+        panic!("expected native");
+    };
+    assert_eq!(c3.diff_cov, Some(None));
+    assert_eq!(c3.diff_cov_positional_candidate.as_deref(), Some("HEAD~1"));
+    assert_eq!(c3.paths, vec!["tests/"]);
+
+    for bad in [
+        vec!["--durations", "-1"],
+        vec!["--durations=abc"],
+        vec!["--durations-min", "-0.1"],
+        vec!["--durations-min=NaN"],
+        vec!["--diff-cov-fail-under", "105"],
+        vec!["--diff-cov-fail-under=-1"],
+    ] {
+        assert!(
+            parse_run_args(&s(&bad)).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+
+    let RunMode::Passthrough { pytest_args, .. } = parse_run_args(&s(&[
+        "--pdb",
+        "--diff-cov=origin/main",
+        "--diff-cov-fail-under",
+        "80",
+        "--durations=3",
+        "--durations-min=0",
+    ]))
+    .unwrap() else {
+        panic!("expected passthrough");
+    };
+    assert!(pytest_args.contains(&"--durations=3".to_string()));
+    assert!(pytest_args.contains(&"--durations-min=0".to_string()));
+    assert!(!pytest_args.iter().any(|a| a.starts_with("--diff-cov")));
+
+    let RunMode::Passthrough {
+        pytest_args: ref_args,
+        ..
+    } = parse_run_args(&s(&["--pdb", "--diff-cov", "origin/main", "tests/"])).unwrap()
+    else {
+        panic!("expected passthrough");
+    };
+    assert_eq!(ref_args, s(&["--pdb", "tests/"]));
+
+    let RunMode::Passthrough {
+        pytest_args: file_args,
+        ..
+    } = parse_run_args(&s(&["--pdb", "--diff-cov", "tests/test_a.py"])).unwrap()
+    else {
+        panic!("expected passthrough");
+    };
+    assert_eq!(file_args, s(&["--pdb", "tests/test_a.py"]));
+
+    for bad in [
+        vec!["--pdb", "--expect-red", "tests/"],
+        vec!["--inline-snapshot=review", "--expect-red", "tests/"],
+    ] {
+        assert!(
+            parse_run_args(&s(&bad)).is_err(),
+            "expected error rejecting --expect-red with passthrough: {bad:?}"
+        );
+    }
+
+    let tmp_root = std::env::temp_dir().join(format!("ryjin_cli_root_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(tmp_root.join("tests")).unwrap();
+    let root_str = tmp_root.to_string_lossy().into_owned();
+    let (parsed_root, _, _, stripped) = strip_ryjin_flags_for_passthrough(&s(&[
+        "--pdb",
+        "--diff-cov",
+        "tests",
+        "--root",
+        &root_str,
+    ]));
+    assert_eq!(parsed_root, Some(tmp_root.clone()));
+    assert_eq!(stripped, s(&["--pdb", "tests"]));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

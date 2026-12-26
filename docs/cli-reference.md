@@ -2,7 +2,7 @@
 
 Exit codes: `0` all executed tests passed (or semantic early cutoff / zero matching tests), `1` one
 or more tests failed, timed out, or failed a runtime check (`ryjin attach`), `2` configuration,
-argument, missing interpreter/feature, or `--cov-fail-under` failure.
+argument, missing interpreter/feature, `--cov-fail-under`, or `--diff-cov-fail-under` failure.
 
 When the first argument after optional `--root <DIR>` is not a known subcommand (`collect`,
 `affected`, `daemon`, `doctor`, `plan`, `watch`, `dev`, `attach`, `run`, `help`) and not
@@ -13,7 +13,7 @@ When the first argument after optional `--root <DIR>` is not a known subcommand 
 | Option | Meaning |
 | --- | --- |
 | `--root <PATH>` | Project root directory (defaults to the current working directory) |
-| `-V`, `--version` | Print the ryjin version (`ryjin 0.2.0`) |
+| `-V`, `--version` | Print the ryjin version (`ryjin 0.3.0`) |
 | `-h`, `--help` | Print top-level or subcommand help |
 
 ## `ryjin run`
@@ -29,6 +29,12 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | --- | --- |
 | `-k`, `--keyword <EXPR>` | Filter tests by keyword expression (3-valued static filter) |
 | `-m`, `--markexpr <EXPR>` | Filter tests by marker expression (3-valued static filter) |
+| `-x`, `--exitfirst` | Exit immediately on the first failure or error (equivalent to `--maxfail=1`) |
+| `--maxfail <N>` | Stop test execution after `N` failures or errors |
+| `--lf`, `--last-failed` | Re-run only tests recorded in `.pytest_cache/v/cache/lastfailed` |
+| `--ff`, `--failed-first` | Run previously failed tests first, then the remaining tests |
+| `--lfnf`, `--last-failed-no-failures <MODE>` | Behavior when `--lf` finds no recorded failures: `all` or `none` |
+| `--cache-clear` | Clear `.pytest_cache` entries before executing tests |
 | `-n`, `--workers`, `--numprocesses <N\|auto>` | Parallel worker count (`auto` / `logical` resolves CPU count; default: `auto`) |
 | `--progress <MODE>` | Live pytest-style progress output: `auto`, `always`, or `never` (default: `auto`; always disabled under `--llm`) |
 | `--no-progress` | Disable live progress output (shortcut for `--progress=never`) |
@@ -50,12 +56,17 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | `--no-cov` | Disable coverage and clear `--cov-report` / `--cov-fail-under` |
 | `--cov-report <SPEC>` | Coverage report format: `term`, `term-missing`, `xml[:PATH]`, `lcov[:PATH]`, `json[:PATH]` |
 | `--cov-fail-under <PCT>` | Exit `2` when total coverage percentage is below `PCT` |
+| `--diff-cov [REF]` | Compute coverage of changed executable lines from `git diff -U0` (defaults to `HEAD` plus untracked `.py` files, or default branch merge-base when clean) |
+| `--diff-cov-fail-under <PCT>` | Exit `2` when diff coverage percentage is below `PCT` (implies `--cov` and `--diff-cov`) |
+| `--durations <N>` | Show the `N` slowest `setup` / `call` / `teardown` durations (`0` shows all above `--durations-min`) |
+| `--durations-min <SEC>` | Minimal duration in seconds for `--durations` output (default: `0.005`) |
 | `--timeout <SEC>` | Hard wall-clock execution timeout in seconds |
 | `--shard <M/N>` | Run 1-indexed shard `M` of `N` using fixture-scope grouping and duration-weighted sharding |
 | `--splits <N>` `--group <M>` | `pytest-split` compatible alias for `--shard M/N` |
 | `--randomly-seed <SEED>` | Deterministic shuffle (integer seed, `last`, or `default`) preserving stateful module order |
-| `--llm` | Compact JSONL output with first-party frame elision and secret redaction |
+| `--llm` | Compact JSONL output with first-party frame elision, failure diagnostics (`stage`, `exc_type`, `hit_project_code`), and secret redaction |
 | `--llm-full-tb` | Enable `--llm` with full unelided tracebacks |
+| `--expect-red` | Validate a failing TDD test: exit `0` only on `valid_red` (`stage == "call"` and `hit_project_code == true`, excluding syntax/import/fixture errors); exit `1` on `unexpected_green` or `bad_red` |
 | `--locals` | Capture redacted failure frame locals with zero re-execution |
 | `--probe <TARGET>` | One-shot `sys.monitoring` probe (`module:qualname` or `file.py:line`) |
 | `--vars <CSV>` | Limit `--probe` locals to comma-separated variable names |
@@ -68,10 +79,10 @@ Usage: ryjin [OPTIONS] [PATHS]...
 
 ### Transparent pytest passthrough
 
-Passing `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`, `--collect-only` / `--co`,
-`--lf`, `--ff`, `--nf`, `--sw`, `--fixtures`, `--markers`, `--setup-*`, `--cache-*`,
-`--inline-snapshot=review`, `-p`, IDE runner scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or
-any unknown third-party flag forwards the command directly to single-process `pytest`.
+Passing `--pdb`, `--trace`, `-s`, `--capture=*`, `--doctest-*`, `--collect-only` / `--co`, `--nf`,
+`--sw`, `--fixtures`, `--markers`, `--setup-*`, `--inline-snapshot=review`, `-p`, IDE runner
+scripts (`vscode_pytest`, `_jb_pytest_runner.py`), or any unknown third-party flag forwards the
+command directly to single-process `pytest`.
 
 ## `ryjin collect`
 

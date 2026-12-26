@@ -463,7 +463,9 @@ pub fn run_attach(
     let py = daemon::resolve_python(root, python);
 
     // Check Python version and PEP 768 (`sys.remote_exec`) availability.
-    let probe_ver = Command::new(&py)
+    let mut probe_cmd = Command::new(&py);
+    daemon::configure_python_child_env(&mut probe_cmd, &py);
+    let probe_ver = probe_cmd
         .args([
             "-c",
             "import json, sys; print(json.dumps({'major': sys.version_info[0], 'minor': sys.version_info[1], 'has_remote_exec': hasattr(sys, 'remote_exec')}))",
@@ -499,7 +501,9 @@ pub fn run_attach(
         build_attach_probe_script(&out_path, probes, vars, max_hits),
     )?;
 
-    let exec_out = Command::new(&py)
+    let mut exec_cmd = Command::new(&py);
+    daemon::configure_python_child_env(&mut exec_cmd, &py);
+    let exec_out = exec_cmd
         .args([
             "-c",
             "import sys; sys.remote_exec(int(sys.argv[1]), sys.argv[2])",

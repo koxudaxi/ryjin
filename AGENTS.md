@@ -13,8 +13,8 @@ change in this repository keeps the rules and invariants below.
    - `crates/ryjin` never depends on `heki_effect`.
    - Only `crates/heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or
      `ruff_text_size`.
-   - Keep vendored `heki_*` crates at workspace version `0.38.0` while `crates/ryjin`,
-     `pyproject.toml`, and `python/ryjin/__init__.py` carry the `ryjin` release version (`0.1.0`).
+   - Keep vendored `heki_*` crates at workspace version `0.39.0` while `crates/ryjin`,
+     `pyproject.toml`, and `python/ryjin/__init__.py` carry the `ryjin` release version (`0.3.0`).
    - Keep new `.rs` source files under `crates/ryjin/src/` modular and at or below 1,200 lines.
 2. **Preserve `.venv/bin/python` symlinks**:
    - Never call `Path::canonicalize()` on a Python interpreter path in `daemon.rs`, `dev.rs`, or

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .snapshot import snapshot
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = ["__version__", "find_ryjin_binary", "snapshot"]
 

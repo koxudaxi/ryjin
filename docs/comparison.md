@@ -1,0 +1,70 @@
+# Comparison & Benchmarks
+
+Every benchmark below compares `ryjin` and upstream `pytest` with the same worker count
+(`-n auto`), the same Python interpreter, and line coverage enabled (`--cov`) — no single-core
+comparisons and no omitted coverage. Parity is verified first with `scripts/diff_oracle.py`
+(`DIFFS = 0`).
+
+## Environment & methodology
+
+- **Hardware**: Apple M6 (12 cores, `-n auto` = 12 workers)
+- **Python**: CPython `3.14.10` (`macOS-27.2.1-arm64`)
+- **`ryjin`**: `0.3.0` (`target/release/ryjin`)
+- **Upstream tooling**: `pytest-xdist 3.9.0`, `pytest-cov 7.1.0`, `coverage 7.18.0` (`pytest 9.2.0` on
+  `packaging` and `click`; `pytest 9.1.1` on `fastapi`)
+- **Coverage mode**: Line-only coverage (`--cov-config=/dev/null` passed to `pytest-cov` to match
+  `ryjin` line coverage)
+- **Cold runs**: `.ryjin_cache`, `.pytest_cache`, and `.coverage` are deleted before every cold run
+- **Warm runs**: One priming run starts the persistent daemon, then three consecutive runs are timed
+- **Metric**: Best of 3 wall-clock runs (seconds, lower is better)
+
+### Pinned repositories
+
+| Suite | Commit | Invocation filter | Verified parity (`diff_oracle.py`) |
+| --- | --- | --- | --- |
+| `pypa/packaging` | `51b50e70b51e377dd3f3de6eb32abffb73918c67` | `--ignore=tests/property` | `64,243 passed, 0 failed, 1 skipped` (`DIFFS = 0`) |
+| `pallets/click` | `5e7fe86fc6bc30ede57c446953a49ed45e5140aa` | `-m "not stress"` | `2,698 passed, 0 failed, 27 skipped` (`DIFFS = 0`) |
+| `fastapi/fastapi` | `a2041abbd9a840b67d3e0567852ac548303bbdde` | `pytest-xdist` uses `--dist loadgroup` | `5,271 passed, 0 failed, 10 skipped` (`DIFFS = 0`) |
+
+> Note on `fastapi/fastapi`: `pytest-xdist` required `--dist loadgroup` to avoid a parallel file
+> race in `tests/test_tutorial/test_static_files/test_tutorial001.py` (`static/sample.txt`) when
+> `addopts` was cleared.
+
+## Three-suite results (`-n auto --cov`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmark-dark.svg">
+    <img alt="Benchmark comparing ryjin and pytest -n auto --cov across packaging, click, and fastapi" src="../assets/benchmark-light.svg" width="720">
+  </picture>
+</p>
+
+| Suite | `ryjin --cov` (warm) | `ryjin --cov` (cold) | `pytest -n auto --cov` (`sysmon`) | `pytest -n auto --cov` (`default`) | Warm speedup (vs `default` / `sysmon`) | Cold speedup (vs `default` / `sysmon`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pypa/packaging` | **1.89s** | 3.50s | 11.67s | 17.61s | **9.3×** / **6.2×** | 5.0× / 3.3× |
+| `pallets/click` | **0.25s** | 0.49s | 2.64s | 3.69s | **14.9×** / **10.6×** | 7.5× / 5.4× |
+| `fastapi/fastapi` | **6.20s** | 8.47s | 11.24s | 13.49s | **2.2×** / **1.8×** | 1.6× / 1.3× |
+
+## Runner feature & compatibility matrix
+
+Observed versions tested on the same machine against `pallets/click` (`-m "not stress"`,
+`2,698 passed, 27 skipped` baseline). Note that `rustest` (`Apex-Engineers-Inc/rustest`) is a
+Python test runner, distinct from the Rust `rstest` crate.
+
+| Capability | `ryjin 0.3.0` | `pytest + xdist + cov` | `rustest 1.1.4` | `pytest-rs 0.0.18` | `karva 0.0.1a14` |
+| --- | --- | --- | --- | --- | --- |
+| `pluggy` & third-party `pytest` plugins | Yes (passthrough fallback for unknown flags) | Yes (reference implementation) | Partial | Partial | No (standalone runner) |
+| `pallets/click` (`-m "not stress"`) | `2,698 passed, 27 skipped` (`DIFFS = 0`) | `2,698 passed, 27 skipped` (reference) | `2,693 passed, 5 errors` (`test_shell_completion.py`, `test_utils/{test_KeepOpenFile,test_LazyFile}.py`) | `2,696 passed, 2 failed` (`test_light_imports`, `test_path_dash_no_byteswarning`) | `9 passed, 2 failed, 2 errors` (`No module named 'pytest'`) |
+| Prebuilt Windows wheels | Yes | Yes | Yes | No | Yes |
+| Built-in line coverage (`--cov` / `--diff-cov`) | Yes (`sys.monitoring`) | Via `pytest-cov` | No | No | No |
+| Incremental `--affected` & early cutoff | Yes | Via `pytest-testmon` | No | No | No |
+| Live `--probe`, `--expect-red`, & `watch --dap` | Yes | No | No | No | No |
+
+## Reproduce the parity check & timings
+
+```console
+$ python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/repo -n 12 tests
+$ ryjin --cold -n auto --cov=<pkg> -o addopts= --no-progress tests
+$ COVERAGE_CORE=sysmon pytest -n auto --cov=<pkg> --cov-config=/dev/null -o addopts= -q tests
+$ COVERAGE_CORE=ctrace pytest -n auto --cov=<pkg> --cov-config=/dev/null -o addopts= -q tests
+```

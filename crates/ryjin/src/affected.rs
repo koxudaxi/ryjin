@@ -234,8 +234,45 @@ fn file_stamp(path: &Path) -> (u128, u64) {
     }
 }
 
+pub fn unlink_stale_pyc_for_file(py_path: &Path) {
+    if py_path.extension().and_then(|e| e.to_str()) != Some("py") {
+        return;
+    }
+    let Some(stem) = py_path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Some(parent) = py_path.parent() else {
+        return;
+    };
+    let pycache = parent.join("__pycache__");
+    let prefix = format!("{stem}.");
+    if let Ok(entries) = std::fs::read_dir(pycache) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s.starts_with(&prefix)
+                && s.ends_with(".pyc")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+pub fn unlink_stale_pycs_for_paths(root: &Path, paths: &[PathBuf]) {
+    for p in paths {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            root.join(p)
+        };
+        unlink_stale_pyc_for_file(&abs);
+    }
+}
+
 pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<AffectedSummary> {
     let t0 = Instant::now();
+    unlink_stale_pycs_for_paths(root, changed_paths);
     let py_files = discover_all_project_python_files(root);
     let profile = RuntimeProfile::from(PythonVersion::PY313);
 
@@ -255,11 +292,11 @@ pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<
                 .to_string_lossy()
                 .replace('\\', "/");
             let (mtime_ns, size) = file_stamp(path);
-            if let Some(existing) = cached_map.get(&rel_path)
-                && existing.mtime_ns == mtime_ns
-                && existing.size == size
-            {
-                return Some((existing.clone(), true));
+            if let Some(existing) = cached_map.get(&rel_path) {
+                if existing.mtime_ns == mtime_ns && existing.size == size {
+                    return Some((existing.clone(), true));
+                }
+                unlink_stale_pyc_for_file(path);
             }
             parse_module_node(root, path, rel_path, mtime_ns, size, profile)
                 .ok()
@@ -593,5 +630,28 @@ mod tests {
         assert!(is_config_or_root_conftest_rel("config/.env.test"));
         assert!(!is_config_or_root_conftest_rel(".envrc"));
         assert!(!is_config_or_root_conftest_rel("src/app.py"));
+    }
+
+    #[test]
+    fn unlink_stale_pycs_removes_only_target_module_bytecode() {
+        let root = std::env::temp_dir().join(format!("ryjin_unlink_pyc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pycache = root.join("pkg").join("__pycache__");
+        std::fs::create_dir_all(&pycache).unwrap();
+        let target_py = root.join("pkg").join("mod.py");
+        let target_pyc = pycache.join("mod.cpython-314.pyc");
+        let target_opt_pyc = pycache.join("mod.cpython-314.opt-1.pyc");
+        let sibling_pyc = pycache.join("other.cpython-314.pyc");
+        let prefix_pyc = pycache.join("mod_extra.cpython-314.pyc");
+        std::fs::write(&target_py, "x = 1\n").unwrap();
+        for p in [&target_pyc, &target_opt_pyc, &sibling_pyc, &prefix_pyc] {
+            std::fs::write(p, b"pyc").unwrap();
+        }
+        unlink_stale_pycs_for_paths(&root, &[PathBuf::from("pkg/mod.py")]);
+        assert!(!target_pyc.exists());
+        assert!(!target_opt_pyc.exists());
+        assert!(sibling_pyc.exists());
+        assert!(prefix_pyc.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

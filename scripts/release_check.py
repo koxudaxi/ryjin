@@ -26,7 +26,7 @@ from typing import NoReturn
 import set_release_versions
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_HEKI_VERSION = "0.38.0"
+EXPECTED_HEKI_VERSION = "0.39.0"
 RUFF_CRATES = ("ruff_python_parser", "ruff_python_ast", "ruff_text_size")
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
 TEXT_SKIP_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2", ".pdf"})
@@ -70,6 +70,25 @@ def test_flaky_once() -> None:
     count = int(STATE.read_text(encoding="utf-8")) if STATE.exists() else 0
     STATE.write_text(str(count + 1), encoding="utf-8")
     assert count >= 1
+"""
+
+FAIL_FAST_AND_LF_TEST = """def test_first_fails() -> None:
+    assert 1 == 2
+
+
+def test_second_never_runs() -> None:
+    assert 1 == 1
+"""
+
+VALID_RED_MOD = """def apply_discount(price: int, pct: int) -> int:
+    return price
+"""
+
+VALID_RED_TEST = """from app_calc import apply_discount
+
+
+def test_discount() -> None:
+    assert apply_discount(100, 20) == 80
 """
 
 
@@ -464,6 +483,60 @@ def smoke(wheel_path: Path, install: bool, expected: str, python_exe: str | None
                 or not ctrf_data.get("results", {}).get("tests", [{}])[0].get("flaky")
             ):
                 fail(f"unexpected CTRF JSON report:\n{ctrf_data}")
+
+            # 5. `-x` fail-fast stop and `--lf` last-failed re-run via `.pytest_cache`.
+            (proj / "tests" / "test_sample.py").write_text(FAIL_FAST_AND_LF_TEST, encoding="utf-8")
+            x_run = run_cmd(exe, "--root", str(proj), "--cold", "-n", "1", "-x", "--python", py_bin)
+            if x_run.returncode == 0 or "1 failed" not in x_run.stdout or "1 passed" in x_run.stdout:
+                fail(
+                    f"`-x` fail-fast run did not stop on first failure (exit {x_run.returncode}):\n"
+                    f"{x_run.stdout}{x_run.stderr}"
+                )
+            lf_cache = proj / ".pytest_cache" / "v" / "cache" / "lastfailed"
+            if not lf_cache.is_file():
+                fail(f"`-x` run did not write `.pytest_cache/v/cache/lastfailed`:\n{x_run.stdout}{x_run.stderr}")
+            lf_data = json.loads(lf_cache.read_text(encoding="utf-8"))
+            if not any("test_first_fails" in k for k in lf_data) or any(
+                "test_second_never_runs" in k for k in lf_data
+            ):
+                fail(f"`-x` wrote unexpected lastfailed cache {lf_data!r}:\n{x_run.stdout}{x_run.stderr}")
+            lf_run = run_cmd(exe, "--root", str(proj), "--cold", "-n", "1", "--lf", "--python", py_bin)
+            if lf_run.returncode == 0 or "1 failed" not in lf_run.stdout or "1 passed" in lf_run.stdout:
+                fail(
+                    f"`--lf` did not re-run only the failed test (exit {lf_run.returncode}):\n"
+                    f"{lf_run.stdout}{lf_run.stderr}"
+                )
+
+            # 6. `--expect-red` verifies valid_red exits 0 and emits failure diagnostics.
+            (proj / "app_calc.py").write_text(VALID_RED_MOD, encoding="utf-8")
+            (proj / "tests" / "test_sample.py").write_text(VALID_RED_TEST, encoding="utf-8")
+            red_run = run_cmd(
+                exe,
+                "--root",
+                str(proj),
+                "--cold",
+                "-n",
+                "1",
+                "--expect-red",
+                "--llm",
+                "--locals",
+                "--python",
+                py_bin,
+            )
+            if red_run.returncode != 0:
+                fail(
+                    f"`--expect-red` on valid_red failed (exit {red_run.returncode}):\n"
+                    f"{red_run.stdout}{red_run.stderr}"
+                )
+            red_events = _parse_jsonl(red_run.stdout)
+            red_sum = next((e for e in red_events if e.get("t") == "summary"), {})
+            red_fail = next((e for e in red_events if e.get("t") == "fail"), {})
+            if (
+                red_sum.get("red_status") != "valid_red"
+                or red_fail.get("stage") != "call"
+                or red_fail.get("hit_project_code") is not True
+            ):
+                fail(f"unexpected `--expect-red` JSONL output:\n{red_run.stdout}{red_run.stderr}")
 
     mode = "installed" if install else "extracted"
     print(f"{wheel_path.name}: `ryjin {expected}` verified ({mode}).")

@@ -69,7 +69,9 @@ fn run_dap_watch(root: &Path, opts: &WatchOptions, addr: &str) -> Result<()> {
         "break_on_fail": opts.break_on_fail,
     });
     let payload_str = serde_json::to_string(&payload)?;
-    let mut child = Command::new(&py)
+    let mut cmd = Command::new(&py);
+    daemon::configure_python_child_env(&mut cmd, &py);
+    let mut child = cmd
         .arg(&script)
         .arg("--dap")
         .arg(addr)

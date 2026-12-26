@@ -4,6 +4,72 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- TDD Red-Green verification with `--expect-red` and enriched `--llm` failure events (`stage`,
+  `exc_type`, `hit_project_code`) distinguishing `valid_red` (exit `0`, recorded in `lastfailed` for
+  immediate `ryjin --lf`), `unexpected_green` (exit `1`), and `bad_red` (exit `1`), plus
+  `expect_red` / `last_failed` support and Red-Green-Verify instructions in
+  `ryjin.pydantic_ai.RyjinCapability`.
+- Fail-fast execution with `-x` / `--exitfirst` and `--maxfail <N>` across serial and parallel
+  runs (stopping workers promptly once the failure limit is reached).
+- `pytest`-compatible `.pytest_cache` interop via `lastfailed.rs`: `--lf` / `--last-failed`,
+  `--ff` / `--failed-first`, `--lfnf` / `--last-failed-no-failures <all|none>`, and `--cache-clear`
+  sharing `.pytest_cache/v/cache/lastfailed` with upstream `pytest`.
+- `@pytest.mark.xdist_group` worker-affinity grouping so cross-file tests sharing a group name
+  execute sequentially on one worker without colliding.
+- Cold `.pyc` page-cache prefetch (`prefetch.rs`) to warm bytecode files concurrently on cold runs
+  before worker imports begin.
+- Official composite GitHub Action (`./action.yml`) that installs prebuilt `ryjin` wheels from
+  GitHub Releases or PyPI (with `sha256` verification and `uv`/`pip` fallback), caches
+  `.ryjin_cache`, and runs configured arguments cleanly across Linux, macOS, and Windows.
+- Weekly ecosystem conformance workflow (`.github/workflows/conformance.yml`) verifying `DIFFS = 0`
+  parity via `scripts/diff_oracle.py` against pinned commits of `iniconfig`, `tomli`, `pluggy`,
+  `packaging`, `click`, `dirty-equals`, and `httpx`.
+- Fair 3-repository `-n auto --cov` Hero benchmark SVGs (`pypa/packaging`, `pallets/click`,
+  `fastapi/fastapi`), `docs/comparison.md` runner comparison guide, copy-pasteable Red-Green agent
+  snippet, and linked explanations for Pydantic AI and inline-snapshot.
+- Async direct call fast path for function-scoped `asyncio` tests (`@pytest.mark.anyio` with
+  `asyncio` backend and `@pytest.mark.asyncio` with function `loop_scope`), backed by a per-worker
+  `asyncio.Runner` using fresh `contextvars.Context()` per test and cancelling/draining leaked
+  tasks after each test (`trio`, async generators, custom `loop_scope`, and `unittest.TestCase`
+  always stay on the standard pytest protocol).
+- Pure non-generator `scope="session"` `autouse` fixture allowance on the direct call fast path
+  (executed once per worker and cached on `FixtureDef.cached_result`).
+- Clean background `SubInterpreterPlanPool` prewarming in the warm daemon on idle file edits
+  (never performing partial `sys.modules.pop`, always joining the prewarm thread before `os.fork()`).
+- Line-level diff coverage with `--diff-cov [REF]` and `--diff-cov-fail-under <PCT>` (terminal and
+  compact `--llm` summary fields, exiting `2` when below threshold).
+- Isolated `[tool.uv.workspace]` monorepo execution (`uv_workspace.rs`) with ancestor `.venv`
+  resolution, member dependency propagation under `--affected`, and unified coverage, durations,
+  JUnit XML, CTRF, and `--llm` aggregation.
+- Phase duration reporting via `--durations <N>` and `--durations-min <SEC>` across `setup`,
+  `call`, and `teardown`.
+
+### Changed
+
+- Updated vendored `heki_ast`, `heki_env`, and `heki_semantic` crates from `0.38.0` to `0.39.0`.
+- Extended the direct call fast path to cover pure `scope="function"` fixtures and `tmp_path`
+  when post-collection hook inspection confirms no blocking non-builtin hook is registered and all
+  item parameters resolve to direct identity projections.
+- Skipped loading `inline_snapshot.pytest_plugin` when no empty `snapshot()` call and no active
+  `--inline-snapshot` reporting or mutating mode is configured so standalone `snapshot(x)` runs
+  without per-test autouse hook overhead.
+- Preferred project `./.venv` (and ancestor workspace `.venv`) over isolated `pre-commit` hook
+  environments during interpreter resolution for `koxudaxi/ryjin-pre-commit` compatibility, and
+  allowed flags between `--affected` and staged file paths.
+- Scoped package/module/class `autouse` bucketing per item via `name2fixturedefs` and narrowed
+  `stateful_order_locked` so read-only `os.environ` checks, `sys.modules`, and function-scoped
+  `monkeypatch` fixtures no longer force large files into unsplit single-worker buckets.
+- Set `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES` at child interpreter launch on macOS when unset so
+  `os.fork()` workers stay crash-free when libraries initialize CoreFoundation during collection.
+- Updated `.github/workflows/release.yml` to upload all built wheel and sdist artifacts directly
+  to the published GitHub Release (`github-release` job).
+- Updated `.github/workflows/ci.yml` to lint `action.yml` alongside `.github/workflows` with
+  `zizmor --offline`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
@@ -81,5 +147,6 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.3.0]: https://github.com/koxudaxi/ryjin/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/koxudaxi/ryjin/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/koxudaxi/ryjin/releases/tag/v0.1.0
