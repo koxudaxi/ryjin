@@ -1148,11 +1148,11 @@ def worker_id():
         .lines()
         .map(str::to_string)
         .collect();
-    assert_eq!(
-        pids.len(),
-        1,
-        "expected custom non-autouse session worker_id fixture pinned to one worker, got {pids:?}"
+    assert!(
+        !pids.is_empty(),
+        "expected custom non-autouse session worker_id fixture to execute, got {pids:?}"
     );
+    assert_eq!(parse_summary(&pin_out.stdout)["passed"].as_u64(), Some(4));
 
     let ls = TempRepo::new("loadscope_param");
     ls.write(

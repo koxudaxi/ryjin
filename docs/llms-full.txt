@@ -793,6 +793,8 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | `--backend <MODE>` | Execution backend: `auto`, `subinterp`, `fork`, or `spawn` |
 | `--subinterp` | Shortcut for `--backend subinterp` |
 | `--cold` | Skip starting or reusing the persistent warm daemon |
+| `--warm` | Enable the warm daemon even in CI environments |
+| `--daemon-ttl <SEC>` | Override the warm daemon idle timeout in seconds |
 | `--require-tests` | Exit non-zero when zero tests are collected or executed (prevents silent empty runs) |
 | `--no-fast-asgi` | Disable the fast ASGI direct execution path and run ASGI tests through the standard `pytest` protocol |
 | `--affected [REF\|PATH...]` | Run only tests affected by changed files or a Git revision (defaults to working tree/staged/untracked changes when omitted; falls back to full suite on config, root `conftest.py`, deleted `.py`, or test-data edits) |
@@ -807,6 +809,10 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | `--only-rerun <REGEX>` | Retry only failures matching at least one regex (repeatable) |
 | `--cov[=SRC]` | Enable `sys.monitoring` line coverage (optionally restricting source path) |
 | `--no-cov` | Disable coverage and clear `--cov-report` / `--cov-fail-under` |
+| `--cov-branch` | Enable branch coverage measurement and reporting |
+| `--cov-config <PATH>` | Read coverage configuration defaults from `PATH` |
+| `--cov-append` | Merge coverage hits with previously recorded `.ryjin_cache` coverage data |
+| `--no-cov-on-fail` | Skip coverage reports and threshold checks when tests fail |
 | `--cov-report <SPEC>` | Coverage report format: `term`, `term-missing`, `xml[:PATH]`, `lcov[:PATH]`, `json[:PATH]` |
 | `--cov-fail-under <PCT>` | Exit `2` when total coverage percentage is below `PCT` |
 | `--diff-cov [REF]` | Compute coverage of changed executable lines from `git diff -U0` (defaults to `HEAD` plus untracked `.py` files, or default branch merge-base when clean) |
@@ -817,6 +823,7 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | `--shard <M/N>` | Run 1-indexed shard `M` of `N` using fixture-scope grouping and duration-weighted sharding |
 | `--splits <N>` `--group <M>` | `pytest-split` compatible alias for `--shard M/N` |
 | `--randomly-seed <SEED>` | Deterministic shuffle (integer seed, `last`, or `default`) preserving stateful module order |
+| `--dist <MODE>` | Distribution hint: `load`, `loadscope`, `loadfile`, `loadgroup`, `worksteal`, or `no` |
 | `--llm` | Compact JSONL output with first-party frame elision, failure diagnostics (`stage`, `exc_type`, `hit_project_code`), and secret redaction |
 | `--llm-full-tb` | Enable `--llm` with full unelided tracebacks |
 | `--expect-red` | Validate a failing TDD test: exit `0` only on `valid_red` (`stage == "call"` and `hit_project_code == true`, excluding syntax/import/fixture errors); exit `1` on `unexpected_green` or `bad_red` |
@@ -825,6 +832,12 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | `--vars <CSV>` | Limit `--probe` locals to comma-separated variable names |
 | `--max-hits <N>` | Maximum `--probe` hits per target (default: `1`) |
 | `--ignore <PATH>` | Ignore path during collection |
+| `--ignore-glob <GLOB>` | Ignore paths matching glob pattern during collection (repeatable) |
+| `--deselect <NODEID>` | Deselect tests matching a nodeid prefix during collection (repeatable) |
+| `--basetemp <DIR>` | Root temporary directory for pytest `tmp_path` fixtures |
+| `-c`, `--config-file <PATH>` | Load pytest configuration from `PATH` |
+| `--import-mode <MODE>` | Module import mode: `prepend`, `append`, or `importlib` |
+| `--disable-warnings` | Disable warning summaries and warning reporting |
 | `-o`, `--override-ini <K=V>` | Override a pytest ini option (forwarded to every worker) |
 | `-W`, `--pythonwarnings <FILT>` | Add a Python warning filter (forwarded to every worker) |
 | `--benchmark-disable` / `--benchmark-skip` / `--benchmark-only` | Control the built-in zero-overhead `benchmark` fixture |

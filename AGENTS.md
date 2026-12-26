@@ -52,7 +52,8 @@ change in this repository keeps the rules and invariants below.
 7. **Fork, fixture-scope grouping, and `sys.monitoring` slot isolation**:
    - Guard `_tmp_path_factory` with `hasattr`; reset `asyncio.set_event_loop(None)` inside
      `catch_warnings`; never call `os.fork()` when active threads > 1; skip `gc.freeze()` when
-     Hypothesis tests exist; pin proper-subset non-autouse `scope="session"` fixtures to Worker 0;
+     Hypothesis tests exist; distribute non-autouse `scope="session"` fixtures across parallel
+     workers like `pytest-xdist` (pinning only fixed-port server session fixtures to Worker 0);
      preserve session fixtures across work-unit boundaries using lookahead `nextitem` /
      `teardown_exact(sess)`; scrub `PYTEST_XDIST_WORKER` on `pytester` items; open `flock` FDs
      after `os.fork()`; check every forked child exit status and require a valid result file; do

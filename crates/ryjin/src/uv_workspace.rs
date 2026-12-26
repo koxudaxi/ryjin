@@ -505,6 +505,13 @@ fn merge_member_response(member_rel: &str, part: &Value, agg: &mut Value) {
         agg["collection_error"] = json!(true);
     }
 
+    for key in ["report_header_lines", "terminal_summary_lines"] {
+        if let Some(arr) = part[key].as_array()
+            && let Some(out) = agg[key].as_array_mut()
+        {
+            out.extend(arr.iter().cloned());
+        }
+    }
     if let Some(arr) = part["failures"].as_array() {
         let out = agg["failures"].as_array_mut().unwrap();
         for f in arr {
@@ -955,6 +962,8 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         "collected_test_files": [],
         "phase_durations": [],
         "hidden_durations": 0,
+        "report_header_lines": [],
+        "terminal_summary_lines": [],
         "workspace_members": [],
     });
 

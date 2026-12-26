@@ -135,6 +135,7 @@ enum Commands {
         python: Option<PathBuf>,
     },
     /// Execute pytest suites (also the default when no subcommand is given)
+    #[command(disable_help_flag = true)]
     Run {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
