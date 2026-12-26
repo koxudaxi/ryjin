@@ -67,7 +67,6 @@ _SECRET_SINGLE_TOKENS = frozenset({
     "secret",
     "password",
     "passwd",
-    "pwd",
     "apikey",
     "credential",
     "credentials",
@@ -86,6 +85,28 @@ _SECRET_BIGRAM_TOKENS = frozenset({
     ("conn", "str"),
     ("connection", "string"),
     ("database", "url"),
+    ("user", "pwd"),
+    ("db", "pwd"),
+    ("admin", "pwd"),
+    ("login", "pwd"),
+    ("auth", "pwd"),
+})
+_NON_SECRET_ENV_KEYS = frozenset({
+    "PWD",
+    "OLDPWD",
+    "HOME",
+    "PATH",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONPATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
 })
 _SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"://[^/@\s]+:[^/@\s]+@"), "://[REDACTED]@"),
@@ -139,6 +160,8 @@ def _record_secret_val(val: Any, out: set[str]) -> None:
 def _collect_env_secret_values() -> set[str]:
     vals: set[str] = set()
     for k, v in os.environ.items():
+        if k in _NON_SECRET_ENV_KEYS:
+            continue
         if _is_secret_name(k):
             _record_secret_val(v, vals)
     return vals
@@ -5822,6 +5845,95 @@ def _configured_warnings_context(cfg: Any, item: Any = None) -> Any:
         yield
 
 
+def _junit_log_pass_enabled(cfg: Any, emit_test_cases: bool) -> bool:
+    if not emit_test_cases or cfg is None or not hasattr(cfg, "getini"):
+        return False
+    try:
+        return cfg.getini("junit_logging") in ("system-out", "system-err", "out-err", "all")
+    except Exception:
+        return False
+
+
+def _reset_capture_bufs(
+    devnull_out: io.StringIO | None,
+    devnull_err: io.StringIO | None,
+) -> None:
+    if devnull_out is not None and devnull_out.tell():
+        devnull_out.seek(0)
+        devnull_out.truncate(0)
+    if devnull_err is not None and devnull_err.tell():
+        devnull_err.seek(0)
+        devnull_err.truncate(0)
+
+
+def _append_direct_test_case(
+    test_cases_out: list[dict[str, Any]],
+    node_id: str,
+    file_rel: str,
+    classname: str,
+    name: str,
+    outcome: str,
+    dur_ms: float,
+    fail_entry: dict[str, Any] | None = None,
+    skip_msg: str = "",
+    exc_short: str = "",
+    devnull_out: io.StringIO | None = None,
+    devnull_err: io.StringIO | None = None,
+    junit_log_pass: bool = False,
+) -> None:
+    cap_out = ""
+    cap_err = ""
+    if outcome != "passed" or junit_log_pass:
+        if devnull_out is not None and devnull_out.tell():
+            cap_out = devnull_out.getvalue()
+        if devnull_err is not None and devnull_err.tell():
+            cap_err = devnull_err.getvalue()
+    if outcome == "passed" and not cap_out and not cap_err:
+        test_cases_out.append({
+            "node_id": node_id,
+            "file": file_rel,
+            "classname": classname,
+            "name": name,
+            "status": "passed",
+            "duration_ms": dur_ms,
+        })
+        return
+    if outcome == "failed":
+        stage = fail_entry.get("stage") if fail_entry is not None else "call"
+        status = "error" if stage in ("setup", "teardown") else "failed"
+        longrepr_val = str(fail_entry.get("longrepr") or "") if fail_entry is not None else ""
+        msg_raw = exc_short or _extract_short_failure_message(longrepr_val)
+        msg_val = _scrub_secrets_in_text(msg_raw[:500]) if msg_raw else None
+        trace_val = _scrub_secrets_in_text(longrepr_val) if longrepr_val else None
+    elif outcome == "xfailed":
+        status = "xfailed"
+        msg_val = _scrub_secrets_in_text(skip_msg[:500]) if skip_msg else None
+        trace_val = None
+    elif outcome == "skipped":
+        status = "skipped"
+        msg_val = _scrub_secrets_in_text(skip_msg[:500]) if skip_msg else None
+        trace_val = _scrub_secrets_in_text(skip_msg) if skip_msg else None
+    else:
+        status = "passed"
+        msg_val = None
+        trace_val = None
+    tc: dict[str, Any] = {
+        "node_id": node_id,
+        "file": file_rel,
+        "classname": classname,
+        "name": name,
+        "status": status,
+        "duration_ms": dur_ms,
+        "message": msg_val,
+        "trace": trace_val,
+    }
+    if cap_out:
+        tc["stdout"] = _scrub_secrets_in_text(cap_out)
+    if cap_err:
+        tc["stderr"] = _scrub_secrets_in_text(cap_err)
+    test_cases_out.append(tc)
+
+
 def _run_direct_item(
     it: Any,
     direct_plan: tuple[Any, ...],
@@ -5842,7 +5954,13 @@ def _run_direct_item(
     async_runner_box: list[Any] | None = None,
     record_phase_fn: Any = None,
     base_warn_filters: list[Any] | None = None,
+    test_cases_out: list[dict[str, Any]] | None = None,
+    devnull_out: io.StringIO | None = None,
+    devnull_err: io.StringIO | None = None,
+    junit_log_pass: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
+    if test_cases_out is not None:
+        _reset_capture_bufs(devnull_out, devnull_err)
     if sess._setupstate.stack:
         sess._setupstate.teardown_exact(sess)
     if item_hit_project is not None:
@@ -5868,6 +5986,8 @@ def _run_direct_item(
     created_tmp = None
     outcome = "passed"
     fail_entry: dict[str, Any] | None = None
+    direct_skip_msg = ""
+    direct_exc_short = ""
     t_setup0 = t_it0
     t_call0: float | None = None
     t_call_end: float | None = None
@@ -5998,8 +6118,9 @@ def _run_direct_item(
                     )
                 else:
                     _do_setup_and_call()
-        except Skipped:
+        except Skipped as sk_exc:
             outcome = "skipped"
+            direct_skip_msg = str(getattr(sk_exc, "msg", None) or sk_exc or "")
             t_now = time.perf_counter()
             if record_phase_fn is not None:
                 if t_call0 is None:
@@ -6007,8 +6128,9 @@ def _run_direct_item(
                 else:
                     t_call_end = t_now
                     record_phase_fn(t_now - t_call0, "call", it.nodeid)
-        except XFailed:
+        except XFailed as xf_exc:
             outcome = "xfailed"
+            direct_skip_msg = str(getattr(xf_exc, "msg", None) or xf_exc or "").removeprefix("reason: ")
             t_now = time.perf_counter()
             if record_phase_fn is not None:
                 if t_call0 is None:
@@ -6019,6 +6141,7 @@ def _run_direct_item(
         except BaseException as exc:
             outcome = "failed"
             item_failed = True
+            direct_exc_short = f"{type(exc).__name__}: {exc}"
             t_now = time.perf_counter()
             if record_phase_fn is not None:
                 if t_call0 is None:
@@ -6081,6 +6204,7 @@ def _run_direct_item(
                 if fail_entry is None:
                     outcome = "failed"
                     item_failed = True
+                    direct_exc_short = f"{type(td_exc).__name__}: {td_exc}"
                     td_tb = td_exc.__traceback__
                     td_secrets = _collect_tb_secret_values(td_tb, root_real)
                     td_msg = (
@@ -6110,6 +6234,25 @@ def _run_direct_item(
                     shutil.rmtree(created_tmp, ignore_errors=True)
                 if record_phase_fn is not None:
                     record_phase_fn(time.perf_counter() - t_td0, "teardown", it.nodeid)
+    if test_cases_out is not None:
+        file_rel, classname, name = _split_nodeid_for_junit(it.nodeid, str(it.path), root_real)
+        dur_ms = round((time.perf_counter() - t_it0) * 1000.0, 2)
+        _append_direct_test_case(
+            test_cases_out,
+            it.nodeid,
+            file_rel,
+            classname,
+            name,
+            outcome,
+            dur_ms,
+            fail_entry=fail_entry,
+            skip_msg=direct_skip_msg,
+            exc_short=direct_exc_short,
+            devnull_out=devnull_out,
+            devnull_err=devnull_err,
+            junit_log_pass=junit_log_pass,
+        )
+        _reset_capture_bufs(devnull_out, devnull_err)
     return outcome, fail_entry
 
 
@@ -6206,7 +6349,6 @@ def _build_session_and_plan(
         root, import_mode, override_ini=override_ini, config_file=config_file
     )
     _configure_sys_path(root, import_mode=eff_import_mode)
-    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     mutating_inline_snapshot = _is_mutating_inline_snapshot_mode(inline_snapshot_mode)
 
     # Guard gc.freeze() inside PEP 734 sub-interpreters on Python 3.14t.
@@ -6457,24 +6599,35 @@ def _build_session_and_plan(
     cfg = None
     eff_dist: str | None = dist
     try:
-        cfg = _prepareconfig(
-            cli_args,
-            plugins=[
-                _RyjinEntrypointLoader(plugin_meta.get("entrypoint_names") or ()),
-                _RyjinBuiltinFlagsPlugin(
-                    benchmark_disable=benchmark_disable,
-                    benchmark_skip=benchmark_skip,
-                    benchmark_only=benchmark_only,
-                    syrupy_loaded=bool(plugin_meta["syrupy_loaded"]),
-                    inline_snapshot_loaded=inline_snapshot_loaded,
-                    benchmark_loaded=bool(plugin_meta["benchmark_loaded"]),
-                    split_loaded=bool(plugin_meta["split_loaded"]),
-                    randomly_loaded=bool(plugin_meta["randomly_loaded"]),
-                ),
-                _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid, worker_count=n_workers),
-            ],
-        )
-        cfg._do_configure()
+        # Suppress pytest11 autoload only during config creation so child pytest runs stay unaffected.
+        _prev_autoload = os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+        os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        try:
+            cfg = _prepareconfig(
+                cli_args,
+                plugins=[
+                    _RyjinEntrypointLoader(plugin_meta.get("entrypoint_names") or ()),
+                    _RyjinBuiltinFlagsPlugin(
+                        benchmark_disable=benchmark_disable,
+                        benchmark_skip=benchmark_skip,
+                        benchmark_only=benchmark_only,
+                        syrupy_loaded=bool(plugin_meta["syrupy_loaded"]),
+                        inline_snapshot_loaded=inline_snapshot_loaded,
+                        benchmark_loaded=bool(plugin_meta["benchmark_loaded"]),
+                        split_loaded=bool(plugin_meta["split_loaded"]),
+                        randomly_loaded=bool(plugin_meta["randomly_loaded"]),
+                    ),
+                    _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid, worker_count=n_workers),
+                ],
+            )
+            cfg._do_configure()
+        finally:
+            if disable_plugin_autoload:
+                os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            elif _prev_autoload is not None:
+                os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = _prev_autoload
+            else:
+                os.environ.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
         raw_cfg_dist = getattr(cfg.option, "ryjin_dist", None)
         eff_dist = dist if dist is not None else (str(raw_cfg_dist).strip() if raw_cfg_dist else None)
         eff_maxfail = int(maxfail) if maxfail is not None else max(0, int(cfg.getvalue("maxfail") or 0))
@@ -6553,6 +6706,11 @@ def _build_session_and_plan(
                     (not codspeed_active)
                     and hname == "pytest_collection_modifyitems"
                     and fmod == "pytest_codspeed.plugin"
+                ):
+                    continue
+                if hname == "pytest_collection_modifyitems" and (
+                    (hyp_inactive_pre and fmod == "_hypothesis_pytestplugin")
+                    or fmod == "time_machine"
                 ):
                     continue
                 if impl.hookwrapper or impl.wrapper or not set(impl.argnames).issubset(allowed_args):
@@ -6668,7 +6826,6 @@ def _build_session_and_plan(
             and not mutating_inline_snapshot
             and not snapshot_update
             and not (syrupy_loaded and snapshot_warn_unused)
-            and not emit_test_cases
             and eff_default_reruns == 0
             and not has_conftest_hooks
             and not (m_b or g_b)
@@ -6863,6 +7020,12 @@ def _build_session_and_plan(
                 axis_multi.append(is_multi)
 
             if bail_out:
+                return orig_genfunctions(self, name, funcobj)
+            if (
+                emit_test_cases
+                and len(axes_ids) > 1
+                and sum(1 for ids in axes_ids if any("-" in s for s in ids)) > 1
+            ):
                 return orig_genfunctions(self, name, funcobj)
 
             co = funcobj.__code__
@@ -7144,7 +7307,7 @@ def _build_session_and_plan(
 
         cls_parent = it.getparent(Class)
         mod_parent = it.getparent(Module)
-        if (not emit_test_cases) and pol[0] == 0 and hook_direct_ok and isinstance(it, Function):
+        if pol[0] == 0 and hook_direct_ok and isinstance(it, Function):
             dp = _compile_direct_item_plan(it, cfg, cls_parent, mod_parent, fm=fm)
             if dp is not None:
                 direct_single[idx] = True
@@ -7629,6 +7792,10 @@ def _run_symbolic_group(
     cleared_out: set[str] | None = None,
     rel_vc: str = "",
     item_hit_project: list[bool] | None = None,
+    test_cases_out: list[dict[str, Any]] | None = None,
+    devnull_out: io.StringIO | None = None,
+    devnull_err: io.StringIO | None = None,
+    junit_log_pass: bool = False,
 ) -> tuple[int, int, int, list[dict[str, Any]]]:
     from _pytest.outcomes import Skipped, XFailed
 
@@ -7690,7 +7857,7 @@ def _run_symbolic_group(
         if res is not None:
             _warn_if_return_not_none(res, f"{vc.parent.nodeid}::{fn.__name__}[{_format_idx_label(idx_tuple)}]")
 
-    def rec_fail(idx_tuple: tuple[int, ...], exc: BaseException, stage: str = "call") -> None:
+    def rec_fail(idx_tuple: tuple[int, ...], exc: BaseException, stage: str = "call") -> dict[str, Any]:
         nonlocal aborted
         tb = exc.__traceback__
         extra_secrets = _collect_tb_secret_values(tb, root_real) if root_real else set()
@@ -7715,10 +7882,11 @@ def _run_symbolic_group(
         fails.append(entry)
         if on_fail_fn is not None and on_fail_fn(1):
             aborted = True
+        return entry
 
     with sym_warn_ctx:
         base_warn_filters = list(warnings.filters)
-        if anames is None and n_axes == 1:
+        if test_cases_out is None and anames is None and n_axes == 1:
             m0 = am[0]
             if c_cls is None and not m0:
                 for i0_rel, v0 in enumerate(ax0):
@@ -7844,7 +8012,7 @@ def _run_symbolic_group(
                             t_call()
                     if aborted:
                         break
-        elif anames is None and n_axes == 2:
+        elif test_cases_out is None and anames is None and n_axes == 2:
             ax1 = axes[1]
             m0, m1 = am[0], am[1]
             if c_cls is None and not m0 and not m1:
@@ -7962,6 +8130,16 @@ def _run_symbolic_group(
                             break
         else:
             sub_axes = [ax0] + axes[1:]
+            parent_nid = vc.parent.nodeid
+            tc_file_rel = ""
+            tc_classname = ""
+            tc_base_name = fn.__name__
+            if test_cases_out is not None:
+                tc_file_rel, tc_classname, _ = _split_nodeid_for_junit(
+                    f"{parent_nid}::{tc_base_name}",
+                    str(vc.path),
+                    root_real,
+                )
             for idx_prod in itertools.product(*(range(len(a)) for a in sub_axes)):
                 if check_abort and should_abort_fn is not None and should_abort_fn():
                     break
@@ -7974,6 +8152,13 @@ def _run_symbolic_group(
                     else:
                         flat.append(val)
                 _reset_hit()
+                if test_cases_out is not None:
+                    _reset_capture_bufs(devnull_out, devnull_err)
+                t_case0 = time.perf_counter() if test_cases_out is not None else 0.0
+                case_outcome = "passed"
+                case_fail_entry: dict[str, Any] | None = None
+                case_skip_msg = ""
+                case_exc_short = ""
                 try:
                     def _inv() -> None:
                         if s_call is not None:
@@ -7995,19 +8180,60 @@ def _run_symbolic_group(
                     passed += 1
                     if track_cleared:
                         _clear_label(global_idxs)
-                except Skipped:
+                except Skipped as sk_exc:
                     skipped += 1
+                    case_outcome = "skipped"
+                    case_skip_msg = str(getattr(sk_exc, "msg", None) or sk_exc or "")
                     if track_cleared:
                         _clear_label(global_idxs)
-                except XFailed:
+                except XFailed as xf_exc:
                     xfailed += 1
+                    case_outcome = "xfailed"
+                    case_skip_msg = str(getattr(xf_exc, "msg", None) or xf_exc or "").removeprefix("reason: ")
                     if track_cleared:
                         _clear_label(global_idxs)
                 except BaseException as exc:
-                    rec_fail(global_idxs, exc)
+                    case_outcome = "failed"
+                    case_exc_short = f"{type(exc).__name__}: {exc}"
+                    case_fail_entry = rec_fail(global_idxs, exc)
                 finally:
                     if t_call is not None:
-                        t_call()
+                        try:
+                            t_call()
+                        except BaseException as td_exc:
+                            if case_fail_entry is None:
+                                if case_outcome == "passed":
+                                    passed -= 1
+                                elif case_outcome == "skipped":
+                                    skipped -= 1
+                                elif case_outcome == "xfailed":
+                                    xfailed -= 1
+                                case_outcome = "failed"
+                                case_exc_short = f"{type(td_exc).__name__}: {td_exc}"
+                                case_fail_entry = rec_fail(global_idxs, td_exc, stage="teardown")
+                if test_cases_out is not None:
+                    label = _format_idx_label(global_idxs)
+                    tc_name = f"{tc_base_name}[{label}]"
+                    tc_nid = f"{parent_nid}::{tc_name}"
+                    dur_ms = round((time.perf_counter() - t_case0) * 1000.0, 2)
+                    if case_fail_entry is not None:
+                        case_fail_entry["duration_ms"] = dur_ms
+                    _append_direct_test_case(
+                        test_cases_out,
+                        tc_nid,
+                        tc_file_rel,
+                        tc_classname,
+                        tc_name,
+                        case_outcome,
+                        dur_ms,
+                        fail_entry=case_fail_entry,
+                        skip_msg=case_skip_msg,
+                        exc_short=case_exc_short,
+                        devnull_out=devnull_out,
+                        devnull_err=devnull_err,
+                        junit_log_pass=junit_log_pass,
+                    )
+                    _reset_capture_bufs(devnull_out, devnull_err)
                 if aborted:
                     break
 
@@ -8272,6 +8498,8 @@ def _execute_shard_in_current_subinterp(
         if (emit_test_cases and wid == 0)
         else []
     )
+    tc_sink = test_cases if emit_test_cases else None
+    junit_log_pass = _junit_log_pass_enabled(cfg, emit_test_cases)
     pending_fail_refs: dict[tuple[str, str], dict[str, Any]] = {}
     async_runner_box: list[Any] = [None]
     phase_durations: list[tuple[float, str, str]] = []
@@ -8514,6 +8742,10 @@ def _execute_shard_in_current_subinterp(
                         async_runner_box=async_runner_box,
                         record_phase_fn=_phase_cb,
                         base_warn_filters=base_direct_warn_filters,
+                        test_cases_out=tc_sink,
+                        devnull_out=devnull_out,
+                        devnull_err=devnull_err,
+                        junit_log_pass=junit_log_pass,
                     )
                     if outcome == "passed":
                         counts[0] += 1
@@ -8639,6 +8871,10 @@ def _execute_shard_in_current_subinterp(
                         cleared_out=cleared_lastfailed if prev_lf_set else None,
                         rel_vc=rel_vc,
                         item_hit_project=item_hit_project,
+                        test_cases_out=tc_sink,
+                        devnull_out=devnull_out,
+                        devnull_err=devnull_err,
+                        junit_log_pass=junit_log_pass,
                     )
                     file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
                         (time.perf_counter() - t_sym0) * 1000.0
@@ -8734,7 +8970,6 @@ def _execute_shard_in_current_subinterp(
 _SUBINTERP_BOOT_SNIPPET = """
 import gc, json, os, pathlib, sys, traceback
 gc.freeze = lambda: None
-os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
 sys.path[:] = list(_ryjin_sys_path)
 import zygote_host as _zh
 
@@ -10927,6 +11162,8 @@ def _execute_plan_forked(
                             if (emit_test_cases and w == 0)
                             else []
                         )
+                        tc_sink = test_cases if emit_test_cases else None
+                        junit_log_pass = _junit_log_pass_enabled(cfg, emit_test_cases)
                         pending_fail_refs: dict[tuple[str, str], dict[str, Any]] = {}
                         async_runner_box: list[Any] = [None]
                         phase_durations: list[tuple[float, str, str]] = []
@@ -11184,6 +11421,10 @@ def _execute_plan_forked(
                                                 async_runner_box=async_runner_box,
                                                 record_phase_fn=_phase_cb,
                                                 base_warn_filters=base_direct_warn_filters,
+                                                test_cases_out=tc_sink,
+                                                devnull_out=devnull_out,
+                                                devnull_err=devnull_err,
+                                                junit_log_pass=junit_log_pass,
                                             )
                                         finally:
                                             sys.stdout, sys.stderr = orig_out, orig_err
@@ -11303,6 +11544,10 @@ def _execute_plan_forked(
                                         cleared_out=cleared_lastfailed if prev_lf_set else None,
                                         rel_vc=rel_vc,
                                         item_hit_project=item_hit_project,
+                                        test_cases_out=tc_sink,
+                                        devnull_out=devnull_out,
+                                        devnull_err=devnull_err,
+                                        junit_log_pass=junit_log_pass,
                                     )
                                     counts[0] += p_a
                                     counts[1] += s_a
@@ -11807,7 +12052,6 @@ def _compute_repo_py_manifest(
 def _prewarm_deps_only(root: Path) -> dict[str, tuple[int, int]]:
     """Pre-warm pytest core and common third-party packages without caching first-party modules."""
     _configure_sys_path(root)
-    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     _prewarm_main_cext_imports()
 
     for heavy_third_party in ("pydantic", "jinja2", "yaml", "jsonschema", "black", "isort", "msgspec", "graphql"):
@@ -11839,20 +12083,52 @@ def _unlink_stale_pycs(changed_paths: set[str]) -> None:
 
 def _evict_all_first_party_modules(root: Path) -> list[str]:
     root_str = os.path.normcase(os.path.realpath(str(root)))
-    evicted: list[str] = []
+    root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+
+    def _is_in_repo(path_val: Any) -> bool:
+        if not isinstance(path_val, (str, os.PathLike)):
+            return False
+        try:
+            raw = os.fspath(path_val)
+        except TypeError:
+            return False
+        if not isinstance(raw, str) or not raw:
+            return False
+        mreal = os.path.normcase(os.path.realpath(raw))
+        if not (mreal == root_str or mreal.startswith(root_prefix)):
+            return False
+        rel = mreal[len(root_prefix) :].replace("\\", "/") if mreal.startswith(root_prefix) else ""
+        if rel:
+            parts = rel.split("/")
+            if any(p in _EXCLUDED_PATH_PARTS for p in parts):
+                return False
+        return True
+
+    # Scan before popping because PEP 420 `_NamespacePath.__iter__` resolves `sys.modules[parent]`.
+    to_evict: set[str] = set()
     for mname, mobj in list(sys.modules.items()):
-        mfile = getattr(mobj, "__file__", None) if mobj is not None else None
-        if not mfile:
+        if mobj is None:
             continue
-        mreal = os.path.normcase(os.path.realpath(mfile))
-        if (
-            mreal.startswith(root_str)
-            and f"{os.sep}.venv" not in mreal
-            and "/.venv" not in mreal
-            and "\\.venv" not in mreal
-        ):
-            sys.modules.pop(mname, None)
-            evicted.append(mname)
+        mfile = getattr(mobj, "__file__", None)
+        if _is_in_repo(mfile):
+            to_evict.add(mname)
+            continue
+        mpath = getattr(mobj, "__path__", None)
+        if mpath is not None:
+            try:
+                entries = list(mpath)
+            except Exception:
+                continue
+            if any(_is_in_repo(e) for e in entries):
+                to_evict.add(mname)
+    if to_evict:
+        prefixes = tuple(f"{p}." for p in to_evict)
+        for mname in list(sys.modules.keys()):
+            if mname.startswith(prefixes):
+                to_evict.add(mname)
+    evicted = sorted(to_evict)
+    for mname in evicted:
+        sys.modules.pop(mname, None)
     importlib.invalidate_caches()
     linecache.checkcache()
     return evicted
@@ -12021,7 +12297,6 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
             or (resolved_seed is not None)
             or snapshot_update
             or mutating_snap
-            or emit_test_cases
             or reruns > 0
         ),
     }
@@ -12930,7 +13205,7 @@ def serve_daemon(sock_path: str, root_dir: str) -> None:
 def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
     t_boot0 = time.perf_counter()
     root = Path(root_dir).resolve()
-    token = os.environ["RYJIN_RPC_TOKEN"]
+    token = os.environ.pop("RYJIN_RPC_TOKEN")
 
     manifest = _prewarm_deps_only(root)
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 2)
