@@ -46,6 +46,8 @@ Usage: ryjin [OPTIONS] [PATHS]...
 | `--daemon-ttl <SEC>` | Override the warm daemon idle timeout in seconds |
 | `--require-tests` | Exit non-zero when zero tests are collected or executed (prevents silent empty runs) |
 | `--no-fast-asgi` | Disable the fast ASGI direct execution path and run ASGI tests through the standard `pytest` protocol |
+| `--no-subproc-zygote` | Disable the POSIX Python subprocess fork-server and spawn child Python processes directly |
+| `--replay-cache` | Replay unchanged hermetic test-file capsules using semantic AST fingerprints and line/arc remapping |
 | `--affected [REF\|PATH...]` | Run only tests affected by changed files or a Git revision (defaults to working tree/staged/untracked changes when omitted; falls back to full suite on config, root `conftest.py`, deleted `.py`, or test-data edits) |
 | `--snapshot-update` | Record and atomically update built-in `ryjin.snapshot()` expectations via `heki_ast` (and forward to `syrupy` when installed) |
 | `--snapshot-warn-unused` | Forward unused-snapshot warnings to `syrupy` (single worker when active) |

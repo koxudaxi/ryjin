@@ -242,10 +242,14 @@ pub fn parse_run_args_with_addopts_and_env(
         return Ok(RunMode::Help);
     }
     let merged = merge_addopts_with_env(default_root, cli_args, pytest_addopts_env);
-    cli::parse_run_args_merged(
+    let effective_cfg = extract_config_file_from_tokens(cli_args)
+        .or_else(|| extract_config_file_from_tokens(&merged.env_addopts));
+    cli::parse_run_args_merged_with_config(
         &merged.merged_args,
         merged.addopts_prefix_len,
         Some(cli_args),
+        Some(&merged.effective_root),
+        effective_cfg.as_deref(),
     )
 }
 

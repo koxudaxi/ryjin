@@ -95,6 +95,8 @@ pub struct RunConfig {
     pub daemon_ttl_sec: Option<f64>,
     pub require_tests: bool,
     pub no_fast_asgi: bool,
+    pub no_subproc_zygote: bool,
+    pub replay_cache: bool,
     pub disable_plugin_autoload: bool,
     pub log_cli_level: Option<String>,
     pub rootdir: Option<PathBuf>,
@@ -177,6 +179,8 @@ impl Default for RunConfig {
             daemon_ttl_sec: None,
             require_tests: false,
             no_fast_asgi: false,
+            no_subproc_zygote: false,
+            replay_cache: false,
             disable_plugin_autoload: false,
             log_cli_level: None,
             rootdir: None,
@@ -341,43 +345,6 @@ fn is_passthrough_exact_flag(arg: &str) -> bool {
         || arg.contains("vscode_pytest")
 }
 
-fn is_ryjin_only_flag_with_value(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--root"
-            | "--python"
-            | "--backend"
-            | "--timeout"
-            | "--shard"
-            | "--splits"
-            | "--group"
-            | "--probe"
-            | "--vars"
-            | "--max-hits"
-            | "--ctrf"
-            | "--progress"
-            | "--diff-cov-fail-under"
-            | "--daemon-ttl"
-    )
-}
-
-fn is_ryjin_only_bool_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--cold"
-            | "--warm"
-            | "--subinterp"
-            | "--llm"
-            | "--llm-full-tb"
-            | "--expect-red"
-            | "--locals"
-            | "--snapshot-update"
-            | "--no-progress"
-            | "--require-tests"
-            | "--no-fast-asgi"
-    )
-}
-
 pub fn strip_ryjin_flags_for_passthrough(
     raw: &[String],
 ) -> (
@@ -450,11 +417,11 @@ pub fn strip_ryjin_flags_for_passthrough(
             }
             continue;
         }
-        if is_ryjin_only_bool_flag(arg) {
+        if crate::cli_flags::is_ryjin_only_bool_flag(arg) {
             i += 1;
             continue;
         }
-        if is_ryjin_only_flag_with_value(arg) {
+        if crate::cli_flags::is_ryjin_only_flag_with_value(arg) {
             i += 2;
             continue;
         }
@@ -616,7 +583,7 @@ pub fn cli_requests_native_help(raw: &[String]) -> bool {
 }
 
 pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
-    parse_run_args_merged(raw, 0, None)
+    parse_run_args_merged_with_config(raw, 0, None, None, None)
 }
 
 pub fn parse_run_args_merged(
@@ -624,11 +591,32 @@ pub fn parse_run_args_merged(
     addopts_prefix_len: usize,
     original_cli: Option<&[String]>,
 ) -> Result<RunMode> {
+    parse_run_args_merged_with_config(raw, addopts_prefix_len, original_cli, None, None)
+}
+
+pub fn parse_run_args_merged_with_root(
+    raw: &[String],
+    addopts_prefix_len: usize,
+    original_cli: Option<&[String]>,
+    default_root: Option<&std::path::Path>,
+) -> Result<RunMode> {
+    parse_run_args_merged_with_config(raw, addopts_prefix_len, original_cli, default_root, None)
+}
+
+pub fn parse_run_args_merged_with_config(
+    raw: &[String],
+    addopts_prefix_len: usize,
+    original_cli: Option<&[String]>,
+    default_root: Option<&std::path::Path>,
+    effective_cfg: Option<&std::path::Path>,
+) -> Result<RunMode> {
     if original_cli.is_none() && cli_requests_native_help(raw) {
         return Ok(RunMode::Help);
     }
 
     let mut cfg = RunConfig::default();
+    let custom_opts_cell: std::cell::OnceCell<crate::cli_custom_opts::CustomPytestOptions> =
+        std::cell::OnceCell::new();
     let mut splits: Option<usize> = None;
     let mut group: Option<usize> = None;
     let mut after_double_dash = false;
@@ -1067,6 +1055,18 @@ pub fn parse_run_args_merged(
                 } else if is_benign_pytest_flag(arg) {
                     // Accepted natively without triggering passthrough.
                 } else if arg.starts_with('-') {
+                    if let Some(base_root) = cfg.root_override.as_deref().or(default_root) {
+                        let c_opts = custom_opts_cell.get_or_init(|| {
+                            crate::cli_custom_opts::discover_custom_pytest_options(
+                                base_root,
+                                cfg.config_file.as_deref().or(effective_cfg),
+                            )
+                        });
+                        if c_opts.try_consume_arg(raw, &mut i, &mut cfg.extra_cli_args) {
+                            i += 1;
+                            continue;
+                        }
+                    }
                     // Unknown third-party pytest flag: forward transparently to single-process pytest.
                     return build_passthrough_mode(
                         raw,
@@ -1122,6 +1122,8 @@ pub fn print_run_help() {
                --daemon-ttl <SEC>       Override daemon idle timeout in seconds\n\
                --require-tests          Exit 5 if zero tests execute (even with --affected)\n\
                --no-fast-asgi           Disable fast ASGI transport optimization\n\
+               --no-subproc-zygote      Disable POSIX Python subprocess fork-server\n\
+               --replay-cache           Replay unchanged hermetic test-file capsules\n\
                --affected [REF|PATH...] Run tests affected by Git diff or changed files\n\
                --snapshot-update        Update built-in ryjin.snapshot() expectations\n\
                --snapshot-warn-unused   Warn about unused snapshots\n\

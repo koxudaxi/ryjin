@@ -289,6 +289,14 @@ pub fn try_parse_extended_flag(
             cfg.no_fast_asgi = true;
             return Ok(ExtendedFlagResult::Matched);
         }
+        "--no-subproc-zygote" => {
+            cfg.no_subproc_zygote = true;
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--replay-cache" => {
+            cfg.replay_cache = true;
+            return Ok(ExtendedFlagResult::Matched);
+        }
         "--warm" => {
             cfg.warm = true;
             cfg.cold = false;
@@ -432,4 +440,43 @@ pub fn plugin_requires_process_isolation(plugins: &[String]) -> bool {
     ISOLATED
         .iter()
         .any(|p| enabled.contains(*p) && !disabled.contains(*p))
+}
+
+pub fn is_ryjin_only_flag_with_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--root"
+            | "--python"
+            | "--backend"
+            | "--timeout"
+            | "--shard"
+            | "--splits"
+            | "--group"
+            | "--probe"
+            | "--vars"
+            | "--max-hits"
+            | "--ctrf"
+            | "--progress"
+            | "--diff-cov-fail-under"
+            | "--daemon-ttl"
+    )
+}
+
+pub fn is_ryjin_only_bool_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--cold"
+            | "--warm"
+            | "--subinterp"
+            | "--llm"
+            | "--llm-full-tb"
+            | "--expect-red"
+            | "--locals"
+            | "--snapshot-update"
+            | "--no-progress"
+            | "--require-tests"
+            | "--no-fast-asgi"
+            | "--no-subproc-zygote"
+            | "--replay-cache"
+    )
 }

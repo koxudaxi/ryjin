@@ -23,6 +23,8 @@ pub const RYJIN_SNAPSHOT_PY: &str = include_str!("../../../python/ryjin/snapshot
 pub const RYJIN_PYDANTIC_AI_PY: &str = include_str!("../../../python/ryjin/pydantic_ai.py");
 pub const RYJIN_PASSTHROUGH_LLM_PY: &str =
     include_str!("../../../python/ryjin/_passthrough_llm.py");
+pub const RYJIN_SUBPROC_ZYGOTE_PY: &str = include_str!("../../../python/ryjin/_subproc_zygote.py");
+pub const RYJIN_REPLAY_CAPSULE_PY: &str = include_str!("../../../python/ryjin/_replay_capsule.py");
 const MAX_RPC_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +339,8 @@ pub fn script_path() -> Result<PathBuf> {
         RYJIN_SNAPSHOT_PY,
         RYJIN_PYDANTIC_AI_PY,
         RYJIN_PASSTHROUGH_LLM_PY,
+        RYJIN_SUBPROC_ZYGOTE_PY,
+        RYJIN_REPLAY_CAPSULE_PY,
     ] {
         hasher.update(part.as_bytes());
         hasher.update(b"\0");
@@ -362,6 +366,16 @@ pub fn script_path() -> Result<PathBuf> {
         &pkg_dir,
         &pkg_dir.join("_passthrough_llm.py"),
         RYJIN_PASSTHROUGH_LLM_PY,
+    )?;
+    write_file_if_changed(
+        &pkg_dir,
+        &pkg_dir.join("_subproc_zygote.py"),
+        RYJIN_SUBPROC_ZYGOTE_PY,
+    )?;
+    write_file_if_changed(
+        &pkg_dir,
+        &pkg_dir.join("_replay_capsule.py"),
+        RYJIN_REPLAY_CAPSULE_PY,
     )?;
     Ok(p)
 }
