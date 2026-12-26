@@ -1,13 +1,13 @@
 //! Bidirectional pytest-compatible `lastfailed` cache and config resolution.
 
+use crate::cache_dir::{ensure_ryjin_cache_dir, write_atomic};
+use crate::pytest_config::split_shlex_words;
 use anyhow::Result;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const DEFAULT_CACHE_DIR: &str = ".pytest_cache";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,24 +45,6 @@ pub enum LastFailedPlan {
         target_files: Vec<String>,
         nodeids: Vec<String>,
     },
-}
-
-fn split_addopts(raw: &str) -> Vec<String> {
-    let (mut out, mut cur, mut q) = (Vec::new(), String::new(), None);
-    for ch in raw.chars() {
-        match q {
-            Some(c) if ch == c => q = None,
-            Some(_) => cur.push(ch),
-            None if matches!(ch, '\'' | '"') => q = Some(ch),
-            None if ch.is_whitespace() && !cur.is_empty() => out.push(std::mem::take(&mut cur)),
-            None if !ch.is_whitespace() => cur.push(ch),
-            None => {}
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 fn read_ini_section(path: &Path, allowed_sections: &[&str]) -> Option<toml::Table> {
@@ -275,6 +257,11 @@ fn match_bracket_class(pat: &[char], start: usize, ch: char) -> Option<(bool, us
 
 /// Match `text` against a Python `fnmatch` pattern (`*` and `?` match `/`).
 pub fn fnmatch_str(pattern: &str, text: &str) -> bool {
+    #[cfg(windows)]
+    let (pattern, text) = (
+        pattern.replace('\\', "/").to_lowercase(),
+        text.replace('\\', "/").to_lowercase(),
+    );
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -517,7 +504,7 @@ pub fn read_config_full(
     let mut env_overrides = Vec::new();
     let mut env_toks = Vec::new();
     if let Some(env_raw) = pytest_addopts {
-        env_toks = split_addopts(env_raw);
+        env_toks = split_shlex_words(env_raw);
         let mut tmp_cfg = LastFailedConfig::default();
         apply_addopts(&mut tmp_cfg, &env_toks, &mut env_overrides);
     }
@@ -530,7 +517,7 @@ pub fn read_config_full(
         match k.trim() {
             "cache_dir" if !v.trim().is_empty() => cfg.cache_dir = v.trim().into(),
             "last_failed_no_failures" => set_lfnf(&mut cfg, v),
-            "addopts" => ov_addopts = Some(split_addopts(v)),
+            "addopts" => ov_addopts = Some(split_shlex_words(v)),
             _ => {}
         }
     }
@@ -538,7 +525,7 @@ pub fn read_config_full(
         let v = active.as_ref()?.get("addopts")?;
         Some(match v.as_array() {
             Some(a) => a.iter().filter_map(|x| Some(x.as_str()?.into())).collect(),
-            None => v.as_str().map(split_addopts).unwrap_or_default(),
+            None => v.as_str().map(split_shlex_words).unwrap_or_default(),
         })
     });
     let mut ignored_ov = Vec::new();
@@ -600,7 +587,7 @@ pub fn read_config_from_explicit_file_mode(
     let mut env_overrides = Vec::new();
     let mut env_toks = Vec::new();
     if let Some(env_raw) = pytest_addopts {
-        env_toks = split_addopts(env_raw);
+        env_toks = split_shlex_words(env_raw);
         let mut tmp_cfg = LastFailedConfig::default();
         apply_addopts(&mut tmp_cfg, &env_toks, &mut env_overrides);
     }
@@ -613,7 +600,7 @@ pub fn read_config_from_explicit_file_mode(
         match k.trim() {
             "cache_dir" if !v.trim().is_empty() => cfg.cache_dir = v.trim().into(),
             "last_failed_no_failures" => set_lfnf(&mut cfg, v),
-            "addopts" => ov_addopts = Some(split_addopts(v)),
+            "addopts" => ov_addopts = Some(split_shlex_words(v)),
             _ => {}
         }
     }
@@ -621,7 +608,7 @@ pub fn read_config_from_explicit_file_mode(
         let v = active.as_ref()?.get("addopts")?;
         Some(match v.as_array() {
             Some(a) => a.iter().filter_map(|x| Some(x.as_str()?.into())).collect(),
-            None => v.as_str().map(split_addopts).unwrap_or_default(),
+            None => v.as_str().map(split_shlex_words).unwrap_or_default(),
         })
     });
     let mut ignored_ov = Vec::new();
@@ -712,6 +699,7 @@ pub fn load_lastfailed_with_opts(
     cache_dir: &str,
     allow_pytest_cache: bool,
 ) -> BTreeSet<String> {
+    let _ = ensure_ryjin_cache_dir(root);
     let (rp, pp) = cache_paths(root, cache_dir);
     if !allow_pytest_cache {
         return parse_file(&rp).unwrap_or_default();
@@ -872,20 +860,6 @@ pub fn plan_last_failed_for_roots(
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(p)?;
-    }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("lf");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    Ok(())
-}
-
 pub fn save_lastfailed_from_response(
     root: &Path,
     cache_dir: &str,
@@ -919,6 +893,7 @@ pub fn save_lastfailed_from_response_with_opts(
     let map: Map<String, Value> = next.into_iter().map(|k| (k, Value::Bool(true))).collect();
     let mut buf = serde_json::to_vec_pretty(&Value::Object(map))?;
     buf.push(b'\n');
+    let _ = ensure_ryjin_cache_dir(root);
     let (rp, pp) = cache_paths(root, cache_dir);
     if let Err(err) = write_atomic(&rp, &buf) {
         eprintln!(
@@ -949,7 +924,10 @@ pub fn save_lastfailed_from_response_with_opts(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn tmp(tag: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);

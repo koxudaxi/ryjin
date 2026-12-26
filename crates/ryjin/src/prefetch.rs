@@ -287,6 +287,287 @@ fn read_with_budget(files: &[PathBuf], cancel: &AtomicBool, max_f: u64, max_tot:
     total.load(Ordering::Relaxed)
 }
 
+const DENYLIST_PYTEST11: &[&str] = &[
+    "pytest_cov",
+    "pytest_cov.plugin",
+    "cov",
+    "xdist",
+    "xdist.plugin",
+    "xdist.looponfail",
+    "xdist.dession",
+    "xdist.dsession",
+    "pytest_xdist",
+    "pytest_split",
+    "split",
+    "pytest_randomly",
+    "randomly",
+    "pytest_rerunfailures",
+    "rerunfailures",
+    "flaky",
+    "pytest_sugar",
+    "sugar",
+    "pytest_clarity",
+    "clarity",
+    "pytest_instafail",
+    "instafail",
+    "pytest_tldr",
+    "tldr",
+    "pytest_icdiff",
+    "icdiff",
+];
+
+const COLLECTION_NEUTRAL_PYTEST11: &[&str] = &[
+    "anyio",
+    "hypothesispytest",
+    "_hypothesis_pytestplugin",
+    "inline_snapshot",
+    "pytest_mock",
+    "timeout",
+    "pytest_timeout",
+    "time_machine",
+    "typeguard",
+    "syrupy",
+    "pytest_env",
+    "respx",
+    "pytest_httpx",
+    "pytest_freezer",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPytestPlugin {
+    pub name: String,
+    pub entry_point: String,
+    pub source: String,
+}
+
+pub fn normalize_plugin_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+pub fn plugin_key_variants(name: &str, entry_point: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mod_path = entry_point.split(':').next().unwrap_or("").trim();
+    for raw in [name, mod_path] {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let low = clean.to_ascii_lowercase();
+        let norm = low.replace('-', "_");
+        out.insert(low);
+        out.insert(norm.clone());
+        let top = norm.split('.').next().unwrap_or(norm.as_str()).to_string();
+        out.insert(top.clone());
+        if let Some(rest) = top.strip_prefix("pytest_") {
+            out.insert(rest.to_string());
+        } else {
+            out.insert(format!("pytest_{top}"));
+        }
+    }
+    out
+}
+
+pub fn is_denylisted_pytest11(name: &str, entry_point: &str) -> bool {
+    let mod_path = entry_point
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    let name_low = name.trim().to_ascii_lowercase();
+    let name_norm = normalize_plugin_key(name);
+    let top_mod = mod_path.split('.').next().unwrap_or(mod_path.as_str());
+    DENYLIST_PYTEST11.contains(&name_low.as_str())
+        || DENYLIST_PYTEST11.contains(&name_norm.as_str())
+        || DENYLIST_PYTEST11.contains(&mod_path.as_str())
+        || DENYLIST_PYTEST11.contains(&top_mod)
+}
+
+fn is_collection_neutral_pytest11(name: &str, entry_point: &str) -> bool {
+    let mod_path = entry_point
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    let name_norm = normalize_plugin_key(name);
+    let top_mod = mod_path.split('.').next().unwrap_or(mod_path.as_str());
+    COLLECTION_NEUTRAL_PYTEST11.contains(&name_norm.as_str())
+        || COLLECTION_NEUTRAL_PYTEST11.contains(&mod_path.as_str())
+        || COLLECTION_NEUTRAL_PYTEST11.contains(&top_mod)
+}
+
+fn parse_entry_points_pytest11(
+    path: &Path,
+    source_label: &str,
+    out: &mut Vec<DiscoveredPytestPlugin>,
+) {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut in_pytest11 = false;
+    for raw in txt.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_pytest11 = hdr.trim() == "pytest11";
+            continue;
+        }
+        if in_pytest11 && let Some((k, v)) = line.split_once('=') {
+            let name = k.trim();
+            let val = v.trim();
+            if !name.is_empty() && !val.is_empty() {
+                out.push(DiscoveredPytestPlugin {
+                    name: name.to_string(),
+                    entry_point: val.to_string(),
+                    source: source_label.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn scan_metadata_dir_for_pytest11(
+    dir: &Path,
+    source_label: &str,
+    out: &mut Vec<DiscoveredPytestPlugin>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let ns = name.to_string_lossy();
+        if ns.ends_with(".dist-info") || ns.ends_with(".egg-info") {
+            let ep = entry.path().join("entry_points.txt");
+            if ep.is_file() {
+                parse_entry_points_pytest11(&ep, source_label, out);
+            }
+        }
+    }
+}
+
+fn scan_pyproject_pytest11(root: &Path, out: &mut Vec<DiscoveredPytestPlugin>) {
+    let pp = root.join("pyproject.toml");
+    let Ok(txt) = std::fs::read_to_string(&pp) else {
+        return;
+    };
+    let Ok(doc) = toml::from_str::<toml::Table>(&txt) else {
+        return;
+    };
+    let tables = [
+        doc.get("project")
+            .and_then(|v| v.get("entry-points"))
+            .and_then(|v| v.get("pytest11"))
+            .and_then(toml::Value::as_table),
+        doc.get("tool")
+            .and_then(|v| v.get("poetry"))
+            .and_then(|v| v.get("plugins"))
+            .and_then(|v| v.get("pytest11"))
+            .and_then(toml::Value::as_table),
+    ];
+    for tbl in tables.into_iter().flatten() {
+        for (k, v) in tbl {
+            if let Some(ep) = v.as_str() {
+                let name = k.trim();
+                let val = ep.trim();
+                if !name.is_empty() && !val.is_empty() {
+                    out.push(DiscoveredPytestPlugin {
+                        name: name.to_string(),
+                        entry_point: val.to_string(),
+                        source: "pyproject.toml".to_string(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn venv_includes_system_site_packages(venv_root: &Path) -> bool {
+    let cfg = venv_root.join("pyvenv.cfg");
+    let Ok(txt) = std::fs::read_to_string(cfg) else {
+        return false;
+    };
+    txt.lines().any(|line| {
+        line.split_once('=').is_some_and(|(k, v)| {
+            k.trim()
+                .eq_ignore_ascii_case("include-system-site-packages")
+                && v.trim().eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+/// Discover `[pytest11]` entry points across active `site-packages`, `PYTHONPATH`, and `pyproject.toml`.
+/// Returns `(plugins, site_packages_resolved)`.
+pub fn discover_pytest11_plugins(
+    root: &Path,
+    python: Option<&Path>,
+) -> (Vec<DiscoveredPytestPlugin>, bool) {
+    let mut plugins = Vec::new();
+    let py = crate::daemon::resolve_python(root, python);
+    let venv_root = py.parent().and_then(Path::parent);
+    let sp_opt = discover_site_packages(root, python);
+    let site_packages_resolved =
+        sp_opt.is_some() && !venv_root.is_some_and(venv_includes_system_site_packages);
+    if let Some(sp) = sp_opt {
+        scan_metadata_dir_for_pytest11(&sp, "site-packages", &mut plugins);
+    }
+    if let Some(py_path) = std::env::var_os("PYTHONPATH") {
+        for dir in std::env::split_paths(&py_path) {
+            if dir.is_dir() {
+                scan_metadata_dir_for_pytest11(&dir, "PYTHONPATH", &mut plugins);
+            }
+        }
+    }
+    scan_metadata_dir_for_pytest11(root, "project", &mut plugins);
+    scan_pyproject_pytest11(root, &mut plugins);
+    plugins.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.entry_point.cmp(&b.entry_point))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    plugins.dedup_by(|a, b| a.name == b.name && a.entry_point == b.entry_point);
+    (plugins, site_packages_resolved)
+}
+
+/// Return true if any auto-loaded `[pytest11]` plugin could alter pytest collection
+/// (or if non-venv `site-packages` could not be statically resolved).
+pub fn has_collection_altering_autoload_plugins(
+    root: &Path,
+    python: Option<&Path>,
+    disabled_keys: &BTreeSet<String>,
+) -> bool {
+    if std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    let norm_disabled: BTreeSet<String> = disabled_keys
+        .iter()
+        .flat_map(|k| plugin_key_variants(k, ""))
+        .collect();
+    let (plugins, sp_resolved) = discover_pytest11_plugins(root, python);
+    if !sp_resolved {
+        return true;
+    }
+    for p in plugins {
+        let variants = plugin_key_variants(&p.name, &p.entry_point);
+        if variants.iter().any(|v| norm_disabled.contains(v)) {
+            continue;
+        }
+        if is_denylisted_pytest11(&p.name, &p.entry_point)
+            || is_collection_neutral_pytest11(&p.name, &p.entry_point)
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

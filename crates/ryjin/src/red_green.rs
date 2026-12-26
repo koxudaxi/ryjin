@@ -19,6 +19,26 @@ pub struct RedOutcome {
     pub hint: Option<&'static str>,
 }
 
+fn is_valid_tdd_missing_symbol(fail: &Value) -> bool {
+    let stage = fail["stage"].as_str().unwrap_or("call");
+    if !matches!(stage, "call" | "collect") {
+        return false;
+    }
+    let exc_type = fail["exc_type"].as_str().unwrap_or("");
+    let hit_project = fail["hit_project_code"].as_bool().unwrap_or(false);
+    let first_party_missing = fail["first_party_missing_symbol"]
+        .as_bool()
+        .unwrap_or(false);
+    let longrepr = fail["longrepr"].as_str().unwrap_or("");
+    match exc_type {
+        "ImportError" => {
+            first_party_missing || (hit_project && longrepr.contains("cannot import name"))
+        }
+        "AttributeError" => first_party_missing || hit_project,
+        _ => false,
+    }
+}
+
 pub fn evaluate_red_status(
     passed: u64,
     failed: u64,
@@ -29,6 +49,9 @@ pub fn evaluate_red_status(
     let has_bad_failure = timed_out
         || snapshot_conflicts > 0
         || failures.iter().any(|f| {
+            if is_valid_tdd_missing_symbol(f) {
+                return false;
+            }
             let stage = f["stage"].as_str().unwrap_or("call");
             let exc_type = f["exc_type"].as_str().unwrap_or("");
             let hit_project = f["hit_project_code"].as_bool().unwrap_or(false);

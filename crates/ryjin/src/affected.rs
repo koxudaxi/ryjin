@@ -3,6 +3,7 @@
 
 use crate::collector::read_norecursedirs;
 use anyhow::Result;
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use heki_ast::{parse_module, read_source};
 use heki_env::{PythonVersion, RuntimeProfile};
 use heki_semantic::{ModuleIdentity, analyze_module_as, resolve_relative_module};
@@ -24,6 +25,194 @@ const PYTEST_CONFIG_FILENAMES: &[&str] = &[
     "tox.ini",
     "setup.cfg",
 ];
+
+const LOCKFILE_NAMES: &[&str] = &[
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "Pipfile.lock",
+    "Pipfile",
+];
+
+const NATIVE_EXT_SUFFIXES: &[&str] = &[
+    ".pyi", ".rs", ".c", ".cpp", ".cxx", ".h", ".hpp", ".pyx", ".pxd",
+];
+
+#[derive(Debug, Clone, Default)]
+struct AffectedToolConfig {
+    ignore: GlobSet,
+    always_run_on: GlobSet,
+}
+
+fn build_affected_globset(patterns: &[String]) -> GlobSet {
+    let mut b = GlobSetBuilder::new();
+    for raw in patterns {
+        let pat = raw.trim().replace('\\', "/");
+        if pat.is_empty() {
+            continue;
+        }
+        if let Ok(g) = GlobBuilder::new(&pat).literal_separator(false).build() {
+            b.add(g);
+        } else if let Ok(g) = Glob::new(&pat) {
+            b.add(g);
+        }
+        if !pat.contains('/')
+            && let Ok(g) = Glob::new(&format!("**/{pat}"))
+        {
+            b.add(g);
+        }
+    }
+    b.build().unwrap_or_default()
+}
+
+fn read_affected_tool_config(root: &Path) -> AffectedToolConfig {
+    let Ok(txt) = std::fs::read_to_string(root.join("pyproject.toml")) else {
+        return AffectedToolConfig::default();
+    };
+    let Ok(doc) = toml::from_str::<toml::Table>(&txt) else {
+        return AffectedToolConfig::default();
+    };
+    let Some(aff) = doc
+        .get("tool")
+        .and_then(|v| v.get("ryjin"))
+        .and_then(|v| v.get("affected"))
+        .and_then(toml::Value::as_table)
+    else {
+        return AffectedToolConfig::default();
+    };
+    let read_list = |key: &str| -> Vec<String> {
+        aff.get(key)
+            .and_then(toml::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    AffectedToolConfig {
+        ignore: build_affected_globset(&read_list("ignore")),
+        always_run_on: build_affected_globset(&read_list("always_run_on")),
+    }
+}
+
+fn is_cache_or_bytecode_rel(rel: &str) -> bool {
+    rel.split('/').any(|part| {
+        matches!(
+            part,
+            ".ryjin_cache" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+        )
+    }) || rel.ends_with(".pyc")
+        || rel.ends_with(".pyo")
+        || rel.ends_with(".pyd")
+}
+
+fn is_lockfile_or_native_rel(rel: &str) -> bool {
+    let fname = rel.rsplit('/').next().unwrap_or(rel);
+    if LOCKFILE_NAMES.contains(&fname)
+        || (fname.starts_with("requirements") && fname.ends_with(".txt"))
+    {
+        return true;
+    }
+    let lower = rel.to_ascii_lowercase();
+    NATIVE_EXT_SUFFIXES.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_known_non_runtime_meta_rel(root: &Path, rel: &str) -> bool {
+    let fname = rel.rsplit('/').next().unwrap_or(rel);
+    let lower_rel = rel.to_ascii_lowercase();
+    if lower_rel.ends_with(".md") || lower_rel.ends_with(".rst") {
+        return true;
+    }
+    if rel == ".github" || rel.starts_with(".github/") || fname == ".gitignore" {
+        return true;
+    }
+    if fname.starts_with("LICENSE") || fname.starts_with("CHANGELOG") {
+        return true;
+    }
+    if (rel == "docs" || rel.starts_with("docs/"))
+        && !root.join("docs").join("__init__.py").is_file()
+    {
+        return true;
+    }
+    false
+}
+
+fn find_enclosing_package_init(root: &Path, rel_posix: &str) -> Option<String> {
+    if rel_posix.starts_with("tests/") || rel_posix.starts_with("testing/") {
+        return None;
+    }
+    let mut cur = Path::new(rel_posix).parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let init_rel = dir.join("__init__.py");
+        if root.join(&init_rel).is_file() {
+            return Some(init_rel.to_string_lossy().replace('\\', "/"));
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AffectedPathKind {
+    Ignore,
+    ForceFullSuite,
+    PythonFile,
+    PackageResource { init_rel: String },
+}
+
+fn classify_changed_path(
+    root: &Path,
+    rel: &str,
+    explicit_config: Option<&Path>,
+    tool_cfg: &AffectedToolConfig,
+) -> AffectedPathKind {
+    let rel = rel.trim_start_matches("./");
+    if rel.is_empty() || is_cache_or_bytecode_rel(rel) {
+        return AffectedPathKind::Ignore;
+    }
+    let fname = rel.rsplit('/').next().unwrap_or(rel);
+    if tool_cfg.always_run_on.is_match(rel) || tool_cfg.always_run_on.is_match(fname) {
+        return AffectedPathKind::ForceFullSuite;
+    }
+    if is_config_or_root_conftest_rel(rel)
+        || matches_explicit_config(root, rel, explicit_config)
+        || is_lockfile_or_native_rel(rel)
+    {
+        return AffectedPathKind::ForceFullSuite;
+    }
+    if tool_cfg.ignore.is_match(rel)
+        || tool_cfg.ignore.is_match(fname)
+        || is_known_non_runtime_meta_rel(root, rel)
+    {
+        return AffectedPathKind::Ignore;
+    }
+    if rel.ends_with(".py") {
+        if !root.join(rel).is_file() {
+            return AffectedPathKind::ForceFullSuite;
+        }
+        return AffectedPathKind::PythonFile;
+    }
+    if let Some(init_rel) = find_enclosing_package_init(root, rel) {
+        return AffectedPathKind::PackageResource { init_rel };
+    }
+    AffectedPathKind::ForceFullSuite
+}
+
+fn package_init_has_test_coverage(root: &Path, init_rel: &str) -> bool {
+    let dyn_reach = crate::coverage::load_dyn_reach(root);
+    if dyn_reach.get(init_rel).is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    compute_affected_tests(root, &[PathBuf::from(init_rel)])
+        .ok()
+        .is_some_and(|aff| !aff.fallback_full_suite && !aff.affected_test_files.is_empty())
+}
 
 #[derive(Debug, Clone)]
 pub struct GitDiffOutcome {
@@ -80,19 +269,17 @@ pub fn requires_full_suite_fallback_with_cfg(
     changed_paths: &[PathBuf],
     explicit_config: Option<&Path>,
 ) -> bool {
+    let tool_cfg = read_affected_tool_config(root);
     for cpath in changed_paths {
         let rel = to_rel_posix(root, cpath);
-        let abs = if cpath.is_absolute() {
-            cpath.clone()
-        } else {
-            root.join(cpath)
-        };
-        if is_config_or_root_conftest_rel(&rel)
-            || matches_explicit_config(root, &rel, explicit_config)
-            || !abs.is_file()
-            || !rel.ends_with(".py")
-        {
-            return true;
+        match classify_changed_path(root, &rel, explicit_config, &tool_cfg) {
+            AffectedPathKind::ForceFullSuite => return true,
+            AffectedPathKind::PackageResource { init_rel } => {
+                if !package_init_has_test_coverage(root, &init_rel) {
+                    return true;
+                }
+            }
+            AffectedPathKind::Ignore | AffectedPathKind::PythonFile => {}
         }
     }
     false
@@ -189,40 +376,31 @@ pub fn collect_git_affected_files_with_cfg(
         raw_paths.extend(items);
     }
 
-    let mut changed_files = Vec::new();
+    let tool_cfg = read_affected_tool_config(root);
+    let mut changed_set: BTreeSet<PathBuf> = BTreeSet::new();
     let mut force_full_suite = false;
     for rel in raw_paths {
-        if rel.split('/').any(|part| {
-            matches!(
-                part,
-                ".ryjin_cache" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
-            )
-        }) || rel.ends_with(".pyc")
-            || rel.ends_with(".pyo")
-            || rel.ends_with(".pyd")
-        {
-            continue;
-        }
-        if is_config_or_root_conftest_rel(&rel)
-            || matches_explicit_config(root, &rel, explicit_config)
-        {
-            force_full_suite = true;
-            changed_files.push(PathBuf::from(&rel));
-        } else if rel.ends_with(".py") {
-            if !root.join(&rel).is_file() {
+        match classify_changed_path(root, &rel, explicit_config, &tool_cfg) {
+            AffectedPathKind::Ignore => {}
+            AffectedPathKind::ForceFullSuite => {
                 force_full_suite = true;
+                changed_set.insert(PathBuf::from(&rel));
             }
-            changed_files.push(PathBuf::from(&rel));
-        } else if (rel.starts_with("tests/") || rel.starts_with("testing/"))
-            && !rel.ends_with(".md")
-        {
-            force_full_suite = true;
-            changed_files.push(PathBuf::from(&rel));
+            AffectedPathKind::PythonFile => {
+                changed_set.insert(PathBuf::from(&rel));
+            }
+            AffectedPathKind::PackageResource { init_rel } => {
+                changed_set.insert(PathBuf::from(&init_rel));
+                changed_set.insert(PathBuf::from(&rel));
+                if !package_init_has_test_coverage(root, &init_rel) {
+                    force_full_suite = true;
+                }
+            }
         }
     }
 
     GitDiffOutcome {
-        changed_files,
+        changed_files: changed_set.into_iter().collect(),
         force_full_suite,
         git_available: true,
     }
@@ -334,8 +512,26 @@ pub(crate) fn rel_in_testpaths(rel_posix: &str, testpaths: Option<&[String]>) ->
     })
 }
 
+pub(crate) fn is_explicit_testpath_file(rel_posix: &str, testpaths: Option<&[String]>) -> bool {
+    testpaths.is_some_and(|tps| {
+        tps.iter().any(|raw| {
+            let tp = raw.trim().trim_start_matches("./").trim_end_matches('/');
+            tp == rel_posix
+        })
+    })
+}
+
 pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<AffectedSummary> {
-    compute_affected_tests_scoped(root, changed_paths, None, None, false, None)
+    let settings =
+        crate::pytest_config::resolve_active_settings_with_env(root, None, &[], None, true, &[]);
+    compute_affected_tests_scoped(
+        root,
+        changed_paths,
+        Some(&settings.python_files),
+        settings.testpaths.as_deref(),
+        settings.doctest_modules,
+        Some(&settings.norecursedirs_patterns),
+    )
 }
 
 pub fn compute_affected_tests_with_patterns(
@@ -437,9 +633,7 @@ pub fn compute_affected_tests_scoped(
     }
 
     if reparsed_files > 0 {
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let _ = crate::cache_dir::ensure_ryjin_cache_dir(root);
         if let Ok(encoded) = serde_json::to_vec(&DepGraphCache {
             python_files: py_pats.clone(),
             testpaths: tp_owned.clone(),
@@ -473,6 +667,8 @@ pub fn compute_affected_tests_scoped(
     let mut visited: FxHashSet<usize> = FxHashSet::default();
     let mut changed_modules = Vec::new();
     let mut unindexed_change = false;
+    let mut has_package_resource = false;
+    let tool_cfg = read_affected_tool_config(root);
 
     for cpath in changed_paths {
         let rel = if cpath.is_absolute() {
@@ -484,13 +680,30 @@ pub fn compute_affected_tests_scoped(
         } else {
             cpath.to_string_lossy().replace('\\', "/")
         };
+        let rel = rel.trim_start_matches("./").to_string();
         if let Some(&idx) = path_to_idx.get(&rel) {
             if visited.insert(idx) {
                 changed_modules.push(nodes[idx].module_name.clone());
                 queue.push_back(idx);
             }
-        } else {
-            unindexed_change = true;
+            continue;
+        }
+        match classify_changed_path(root, &rel, None, &tool_cfg) {
+            AffectedPathKind::Ignore => {}
+            AffectedPathKind::PackageResource { init_rel } => {
+                has_package_resource = true;
+                if let Some(&idx) = path_to_idx.get(&init_rel) {
+                    if visited.insert(idx) {
+                        changed_modules.push(nodes[idx].module_name.clone());
+                        queue.push_back(idx);
+                    }
+                } else {
+                    unindexed_change = true;
+                }
+            }
+            AffectedPathKind::ForceFullSuite | AffectedPathKind::PythonFile => {
+                unindexed_change = true;
+            }
         }
     }
 
@@ -498,7 +711,7 @@ pub fn compute_affected_tests_scoped(
     let mut dynamic_edges_used = 0usize;
     let dyn_reach = crate::coverage::load_dyn_reach(root);
 
-    let fallback_full_suite = parse_failures > 0 || unindexed_change;
+    let mut fallback_full_suite = parse_failures > 0 || unindexed_change;
     let affected_test_files = if fallback_full_suite {
         let mut all_tests: Vec<String> = nodes
             .iter()
@@ -534,21 +747,37 @@ pub fn compute_affected_tests_scoped(
             }
             // Union dynamic subprocess reachability edges (`.marshal` spool) for scripts / CLI modules.
             if let Some(tests) = dyn_reach.get(&n.rel_path) {
-                for t in tests {
-                    if path_to_idx
-                        .get(t)
+                for raw_t in tests {
+                    let t = raw_t
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .to_string();
+                    let valid = path_to_idx
+                        .get(&t)
                         .is_some_and(|&tidx| nodes[tidx].is_test_file)
-                        && selected_set.insert(t.clone())
-                    {
+                        || (root.join(&t).is_file()
+                            && is_explicit_testpath_file(&t, tp_owned.as_deref()));
+                    if valid && selected_set.insert(t) {
                         dynamic_edges_used += 1;
                     }
                 }
             }
         }
 
-        let mut selected: Vec<String> = selected_set.into_iter().collect();
-        selected.sort();
-        selected
+        if has_package_resource && selected_set.is_empty() {
+            fallback_full_suite = true;
+            let mut all_tests: Vec<String> = nodes
+                .iter()
+                .filter(|n| n.is_test_file)
+                .map(|n| n.rel_path.clone())
+                .collect();
+            all_tests.sort();
+            all_tests
+        } else {
+            let mut selected: Vec<String> = selected_set.into_iter().collect();
+            selected.sort();
+            selected
+        }
     };
 
     Ok(AffectedSummary {
@@ -569,7 +798,10 @@ pub fn compute_affected_tests_scoped(
     })
 }
 
-fn should_skip_dir(name: &str, rel_str: &str) -> bool {
+fn should_skip_dir(root: &Path, name: &str, rel_str: &str) -> bool {
+    if name == "docs" && root.join("docs").join("__init__.py").is_file() {
+        return false;
+    }
     if name.starts_with('.')
         || matches!(
             name,
@@ -616,7 +848,7 @@ pub fn discover_all_project_python_files_with_norecurse(
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             let name = entry.file_name().to_string_lossy();
             if entry.file_type().is_some_and(|ft| ft.is_dir())
-                && should_skip_dir(name.as_ref(), &rel_str)
+                && should_skip_dir(&root_clone, name.as_ref(), &rel_str)
             {
                 return false;
             }
@@ -651,9 +883,11 @@ fn parse_module_node(
     let is_conftest = file_name == "conftest.py";
     let is_test_file = !is_conftest
         && rel_in_testpaths(&rel_path, testpaths)
-        && (crate::lastfailed::matches_pytest_python_files_path(
-            path, &rel_path, file_name, py_pats,
-        ) || (doctest_modules && file_name != "setup.py" && file_name != "__main__.py"));
+        && (is_explicit_testpath_file(&rel_path, testpaths)
+            || crate::lastfailed::matches_pytest_python_files_path(
+                path, &rel_path, file_name, py_pats,
+            )
+            || (doctest_modules && file_name != "setup.py" && file_name != "__main__.py"));
     let conftest_dir = is_conftest.then(|| {
         Path::new(&rel_path)
             .parent()
@@ -728,8 +962,15 @@ fn resolve_import_targets(
 
     if imp.is_from {
         if let Some(base) = base_mod {
-            if let Some(&idx) = mod_to_idx.get(&base) {
-                targets.push(idx);
+            let mut prefix = String::new();
+            for part in base.split('.').filter(|s| !s.is_empty()) {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(part);
+                if let Some(&idx) = mod_to_idx.get(&prefix) {
+                    targets.push(idx);
+                }
             }
             if !imp.imported_name.is_empty() && imp.imported_name != "*" {
                 let candidate = if base.is_empty() {

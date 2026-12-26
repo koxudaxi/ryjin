@@ -327,6 +327,245 @@ pub fn print_doctor_report(rep: &DoctorReport) {
     }
 }
 
+const PROCESS_ISOLATED_PYTEST11: &[&str] = &[
+    "django",
+    "pytest_django",
+    "time_machine",
+    "_time_machine",
+    "pytester",
+    "freezegun",
+    "pytest_freezer",
+    "pytest_flask",
+    "pytest_qt",
+    "pytest_playwright",
+    "playwright",
+    "pytest_selenium",
+    "pytest_bdd",
+    "pytest_vcr",
+    "pytest_recording",
+    "pytest_celery",
+    "pytest_postgresql",
+    "pytest_redis",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum PluginCompatClass {
+    #[serde(rename = "native_replaced")]
+    NativeReplaced,
+    #[serde(rename = "loaded")]
+    Loaded,
+    #[serde(rename = "tier_b_isolated")]
+    ProcessIsolated,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginCompatEntry {
+    pub name: String,
+    pub entry_point: String,
+    pub source: String,
+    pub status: PluginCompatClass,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CovCompatInfo {
+    pub sources: Vec<String>,
+    pub omit: Vec<String>,
+    pub branch_enabled: bool,
+    pub fail_under: Option<f64>,
+    pub exclude_patterns_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorCompatReport {
+    pub python_path: String,
+    pub python_version: Option<String>,
+    pub pytest_version: Option<String>,
+    pub plugins: Vec<PluginCompatEntry>,
+    pub single_phase_c_extensions: Vec<String>,
+    pub active_config_path: Option<String>,
+    pub active_addopts: Vec<String>,
+    pub coverage_config: CovCompatInfo,
+    pub recommended_backend: String,
+    pub migration_safe: bool,
+    pub warnings: Vec<String>,
+}
+
+fn probe_python_and_pytest_versions(
+    root: &Path,
+    python: Option<&Path>,
+) -> (String, Option<String>, Option<String>) {
+    let py = crate::daemon::resolve_python(root, python);
+    let py_str = py.to_string_lossy().into_owned();
+    let mut cmd = std::process::Command::new(&py);
+    crate::daemon::configure_python_child_env(&mut cmd, &py);
+    let out = cmd
+        .args([
+            "-c",
+            "import sys\nprint(sys.version.split()[0])\ntry:\n import pytest\n print(pytest.__version__)\nexcept Exception:\n print('')",
+        ])
+        .output();
+    let Ok(out) = out else {
+        return (py_str, None, None);
+    };
+    if !out.status.success() {
+        return (py_str, None, None);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines().map(str::trim);
+    let py_ver = lines.next().filter(|s| !s.is_empty()).map(str::to_string);
+    let pt_ver = lines.next().filter(|s| !s.is_empty()).map(str::to_string);
+    (py_str, py_ver, pt_ver)
+}
+
+fn classify_plugin_compat(name: &str, entry_point: &str) -> PluginCompatClass {
+    if crate::prefetch::is_denylisted_pytest11(name, entry_point) {
+        return PluginCompatClass::NativeReplaced;
+    }
+    let variants = crate::prefetch::plugin_key_variants(name, entry_point);
+    if variants
+        .iter()
+        .any(|v| PROCESS_ISOLATED_PYTEST11.contains(&v.as_str()))
+    {
+        PluginCompatClass::ProcessIsolated
+    } else {
+        PluginCompatClass::Loaded
+    }
+}
+
+pub fn run_doctor_compat(root: &Path, python: Option<&Path>) -> Result<DoctorCompatReport> {
+    let (python_path, python_version, pytest_version) =
+        probe_python_and_pytest_versions(root, python);
+    let (discovered, sp_resolved) = crate::prefetch::discover_pytest11_plugins(root, python);
+    let plugins: Vec<PluginCompatEntry> = discovered
+        .into_iter()
+        .map(|p| {
+            let status = classify_plugin_compat(&p.name, &p.entry_point);
+            PluginCompatEntry {
+                name: p.name,
+                entry_point: p.entry_point,
+                source: p.source,
+                status,
+            }
+        })
+        .collect();
+
+    let ast_rep = run_doctor(root)?;
+    let settings = crate::pytest_config::resolve_active_settings(root, None, &[], python, &[]);
+    let mut warnings = Vec::new();
+    let cov_cfg = match crate::cov_config::resolve_cov_config(root, None, &[], None) {
+        Ok(c) => c,
+        Err(e) => {
+            warnings.push(format!("coverage config parse error: {e}"));
+            crate::cov_config::ResolvedCovConfig::default()
+        }
+    };
+    if python_version.is_none() {
+        warnings.push("failed to execute resolved Python interpreter".to_string());
+    }
+    if pytest_version.is_none() {
+        warnings.push("pytest is not importable in the resolved Python environment".to_string());
+    }
+    if !sp_resolved {
+        warnings.push(
+            "non-venv site-packages detected; static test pruning will stay conservative"
+                .to_string(),
+        );
+    }
+    if settings
+        .addopts_tokens
+        .iter()
+        .any(|t| t == "--cov-context" || t.starts_with("--cov-context="))
+    {
+        warnings
+            .push("addopts includes --cov-context which delegates to pytest passthrough".into());
+    }
+
+    let has_isolated_plugin = plugins
+        .iter()
+        .any(|p| p.status == PluginCompatClass::ProcessIsolated);
+    let recommended_backend = if has_isolated_plugin
+        || !ast_rep.os_process_mutations.is_empty()
+        || !ast_rep.single_phase_c_extensions.is_empty()
+    {
+        "fork".to_string()
+    } else {
+        "subinterp".to_string()
+    };
+    let migration_safe = python_version.is_some()
+        && pytest_version.is_some()
+        && settings.invalid_explicit_config.is_none();
+
+    Ok(DoctorCompatReport {
+        python_path,
+        python_version,
+        pytest_version,
+        plugins,
+        single_phase_c_extensions: ast_rep.single_phase_c_extensions,
+        active_config_path: settings
+            .active_config_path
+            .map(|p| p.to_string_lossy().into_owned()),
+        active_addopts: settings.addopts_tokens,
+        coverage_config: CovCompatInfo {
+            sources: cov_cfg.sources,
+            omit: cov_cfg.omit,
+            branch_enabled: cov_cfg.branch_enabled,
+            fail_under: cov_cfg.fail_under,
+            exclude_patterns_count: cov_cfg.exclude_patterns.len(),
+        },
+        recommended_backend,
+        migration_safe,
+        warnings,
+    })
+}
+
+pub fn print_doctor_compat(rep: &DoctorCompatReport, json_out: bool) {
+    if json_out {
+        if let Ok(text) = serde_json::to_string_pretty(rep) {
+            println!("{text}");
+        }
+        return;
+    }
+    println!(
+        "ryjin doctor --compat: python={} pytest={} migration_safe={}",
+        rep.python_version.as_deref().unwrap_or("unknown"),
+        rep.pytest_version.as_deref().unwrap_or("missing"),
+        rep.migration_safe
+    );
+    println!("  python path:               {}", rep.python_path);
+    println!("  recommended backend:       {}", rep.recommended_backend);
+    println!(
+        "  active config:             {}",
+        rep.active_config_path.as_deref().unwrap_or("(none)")
+    );
+    println!("  active addopts:            {:?}", rep.active_addopts);
+    println!(
+        "  coverage config:           branch={}, sources={:?}, omit={:?}, fail_under={:?}",
+        rep.coverage_config.branch_enabled,
+        rep.coverage_config.sources,
+        rep.coverage_config.omit,
+        rep.coverage_config.fail_under
+    );
+    println!(
+        "  single-phase C-extensions: {}",
+        rep.single_phase_c_extensions.len()
+    );
+    println!("  discovered pytest11:       {}", rep.plugins.len());
+    for p in &rep.plugins {
+        let label = match p.status {
+            PluginCompatClass::NativeReplaced => "native_replaced",
+            PluginCompatClass::Loaded => "loaded",
+            PluginCompatClass::ProcessIsolated => "tier_b_isolated",
+        };
+        println!(
+            "    [{label}] {} = {} ({})",
+            p.name, p.entry_point, p.source
+        );
+    }
+    for w in &rep.warnings {
+        println!("  warning: {w}");
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanShard {
     pub shard_index: usize,

@@ -29,22 +29,79 @@ pub struct ActivePytestSettings {
     pub allow_pytest9: bool,
 }
 
-fn split_words(raw: &str) -> Vec<String> {
-    let (mut out, mut cur, mut q) = (Vec::new(), String::new(), None);
-    for ch in raw.chars() {
-        match q {
-            Some(c) if ch == c => q = None,
-            Some(_) => cur.push(ch),
-            None if matches!(ch, '\'' | '"') => q = Some(ch),
-            None if ch.is_whitespace() && !cur.is_empty() => out.push(std::mem::take(&mut cur)),
-            None if !ch.is_whitespace() => cur.push(ch),
-            None => {}
+/// Split a shell-like option string following POSIX `shlex.split(..., posix=True)` rules,
+/// preserving backslash-escaped spaces (`\ `) and quoted tokens.
+pub fn split_shlex_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    match chars.peek().copied() {
+                        Some(next @ ('"' | '\\' | '$' | '`')) => {
+                            chars.next();
+                            cur.push(next);
+                        }
+                        Some('\n') => {
+                            chars.next();
+                        }
+                        _ => cur.push('\\'),
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(ch);
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        if next != '\n' {
+                            in_token = true;
+                            cur.push(next);
+                        }
+                    } else {
+                        in_token = true;
+                        cur.push('\\');
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    in_token = true;
+                    cur.push(c);
+                }
+            },
         }
     }
-    if !cur.is_empty() {
+    if in_token {
         out.push(cur);
     }
     out
+}
+
+fn split_words(raw: &str) -> Vec<String> {
+    split_shlex_words(raw)
 }
 
 fn needs_pytest_version_probe(root: &Path, config_file: Option<&Path>) -> bool {
@@ -313,12 +370,22 @@ fn extract_ignore_flags(tokens: &[String]) -> (Vec<String>, Vec<String>) {
     (ignores, ignore_globs)
 }
 
-fn has_enabled_external_plugin(tokens: &[String]) -> bool {
+fn collect_plugin_flags(
+    tokens: &[String],
+    disable_autoload: &mut bool,
+    disabled_keys: &mut std::collections::BTreeSet<String>,
+) -> bool {
+    let mut enabled_external = false;
     let mut i = 0usize;
     while i < tokens.len() {
         let t = tokens[i].as_str();
         if t == "--" {
             break;
+        }
+        if t == "--disable-plugin-autoload" {
+            *disable_autoload = true;
+            i += 1;
+            continue;
         }
         let val = if t == "-p" && i + 1 < tokens.len() {
             i += 2;
@@ -337,12 +404,21 @@ fn has_enabled_external_plugin(tokens: &[String]) -> bool {
         };
         if let Some(v) = val {
             let trimmed = v.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("no:") {
-                return true;
+            if let Some(disabled) = trimmed.strip_prefix("no:") {
+                let d = disabled.trim();
+                if !d.is_empty() {
+                    disabled_keys.insert(d.to_string());
+                }
+            } else if !trimmed.is_empty() {
+                enabled_external = true;
+                for vkey in crate::prefetch::plugin_key_variants(trimmed, "") {
+                    disabled_keys
+                        .retain(|k| !crate::prefetch::plugin_key_variants(k, "").contains(&vkey));
+                }
             }
         }
     }
-    false
+    enabled_external
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -382,10 +458,34 @@ fn glob_segments_match(pat: &[&str], path: &[&str]) -> bool {
     lastfailed::fnmatch_str(pat[0], path[0]) && glob_segments_match(&pat[1..], &path[1..])
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn expand_testpaths_for_root(root: &Path, raw_entries: &[String]) -> Option<Vec<String>> {
     if raw_entries.is_empty() {
         return None;
     }
+    let norm_root =
+        lexical_normalize_path(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()));
     let mut matched: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut has_any_glob = false;
     let mut glob_pats: Vec<String> = Vec::new();
@@ -401,19 +501,23 @@ fn expand_testpaths_for_root(root: &Path, raw_entries: &[String]) -> Option<Vec<
         }
         if has_glob_meta(cleaned) {
             has_any_glob = true;
-            glob_pats.push(cleaned.to_string());
+            let norm_glob = lexical_normalize_path(Path::new(cleaned))
+                .to_string_lossy()
+                .replace('\\', "/");
+            glob_pats.push(norm_glob);
             continue;
         }
-        let abs = if Path::new(cleaned).is_absolute() {
+        let joined = if Path::new(cleaned).is_absolute() {
             PathBuf::from(cleaned)
         } else {
-            root.join(cleaned)
+            norm_root.join(cleaned)
         };
-        if abs.exists() {
-            let rel = abs
-                .strip_prefix(root)
+        let norm_abs = lexical_normalize_path(&std::path::absolute(&joined).unwrap_or(joined));
+        if norm_abs.exists() {
+            let rel = norm_abs
+                .strip_prefix(&norm_root)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| cleaned.to_string());
+                .unwrap_or_else(|_| norm_abs.to_string_lossy().replace('\\', "/"));
             let rel = rel.trim_end_matches('/');
             matched.insert(if rel.is_empty() {
                 ".".to_string()
@@ -572,13 +676,14 @@ pub fn resolve_active_settings_with_rootdir(
 ) -> ActivePytestSettings {
     let allow_pytest9 = pytest_major_at_least_9(root, config_file, python);
     let env_raw = std::env::var("PYTEST_ADDOPTS").ok();
-    resolve_active_settings_with_env_and_rootdir(
+    resolve_active_settings_inner(
         root,
         forced_rootdir,
         config_file,
         cli_override_ini,
         env_raw.as_deref(),
         allow_pytest9,
+        python,
         raw_cli_args,
     )
 }
@@ -591,13 +696,14 @@ pub fn resolve_active_settings_with_env(
     allow_pytest9: bool,
     raw_cli_args: &[String],
 ) -> ActivePytestSettings {
-    resolve_active_settings_with_env_and_rootdir(
+    resolve_active_settings_inner(
         root,
         None,
         config_file,
         cli_override_ini,
         pytest_addopts,
         allow_pytest9,
+        None,
         raw_cli_args,
     )
 }
@@ -609,6 +715,29 @@ pub fn resolve_active_settings_with_env_and_rootdir(
     cli_override_ini: &[String],
     pytest_addopts: Option<&str>,
     allow_pytest9: bool,
+    raw_cli_args: &[String],
+) -> ActivePytestSettings {
+    resolve_active_settings_inner(
+        root,
+        forced_rootdir,
+        config_file,
+        cli_override_ini,
+        pytest_addopts,
+        allow_pytest9,
+        None,
+        raw_cli_args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_active_settings_inner(
+    root: &Path,
+    forced_rootdir: Option<&Path>,
+    config_file: Option<&Path>,
+    cli_override_ini: &[String],
+    pytest_addopts: Option<&str>,
+    allow_pytest9: bool,
+    python: Option<&Path>,
     raw_cli_args: &[String],
 ) -> ActivePytestSettings {
     let env_toks = pytest_addopts.map(split_words).unwrap_or_default();
@@ -668,9 +797,16 @@ pub fn resolve_active_settings_with_env_and_rootdir(
     let has_env_plugins = std::env::var("PYTEST_PLUGINS")
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
-    let has_active_external_plugins = has_env_plugins
-        || has_enabled_external_plugin(&addopts_tokens)
-        || has_enabled_external_plugin(raw_cli_args);
+    let mut disable_autoload = false;
+    let mut disabled_keys = std::collections::BTreeSet::new();
+    let enabled_in_addopts =
+        collect_plugin_flags(&addopts_tokens, &mut disable_autoload, &mut disabled_keys);
+    let enabled_in_cli =
+        collect_plugin_flags(raw_cli_args, &mut disable_autoload, &mut disabled_keys);
+    let has_autoload_altering = !disable_autoload
+        && crate::prefetch::has_collection_altering_autoload_plugins(root, python, &disabled_keys);
+    let has_active_external_plugins =
+        has_env_plugins || enabled_in_addopts || enabled_in_cli || has_autoload_altering;
 
     let cli_rootdir = forced_rootdir
         .map(Path::to_path_buf)

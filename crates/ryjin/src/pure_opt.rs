@@ -978,21 +978,24 @@ pub fn audit_and_prune_test_files_scoped(
                 }
             }
 
-            // Route tests and conftest files with process-global mutations to the fork backend.
-            let (proc_global_hazard, stateful_order_locked) = if keep_test || is_conftest {
+            // Compute hazard and feature flags for all test and conftest files so files
+            // retained via `conftest_alters_collection` still receive accurate classification.
+            let should_classify = is_test || is_conftest;
+            let (proc_global_hazard, stateful_order_locked) = if should_classify {
                 classify_hazard_flags(&src, parsed.as_ref())
             } else {
                 (false, false)
             };
 
-            let has_empty_snapshot_call = (keep_test || is_conftest)
+            let has_empty_snapshot_call = should_classify
                 && parsed.as_ref().is_some_and(|m| {
                     crate::snapshot::stmt_has_empty_inline_snapshot_call(m.suite())
                 });
-            let uses_inline_snapshot = (keep_test || is_conftest)
+            let uses_inline_snapshot = should_classify
                 && (src.contains("inline_snapshot") || src.contains("inline-snapshot"));
-            let has_async_tests = (keep_test || is_conftest) && src.contains("async def ");
-            let uses_hypothesis = (keep_test || is_conftest) && src.contains("hypothesis");
+            let has_async_tests =
+                should_classify && (src.contains("async def ") || src.contains("anyio"));
+            let uses_hypothesis = should_classify && src.contains("hypothesis");
 
             Some(FileAudit {
                 rel,
@@ -1025,33 +1028,33 @@ pub fn audit_and_prune_test_files_scoped(
     let mut uses_hypothesis = false;
 
     for a in audits {
-        if a.zero_assert && !has_explicit_node_ids {
-            zero_assert_files.push(a.rel.clone());
-        }
-        if a.stateful_order_locked {
-            stateful_order_locked_files.push(a.rel.clone());
-        }
-        if a.has_empty_snapshot_call {
-            has_empty_snapshot_call = true;
-        }
-        if a.uses_inline_snapshot {
-            uses_inline_snapshot = true;
-        }
-        if a.has_async_tests {
-            has_async_tests = true;
-        }
-        if a.uses_hypothesis {
-            uses_hypothesis = true;
-        }
-        if a.is_conftest && a.proc_global_hazard {
-            requires_process_isolation = true;
+        let active = a.is_conftest || (a.is_test && (a.keep_test || conftest_alters_collection));
+        if active {
+            if a.zero_assert && !has_explicit_node_ids {
+                zero_assert_files.push(a.rel.clone());
+            }
+            if a.stateful_order_locked {
+                stateful_order_locked_files.push(a.rel.clone());
+            }
+            if a.has_empty_snapshot_call {
+                has_empty_snapshot_call = true;
+            }
+            if a.uses_inline_snapshot {
+                uses_inline_snapshot = true;
+            }
+            if a.has_async_tests {
+                has_async_tests = true;
+            }
+            if a.uses_hypothesis {
+                uses_hypothesis = true;
+            }
+            if a.proc_global_hazard {
+                requires_process_isolation = true;
+            }
         }
         if a.is_test {
             total_test_files += 1;
             if a.keep_test || conftest_alters_collection {
-                if a.proc_global_hazard {
-                    requires_process_isolation = true;
-                }
                 surviving_test_files.push(a.rel);
             }
         }
@@ -1819,10 +1822,8 @@ pub fn record_green_hashes_scoped(root: &Path, scope_key: &str, hashes: &[(Strin
     for (rel, h) in hashes {
         entry.insert(rel.clone(), h.clone());
     }
-    let path = green_cache_path(root);
-    if let Some(p) = path.parent() {
-        let _ = std::fs::create_dir_all(p);
-    }
+    let dir = crate::cache_dir::ensure_ryjin_cache_dir(root);
+    let path = dir.join("sem_green_v2.json");
     if let Ok(bytes) = serde_json::to_vec(&cache) {
         let _ = std::fs::write(path, bytes);
     }

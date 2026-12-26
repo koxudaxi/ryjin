@@ -2,7 +2,31 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+pub fn durations_cache_path(root: &Path) -> PathBuf {
+    root.join(".ryjin_cache").join("durations_v1.json")
+}
+
+pub fn save_unit_durations(root: &Path, updates: &BTreeMap<String, f64>) {
+    if updates.is_empty() {
+        return;
+    }
+    let dir = crate::cache_dir::ensure_ryjin_cache_dir(root);
+    let path = dir.join("durations_v1.json");
+    let mut merged: BTreeMap<String, f64> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for (k, v) in updates {
+        merged.insert(k.clone(), *v);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&merged) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PhaseDuration {

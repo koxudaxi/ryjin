@@ -6,14 +6,29 @@ use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ResolvedCovConfig {
     pub sources: Vec<String>,
     pub omit: Vec<String>,
     pub run_include: Vec<String>,
     pub report_include: Vec<String>,
+    pub exclude_patterns: Vec<String>,
     pub fail_under: Option<f64>,
     pub branch_enabled: bool,
+}
+
+impl Default for ResolvedCovConfig {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            omit: Vec::new(),
+            run_include: Vec::new(),
+            report_include: Vec::new(),
+            exclude_patterns: crate::cov_exclude::default_exclude_patterns(),
+            fail_under: None,
+            branch_enabled: false,
+        }
+    }
 }
 
 impl ResolvedCovConfig {
@@ -217,6 +232,29 @@ fn split_pattern_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn split_line_patterns(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn read_toml_line_list(val: &toml::Value) -> Vec<String> {
+    if let Some(arr) = val.as_array() {
+        arr.iter()
+            .filter_map(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    } else if let Some(s) = val.as_str() {
+        split_line_patterns(s)
+    } else {
+        Vec::new()
+    }
+}
+
 fn read_toml_string_list(val: &toml::Value) -> Vec<String> {
     if let Some(arr) = val.as_array() {
         arr.iter()
@@ -279,6 +317,12 @@ fn parse_toml_cov_doc(
         if let Some(inc) = rep_tbl.get("include") {
             resolved.report_include.extend(read_toml_string_list(inc));
         }
+        if let Some(excl) = rep_tbl.get("exclude_lines") {
+            resolved.exclude_patterns = read_toml_line_list(excl);
+        }
+        if let Some(also) = rep_tbl.get("exclude_also") {
+            resolved.exclude_patterns.extend(read_toml_line_list(also));
+        }
         if fill_fail_under && let Some(val) = rep_tbl.get("fail_under") {
             let parsed = val
                 .as_float()
@@ -308,6 +352,8 @@ fn parse_ini_cov_text(
     fill_fail_under: bool,
     strict: bool,
 ) -> Result<()> {
+    let mut exclude_lines_override: Option<Vec<String>> = None;
+    let mut exclude_also_extra: Vec<String> = Vec::new();
     let mut section = String::new();
     let mut in_section = false;
     let mut lines = txt.lines().peekable();
@@ -386,6 +432,10 @@ fn parse_ini_cov_text(
             resolved.run_include.extend(split_pattern_list(&val));
         } else if in_rep && key == "include" {
             resolved.report_include.extend(split_pattern_list(&val));
+        } else if in_rep && key == "exclude_lines" {
+            exclude_lines_override = Some(split_line_patterns(&val));
+        } else if in_rep && key == "exclude_also" {
+            exclude_also_extra.extend(split_line_patterns(&val));
         } else if in_rep && key == "fail_under" && fill_fail_under {
             match val.parse::<f64>() {
                 Ok(pct) => resolved.fail_under = Some(pct),
@@ -396,6 +446,12 @@ fn parse_ini_cov_text(
                 Err(_) => {}
             }
         }
+    }
+    if let Some(override_pats) = exclude_lines_override {
+        resolved.exclude_patterns = override_pats;
+    }
+    if !exclude_also_extra.is_empty() {
+        resolved.exclude_patterns.extend(exclude_also_extra);
     }
     Ok(())
 }
@@ -415,6 +471,7 @@ pub fn resolve_cov_config(
         omit: Vec::new(),
         run_include: Vec::new(),
         report_include: Vec::new(),
+        exclude_patterns: crate::cov_exclude::default_exclude_patterns(),
         fail_under: cli_fail_under,
         branch_enabled: false,
     };
