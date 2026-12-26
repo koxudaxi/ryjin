@@ -549,18 +549,22 @@ fn scoped_coverage_and_fast_subinterp_cext_abort() {
                 ),
             );
         }
-        let fb_out = fb_repo.run(&[
-            "--cold",
-            "-n",
-            "2",
-            "--backend",
-            "subinterp",
-            "-p",
-            "no:time_machine",
-            "--llm",
-            "--python",
-            &fb_repo.python,
-        ]);
+        let fb_out = fb_repo
+            .cmd(&[
+                "--cold",
+                "-n",
+                "2",
+                "--backend",
+                "subinterp",
+                "-p",
+                "no:time_machine",
+                "--llm",
+                "--python",
+                &fb_repo.python,
+            ])
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .output()
+            .expect("failed to run ryjin");
         assert!(
             fb_out.status.success(),
             "stdout={} stderr={}",
