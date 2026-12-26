@@ -236,17 +236,18 @@ def test_runner_shlex_splitting(tmp_path: Path) -> None:
     assert (
         runner.run_ryjin(
             sys.executable,
-            f'"{script}" tests\\test_app.py -k "foo bar"',
+            f'"{script}" tests\\test_app.py -k="foo bar" --root="C:\\my repo"',
             runner_os="Windows",
         )
         == 0
     )
-    assert out_file.read_text(encoding="utf-8") == '["tests\\\\test_app.py", "-k", "foo bar"]'
+    assert out_file.read_text(encoding="utf-8") == '["tests\\\\test_app.py", "-k=foo bar", "--root=C:\\\\my repo"]'
 
 
 def test_installer_detects_musl_loader_bytes(tmp_path: Path) -> None:
     installer = _load_python_heredoc(0)
     assert installer.detect_musl(exe_bytes=b"\x7fELF/lib/ld-musl-x86_64.so.1\x00", lib_root=tmp_path) is True
+    (tmp_path / "ld-musl-x86_64.so.1").write_bytes(b"")
     assert installer.detect_musl(exe_bytes=b"\x7fELF/lib64/ld-linux-x86-64.so.2\x00", lib_root=tmp_path) is False
 
 

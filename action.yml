@@ -88,12 +88,19 @@ runs:
             libc, _ = platform.libc_ver()
             if libc.lower() == "musl":
                 return True
-            try:
-                data = exe_bytes if exe_bytes is not None else Path(sys.executable).read_bytes()[:65536]
-            except OSError:
-                data = b""
-            if b"ld-musl-" in data:
-                return True
+            read_ok = False
+            data = b""
+            if exe_bytes is not None:
+                data = exe_bytes
+                read_ok = True
+            else:
+                try:
+                    data = Path(sys.executable).read_bytes()[:65536]
+                    read_ok = True
+                except OSError:
+                    pass
+            if read_ok:
+                return b"ld-musl-" in data
             try:
                 return any(lib_root.glob("ld-musl-*.so*"))
             except OSError:
@@ -393,15 +400,39 @@ runs:
         import subprocess
 
 
+        def _split_windows_args(raw_args: str) -> list[str]:
+            tokens: list[str] = []
+            buf: list[str] = []
+            quote: str | None = None
+            in_token = False
+            for ch in raw_args:
+                if quote is not None:
+                    if ch == quote:
+                        quote = None
+                    else:
+                        buf.append(ch)
+                    continue
+                if ch in ("'", '"'):
+                    quote = ch
+                    in_token = True
+                elif ch.isspace():
+                    if in_token:
+                        tokens.append("".join(buf))
+                        buf.clear()
+                        in_token = False
+                else:
+                    buf.append(ch)
+                    in_token = True
+            if quote is not None:
+                raise ValueError(f"Unclosed quote {quote!r} in Windows ryjin args: {raw_args!r}")
+            if in_token:
+                tokens.append("".join(buf))
+            return tokens
+
+
         def run_ryjin(exe: str, raw_args: str, runner_os: str | None = None) -> int:
             eff_os = (os.environ.get("RUNNER_OS", "") if runner_os is None else runner_os).strip()
-            is_win = eff_os == "Windows"
-            tokens = shlex.split(raw_args, posix=not is_win)
-            if is_win:
-                tokens = [
-                    t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t
-                    for t in tokens
-                ]
+            tokens = _split_windows_args(raw_args) if eff_os == "Windows" else shlex.split(raw_args)
             return subprocess.run([exe, *tokens], check=False).returncode
 
 
