@@ -896,6 +896,7 @@ mod tests {
         assert!(p.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_python_preserves_symlink_path_without_canonicalizing() {
         let dir = std::env::temp_dir().join(format!("ryjin_symtest_{}", std::process::id()));
@@ -905,14 +906,10 @@ mod tests {
         let target = dir.join("real_python");
         std::fs::write(&target, b"").unwrap();
         let link = venv_bin.join("python");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        #[cfg(unix)]
-        {
-            let resolved = resolve_python(&dir, Some(&link));
-            assert_eq!(resolved, std::path::absolute(&link).unwrap());
-            assert!(resolved.to_string_lossy().contains(".venv/bin/python"));
-        }
+        let resolved = resolve_python(&dir, Some(&link));
+        assert_eq!(resolved, std::path::absolute(&link).unwrap());
+        assert!(resolved.to_string_lossy().contains(".venv/bin/python"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
