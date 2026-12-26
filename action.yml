@@ -84,9 +84,20 @@ runs:
         }
 
 
-        def detect_musl() -> bool:
+        def detect_musl(exe_bytes: bytes | None = None, lib_root: Path = Path("/lib")) -> bool:
             libc, _ = platform.libc_ver()
-            return libc.lower() == "musl"
+            if libc.lower() == "musl":
+                return True
+            try:
+                data = exe_bytes if exe_bytes is not None else Path(sys.executable).read_bytes()[:65536]
+            except OSError:
+                data = b""
+            if b"ld-musl-" in data:
+                return True
+            try:
+                return any(lib_root.glob("ld-musl-*.so*"))
+            except OSError:
+                return False
 
 
         def expected_executable_name(runner_os: str) -> str:
@@ -361,7 +372,7 @@ runs:
         path: ${{ inputs.working-directory }}/.ryjin_cache
         key: ryjin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/pyproject.toml', inputs.working-directory), format('{0}/uv.lock', inputs.working-directory)) }}-${{ github.sha }}
         restore-keys: |
-          ryjin-${{ runner.os }}-${{ runner.arch }}-
+          ryjin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/pyproject.toml', inputs.working-directory), format('{0}/uv.lock', inputs.working-directory)) }}-
 
     - name: Run ryjin
       if: inputs.args != ''

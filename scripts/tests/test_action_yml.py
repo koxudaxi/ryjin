@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 import stat
 import sys
 import textwrap
@@ -223,18 +224,30 @@ def test_runner_shlex_splitting(tmp_path: Path) -> None:
         f"import json, pathlib, sys\npathlib.Path({str(out_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
         encoding="utf-8",
     )
-    assert runner.run_ryjin(sys.executable, f'{script} --cold -k "fast and not slow" -n 2') == 0
+    assert (
+        runner.run_ryjin(
+            sys.executable,
+            f'{shlex.quote(str(script))} --cold -k "fast and not slow" -n 2',
+        )
+        == 0
+    )
     assert out_file.read_text(encoding="utf-8") == '["--cold", "-k", "fast and not slow", "-n", "2"]'
 
     assert (
         runner.run_ryjin(
             sys.executable,
-            f'{script} tests\\test_app.py -k "foo bar"',
+            f'"{script}" tests\\test_app.py -k "foo bar"',
             runner_os="Windows",
         )
         == 0
     )
     assert out_file.read_text(encoding="utf-8") == '["tests\\\\test_app.py", "-k", "foo bar"]'
+
+
+def test_installer_detects_musl_loader_bytes(tmp_path: Path) -> None:
+    installer = _load_python_heredoc(0)
+    assert installer.detect_musl(exe_bytes=b"\x7fELF/lib/ld-musl-x86_64.so.1\x00", lib_root=tmp_path) is True
+    assert installer.detect_musl(exe_bytes=b"\x7fELF/lib64/ld-linux-x86-64.so.2\x00", lib_root=tmp_path) is False
 
 
 def test_installer_requires_github_release_sha256_and_https_redirects(

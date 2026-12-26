@@ -29,14 +29,14 @@ Before writing implementation code, pass `--expect-red` so ryjin verifies mechan
 failing test fails for the right reason:
 
 ```console
-$ ryjin tests/test_orders.py --expect-red --llm --locals
+$ ryjin tests/test_orders.py::test_rejects_negative_qty --expect-red --llm --locals
 ```
 
-- **`valid_red` (exit `0`)**: at least one target test executed, every failure occurred in
-  `"stage": "call"`, reached first-party non-test project code (`"hit_project_code": true`), and
-  was not a `SyntaxError`, `IndentationError`, `TabError`, `ImportError`, `ModuleNotFoundError`,
-  `FixtureLookupError`, or `CollectError`. The failing node ID is saved to `lastfailed` so
-  `ryjin --lf --llm` immediately verifies the Green step.
+- **`valid_red` (exit `0`)**: at least one target test executed, zero selected tests passed, every
+  failure occurred in `"stage": "call"`, reached first-party non-test project code
+  (`"hit_project_code": true`), and was not a `SyntaxError`, `IndentationError`, `TabError`,
+  `ImportError`, `ModuleNotFoundError`, `FixtureLookupError`, or `CollectError`. The failing node ID
+  is saved to `lastfailed` so `ryjin --lf --llm` immediately verifies the Green step.
 - **`unexpected_green` (exit `1`)**: target tests passed instead of reproducing the missing behavior.
 - **`bad_red` (exit `1`)**: a test failed during `collect` / `setup` / `teardown`, raised an
   import/syntax/fixture error, executed zero tests, or never reached project code

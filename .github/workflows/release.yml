@@ -281,8 +281,11 @@ jobs:
       && needs.wheels.result == 'success'
       && needs.sdist.result == 'success'
       && needs.smoke.result == 'success'
-      && needs.versions.result == 'success' }}
-    needs: [wheels, sdist, smoke, versions]
+      && needs.versions.result == 'success'
+      && (needs.ci.result == 'success'
+      || (needs.ci.result == 'skipped'
+      && needs.main-ci.result == 'success' && needs.main-ci.outputs.run != '')) }}
+    needs: [main-ci, ci, wheels, sdist, smoke, versions]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

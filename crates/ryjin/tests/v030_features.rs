@@ -980,7 +980,8 @@ def test_discount_applies_percentage():
     }
 
     // Verify `ryjin.pydantic_ai` wrapper forwards `expect_red` and `last_failed` cleanly.
-    let cap_repo = TempRepo::new("expect_red_capability");
+    let mut cap_repo = TempRepo::new("expect_red_capability");
+    cap_repo.stop_daemon = true;
     cap_repo.write("src/pkg/__init__.py", "");
     cap_repo.write("src/pkg/val.py", "def get_val():\n    return 1\n");
     cap_repo.write(
