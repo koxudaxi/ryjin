@@ -1485,3 +1485,204 @@ def test_contextvar_propagation_and_missing_transport_client():
         );
     }
 }
+
+#[test]
+fn direct_call_warning_cache_inactive_plugins_and_starlette_lifespan() {
+    // 1. Precompiled base warning filters enforce filterwarnings=["error"] without leaking item marks.
+    let warn_repo = TempRepo::new("warn_cache");
+    warn_repo.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\nfilterwarnings = [\"error\"]\n",
+    );
+    warn_repo.write(
+        "tests/test_warns.py",
+        concat!(
+            "import warnings, pytest\n",
+            "def test_a_unmarked_fails():\n",
+            "    warnings.warn('boom-a', UserWarning)\n",
+            "@pytest.mark.filterwarnings('ignore::UserWarning')\n",
+            "def test_b_marked_passes():\n",
+            "    warnings.warn('ok-b', UserWarning)\n",
+            "def test_c_unmarked_still_fails():\n",
+            "    warnings.warn('boom-c', UserWarning)\n",
+        ),
+    );
+    warn_repo.write(
+        "tests/test_warns_fork.py",
+        concat!(
+            "import warnings\n",
+            "def test_d_unmarked_fails_fork():\n",
+            "    warnings.warn('boom-d', UserWarning)\n",
+        ),
+    );
+    let warn_out = warn_repo.run(&[
+        "--cold",
+        "-n",
+        "2",
+        "--backend",
+        "fork",
+        "--llm",
+        "--python",
+        &warn_repo.python,
+    ]);
+    assert_eq!(warn_out.status.code(), Some(1));
+    let warn_sum = parse_summary(&warn_out.stdout);
+    assert_eq!(warn_sum["passed"].as_u64(), Some(1), "sum={warn_sum}");
+    assert_eq!(warn_sum["failed"].as_u64(), Some(3), "sum={warn_sum}");
+
+    // 2. Inactive pytest_codspeed and logfire hooks keep direct-call enabled; active flags route to hooks.
+    let plug_repo = TempRepo::new("inactive_plugs");
+    plug_repo.write("pytest_codspeed/__init__.py", "");
+    plug_repo.write(
+        "pytest_codspeed/plugin.py",
+        concat!(
+            "import os, pytest\n",
+            "def pytest_addoption(parser):\n",
+            "    parser.addoption('--codspeed', action='store_true', default=False)\n",
+            "@pytest.hookimpl(tryfirst=True)\n",
+            "def pytest_runtest_protocol(item, nextitem):\n",
+            "    if item.config.getoption('--codspeed'):\n",
+            "        with open(os.path.join(str(item.config.rootpath), 'codspeed_ran.txt'), 'a') as f:\n",
+            "            f.write(item.nodeid + '\\n')\n",
+            "    return None\n",
+            "def pytest_collection_modifyitems(session, config, items):\n",
+            "    pass\n",
+            "def pytest_sessionfinish(session, exitstatus):\n",
+            "    pass\n",
+        ),
+    );
+    plug_repo.write("logfire/__init__.py", "");
+    plug_repo.write("logfire/_internal/__init__.py", "");
+    plug_repo.write("logfire/_internal/integrations/__init__.py", "");
+    plug_repo.write(
+        "logfire/_internal/integrations/pytest.py",
+        concat!(
+            "import os, pytest\n",
+            "def pytest_addoption(parser):\n",
+            "    parser.addoption('--logfire', action='store_true', default=False)\n",
+            "    parser.addoption('--no-logfire', action='store_true', default=False)\n",
+            "    parser.addini('logfire', 'enable logfire', type='bool', default=False)\n",
+            "@pytest.hookimpl(tryfirst=True)\n",
+            "def pytest_runtest_protocol(item, nextitem):\n",
+            "    if item.config.getoption('--logfire') and not item.config.getoption('--no-logfire'):\n",
+            "        with open(os.path.join(str(item.config.rootpath), 'logfire_ran.txt'), 'a') as f:\n",
+            "            f.write(item.nodeid + '\\n')\n",
+            "    return None\n",
+            "def pytest_sessionfinish(session, exitstatus):\n",
+            "    pass\n",
+        ),
+    );
+    plug_repo.write(
+        "tests/test_plug.py",
+        "def test_ok():\n    assert 1 + 1 == 2\n",
+    );
+    let plug_pypath = plug_repo.path.to_string_lossy().to_string();
+    let inactive_resp = run_cold_host_rpc(
+        &plug_repo,
+        &json!({
+            "cmd": "run",
+            "targets": ["tests/test_plug.py"],
+            "workers": 1,
+            "backend": "fork",
+            "plugins": [
+                "pytest_codspeed.plugin",
+                "logfire._internal.integrations.pytest"
+            ],
+            "disable_plugin_autoload": true,
+        }),
+        &[
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
+            ("PYTHONPATH", &plug_pypath),
+        ],
+    );
+    assert_eq!(inactive_resp["ok"].as_bool(), Some(true), "{inactive_resp}");
+    assert_eq!(inactive_resp["passed"].as_u64(), Some(1), "{inactive_resp}");
+    assert_eq!(
+        inactive_resp["direct_cases"].as_u64(),
+        Some(1),
+        "inactive codspeed/logfire hooks must preserve direct-call path: {inactive_resp}"
+    );
+    assert!(!plug_repo.path.join("codspeed_ran.txt").exists());
+    assert!(!plug_repo.path.join("logfire_ran.txt").exists());
+
+    let active_resp = run_cold_host_rpc(
+        &plug_repo,
+        &json!({
+            "cmd": "run",
+            "targets": ["tests/test_plug.py"],
+            "workers": 1,
+            "backend": "fork",
+            "plugins": [
+                "pytest_codspeed.plugin",
+                "logfire._internal.integrations.pytest"
+            ],
+            "disable_plugin_autoload": true,
+            "cli_args": ["--codspeed", "--logfire"],
+        }),
+        &[
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
+            ("PYTHONPATH", &plug_pypath),
+        ],
+    );
+    assert_eq!(active_resp["ok"].as_bool(), Some(true), "{active_resp}");
+    assert_eq!(active_resp["passed"].as_u64(), Some(1), "{active_resp}");
+    assert_eq!(
+        active_resp["direct_cases"].as_u64(),
+        Some(0),
+        "active codspeed/logfire hooks must bypass direct-call path: {active_resp}"
+    );
+    assert!(plug_repo.path.join("codspeed_ran.txt").exists());
+    assert!(plug_repo.path.join("logfire_ran.txt").exists());
+
+    // 3. Starlette `with TestClient(app) as client:` reuses cached portal and recovers from lifespan failure.
+    if has_module(&plug_repo.python, "starlette") {
+        let ls_repo = TempRepo::new("starlette_lifespan_cache");
+        ls_repo.write(
+            "tests/test_lifespan.py",
+            concat!(
+                "import contextlib, pytest\n",
+                "from starlette.applications import Starlette\n",
+                "from starlette.responses import JSONResponse\n",
+                "from starlette.routing import Route\n",
+                "from starlette.testclient import TestClient\n",
+                "import starlette.testclient as stc\n",
+                "def _make_app(fail=False):\n",
+                "    @contextlib.asynccontextmanager\n",
+                "    async def lifespan(app):\n",
+                "        if fail:\n",
+                "            raise RuntimeError('startup boom')\n",
+                "        app.state.started = True\n",
+                "        yield\n",
+                "        app.state.started = False\n",
+                "    async def ping(request):\n",
+                "        return JSONResponse({'started': request.app.state.started})\n",
+                "    return Starlette(routes=[Route('/ping', ping)], lifespan=lifespan)\n",
+                "def test_lifespan_reuses_portal_and_recovers():\n",
+                "    assert getattr(stc, '_ryjin_fast_asgi_patched', False)\n",
+                "    with TestClient(_make_app()) as c1:\n",
+                "        p1 = c1.portal\n",
+                "        assert c1.get('/ping').json() == {'started': True}\n",
+                "    assert c1.portal is None\n",
+                "    with TestClient(_make_app()) as c2:\n",
+                "        assert c2.portal is p1\n",
+                "        assert c2.get('/ping').json() == {'started': True}\n",
+                "    with pytest.raises(RuntimeError, match='startup boom'):\n",
+                "        with TestClient(_make_app(fail=True)):\n",
+                "            pass\n",
+                "    with TestClient(_make_app()) as c3:\n",
+                "        assert c3.get('/ping').json() == {'started': True}\n",
+            ),
+        );
+        let ls_out = ls_repo.run_with_env(
+            &["--cold", "-n", "1", "--llm", "--python", &ls_repo.python],
+            &[("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")],
+        );
+        assert!(
+            ls_out.status.success(),
+            "Starlette lifespan cache failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&ls_out.stdout),
+            String::from_utf8_lossy(&ls_out.stderr)
+        );
+        assert_eq!(parse_summary(&ls_out.stdout)["passed"].as_u64(), Some(1));
+    }
+}

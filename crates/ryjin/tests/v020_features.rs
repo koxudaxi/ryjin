@@ -157,6 +157,7 @@ fn junitxml_and_ctrf_parallel_aggregation_and_early_cutoff() {
         xml.contains(r#"<skipped type="pytest.skip" message="collection skipped">"#),
         "xml={xml}"
     );
+    assert!(xml.contains("mod-skip"), "xml={xml}");
     assert!(xml.contains("<failure "), "xml={xml}");
     assert!(xml.contains("beta-out"), "xml={xml}");
     assert!(

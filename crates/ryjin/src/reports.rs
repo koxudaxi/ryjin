@@ -497,9 +497,9 @@ fn render_junit_xml(
             "skipped" => {
                 let message = case.message.as_deref().unwrap_or("");
                 let body = case
-                    .message
+                    .trace
                     .as_deref()
-                    .or(case.trace.as_deref())
+                    .or(case.message.as_deref())
                     .unwrap_or("");
                 let _ = writeln!(
                     xml,
@@ -1050,6 +1050,12 @@ addopts = "--junit-xml=out/junit.xml --ctrf out/ctrf.json"
         );
         assert!(
             xml.contains(r#"<testcase classname="" name="tests.test_mod" time="0.000">"#),
+            "xml={xml}"
+        );
+        assert!(
+            xml.contains(
+                r#"<skipped type="pytest.skip" message="collection skipped">missing optional dep</skipped>"#
+            ),
             "xml={xml}"
         );
         assert!(!xml.contains(r#"file="""#), "xml={xml}");

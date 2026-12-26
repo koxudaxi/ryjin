@@ -46,9 +46,9 @@ daemon.
 
 | Suite | `ryjin --cov` (cold) | `pytest -n auto --cov` (`COVERAGE_CORE=sysmon`) | `pytest -n auto --cov` (`COVERAGE_CORE=ctrace`) | Cold speedup (vs `sysmon` / `ctrace`) | `ryjin --cov` (warm) | Warm speedup (vs `sysmon` / `ctrace`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pypa/packaging` | 4.37s | 10.64s | 16.66s | **2.4×** / 3.8× | **2.14s** | **5.0×** / 7.8× |
-| `pallets/click` | 0.70s | 2.69s | 3.70s | **3.8×** / 5.3× | **0.42s** | **6.4×** / 8.8× |
-| `fastapi/fastapi` | 8.49s | 12.05s | 14.34s | **1.4×** / 1.7× | **6.41s** | **1.9×** / 2.2× |
+| `pypa/packaging` | 4.38s | 10.87s | 16.97s | **2.5×** / 3.9× | **2.18s** | **5.0×** / 7.8× |
+| `pallets/click` | 0.72s | 2.67s | 3.66s | **3.7×** / 5.1× | **0.44s** | **6.1×** / 8.3× |
+| `fastapi/fastapi` | 8.38s | 12.15s | 14.38s | **1.5×** / 1.7× | **6.36s** | **1.9×** / 2.3× |
 
 ## Three-suite results without coverage (`-n auto`)
 
@@ -58,9 +58,9 @@ CPython `3.14.10`, `-o addopts=`, no `--cov` flag). On `pallets/click`, `pytest`
 
 | Suite | `ryjin` (cold) | `pytest -n auto` | Cold speedup | `ryjin` (warm) | Warm speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `pypa/packaging` | 3.93s | 10.42s | **2.6×** | **1.83s** | **5.7×** |
-| `pallets/click` | 0.65s | 2.48s | **3.8×** | **0.37s** | **6.7×** |
-| `fastapi/fastapi` | 7.95s | 11.19s | **1.4×** | **6.26s** | **1.8×** |
+| `pypa/packaging` | 3.98s | 10.58s | **2.7×** | **1.87s** | **5.7×** |
+| `pallets/click` | 0.69s | 2.46s | **3.6×** | **0.40s** | **6.2×** |
+| `fastapi/fastapi` | 7.82s | 11.40s | **1.5×** | **6.21s** | **1.8×** |
 
 ## Runner feature & compatibility matrix
 
@@ -80,7 +80,11 @@ Python test runner, distinct from the Rust `rstest` crate.
 ## Reproduce the parity check & timings
 
 For warm timings, run one untimed priming command first to start and populate the persistent
-daemon, then time three consecutive runs and take the best wall-clock time.
+daemon, then time three consecutive runs and take the best wall-clock time. Note that
+`scripts/diff_oracle.py` is run without `--cov` (matching `.github/workflows/conformance.yml`) to
+verify exit-code and per-nodeid JUnit XML outcome parity (`DIFFS = 0`), because
+`--cov --cov-config=/dev/null` compares raw `coverage.py` JSON line sets where `ryjin` additionally
+traces pre-collection imports and excludes `if TYPE_CHECKING:` blocks by default.
 
 ```bash
 # pypa/packaging (with coverage)

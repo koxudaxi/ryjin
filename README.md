@@ -24,7 +24,7 @@
 - 📸 **Parallel-safe snapshots** via zero-dependency `ryjin.snapshot`, atomic AST patching, and `syrupy` / [inline-snapshot](https://15r10nk.github.io/inline-snapshot/) coexistence
 - 🤖 **Built for coding agents & parallel `git worktree` workflows** with compact `--llm --locals` JSONL, `--expect-red` TDD validation, `--require-tests`, `ryjin init`, `ryjin daemon list` / `stop --all`, and `RyjinCapability`
 - 🔬 **No-edit live probing & DAP** (`--probe`, `ryjin watch --dap`, `ryjin dev`, `ryjin attach`) without inserting `print()` statements or restarting running apps
-- 🧬 **Modern Python 3.11–3.15 & free-threading ready** — built on [PEP 669](https://peps.python.org/pep-0669/) (`sys.monitoring` low-overhead coverage, probes, and DAP), [PEP 734](https://peps.python.org/pep-0734/) (3.14+ sub-interpreters), [PEP 768](https://peps.python.org/pep-0768/) (3.14+ `sys.remote_exec` live attach), [PEP 703](https://peps.python.org/pep-0703/) (`3.14t`/`3.15t` free-threaded Python), and [PEP 810](https://peps.python.org/pep-0810/) (3.15 `lazy import` static analysis)
+- 🧬 **Modern Python 3.11–3.15 & free-threading ready** — built on [PEP 669](https://peps.python.org/pep-0669/) (3.12+ `sys.monitoring` low-overhead coverage, probes, and DAP; 3.11 `sys.settrace` fallback for coverage and probes), [PEP 734](https://peps.python.org/pep-0734/) (3.14+ sub-interpreters), [PEP 768](https://peps.python.org/pep-0768/) (3.14+ `sys.remote_exec` live attach), [PEP 703](https://peps.python.org/pep-0703/) (`3.14t`/`3.15t` free-threaded Python), and [PEP 810](https://peps.python.org/pep-0810/) (3.15 `lazy import` static analysis)
 
 ## 🚀 Quick start
 

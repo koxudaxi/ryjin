@@ -3776,6 +3776,50 @@ def _patch_starlette_testclient(tc_mod: Any) -> bool:
 
     tc_cls._portal_factory = _fast_portal_factory
     tr_cls.handle_request = _fast_handle_request
+    orig_enter = getattr(tc_cls, "__enter__", None)
+    _anyio_mod = getattr(tc_mod, "anyio", None)
+    _stapled_cls = getattr(tc_mod, "StapledObjectStream", None)
+    if (
+        callable(orig_enter)
+        and _anyio_mod is not None
+        and _stapled_cls is not None
+        and all(hasattr(tc_cls, attr) for attr in ("lifespan", "wait_startup", "wait_shutdown"))
+    ):
+        import math as _math
+
+        def _fast_enter(self: Any) -> Any:
+            if (
+                not _FAST_ASGI_WORKER_ACTIVE
+                or getattr(self, "portal", None) is not None
+                or getattr(self, "async_backend", None) != {"backend": "asyncio", "backend_options": {}}
+                or not hasattr(self, "_transport")
+            ):
+                return orig_enter(self)
+            with contextlib.ExitStack() as stack:
+                self.portal = portal = stack.enter_context(_fast_asgi_cached_portal())
+
+                @stack.callback
+                def reset_portal() -> None:
+                    self.portal = None
+
+                send = _anyio_mod.create_memory_object_stream(_math.inf)
+                receive = _anyio_mod.create_memory_object_stream(_math.inf)
+                for channel in (*send, *receive):
+                    stack.callback(channel.close)
+                self.stream_send = _stapled_cls(*send)
+                self.stream_receive = _stapled_cls(*receive)
+                self.task = portal.start_task_soon(self.lifespan)
+                portal.call(self.wait_startup)
+
+                @stack.callback
+                def wait_shutdown() -> None:
+                    portal.call(self.wait_shutdown)
+
+                stack.callback(self._transport.close)
+                self.exit_stack = stack.pop_all()
+            return self
+
+        tc_cls.__enter__ = _fast_enter
     tc_mod._ryjin_fast_asgi_patched = True
     return True
 
@@ -5355,6 +5399,7 @@ def _compile_direct_item_plan(
         if not _resolve(a):
             return None
     sanitized_prefix = re.sub(r"[\W]", "_", it.name)[:30]
+    has_item_filterwarnings = it.get_closest_marker("filterwarnings") is not None
     return (
         is_async_fn,
         is_pytest_asyncio_coro,
@@ -5365,6 +5410,7 @@ def _compile_direct_item_plan(
         tuple(fi.argnames),
         has_anyio_param,
         anyio_backend_val,
+        has_item_filterwarnings,
     )
 
 
@@ -5698,6 +5744,51 @@ def _pytest8_warnings_context(ini_filters: Any, cmdline_filters: Any) -> Any:
         yield
 
 
+def _compile_base_warning_filters(cfg: Any) -> list[Any] | None:
+    if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
+        return None
+    import pytest as _pt
+    from _pytest.config import apply_warning_filters
+
+    pywarn = getattr(cfg.option, "pythonwarnings", None) or ()
+    ini_warn = cfg.getini("filterwarnings") if hasattr(cfg, "getini") else ()
+    with warnings.catch_warnings():
+        if not sys.warnoptions:
+            warnings.filterwarnings("always", category=DeprecationWarning)
+            warnings.filterwarnings("always", category=PendingDeprecationWarning)
+        removed_in_9 = getattr(_pt, "PytestRemovedIn9Warning", None)
+        if removed_in_9 is not None:
+            warnings.filterwarnings("error", category=removed_in_9)
+        apply_warning_filters(ini_warn or (), pywarn or ())
+        return list(warnings.filters)
+
+
+@contextlib.contextmanager
+def _fast_direct_warnings_context(
+    cfg: Any,
+    item: Any,
+    base_warn_filters: list[Any] | None,
+    has_item_filterwarnings: bool,
+) -> Any:
+    if has_item_filterwarnings or base_warn_filters is None:
+        if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
+            yield
+            return
+        with _configured_warnings_context(cfg, item=item):
+            yield
+        return
+    saved = warnings.filters[:]
+    if saved != base_warn_filters:
+        warnings.filters[:] = base_warn_filters
+        warnings._filters_mutated()
+    try:
+        yield
+    finally:
+        if warnings.filters != saved:
+            warnings.filters[:] = saved
+            warnings._filters_mutated()
+
+
 @contextlib.contextmanager
 def _configured_warnings_context(cfg: Any, item: Any = None) -> Any:
     if cfg is None or not cfg.pluginmanager.hasplugin("warnings"):
@@ -5742,6 +5833,7 @@ def _run_direct_item(
     item_hit_project: list[bool] | None = None,
     async_runner_box: list[Any] | None = None,
     record_phase_fn: Any = None,
+    base_warn_filters: list[Any] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     if sess._setupstate.stack:
         sess._setupstate.teardown_exact(sess)
@@ -5757,6 +5849,7 @@ def _run_direct_item(
         item_argnames,
         has_anyio_param,
         anyio_backend_val,
+        has_item_filterwarnings,
     ) = direct_plan
     params = it.callspec.params if hasattr(it, "callspec") else {}
     env_vals = dict(params)
@@ -5884,7 +5977,7 @@ def _run_direct_item(
         if record_phase_fn is not None:
             record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
 
-    with _configured_warnings_context(cfg, item=it):
+    with _fast_direct_warnings_context(cfg, it, base_warn_filters, has_item_filterwarnings):
         try:
             with outer_timeout_ctx:
                 if use_thread_timeout and not t_func_only and t_sec is not None:
@@ -6412,12 +6505,47 @@ def _build_session_and_plan(
                 or getattr(plug, "_ryjin_internal_token", None) is _INTERNAL_PLUGIN_TOKEN
             )
 
+        def _is_codspeed_active(cfg_obj: Any) -> bool:
+            if os.environ.get("CODSPEED_ENV") is not None:
+                return True
+            try:
+                return bool(cfg_obj.getoption("--codspeed", default=False))
+            except Exception:
+                return False
+
+        def _is_logfire_tracing_active(cfg_obj: Any) -> bool:
+            try:
+                if cfg_obj.getoption("--no-logfire", default=False):
+                    return False
+                if cfg_obj.getoption("--logfire", default=False):
+                    return True
+                try:
+                    if cfg_obj.getini("logfire"):
+                        return True
+                except Exception:
+                    pass
+                if os.environ.get("CI", "").lower() in ("true", "1") and bool(os.environ.get("LOGFIRE_TOKEN")):
+                    return True
+                return False
+            except Exception:
+                return True
+
+        codspeed_active = _is_codspeed_active(cfg)
+        logfire_tracing_active = _is_logfire_tracing_active(cfg)
+
         def extract_direct_hooks(hname: str, allowed_args: set[str]) -> tuple[list[tuple[Any, tuple[str, ...]]], list[str]]:
             direct_fns: list[tuple[Any, tuple[str, ...]]] = []
             blocking: list[str] = []
             for impl in getattr(cfg.hook, hname).get_hookimpls():
                 pname = impl.plugin_name or ""
                 if _is_builtin_safe_hookimpl(impl):
+                    continue
+                fmod = getattr(impl.function, "__module__", "") or ""
+                if (
+                    (not codspeed_active)
+                    and hname == "pytest_collection_modifyitems"
+                    and fmod == "pytest_codspeed.plugin"
+                ):
                     continue
                 if impl.hookwrapper or impl.wrapper or not set(impl.argnames).issubset(allowed_args):
                     blocking.append(f"{hname}:{pname}")
@@ -6454,6 +6582,18 @@ def _build_session_and_plan(
                     and fmod == "_hypothesis_pytestplugin"
                 ):
                     continue
+                if (
+                    (not codspeed_active)
+                    and hname == "pytest_sessionfinish"
+                    and fmod == "pytest_codspeed.plugin"
+                ):
+                    continue
+                if (
+                    (not logfire_tracing_active)
+                    and hname == "pytest_sessionfinish"
+                    and fmod == "logfire._internal.integrations.pytest"
+                ):
+                    continue
                 return True
             return False
 
@@ -6480,6 +6620,14 @@ def _build_session_and_plan(
                     and fmod == "pytest_timeout"
                     and not pytest_timeout_active
                 ):
+                    continue
+                if (
+                    (not codspeed_active)
+                    and hname == "pytest_runtest_protocol"
+                    and fmod == "pytest_codspeed.plugin"
+                ):
+                    continue
+                if (not logfire_tracing_active) and fmod == "logfire._internal.integrations.pytest":
                     continue
                 return True
             return False
@@ -7437,6 +7585,7 @@ def _build_session_and_plan(
         "t_direct": t_direct,
         "zero_arg_setup": zero_arg_setup,
         "zero_arg_teardown": zero_arg_teardown,
+        "base_direct_warn_filters": _compile_base_warning_filters(cfg),
         "has_hypothesis": has_hypothesis,
         "hyp_plugin_loaded": bool(cfg.pluginmanager.hasplugin("hypothesispytest")),
         "has_custom_sessionfinish": has_custom_sessionfinish or mutating_inline_snapshot or serialize_syrupy_update,
@@ -8035,6 +8184,7 @@ def _execute_shard_in_current_subinterp(
     pinned_w0 = plan["pinned_w0"]
     direct_single = plan["direct_single"]
     direct_plans = plan.get("direct_plans") or [None] * len(all_items)
+    base_direct_warn_filters = plan.get("base_direct_warn_filters")
     eff_maxfail = max(0, int(maxfail_limit if maxfail_limit is not None else plan.get("eff_maxfail", 0)))
     maxfail_reached = False
     local_reported_failures = 0
@@ -8355,6 +8505,7 @@ def _execute_shard_in_current_subinterp(
                         item_hit_project=item_hit_project,
                         async_runner_box=async_runner_box,
                         record_phase_fn=_phase_cb,
+                        base_warn_filters=base_direct_warn_filters,
                     )
                     if outcome == "passed":
                         counts[0] += 1
@@ -10341,6 +10492,7 @@ def _execute_plan_forked(
     pinned_w0 = plan["pinned_w0"]
     direct_single = plan["direct_single"]
     direct_plans = plan.get("direct_plans") or [None] * len(all_items)
+    base_direct_warn_filters = plan.get("base_direct_warn_filters")
     eff_maxfail = int(plan.get("eff_maxfail", 0) or 0)
     prev_lf_set: set[str] = set(prev_lastfailed) if prev_lastfailed else set()
     item_retry_policies = plan.get("item_retry_policies") or [(0, 0.0)] * len(all_items)
@@ -11023,6 +11175,7 @@ def _execute_plan_forked(
                                                 item_hit_project=item_hit_project,
                                                 async_runner_box=async_runner_box,
                                                 record_phase_fn=_phase_cb,
+                                                base_warn_filters=base_direct_warn_filters,
                                             )
                                         finally:
                                             sys.stdout, sys.stderr = orig_out, orig_err
