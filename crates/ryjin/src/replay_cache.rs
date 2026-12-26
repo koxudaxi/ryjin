@@ -154,6 +154,13 @@ pub fn compute_scope_key(
         if cfg.cov { "cov=1" } else { "cov=0" },
         if cfg.cov_branch { "br=1" } else { "br=0" },
         if cfg.no_fast_asgi { "fa=0" } else { "fa=1" },
+        if cfg.benchmark_only { "bo=1" } else { "bo=0" },
+        if cfg.benchmark_skip { "bs=1" } else { "bs=0" },
+        if cfg.benchmark_disable {
+            "bd=1"
+        } else {
+            "bd=0"
+        },
         if cfg.disable_warnings { "dw=1" } else { "dw=0" },
         if emit_test_cases { "tc=1" } else { "tc=0" },
         cfg.keyword.as_deref().unwrap_or(""),
@@ -188,6 +195,22 @@ pub fn compute_scope_key(
             h.update(item.as_bytes());
             h.update(b"\0");
         }
+    }
+    let mut env_pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "_" | "SHLVL" | "PWD" | "OLDPWD" | "RYJIN_RPC_TOKEN"
+            )
+        })
+        .collect();
+    env_pairs.sort();
+    h.update(&(env_pairs.len() as u32).to_le_bytes());
+    for (k, v) in env_pairs {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+        h.update(b"\0");
     }
     h.finalize().to_hex()[..24].to_string()
 }
@@ -378,6 +401,9 @@ pub fn prepare_replay_plan(
             || old_m.top_level_fp != new_m.top_level_fp
         {
             return true;
+        }
+        if qn == "<module>" {
+            return false;
         }
         match (old_m.symbols.get(qn), new_m.symbols.get(qn)) {
             (Some(o), Some(n)) => o.body_fp != n.body_fp,
@@ -598,6 +624,9 @@ pub fn synthesize_full_replay_response(plan: &ReplayPlan) -> Value {
 pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &mut Value) {
     let mut new_capsules = plan.all_capsules_prev;
     new_capsules.retain(|tf, _| plan.current_fps.contains_key(tf));
+    for dt in &plan.dirty_test_files {
+        new_capsules.remove(dt);
+    }
     for rc in &plan.replayed_capsules {
         new_capsules.insert(rc.test_file.clone(), rc.clone());
     }
@@ -665,7 +694,7 @@ pub fn maybe_prepare_replay_plan(
     emit_test_cases: bool,
     active_py_files: &[String],
 ) -> Option<ReplayPlan> {
-    if !is_replay_enabled(cfg) || settings.doctest_modules {
+    if !is_replay_enabled(cfg) || settings.doctest_active {
         return None;
     }
     let target_paths: Vec<PathBuf> = targets.iter().map(PathBuf::from).collect();

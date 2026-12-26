@@ -12,12 +12,14 @@ fn coverage_report_renderers_produce_valid_outputs() {
     let summary = CoverageSummary {
         total_statements: 4,
         covered_statements: 3,
+        total_excluded: 0,
         percent: 75.0,
         files: vec![FileCoverage {
             rel_path: "pkg/mod.py".to_string(),
             executable_lines: vec![1, 2, 3, 4],
             hit_lines: vec![1, 2, 4],
             missing_lines: vec![3],
+            excluded_lines: vec![],
             percent: 75.0,
         }],
     };

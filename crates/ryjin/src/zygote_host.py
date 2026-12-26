@@ -727,6 +727,27 @@ def _is_rel_in_cov_scope(rel: str, cov_sources: list[str] | None) -> bool:
     return False
 
 
+def _frame_matches_pkg_sources(
+    filename: str,
+    f_globals: Any,
+    pkg_sources: tuple[str, ...],
+) -> bool:
+    if not pkg_sources:
+        return False
+    dunder_name = f_globals.get("__name__") if isinstance(f_globals, dict) else None
+    if isinstance(dunder_name, str) and dunder_name and dunder_name != "__main__":
+        mod_name = dunder_name
+    else:
+        spec = f_globals.get("__spec__") if isinstance(f_globals, dict) else None
+        spec_name = getattr(spec, "name", None)
+        if isinstance(spec_name, str) and spec_name and spec_name != "__main__":
+            mod_name = spec_name
+        else:
+            base = os.path.basename(filename)
+            mod_name = base[:-3] if base.endswith(".py") else (dunder_name if isinstance(dunder_name, str) else "")
+    return any(mod_name == p or mod_name.startswith(p + ".") for p in pkg_sources)
+
+
 class _SettraceHub:
     """Composes multiple `sys.settrace` subscribers (coverage + probes) safely across any uninstall order."""
 
@@ -802,8 +823,9 @@ class _SettraceHub:
 _SETTRACE_HUB = _SettraceHub()
 
 
-def _code_offset_to_line_map(code: types.CodeType, cache: dict[types.CodeType, dict[int, int]]) -> dict[int, int]:
-    m = cache.get(code)
+def _code_offset_to_line_map(code: types.CodeType, cache: dict[int, dict[int, int]]) -> dict[int, int]:
+    cid = id(code)
+    m = cache.get(cid)
     if m is not None:
         return m
     m = {}
@@ -811,7 +833,7 @@ def _code_offset_to_line_map(code: types.CodeType, cache: dict[types.CodeType, d
         if line is not None:
             for off in range(start, end, 2):
                 m[off] = line
-    cache[code] = m
+    cache[cid] = m
     return m
 
 
@@ -833,22 +855,29 @@ _BRANCH_RETURN_OPCODES = frozenset(
     for n in ("RETURN_VALUE", "RETURN_CONST", "RETURN_GENERATOR")
     if n in dis.opmap
 )
+_BRANCH_JUMP_OPCODES = frozenset(dis.hasjrel) | frozenset(dis.hasjabs)
 
 
 def _code_inst_map(
     code: types.CodeType,
-    trail_cache: dict[types.CodeType, dict[int, tuple[int, int | None, int | None]]],
+    trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]],
 ) -> dict[int, tuple[int, int | None, int | None]]:
-    im = trail_cache.get(code)
+    cid = id(code)
+    im = trail_cache.get(cid)
     if im is not None:
         return im
     raw_insts = list(dis.get_instructions(code))
     im = {}
     for idx_i, inst in enumerate(raw_insts):
         nxt = raw_insts[idx_i + 1].offset if idx_i + 1 < len(raw_insts) else None
-        jt = inst.jump_target if isinstance(inst.jump_target, int) else None
+        jt_raw = getattr(inst, "jump_target", None)
+        jt = (
+            jt_raw
+            if isinstance(jt_raw, int)
+            else (inst.argval if (inst.opcode in _BRANCH_JUMP_OPCODES and isinstance(inst.argval, int)) else None)
+        )
         im[inst.offset] = (inst.opcode, jt, nxt)
-    trail_cache[code] = im
+    trail_cache[cid] = im
     return im
 
 
@@ -856,8 +885,8 @@ def _resolve_branch_arc(
     code: types.CodeType,
     src_off: int,
     dst_off: int,
-    off_cache: dict[types.CodeType, dict[int, int]],
-    trail_cache: dict[types.CodeType, dict[int, tuple[int, int | None, int | None]]],
+    off_cache: dict[int, dict[int, int]],
+    trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]],
 ) -> tuple[int, int] | None:
     omap = _code_offset_to_line_map(code, off_cache)
     fl = omap.get(src_off)
@@ -949,12 +978,38 @@ class _ScopedCoverageController:
         self._prev_profile: Any = None
         self._profile_active = False
         self._settrace_cb: Any = None
-        self._bound_codes: set[types.CodeType] = set()
-        self._code_hit_sets: dict[types.CodeType, set[int]] = {}
-        self._code_arc_sets: dict[types.CodeType, set[tuple[int, int]]] = {}
-        self._off_to_line_cache: dict[types.CodeType, dict[int, int]] = {}
-        self._branch_trail_cache: dict[types.CodeType, dict[int, tuple[int, int | None, int | None]]] = {}
-        self._cls_cache: dict[str, tuple[bool, bool, str]] = {}
+        # Key CodeType maps by id(code) with pinned refs because CPython's CodeType.__eq__/__hash__ ignores co_filename.
+        self._bound_code_ids: set[int] = set()
+        self._bound_code_refs: list[types.CodeType] = []
+        self._code_hit_sets: dict[int, set[int]] = {}
+        self._code_arc_sets: dict[int, set[tuple[int, int]]] = {}
+        self._off_to_line_cache: dict[int, dict[int, int]] = {}
+        self._branch_trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]] = {}
+        self._cls_cache_full: dict[str, tuple[bool, bool, bool, str]] = {}
+        cov_all_first_party = not self.cov_sources
+        cov_dir_sources: list[str] = []
+        cov_pkg_sources: list[str] = []
+        for cs in self.cov_sources:
+            norm = cs.replace("\\", "/").rstrip("/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if norm in ("", "."):
+                cov_all_first_party = True
+                continue
+            cand_abs = cs if os.path.isabs(cs) else os.path.join(self.root_real, norm)
+            if os.path.exists(cand_abs):
+                cand_rel = _normalize_rel_posix(cand_abs, self.root_real).rstrip("/")
+                if cand_rel in ("", "."):
+                    cov_all_first_party = True
+                elif cand_rel not in cov_dir_sources:
+                    cov_dir_sources.append(cand_rel)
+            else:
+                pkg = norm.replace("/", ".")
+                if pkg and pkg not in cov_pkg_sources:
+                    cov_pkg_sources.append(pkg)
+        self._cov_all_first_party = cov_all_first_party
+        self._cov_dir_sources = tuple(cov_dir_sources)
+        self._cov_pkg_sources = tuple(cov_pkg_sources)
         self._used_branch_split = False
         self._fast_reject_prefixes: tuple[str, ...] = ()
         if not self._compiled_cov_paths:
@@ -1007,22 +1062,22 @@ class _ScopedCoverageController:
                         rej.append(raw_p)
             self._fast_reject_prefixes = tuple(rej)
 
-    def _classify(self, fn: str | None) -> tuple[bool, bool, str]:
+    def _classify_full(self, fn: str | None) -> tuple[bool, bool, bool, str]:
         if not fn or fn.startswith("<"):
-            return (False, False, "")
-        cached = self._cls_cache.get(fn)
+            return (False, False, False, "")
+        cached = self._cls_cache_full.get(fn)
         if cached is not None:
             return cached
         if self._fast_reject_prefixes and os.path.isabs(fn):
             fn_cmp = os.path.normcase(fn) if os.name == "nt" else fn
             if fn_cmp.startswith(self._fast_reject_prefixes):
-                res = (False, False, "")
-                self._cls_cache[fn] = res
+                res = (False, False, False, "")
+                self._cls_cache_full[fn] = res
                 return res
         real = _canonical_fs_key(fn)
         if real == _HOST_FILE_REAL:
-            res = (False, False, "")
-            self._cls_cache[fn] = res
+            res = (False, False, False, "")
+            self._cls_cache_full[fn] = res
             return res
         remapped = False
         if real.startswith(self.prefix):
@@ -1035,24 +1090,55 @@ class _ScopedCoverageController:
         elif self._compiled_cov_paths:
             alt = _remap_cov_path_to_rel(real, self.root_real, self._compiled_cov_paths)
             if not alt:
-                res = (False, False, "")
-                self._cls_cache[fn] = res
+                res = (False, False, False, "")
+                self._cls_cache_full[fn] = res
                 return res
             rel = alt
             remapped = True
         else:
-            res = (False, False, "")
-            self._cls_cache[fn] = res
+            res = (False, False, False, "")
+            self._cls_cache_full[fn] = res
             return res
         if not remapped and _is_excluded_rel_parts(rel):
-            res = (False, False, "")
-            self._cls_cache[fn] = res
+            res = (False, False, False, "")
+            self._cls_cache_full[fn] = res
             return res
-        in_cov = self.enable_cov and _is_rel_in_cov_scope(rel, self.cov_sources)
-        in_proj = (self.track_dyn_reach or self.track_project_hit) and not _is_test_rel_path(rel)
-        res = (in_cov, in_proj, rel)
-        self._cls_cache[fn] = res
+        is_test = _is_test_rel_path(rel)
+        in_dir_cov = False
+        in_pkg_cov = False
+        if self.enable_cov:
+            if (self._cov_all_first_party and not is_test) or (
+                remapped and _is_rel_in_cov_scope(rel, self.cov_sources)
+            ):
+                in_dir_cov = True
+            elif self._cov_dir_sources:
+                for d in self._cov_dir_sources:
+                    if (not is_test or _is_explicit_test_cov_source(d)) and (
+                        rel == d or rel.startswith(d + "/")
+                    ):
+                        in_dir_cov = True
+                        break
+            if not in_dir_cov and self._cov_pkg_sources:
+                for p in self._cov_pkg_sources:
+                    if is_test and not _is_explicit_test_cov_source(p):
+                        continue
+                    mp = p.replace(".", "/")
+                    if (
+                        rel == f"src/{mp}.py"
+                        or rel.startswith(f"src/{mp}/")
+                        or rel == f"{mp}.py"
+                        or rel.startswith(f"{mp}/")
+                    ):
+                        in_pkg_cov = True
+                        break
+        in_proj = (self.track_dyn_reach or self.track_project_hit) and not is_test
+        res = (in_dir_cov, in_pkg_cov, in_proj, rel)
+        self._cls_cache_full[fn] = res
         return res
+
+    def _classify(self, fn: str | None) -> tuple[bool, bool, str]:
+        in_dir_cov, in_pkg_cov, in_proj, rel = self._classify_full(fn)
+        return (in_dir_cov or in_pkg_cov, in_proj, rel)
 
     def reset_item_project_hit(self) -> None:
         if self.item_hit_project is not None:
@@ -1071,7 +1157,8 @@ class _ScopedCoverageController:
                 pass
 
     def _install_settrace(self) -> bool:
-        classify = self._classify
+        classify_full = self._classify_full
+        pkg_sources = self._cov_pkg_sources
         cov_branch = self.cov_branch
         dyn_reach = self.dyn_reach
         track_dyn_reach = self.track_dyn_reach
@@ -1081,7 +1168,7 @@ class _ScopedCoverageController:
         def _global_trace(frame: Any, event: str, _arg: Any) -> Any:
             if event != "call":
                 return None
-            in_cov, in_proj, rel = classify(frame.f_code.co_filename)
+            in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(frame.f_code.co_filename)
             obs = self._replay_observer
             if obs is not None and rel:
                 obs(frame.f_code, rel)
@@ -1096,6 +1183,9 @@ class _ScopedCoverageController:
                             ds = set()
                             dyn_reach[rel] = ds
                         ds.add(t)
+            in_cov = in_dir_cov or (
+                in_pkg_cov and _frame_matches_pkg_sources(frame.f_code.co_filename, frame.f_globals, pkg_sources)
+            )
             if not in_cov:
                 return None
             hit_set = self.cov_hits.get(rel)
@@ -1142,7 +1232,7 @@ class _ScopedCoverageController:
         force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE") == "1"
         mon = None if force_settrace else getattr(sys, "monitoring", None)
         if mon is None:
-            if self.enable_cov or self.track_dyn_reach:
+            if self.enable_cov or self.track_dyn_reach or self.replay_record:
                 return self._install_settrace()
             if self.track_project_hit and self.item_hit_project is not None:
                 item_hit_project = self.item_hit_project
@@ -1189,38 +1279,53 @@ class _ScopedCoverageController:
         track_dyn_reach = self.track_dyn_reach
         item_hit_project = self.item_hit_project
         active_test_rel = self.active_test_rel
-        classify = self._classify
+        classify_full = self._classify_full
+        pkg_sources = self._cov_pkg_sources
         enable_cov = self.enable_cov
 
         def _bind_code(code: types.CodeType, rel: str) -> None:
-            if code in self._bound_codes:
+            cid = id(code)
+            if cid in self._bound_code_ids:
                 return
             try:
                 mon.set_local_events(COVERAGE_TOOL_ID, code, local_mask)
             except Exception:
                 return
-            self._bound_codes.add(code)
+            self._bound_code_ids.add(cid)
+            self._bound_code_refs.append(code)
             s = self.cov_hits.get(rel)
             if s is None:
                 s = set()
                 self.cov_hits[rel] = s
-            self._code_hit_sets[code] = s
+            self._code_hit_sets[cid] = s
             if cov_branch:
                 a = self.branch_arcs.get(rel)
                 if a is None:
                     a = set()
                     self.branch_arcs[rel] = a
-                self._code_arc_sets[code] = a
+                self._code_arc_sets[cid] = a
 
         def _on_py_start(code: types.CodeType, _offset: int) -> Any:
             self.py_start_calls += 1
-            in_cov, in_proj, rel = classify(code.co_filename)
+            in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
             obs = self._replay_observer
             if obs is not None and rel:
                 obs(code, rel)
+            in_cov = in_dir_cov
+            cid = id(code)
+            if not in_cov and in_pkg_cov and cid not in self._bound_code_ids:
+                try:
+                    fr = sys._getframe(1)
+                except ValueError:
+                    fr = None
+                in_cov = _frame_matches_pkg_sources(
+                    code.co_filename,
+                    fr.f_globals if fr is not None else None,
+                    pkg_sources,
+                )
             if not in_cov and not in_proj:
                 return disable
-            if in_cov and code not in self._bound_codes:
+            if in_cov and cid not in self._bound_code_ids:
                 _bind_code(code, rel)
             if in_proj:
                 if item_hit_project is not None:
@@ -1245,13 +1350,13 @@ class _ScopedCoverageController:
             return disable
 
         def _on_line(code: types.CodeType, line: int) -> Any:
-            s = self._code_hit_sets.get(code)
+            s = self._code_hit_sets.get(id(code))
             if s is not None:
                 s.add(line)
             return disable
 
         def _on_branch_split(code: types.CodeType, src_off: int, dst_off: int) -> Any:
-            a = self._code_arc_sets.get(code)
+            a = self._code_arc_sets.get(id(code))
             if a is not None:
                 arc = _resolve_branch_arc(code, src_off, dst_off, off_cache, trail_cache)
                 if arc is not None:
@@ -1259,7 +1364,7 @@ class _ScopedCoverageController:
             return disable
 
         def _on_branch_legacy(code: types.CodeType, src_off: int, dst_off: int) -> Any:
-            a = self._code_arc_sets.get(code)
+            a = self._code_arc_sets.get(id(code))
             if a is not None:
                 arc = _resolve_branch_arc(code, src_off, dst_off, off_cache, trail_cache)
                 if arc is not None:
@@ -1281,12 +1386,16 @@ class _ScopedCoverageController:
                     mfile = getattr(mod, "__file__", None)
                     if not mfile:
                         continue
-                    in_cov, _, _ = classify(mfile)
-                    if not in_cov:
-                        continue
+                    in_dir_cov, in_pkg_cov, _, _ = classify_full(mfile)
+                    mod_dict = getattr(mod, "__dict__", None)
+                    if not in_dir_cov:
+                        if not in_pkg_cov or not _frame_matches_pkg_sources(mfile, mod_dict, pkg_sources):
+                            continue
                     for co in _iter_module_codes(mod):
-                        co_in_cov, _, co_rel = classify(co.co_filename)
-                        if co_in_cov:
+                        co_in_dir, co_in_pkg, _, co_rel = classify_full(co.co_filename)
+                        if co_in_dir or (
+                            co_in_pkg and _frame_matches_pkg_sources(co.co_filename, mod_dict, pkg_sources)
+                        ):
                             _bind_code(co, co_rel)
             mon.set_events(COVERAGE_TOOL_ID, mon.events.PY_START)
         except Exception:
@@ -1305,12 +1414,13 @@ class _ScopedCoverageController:
         if not self._active or self._mon is None:
             return
         mon = self._mon
-        for co in list(self._bound_codes):
+        for co in self._bound_code_refs:
             try:
                 mon.set_local_events(COVERAGE_TOOL_ID, co, 0)
             except Exception:
                 pass
-        self._bound_codes.clear()
+        self._bound_code_ids.clear()
+        self._bound_code_refs.clear()
         self._code_hit_sets.clear()
         self._code_arc_sets.clear()
         self._off_to_line_cache.clear()
@@ -2225,6 +2335,7 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
     _rel_cache = {}
     _off_cache = {}
     _trail_cache = {}
+    _code_refs = []
     import dis as _dis
     _for_ops = frozenset(_dis.opmap[n] for n in ("FOR_ITER", "SEND") if n in _dis.opmap)
     _jmp_ops = frozenset(
@@ -2242,6 +2353,7 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         for n in ("RETURN_VALUE", "RETURN_CONST", "RETURN_GENERATOR")
         if n in _dis.opmap
     )
+    _jump_ops = frozenset(_dis.hasjrel) | frozenset(_dis.hasjabs)
     _mon = None if _force_settrace else getattr(sys, "monitoring", None)
     _tool_id = getattr(_mon, "COVERAGE_ID", 1) if _mon is not None else 1
     _mon_ok = False
@@ -2285,7 +2397,8 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         return rel
 
     def _o2l(co):
-        m = _off_cache.get(co)
+        cid = id(co)
+        m = _off_cache.get(cid)
         if m is not None:
             return m
         m = {}
@@ -2293,7 +2406,8 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
             if l is not None:
                 for o in range(s, e, 2):
                     m[o] = l
-        _off_cache[co] = m
+        _off_cache[cid] = m
+        _code_refs.append(co)
         return m
 
     if _mon is not None:
@@ -2317,19 +2431,26 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                 if _subproc_branch:
                     _has_split = hasattr(_mon.events, "BRANCH_LEFT") and hasattr(_mon.events, "BRANCH_RIGHT")
                     def _inst_map(co):
-                        im = _trail_cache.get(co)
+                        cid = id(co)
+                        im = _trail_cache.get(cid)
                         if im is not None:
                             return im
                         raw_i = list(_dis.get_instructions(co))
-                        im = {
-                            inst.offset: (
+                        im = {}
+                        for idx_i, inst in enumerate(raw_i):
+                            jt_raw = getattr(inst, "jump_target", None)
+                            jt = (
+                                jt_raw
+                                if isinstance(jt_raw, int)
+                                else (inst.argval if (inst.opcode in _jump_ops and isinstance(inst.argval, int)) else None)
+                            )
+                            im[inst.offset] = (
                                 inst.opcode,
-                                inst.jump_target if isinstance(inst.jump_target, int) else None,
+                                jt,
                                 raw_i[idx_i + 1].offset if idx_i + 1 < len(raw_i) else None,
                             )
-                            for idx_i, inst in enumerate(raw_i)
-                        }
-                        _trail_cache[co] = im
+                        _trail_cache[cid] = im
+                        _code_refs.append(co)
                         return im
 
                     def _on_br(code, src_off, dst_off):
@@ -7490,6 +7611,9 @@ def _build_session_and_plan(
         )
         if replay_record:
             def _rec_col_sym(code: types.CodeType, rel: str) -> None:
+                if not rel:
+                    return
+                collection_symbols.add((rel, "<module>"))
                 qn = getattr(code, "co_qualname", None) or getattr(code, "co_name", "")
                 if not qn or qn == "<module>":
                     return
@@ -8036,6 +8160,12 @@ def _build_session_and_plan(
         builtins.open = orig_builtin_open  # type: ignore[assignment]
         io.open = orig_io_open  # type: ignore[assignment]
         if import_cov_ctrl is not None:
+            if replay_record:
+                for _mod in list(sys.modules.values()):
+                    if isinstance(_mf := getattr(_mod, "__file__", None), str) and _mf:
+                        _, _, _mrel = import_cov_ctrl._classify(_mf)
+                        if _mrel:
+                            collection_symbols.add((_mrel, "<module>"))
             import_cov_ctrl.uninstall()
         if cfg is not None and detector_plugin is not None:
             try:
@@ -13932,6 +14062,7 @@ def _serve_loop(
                 cov_paths=spec_opts["cov_paths"],
                 no_fast_asgi=spec_opts["no_fast_asgi"],
                 extra_cli_args=spec_opts["extra_cli_args"],
+                replay_record=spec_opts["replay_record"],
             )
             if col_err_resp is not None or pool is None:
                 if pool is not None:
@@ -14563,6 +14694,7 @@ def _serve_loop(
                                     cov_paths=opts["cov_paths"],
                                     no_fast_asgi=opts["no_fast_asgi"],
                                     extra_cli_args=opts["extra_cli_args"],
+                                    replay_record=opts["replay_record"],
                                 )
                                 if (
                                     not plan["collection_failed"]

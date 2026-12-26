@@ -646,16 +646,24 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                     total_test_files,
                     pruned_by_kleene,
                 } => {
-                    return emit_zero_tests(
-                        "no_matching_tests",
-                        &format!(
-                            "ryjin: 0 tests matched filter (pruned all {} files in {:.2} ms)",
-                            total_test_files,
-                            t_wall.elapsed().as_secs_f64() * 1000.0
-                        ),
-                        Some(("kleene_pruned_files", json!(pruned_by_kleene as u64))),
-                        true,
-                    );
+                    if let Some(rp) = replay_plan
+                        && !rp.replayed_capsules.is_empty()
+                    {
+                        let mut resp = replay_cache::synthesize_full_replay_response(&rp);
+                        replay_cache::merge_and_persist_replay_response(root, rp, &mut resp);
+                        (resp, true)
+                    } else {
+                        return emit_zero_tests(
+                            "no_matching_tests",
+                            &format!(
+                                "ryjin: 0 tests matched filter (pruned all {} files in {:.2} ms)",
+                                total_test_files,
+                                t_wall.elapsed().as_secs_f64() * 1000.0
+                            ),
+                            Some(("kleene_pruned_files", json!(pruned_by_kleene as u64))),
+                            true,
+                        );
+                    }
                 }
                 runner::SuiteRunOutcome::Executed {
                     mut resp,

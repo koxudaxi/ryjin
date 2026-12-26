@@ -115,31 +115,39 @@ def _recv_frame_fds(sock: socket.socket, expect_fds: int = 0) -> tuple[dict[str,
         body = _recv_exact(sock, length)
         return json.loads(body.decode("utf-8")), []
 
-    anc_size = socket.CMSG_SPACE(array.array("i", [0] * expect_fds).itemsize)
+    anc_size = socket.CMSG_SPACE(expect_fds * array.array("i").itemsize)
     fds: list[int] = []
     buf = bytearray()
-    msg, ancdata, _flags, _addr = sock.recvmsg(65536, anc_size)
-    if not msg:
-        raise EOFError("socket closed")
-    buf.extend(msg)
-    for cmsg_level, cmsg_type, cmsg_data in ancdata:
-        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
-            arr = array.array("i")
-            arr.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % arr.itemsize)])
-            fds.extend(arr)
-    while len(buf) < 4:
-        chunk = sock.recv(4 - len(buf))
-        if not chunk:
+    try:
+        msg, ancdata, _flags, _addr = sock.recvmsg(65536, anc_size)
+        if not msg:
             raise EOFError("socket closed")
-        buf.extend(chunk)
-    (length,) = struct.unpack("!I", bytes(buf[:4]))
-    while len(buf) < 4 + length:
-        chunk = sock.recv(min(65536, 4 + length - len(buf)))
-        if not chunk:
-            raise EOFError("socket closed")
-        buf.extend(chunk)
-    payload = json.loads(bytes(buf[4 : 4 + length]).decode("utf-8"))
-    return payload, fds
+        buf.extend(msg)
+        for cmsg_level, cmsg_type, cmsg_data in ancdata:
+            if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                arr = array.array("i")
+                arr.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % arr.itemsize)])
+                fds.extend(arr)
+        while len(buf) < 4:
+            chunk = sock.recv(4 - len(buf))
+            if not chunk:
+                raise EOFError("socket closed")
+            buf.extend(chunk)
+        (length,) = struct.unpack("!I", bytes(buf[:4]))
+        while len(buf) < 4 + length:
+            chunk = sock.recv(min(65536, 4 + length - len(buf)))
+            if not chunk:
+                raise EOFError("socket closed")
+            buf.extend(chunk)
+        payload = json.loads(bytes(buf[4 : 4 + length]).decode("utf-8"))
+        return payload, fds
+    except BaseException:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
 
 
 def _has_open_inet_sockets() -> bool:
@@ -280,8 +288,9 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     branches: dict[str, set[tuple[int, int]]] = {}
     reached: set[str] = set()
     rel_cache: dict[str, str] = {}
-    off_cache: dict[Any, dict[int, int]] = {}
-    trail_cache: dict[Any, dict[int, tuple[int, int | None, int | None]]] = {}
+    off_cache: dict[int, dict[int, int]] = {}
+    trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]] = {}
+    code_refs: list[Any] = []
     self_file = os.path.realpath(__file__)
 
     import dis as _dis
@@ -302,18 +311,27 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         for n in ("RETURN_VALUE", "RETURN_CONST", "RETURN_GENERATOR")
         if n in _dis.opmap
     )
+    _j_ops = frozenset(_dis.hasjrel) | frozenset(_dis.hasjabs)
 
     def _inst_map(co: Any) -> dict[int, tuple[int, int | None, int | None]]:
-        im = trail_cache.get(co)
+        cid = id(co)
+        im = trail_cache.get(cid)
         if im is not None:
             return im
         raw_insts = list(_dis.get_instructions(co))
         im = {}
         for idx_i, inst in enumerate(raw_insts):
             nxt = raw_insts[idx_i + 1].offset if idx_i + 1 < len(raw_insts) else None
-            jt = inst.jump_target if isinstance(inst.jump_target, int) else None
+            jt_raw = getattr(inst, "jump_target", None)
+            if isinstance(jt_raw, int):
+                jt: int | None = jt_raw
+            elif inst.opcode in _j_ops and isinstance(inst.argval, int):
+                jt = inst.argval
+            else:
+                jt = None
             im[inst.offset] = (inst.opcode, jt, nxt)
-        trail_cache[co] = im
+        trail_cache[cid] = im
+        code_refs.append(co)
         return im
 
     def _resolve_arc(co: Any, src_off: int, dst_off: int) -> tuple[int, int] | None:
@@ -399,7 +417,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         return rel
 
     def _o2l(co: Any) -> dict[int, int]:
-        m = off_cache.get(co)
+        cid = id(co)
+        m = off_cache.get(cid)
         if m is not None:
             return m
         m = {}
@@ -407,7 +426,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             if ln is not None:
                 for o in range(s, e, 2):
                     m[o] = ln
-        off_cache[co] = m
+        off_cache[cid] = m
+        code_refs.append(co)
         return m
 
     mon = None if force_settrace else getattr(sys, "monitoring", None)
@@ -796,6 +816,12 @@ def _server_main(layer: str, sock_path: str, lifeline_fd: int, root_dir: str) ->
                     try:
                         req, fds = _recv_frame_fds(conn, expect_fds=3)
                         if len(fds) != 3:
+                            for fd in fds:
+                                try:
+                                    os.close(fd)
+                                except OSError:
+                                    pass
+                            fds = []
                             _send_frame_fds(conn, {"error": "expected 3 stdio fds"})
                             conn.close()
                             continue
@@ -907,17 +933,33 @@ class SubprocZygoteManager:
             return None
         if self._ctrl_srv is not None and self._ctrl_sock_path and os.path.exists(self._ctrl_sock_path):
             return self._ctrl_sock_path
-        d = self._ensure_dir()
+        try:
+            d = self._ensure_dir()
+        except OSError:
+            return None
         sock_path = os.path.join(d, f"ctrl_{os.getpid()}.sock")
         try:
             os.unlink(sock_path)
         except OSError:
             pass
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(sock_path)
-        os.chmod(sock_path, 0o600)
-        srv.listen(32)
-        srv.settimeout(0.1)
+        srv: socket.socket | None = None
+        try:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            os.chmod(sock_path, 0o600)
+            srv.listen(32)
+            srv.settimeout(0.1)
+        except OSError:
+            if srv is not None:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+            return None
         self._ctrl_sock_path = sock_path
         self._ctrl_srv = srv
         return sock_path

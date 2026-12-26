@@ -245,7 +245,13 @@ def test_large_stdio_no_deadlock_and_exit_code(tmp_path):
         capture_output=True,
         text=True,
         cwd=str(tmp_path),
-        env={**os.environ, "CUSTOM_FLAG": "hello", "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        env={
+            **os.environ,
+            "CUSTOM_FLAG": "hello",
+            "PYTHONPATH": os.pathsep.join(
+                p for p in [str(Path(__file__).resolve().parents[1] / "src"), os.environ.get("PYTHONPATH", "")] if p
+            ),
+        },
     )
     assert r.returncode == 0
     assert r.stdout == "OUT:" + payload
@@ -256,9 +262,25 @@ def test_large_stdio_no_deadlock_and_exit_code(tmp_path):
         input="short",
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(
+                p for p in [str(Path(__file__).resolve().parents[1] / "src"), os.environ.get("PYTHONPATH", "")] if p
+            ),
+        },
     )
     assert r2.returncode == 7
+
+    p = subprocess.Popen(
+        [sys.executable, "-c", "print('ok')"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p_out, _ = p.communicate()
+    assert p_out.strip() == "ok"
+    if os.environ.get("EXPECT_ZYGOTE") == "1":
+        assert getattr(p, "_zygote_mode", False) is True, "expected AF_UNIX fork-server launch"
 
 def test_cwd_and_env_preserved(tmp_path):
     r = subprocess.run(
@@ -275,15 +297,18 @@ def test_cwd_and_env_preserved(tmp_path):
 "#,
     );
 
-    let out_zyg = repo.run(&[
-        "--cold",
-        "--python",
-        &repo.python,
-        "--cov=src/szdemo",
-        "--cov-branch",
-        "--cov-report=json:cov_zyg.json",
-        "--llm",
-    ]);
+    let out_zyg = repo.run_with_env(
+        &[
+            "--cold",
+            "--python",
+            &repo.python,
+            "--cov=src/szdemo",
+            "--cov-branch",
+            "--cov-report=json:cov_zyg.json",
+            "--llm",
+        ],
+        &[("EXPECT_ZYGOTE", "1")],
+    );
     assert!(
         out_zyg.status.success(),
         "zygote stdout:\n{}\nstderr:\n{}",
@@ -310,6 +335,10 @@ def test_cwd_and_env_preserved(tmp_path):
         serde_json::from_str(&fs::read_to_string(repo.path.join("cov_zyg.json")).unwrap()).unwrap();
     let j_off: Value =
         serde_json::from_str(&fs::read_to_string(repo.path.join("cov_off.json")).unwrap()).unwrap();
+    assert_eq!(
+        j_zyg["files"]["src/szdemo/__main__.py"]["executed_lines"],
+        serde_json::json!([2, 3, 4, 5, 6, 7, 8])
+    );
     assert_eq!(
         j_zyg["files"]["src/szdemo/__main__.py"]["executed_lines"],
         j_off["files"]["src/szdemo/__main__.py"]["executed_lines"]
@@ -635,6 +664,366 @@ def func_b(y):
         s4b["replay_misses"], 1,
         "expected non-hermetic test_b to re-run: {s4b}"
     );
+
+    // Run 5: imported module-level constant edits and caller env changes invalidate replay.
+    let inv_repo = TempRepo::new("task4_inv");
+    inv_repo.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    inv_repo.write("pkg/__init__.py", "");
+    inv_repo.write("pkg/constants.py", "VALUE = 1\n");
+    inv_repo.write(
+        "tests/test_const.py",
+        "from pkg.constants import VALUE\ndef test_const():\n    assert VALUE == 1\n",
+    );
+    inv_repo.write(
+        "tests/test_env.py",
+        "import os\ndef test_env():\n    assert os.environ.get('APP_MODE', 'good') == 'good'\n",
+    );
+    let i1 = inv_repo.run_with_env(
+        &[
+            "--cold",
+            "--python",
+            &inv_repo.python,
+            "--replay-cache",
+            "--llm",
+        ],
+        &[("APP_MODE", "good")],
+    );
+    assert!(
+        i1.status.success(),
+        "i1 stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&i1.stdout),
+        String::from_utf8_lossy(&i1.stderr)
+    );
+    let i2 = inv_repo.run_with_env(
+        &[
+            "--cold",
+            "--python",
+            &inv_repo.python,
+            "--replay-cache",
+            "--llm",
+        ],
+        &[("APP_MODE", "bad")],
+    );
+    assert!(
+        !i2.status.success(),
+        "expected APP_MODE=bad to invalidate replay cache: {}",
+        String::from_utf8_lossy(&i2.stdout)
+    );
+    inv_repo.write("pkg/constants.py", "VALUE = 2\n");
+    let i3 = inv_repo.run_with_env(
+        &[
+            "--cold",
+            "--python",
+            &inv_repo.python,
+            "--replay-cache",
+            "--llm",
+        ],
+        &[("APP_MODE", "good")],
+    );
+    assert!(
+        !i3.status.success(),
+        "expected changed module-level constant to invalidate replay cache: {}",
+        String::from_utf8_lossy(&i3.stdout)
+    );
+}
+
+#[test]
+fn cov2_parity_twins_reload_loops_chain_covdefaults_json_and_scope() {
+    let repo = TempRepo::new("cov2_parity");
+    repo.write(
+        "pyproject.toml",
+        r#"[tool.pytest.ini_options]
+pythonpath = [".", "src"]
+[tool.coverage]
+run.plugins = ["covdefaults"]
+report.fail_under = 0
+"#,
+    );
+    repo.write(".gitignore", "pkg/_version.py\n");
+    repo.write("pkg/__init__.py", "");
+    repo.write("pkg/_version.py", "VERSION = '1.0'\n");
+    repo.write(
+        "pkg/twin_a.py",
+        r#""""twin a."""
+
+
+def outer(x):
+    def inner(y):
+        if y:
+            return "yes"
+        return "no"
+
+    return inner(x)
+"#,
+    );
+    repo.write(
+        "pkg/twin_b.py",
+        r#""""twin b."""
+
+
+def outer(x):
+    def inner(y):
+        if y:
+            return "yes"
+        return "no"
+
+    return inner(x)
+"#,
+    );
+    repo.write(
+        "pkg/again.py",
+        r#""""Loaded twice."""
+
+
+def pick(x):
+    if x:
+        return "yes"
+    return "no"
+"#,
+    );
+    repo.write(
+        "pkg/arcs.py",
+        r#""""loops and exits."""
+
+
+def loop(xs):
+    total = 0
+    for x in xs:
+        if x:
+            total += 1
+    return total
+
+
+def gen(xs):
+    return [x for x in xs if x]
+
+
+def leave(x):
+    if x:
+        x = 2
+"#,
+    );
+    repo.write(
+        "pkg/chain.py",
+        r#""""An excluded `if` leaves its `elif` and `else` measured."""
+
+
+def h(x):
+    if x == 1:  # pragma: no cover
+        return "one"
+    elif x == 2:
+        return "two"
+    else:
+        return "other"
+"#,
+    );
+    repo.write(
+        "pkg/over.py",
+        r#""""covdefaults excludes neither overload nor abstractmethod."""
+from abc import ABC, abstractmethod
+from typing import overload
+
+
+@overload
+def f(x: int) -> int:
+    """Take an int."""
+
+
+@overload
+def f(x: str) -> str:
+    """Take a str."""
+
+
+def f(x):
+    return x
+
+
+class A(ABC):
+    @abstractmethod
+    def g(self):
+        """Do it."""
+"#,
+    );
+    repo.write("src/spkg/__init__.py", "X = 1\n");
+    repo.write(
+        "src/spkg/by_path.py",
+        "\"\"\"Run by path.\"\"\"\n\nVALUE = 1\n",
+    );
+    repo.write("tests/__init__.py", "");
+    repo.write(
+        "tests/nopkg/test_other.py",
+        "def test_other():\n    assert True\n",
+    );
+    repo.write(
+        "tests/test_all.py",
+        r#"from pathlib import Path
+
+from pkg import _version, arcs, chain, over, twin_a, twin_b
+
+
+def test_over():
+    assert _version.VERSION == "1.0"
+    assert over.f(1) == 1
+
+
+def test_chain():
+    assert chain.h(2) == "two" and chain.h(3) == "other"
+
+
+def test_twins():
+    assert twin_a.outer(1) == "yes"
+    assert twin_b.outer(0) == "no"
+
+
+def test_arcs():
+    assert arcs.loop([1, 0]) == 1 and arcs.gen([1]) == [1]
+    arcs.leave(1)
+
+
+def test_by_path():
+    import runpy
+
+    import spkg  # noqa: F401
+
+    assert runpy.run_path(str(Path(__file__).parents[1] / "src/spkg/by_path.py"))["VALUE"] == 1
+
+
+def test_again():
+    import sys
+    from importlib import import_module
+
+    assert import_module("pkg.again").pick(1) == "yes"
+    del sys.modules["pkg.again"]
+    assert import_module("pkg.again").pick(0) == "no"
+"#,
+    );
+
+    let out = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--python",
+        &repo.python,
+        "--cov=pkg",
+        "--cov=spkg",
+        "--cov=tests",
+        "--cov-config=pyproject.toml",
+        "--cov-report=json:r.json",
+        "tests/test_all.py",
+    ]);
+    assert!(
+        !out.status.success(),
+        "fail_under=0 under covdefaults must enforce 100% and exit non-zero: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: Value =
+        serde_json::from_str(&fs::read_to_string(repo.path.join("r.json")).unwrap()).unwrap();
+    let files = r["files"].as_object().unwrap();
+    assert_eq!(
+        files["pkg/twin_b.py"]["executed_lines"],
+        serde_json::json!([4, 5, 6, 8, 10])
+    );
+    assert_eq!(
+        files["pkg/twin_b.py"]["missing_lines"],
+        serde_json::json!([7])
+    );
+    assert_eq!(
+        files["pkg/again.py"]["executed_lines"],
+        serde_json::json!([4, 5, 6, 7])
+    );
+    assert_eq!(
+        files["pkg/again.py"]["missing_lines"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        files["pkg/arcs.py"]["executed_branches"],
+        serde_json::json!([[6, 7], [6, 9], [7, 6], [7, 8], [17, 18]])
+    );
+    assert_eq!(
+        files["pkg/arcs.py"]["missing_branches"],
+        serde_json::json!([[17, -16]])
+    );
+    assert_eq!(files["pkg/arcs.py"]["summary"]["num_partial_branches"], 1);
+    assert_eq!(
+        files["pkg/chain.py"]["executed_lines"],
+        serde_json::json!([4, 7, 8, 10])
+    );
+    assert_eq!(
+        files["pkg/chain.py"]["missing_lines"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        files["pkg/chain.py"]["excluded_lines"],
+        serde_json::json!([5, 6])
+    );
+    assert_eq!(
+        files["pkg/over.py"]["executed_lines"],
+        serde_json::json!([2, 3, 6, 7, 11, 12, 16, 17, 20, 21, 22])
+    );
+    assert_eq!(
+        files["src/spkg/by_path.py"]["executed_lines"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        files["src/spkg/by_path.py"]["missing_lines"],
+        serde_json::json!([3])
+    );
+    assert!(
+        files.contains_key("pkg/_version.py"),
+        "gitignored _version.py must be included: {files:?}"
+    );
+    assert!(
+        !files.contains_key("tests/nopkg/test_other.py"),
+        "unexecuted file without __init__.py must be omitted: {files:?}"
+    );
+    assert!(r["totals"].get("excluded_lines").is_some());
+    assert!(r["totals"].get("num_partial_branches").is_some());
+
+    let cov_check = Command::new(&repo.python)
+        .args([
+            "-m",
+            "coverage",
+            "json",
+            "--rcfile=pyproject.toml",
+            "--fail-under=0",
+            "-o",
+            "r2.json",
+        ])
+        .current_dir(&repo.path)
+        .output()
+        .unwrap();
+    if cov_check.status.success() {
+        let r2: Value =
+            serde_json::from_str(&fs::read_to_string(repo.path.join("r2.json")).unwrap()).unwrap();
+        let d_files = r2["files"].as_object().unwrap();
+        let by_suffix = |suffix: &str| -> &Value {
+            d_files
+                .iter()
+                .find(|(k, _)| k.replace('\\', "/").ends_with(suffix))
+                .map(|(_, v)| v)
+                .unwrap_or_else(|| panic!("missing {suffix} in r2.json: {d_files:?}"))
+        };
+        assert_eq!(
+            by_suffix("pkg/twin_b.py")["executed_lines"],
+            serde_json::json!([4, 5, 6, 8, 10])
+        );
+        assert_eq!(
+            by_suffix("pkg/again.py")["executed_lines"],
+            serde_json::json!([4, 5, 6, 7])
+        );
+        assert_eq!(
+            by_suffix("pkg/arcs.py")["executed_branches"],
+            serde_json::json!([[6, 7], [6, 9], [7, 6], [7, 8], [17, 18]])
+        );
+        assert_eq!(
+            by_suffix("pkg/arcs.py")["missing_branches"],
+            serde_json::json!([[17, -16]])
+        );
+    }
 }
 
 #[test]

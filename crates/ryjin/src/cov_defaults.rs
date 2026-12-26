@@ -6,7 +6,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-pub const COVDEFAULTS_DEFAULT_OMIT: &[&str] = &["*/__main__.py", "*/*_pb2.py", "*/*_pb2_grpc.py"];
+pub const COVDEFAULTS_DEFAULT_OMIT: &[&str] = &[
+    "*/__main__.py",
+    "*/*_pb2.py",
+    "*/*_pb2_grpc.py",
+    "*/setup.py",
+];
 
 fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
     let mut parts = raw.trim().split('.');
@@ -118,8 +123,6 @@ pub fn covdefaults_exclude_patterns(py_ver: Option<(u32, u32)>) -> Vec<String> {
         r"^\s*\.\.\.\s*$".to_string(),
         r":\s*\.\.\.(?:\s*#.*)?$".to_string(),
         r"if (?:False|(?:typing\.|t\.)?TYPE_CHECKING):".to_string(),
-        r"@(?:typing\.|t\.)?overload".to_string(),
-        r"@(?:abc\.)?abstractmethod".to_string(),
         r#"->\s*['"]?NoReturn['"]?:"#.to_string(),
         r"^\s*assert_never\b".to_string(),
         r"#\s*pragma:\s*no\s+cpython(?:\s+cover)?\b".to_string(),
@@ -279,7 +282,7 @@ pub fn apply_covdefaults_plugins(
             resolved.omit.retain(|p| !sub_set.contains(p.trim()));
         }
 
-        if args.fill_fail_under && !args.has_explicit_fail_under && resolved.fail_under.is_none() {
+        if args.fill_fail_under && resolved.fail_under.is_none_or(|v| v == 0.0) {
             resolved.fail_under = Some(100.0);
         }
 

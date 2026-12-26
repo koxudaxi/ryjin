@@ -58,17 +58,18 @@ impl CustomPytestOptions {
             return self.consume_exact(arity, arg, raw, i, extra_cli_args);
         }
         // Short flag with attached value, e.g. `-Pfoo`.
-        if arg.len() > 2 && !arg.starts_with("--") {
-            let short = &arg[..2];
-            if let Some(&arity) = self.opts.get(short)
-                && matches!(
-                    arity,
-                    CustomOptArity::OneValue | CustomOptArity::OptionalValue
-                )
-            {
-                extra_cli_args.push(arg.to_string());
-                return true;
-            }
+        if arg.len() > 2
+            && !arg.starts_with("--")
+            && let Some(short) = arg.get(..2)
+            && short.is_ascii()
+            && let Some(&arity) = self.opts.get(short)
+            && matches!(
+                arity,
+                CustomOptArity::OneValue | CustomOptArity::OptionalValue
+            )
+        {
+            extra_cli_args.push(arg.to_string());
+            return true;
         }
         false
     }

@@ -8,7 +8,6 @@ and exact line/branch coverage slices without adding an extra `sys.monitoring` t
 from __future__ import annotations
 
 import builtins
-import hashlib
 import io
 import os
 import subprocess
@@ -21,10 +20,39 @@ except Exception:
     _blake3 = None
 
 
-def _hash_bytes(data: bytes) -> str:
+def _strip_win_verbatim(path_str: str) -> str:
+    if os.name == "nt":
+        if path_str.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + path_str[8:]
+        if path_str.startswith("\\\\?\\"):
+            return path_str[4:]
+    return path_str
+
+
+def _resolve_real_with_tail(path_str: str) -> str:
+    cur = os.path.abspath(path_str)
+    tail: list[str] = []
+    while True:
+        if os.path.lexists(cur):
+            real = _strip_win_verbatim(os.path.realpath(cur))
+            if tail:
+                return os.path.normpath(os.path.join(real, *reversed(tail)))
+            return real
+        parent, name = os.path.split(cur)
+        if not name or parent == cur:
+            return _strip_win_verbatim(os.path.realpath(path_str))
+        tail.append(name)
+        cur = parent
+
+
+def _path_cmp_key(path_str: str) -> str:
+    return os.path.normcase(path_str) if os.name == "nt" else path_str
+
+
+def _hash_bytes(data: bytes) -> str | None:
     if _blake3 is not None:
         return _blake3.blake3(data).hexdigest()
-    return hashlib.blake2b(data, digest_size=32).hexdigest()
+    return None
 
 
 class CapsuleReplayRecorder:
@@ -43,13 +71,20 @@ class CapsuleReplayRecorder:
         global_collection_symbols: set[tuple[str, str]] | None = None,
         classify_fn: Callable[[str | None], tuple[bool, bool, str]] | None = None,
     ) -> None:
-        self.root_real = root_real
-        self.root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        self.root_real = _resolve_real_with_tail(root_real)
+        self.root_prefix = self.root_real if self.root_real.endswith(os.sep) else self.root_real + os.sep
+        self.root_prefix_cmp = _path_cmp_key(self.root_prefix)
         self.test_file = test_file
         self.cov_ctrl = cov_ctrl
         self.enable_cov = bool(enable_cov)
         self.cov_branch = bool(enable_cov and cov_branch)
-        self.basetemp_real = os.path.realpath(basetemp_real) if basetemp_real else None
+        self.basetemp_real = _resolve_real_with_tail(basetemp_real) if basetemp_real else None
+        self.basetemp_cmp = _path_cmp_key(self.basetemp_real) if self.basetemp_real else None
+        self.basetemp_pre_cmp = (
+            (self.basetemp_cmp if self.basetemp_cmp.endswith(os.sep) else self.basetemp_cmp + os.sep)
+            if self.basetemp_cmp
+            else None
+        )
         self.import_cov = import_cov or {}
         self.import_branches = import_branches or {}
         self.global_collection_symbols = global_collection_symbols
@@ -62,19 +97,20 @@ class CapsuleReplayRecorder:
         self.hermetic = True
         self._orig_builtin_open: Any = None
         self._orig_io_open: Any = None
+        self._orig_os_open: Any = None
         self._orig_popen: Any = None
         self._orig_os_system: Any = None
         self._saved_cov_hits: Any = None
         self._saved_branch_arcs: Any = None
         self._saved_code_hits: Any = None
         self._saved_code_arcs: Any = None
-        self._saved_bound_codes: Any = None
+        self._saved_bound_code_ids: Any = None
         self._saved_observer: Any = None
 
     def _is_inside_writable_temp(self, real: str) -> bool:
-        if self.basetemp_real:
-            bt_pre = self.basetemp_real if self.basetemp_real.endswith(os.sep) else self.basetemp_real + os.sep
-            if real == self.basetemp_real or real.startswith(bt_pre):
+        real_cmp = _path_cmp_key(real)
+        if self.basetemp_cmp and self.basetemp_pre_cmp:
+            if real_cmp == self.basetemp_cmp or real_cmp.startswith(self.basetemp_pre_cmp):
                 return True
         rel = real[len(self.root_prefix) :].replace("\\", "/")
         parts = rel.split("/")
@@ -89,8 +125,8 @@ class CapsuleReplayRecorder:
             return
         if not raw:
             return
-        real = os.path.realpath(raw)
-        if not real.startswith(self.root_prefix):
+        real = _resolve_real_with_tail(raw)
+        if not _path_cmp_key(real).startswith(self.root_prefix_cmp):
             return
         is_write = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
         if is_write:
@@ -105,9 +141,12 @@ class CapsuleReplayRecorder:
         if rel in self.data_reads:
             return
         try:
-            st = os.stat(real)
-            with self._orig_builtin_open(real, "rb") as f:
+            st = os.stat(raw)
+            with self._orig_builtin_open(raw, "rb") as f:
                 digest = _hash_bytes(f.read())
+            if digest is None:
+                self.hermetic = False
+                return
             self.data_reads[rel] = {
                 "rel_path": rel,
                 "size": int(st.st_size),
@@ -132,9 +171,12 @@ class CapsuleReplayRecorder:
     def __enter__(self) -> CapsuleReplayRecorder:
         self._orig_builtin_open = builtins.open
         self._orig_io_open = io.open
+        self._orig_os_open = os.open
         inspect_open = self._inspect_open
         orig_bo = self._orig_builtin_open
         orig_io = self._orig_io_open
+        orig_os_open = self._orig_os_open
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
         def _wrap_bo(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
             inspect_open(file, mode)
@@ -144,8 +186,14 @@ class CapsuleReplayRecorder:
             inspect_open(file, mode)
             return orig_io(file, mode, *args, **kwargs)
 
+        def _wrap_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if flags & write_flags:
+                inspect_open(path, "w")
+            return orig_os_open(path, flags, *args, **kwargs)
+
         builtins.open = _wrap_bo  # type: ignore[assignment]
         io.open = _wrap_io  # type: ignore[assignment]
+        os.open = _wrap_os_open  # type: ignore[assignment]
         self._orig_popen = subprocess.Popen
         self._orig_os_system = os.system
         orig_popen = self._orig_popen
@@ -169,14 +217,14 @@ class CapsuleReplayRecorder:
             self._saved_branch_arcs = self.cov_ctrl.branch_arcs
             self._saved_code_hits = self.cov_ctrl._code_hit_sets
             self._saved_code_arcs = self.cov_ctrl._code_arc_sets
-            self._saved_bound_codes = self.cov_ctrl._bound_codes
+            self._saved_bound_code_ids = self.cov_ctrl._bound_code_ids
             self._saved_observer = getattr(self.cov_ctrl, "_replay_observer", None)
             if self.enable_cov:
                 self.cov_ctrl.cov_hits = self.cap_cov
                 self.cov_ctrl.branch_arcs = self.cap_branches
                 self.cov_ctrl._code_hit_sets = {}
                 self.cov_ctrl._code_arc_sets = {}
-                self.cov_ctrl._bound_codes = set()
+                self.cov_ctrl._bound_code_ids = set()
             self.cov_ctrl._replay_observer = self._on_code_start
             mon = getattr(self.cov_ctrl, "_mon", None)
             if mon is not None:
@@ -194,6 +242,9 @@ class CapsuleReplayRecorder:
         if self._orig_io_open is not None:
             io.open = self._orig_io_open
             self._orig_io_open = None
+        if self._orig_os_open is not None:
+            os.open = self._orig_os_open
+            self._orig_os_open = None
         if self._orig_popen is not None:
             subprocess.Popen = self._orig_popen
             self._orig_popen = None
@@ -211,7 +262,7 @@ class CapsuleReplayRecorder:
                 self.cov_ctrl.branch_arcs = self._saved_branch_arcs
                 self.cov_ctrl._code_hit_sets = self._saved_code_hits
                 self.cov_ctrl._code_arc_sets = self._saved_code_arcs
-                self.cov_ctrl._bound_codes = self._saved_bound_codes
+                self.cov_ctrl._bound_code_ids = self._saved_bound_code_ids
 
     def build_record(
         self,
