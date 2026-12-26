@@ -441,6 +441,26 @@ fn is_benign_pytest_flag(arg: &str) -> bool {
         || (arg.starts_with("-r") && arg.len() >= 2 && arg.len() <= 8)
 }
 
+fn build_passthrough_mode(raw: &[String]) -> Result<RunMode> {
+    if raw
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--expect-red")
+    {
+        bail!(
+            "--expect-red is not supported with pytest passthrough flags (such as --pdb, -s, or --inline-snapshot=review)"
+        );
+    }
+    let (root_override, python, jb_runner_script, pytest_args) =
+        strip_ryjin_flags_for_passthrough(raw);
+    Ok(RunMode::Passthrough {
+        root_override,
+        python,
+        pytest_args,
+        jb_runner_script,
+    })
+}
+
 pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
     if raw.iter().any(|a| a == "--help" || a == "-h") {
         // Forward `--help` to pytest only if another passthrough flag is also present.
@@ -472,24 +492,10 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             continue;
         }
         if arg.ends_with("_jb_pytest_runner.py") || is_passthrough_exact_flag(arg) {
-            let (root_override, python, jb_runner_script, pytest_args) =
-                strip_ryjin_flags_for_passthrough(raw);
-            return Ok(RunMode::Passthrough {
-                root_override,
-                python,
-                pytest_args,
-                jb_runner_script,
-            });
+            return build_passthrough_mode(raw);
         }
         if arg == "-p" || arg.starts_with("-p=") {
-            let (root_override, python, jb_runner_script, pytest_args) =
-                strip_ryjin_flags_for_passthrough(raw);
-            return Ok(RunMode::Passthrough {
-                root_override,
-                python,
-                pytest_args,
-                jb_runner_script,
-            });
+            return build_passthrough_mode(raw);
         }
 
         match arg {
@@ -509,14 +515,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             "--inline-snapshot" => {
                 let v = next_value(raw, &mut i, arg)?;
                 if v.split(',').any(|m| m.trim() == "review") {
-                    let (root_override, python, jb_runner_script, pytest_args) =
-                        strip_ryjin_flags_for_passthrough(raw);
-                    return Ok(RunMode::Passthrough {
-                        root_override,
-                        python,
-                        pytest_args,
-                        jb_runner_script,
-                    });
+                    return build_passthrough_mode(raw);
                 }
                 cfg.inline_snapshot = Some(v.to_string());
             }
@@ -730,14 +729,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     cfg.backend = v.to_string();
                 } else if let Some(v) = arg.strip_prefix("--inline-snapshot=") {
                     if v.split(',').any(|m| m.trim() == "review") {
-                        let (root_override, python, jb_runner_script, pytest_args) =
-                            strip_ryjin_flags_for_passthrough(raw);
-                        return Ok(RunMode::Passthrough {
-                            root_override,
-                            python,
-                            pytest_args,
-                            jb_runner_script,
-                        });
+                        return build_passthrough_mode(raw);
                     }
                     cfg.inline_snapshot = Some(v.to_string());
                 } else if let Some(v) = arg
@@ -877,14 +869,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     // Accepted natively without triggering passthrough.
                 } else if arg.starts_with('-') {
                     // Unknown third-party pytest flag: forward transparently to single-process pytest.
-                    let (root_override, python, jb_runner_script, pytest_args) =
-                        strip_ryjin_flags_for_passthrough(raw);
-                    return Ok(RunMode::Passthrough {
-                        root_override,
-                        python,
-                        pytest_args,
-                        jb_runner_script,
-                    });
+                    return build_passthrough_mode(raw);
                 } else if affected_awaiting_files {
                     cfg.affected.push(PathBuf::from(arg));
                     cfg.affected_from_git = false;

@@ -135,6 +135,11 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         .as_deref()
         .is_some_and(|mode| mode.split(',').any(|m| m.trim() == "review"))
     {
+        if cfg.expect_red {
+            anyhow::bail!(
+                "--expect-red cannot be combined with configured --inline-snapshot=review passthrough"
+            );
+        }
         let (_root_override, python, jb_runner_script, pytest_args) =
             cli::strip_ryjin_flags_for_passthrough(raw_args);
         let py = cfg.python.as_deref().or(python.as_deref());
@@ -280,7 +285,8 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         && cfg.shard.is_none()
         && !cfg.snapshot_update
         && !cfg.expect_red
-        && eff_maxfail.is_none();
+        && eff_maxfail.is_none()
+        && !eff_lf;
 
     let (resp, plan_hit) = if let Some(ws_out) =
         uv_workspace::try_execute_workspace(&uv_workspace::WorkspaceExecParams {

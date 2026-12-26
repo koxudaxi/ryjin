@@ -395,4 +395,14 @@ fn parse_run_args_handles_diff_cov_and_durations() {
         panic!("expected passthrough");
     };
     assert_eq!(file_args, s(&["--pdb", "tests/test_a.py"]));
+
+    for bad in [
+        vec!["--pdb", "--expect-red", "tests/"],
+        vec!["--inline-snapshot=review", "--expect-red", "tests/"],
+    ] {
+        assert!(
+            parse_run_args(&s(&bad)).is_err(),
+            "expected error rejecting --expect-red with passthrough: {bad:?}"
+        );
+    }
 }

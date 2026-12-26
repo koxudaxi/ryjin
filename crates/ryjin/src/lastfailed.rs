@@ -209,6 +209,7 @@ fn cache_paths(root: &Path, cache_dir: &str) -> (PathBuf, PathBuf) {
 
 pub fn clear_caches(root: &Path, cache_dir: &str) {
     let _ = std::fs::remove_dir_all(root.join(cache_dir).join("v"));
+    let _ = std::fs::remove_dir_all(root.join(cache_dir).join("d"));
     let _ = std::fs::remove_file(cache_paths(root, cache_dir).0);
 }
 
@@ -331,8 +332,14 @@ pub fn save_lastfailed_from_response(
     let mut buf = serde_json::to_vec_pretty(&Value::Object(map))?;
     buf.push(b'\n');
     let (rp, pp) = cache_paths(root, cache_dir);
-    write_atomic(&rp, &buf)?;
-    write_atomic(&pp, &buf)?;
+    for p in [&rp, &pp] {
+        if let Err(err) = write_atomic(p, &buf) {
+            eprintln!(
+                "ryjin: warning: failed to update lastfailed cache at {}: {err}",
+                p.display()
+            );
+        }
+    }
     let rc = root.join(cache_dir);
     let (gi, tag) = (rc.join(".gitignore"), rc.join("CACHEDIR.TAG"));
     if !gi.exists() {
@@ -394,8 +401,15 @@ mod tests {
             load_lastfailed(&d, DEFAULT_CACHE_DIR),
             BTreeSet::from(["tests/b.py::t2".into()])
         );
+        let ddir = d.join(DEFAULT_CACHE_DIR).join("d");
+        std::fs::create_dir_all(&ddir).unwrap();
+        std::fs::write(ddir.join("artifact.txt"), b"x").unwrap();
         clear_caches(&d, DEFAULT_CACHE_DIR);
-        assert!(!rp.exists() && !d.join(DEFAULT_CACHE_DIR).join("v").exists());
+        assert!(
+            !rp.exists()
+                && !d.join(DEFAULT_CACHE_DIR).join("v").exists()
+                && !ddir.exists()
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
