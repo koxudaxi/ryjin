@@ -104,9 +104,8 @@ fn unquote_git_path(raw: &str) -> String {
                         && (b'0'..=b'7').contains(&inner[i + 2])
                         && (b'0'..=b'7').contains(&inner[i + 3]) =>
                 {
-                    let val = ((nxt - b'0') << 6)
-                        | ((inner[i + 2] - b'0') << 3)
-                        | (inner[i + 3] - b'0');
+                    let val =
+                        ((nxt - b'0') << 6) | ((inner[i + 2] - b'0') << 3) | (inner[i + 3] - b'0');
                     out.push(val);
                     i += 4;
                 }
@@ -244,7 +243,11 @@ fn list_untracked_python_files(root: &Path, prefix: &str) -> Result<Vec<String>>
         .map_err(|err| anyhow::anyhow!("failed to execute `git ls-files`: {err}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("`git ls-files` failed in {}: {}", root.display(), stderr.trim());
+        bail!(
+            "`git ls-files` failed in {}: {}",
+            root.display(),
+            stderr.trim()
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .split('\0')
@@ -625,9 +628,14 @@ diff --git a/src/pkg/old.py b/src/pkg/old.py
     fn unquotes_git_paths_handles_unborn_staged_files_and_errors_outside_git() {
         let quoted_diff = "+++ \"b/caf\\303\\251.py\"\n@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n";
         let parsed = parse_unified_diff_lines(quoted_diff);
-        assert!(parsed.contains_key("café.py"), "got keys: {:?}", parsed.keys());
+        assert!(
+            parsed.contains_key("café.py"),
+            "got keys: {:?}",
+            parsed.keys()
+        );
 
-        let non_git = std::env::temp_dir().join(format!("ryjin_diff_nongit_{}", std::process::id()));
+        let non_git =
+            std::env::temp_dir().join(format!("ryjin_diff_nongit_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&non_git);
         std::fs::create_dir_all(&non_git).unwrap();
         assert!(collect_changed_lines(&non_git, None).is_err());

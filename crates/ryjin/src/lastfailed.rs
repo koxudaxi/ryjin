@@ -405,11 +405,7 @@ mod tests {
         std::fs::create_dir_all(&ddir).unwrap();
         std::fs::write(ddir.join("artifact.txt"), b"x").unwrap();
         clear_caches(&d, DEFAULT_CACHE_DIR);
-        assert!(
-            !rp.exists()
-                && !d.join(DEFAULT_CACHE_DIR).join("v").exists()
-                && !ddir.exists()
-        );
+        assert!(!rp.exists() && !d.join(DEFAULT_CACHE_DIR).join("v").exists() && !ddir.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

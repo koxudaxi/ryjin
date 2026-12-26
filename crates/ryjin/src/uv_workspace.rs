@@ -376,16 +376,15 @@ pub fn route_paths_to_members(
     }
     let root_idx = members.iter().position(|m| m.rel_path == ".");
     let mut routed: BTreeMap<usize, Option<Vec<String>>> = BTreeMap::new();
-    let add_target =
-        |map: &mut BTreeMap<usize, Option<Vec<String>>>, idx: usize, target: String| match map
-            .get_mut(&idx)
-        {
-            Some(None) => {}
-            Some(Some(v)) => v.push(target),
-            None => {
-                map.insert(idx, Some(vec![target]));
-            }
-        };
+    let add_target = |map: &mut BTreeMap<usize, Option<Vec<String>>>,
+                      idx: usize,
+                      target: String| match map.get_mut(&idx) {
+        Some(None) => {}
+        Some(Some(v)) => v.push(target),
+        None => {
+            map.insert(idx, Some(vec![target]));
+        }
+    };
     for raw in paths {
         let (path_part, node_suffix) = match raw.split_once("::") {
             Some((a, b)) => (a, Some(b)),

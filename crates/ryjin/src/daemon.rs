@@ -118,8 +118,7 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
     }
     #[cfg(not(unix))]
     {
@@ -556,14 +555,11 @@ pub(crate) fn configure_python_child_env(cmd: &mut Command, resolved_py: &Path) 
         }
     } else {
         let bare_in_pre_commit = !has_path_component(resolved_py)
-            && find_exe_in_path(resolved_py, false)
-                .is_some_and(|p| is_pre_commit_env_path(&p));
+            && find_exe_in_path(resolved_py, false).is_some_and(|p| is_pre_commit_env_path(&p));
         if venv_is_pre_commit && !bare_in_pre_commit {
             cmd.env_remove("VIRTUAL_ENV");
         }
-        if !bare_in_pre_commit
-            && let Some(joined) = path_without_pre_commit()
-        {
+        if !bare_in_pre_commit && let Some(joined) = path_without_pre_commit() {
             cmd.env("PATH", joined);
         }
     }
