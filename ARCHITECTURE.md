@@ -15,6 +15,9 @@ execution engine written in Rust and Python. It ships via `maturin` with `bindin
     `--lf`/`--ff`/`--lfnf`/`--cache-clear`), `-n auto` resolution, `--shard` / `--splits`+`--group`
     parsing, and passthrough detection for `--pdb`, `-s`, IDE runners (`vscode_pytest`,
     `_jb_pytest_runner.py`), and unknown third-party flags.
+  - `cli_flags.rs`: Extended pytest CLI flag parsers (`--cov-*`, `--disable-warnings`,
+    `--import-mode`, `--ignore-glob`, `--deselect`, `--basetemp`, `-c`/`--config-file`, `--dist`,
+    `-p`) and passthrough plugin classification.
   - `lastfailed.rs`: `.pytest_cache/v/cache/lastfailed` interoperability for `--lf`, `--ff`,
     `--lfnf`, and `--cache-clear`.
   - `prefetch.rs`: Cold `.pyc` page-cache prefetching ahead of worker imports.

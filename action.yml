@@ -372,14 +372,192 @@ runs:
             raise SystemExit(main())
         EOF
 
+    - name: Resolve test Python identity
+      id: python-id
+      if: inputs.cache == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        RYJIN_ARGS: ${{ inputs.args }}
+      run: |
+        if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; sys.exit(0)" >/dev/null 2>&1; then
+          PY_BIN="python3"
+        else
+          PY_BIN="python"
+        fi
+        "$PY_BIN" - <<'EOF'
+        from __future__ import annotations
+
+        import os
+        import re
+        import shlex
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+
+        def _is_pre_commit_env(path_str: str) -> bool:
+            return any(part.lower() == "pre-commit" for part in Path(path_str).parts)
+
+
+        def _split_windows_args(raw_args: str) -> list[str]:
+            tokens: list[str] = []
+            buf: list[str] = []
+            quote: str | None = None
+            in_token = False
+            for ch in raw_args:
+                if quote is not None:
+                    if ch == quote:
+                        quote = None
+                    else:
+                        buf.append(ch)
+                    continue
+                if ch in ("'", '"'):
+                    quote = ch
+                    in_token = True
+                elif ch.isspace():
+                    if in_token:
+                        tokens.append("".join(buf))
+                        buf.clear()
+                        in_token = False
+                else:
+                    buf.append(ch)
+                    in_token = True
+            if quote is not None:
+                raise ValueError(f"Unclosed quote {quote!r} in Windows ryjin args: {raw_args!r}")
+            if in_token:
+                tokens.append("".join(buf))
+            return tokens
+
+
+        def _extract_python_override(raw_args: str, runner_os: str | None = None) -> str | None:
+            if not raw_args.strip():
+                return None
+            eff_os = (os.environ.get("RUNNER_OS", "") if runner_os is None else runner_os).strip()
+            use_win = eff_os == "Windows" or (not eff_os and os.name == "nt")
+            try:
+                toks = _split_windows_args(raw_args) if use_win else shlex.split(raw_args)
+            except ValueError:
+                return None
+            for i, tok in enumerate(toks):
+                if tok == "--":
+                    break
+                if tok == "--python" and i + 1 < len(toks):
+                    return toks[i + 1].strip("\"'")
+                if tok.startswith("--python="):
+                    return tok[9:].strip("\"'")
+            return None
+
+
+        def _has_uv_workspace(pyproject: Path) -> bool:
+            try:
+                txt = pyproject.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return False
+            try:
+                import tomllib  # type: ignore[import-not-found]
+                data = tomllib.loads(txt)
+                return isinstance(data.get("tool", {}).get("uv", {}).get("workspace"), dict)
+            except ImportError:
+                return bool(re.search(r"(?m)^\[tool\.uv\.workspace\s*\]", txt))
+            except Exception:
+                return False
+
+
+        def _venv_candidates(base: Path) -> list[Path]:
+            return [
+                base / ".venv/Scripts/python.exe",
+                base / ".venv-314t/Scripts/python.exe",
+                base / "venv/Scripts/python.exe",
+                base / ".venv/bin/python",
+                base / ".venv-314t/bin/python",
+                base / "venv/bin/python",
+                base / ".venv/bin/python3",
+                base / "venv/bin/python3",
+            ]
+
+
+        def _is_inside_dir(candidate: Path, base: Path) -> bool:
+            try:
+                Path(os.path.realpath(str(candidate))).relative_to(Path(os.path.realpath(str(base))))
+                return True
+            except ValueError:
+                return False
+
+
+        def _candidate_python(raw_args: str = "") -> str | None:
+            run_tests = bool(raw_args.strip())
+            cwd = Path.cwd()
+            explicit = _extract_python_override(raw_args)
+            if explicit:
+                p = Path(explicit)
+                if p.parent != Path(""):
+                    return os.path.abspath(str(p))
+                found = shutil.which(explicit)
+                return os.path.abspath(found) if found else explicit
+            if run_tests:
+                for cand in _venv_candidates(cwd):
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        return os.path.abspath(str(cand))
+            venv = os.environ.get("VIRTUAL_ENV")
+            if venv and not _is_pre_commit_env(venv):
+                for rel in ("bin/python", "Scripts/python.exe"):
+                    cand = Path(venv) / rel
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        if not run_tests and _is_inside_dir(cand, cwd):
+                            continue
+                        return os.path.abspath(str(cand))
+            if run_tests:
+                for anc in list(cwd.parents):
+                    pp = anc / "pyproject.toml"
+                    if pp.is_file() and _has_uv_workspace(pp):
+                        for cand in _venv_candidates(anc):
+                            if cand.is_file() and os.access(cand, os.X_OK):
+                                return os.path.abspath(str(cand))
+                        break
+            for name in ("python3", "python"):
+                found = shutil.which(name)
+                if found and not _is_pre_commit_env(found):
+                    if not run_tests and _is_inside_dir(Path(found), cwd):
+                        continue
+                    return os.path.abspath(found)
+            return None
+
+
+        def _probe_python_key(exe: str | None) -> str:
+            if not exe:
+                return "unknown-python"
+            probe = (
+                "import sys; "
+                "gil = int(bool(getattr(sys, '_is_gil_enabled', lambda: True)())); "
+                "print(f'{sys.implementation.name}-{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}-gil{gil}')"
+            )
+            try:
+                proc = subprocess.run([exe, "-c", probe], capture_output=True, text=True, check=False)
+                out = proc.stdout.strip()
+                if proc.returncode == 0 and out:
+                    return out
+            except OSError:
+                pass
+            return "unknown-python"
+
+
+        key = _probe_python_key(_candidate_python(os.environ.get("RYJIN_ARGS", "")))
+        github_output = os.environ.get("GITHUB_OUTPUT")
+        if github_output:
+            with open(github_output, "a", encoding="utf-8") as fh:
+                fh.write(f"python-key={key}\n")
+        print(f"python-key={key}")
+        EOF
+
     - name: Cache .ryjin_cache
       if: inputs.cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.working-directory }}/.ryjin_cache
-        key: ryjin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/pyproject.toml', inputs.working-directory), format('{0}/uv.lock', inputs.working-directory)) }}-${{ github.sha }}
+        key: ryjin-${{ runner.os }}-${{ runner.arch }}-${{ steps.python-id.outputs.python-key }}-${{ hashFiles(format('{0}/pyproject.toml', inputs.working-directory), format('{0}/uv.lock', inputs.working-directory)) }}-${{ github.sha }}
         restore-keys: |
-          ryjin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/pyproject.toml', inputs.working-directory), format('{0}/uv.lock', inputs.working-directory)) }}-
+          ryjin-${{ runner.os }}-${{ runner.arch }}-${{ steps.python-id.outputs.python-key }}-${{ hashFiles(format('{0}/pyproject.toml', inputs.working-directory), format('{0}/uv.lock', inputs.working-directory)) }}-
 
     - name: Run ryjin
       if: inputs.args != ''
@@ -395,6 +573,8 @@ runs:
           PY_BIN="python"
         fi
         "$PY_BIN" - <<'EOF'
+        from __future__ import annotations
+
         import os
         import shlex
         import subprocess

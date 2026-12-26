@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 #[test]
 fn normalize_argv_routes_omitted_run_and_preserves_subcommands() {
@@ -420,4 +421,122 @@ fn parse_run_args_handles_diff_cov_and_durations() {
     assert_eq!(parsed_root, Some(tmp_root.clone()));
     assert_eq!(stripped, s(&["--pdb", "tests"]));
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let RunMode::Native(cfg) = parse_run_args(&s(&[
+        "--cov",
+        "--cov-config",
+        "cov.ini",
+        "--no-cov-on-fail",
+        "--cov-append",
+        "--disable-warnings",
+        "--import-mode=importlib",
+        "--ignore-glob",
+        "*_slow.py",
+        "--ignore-glob=tests/skip_*.py",
+        "--deselect",
+        "tests/test_a.py::test_skip",
+        "--deselect=tests/test_b.py::test_p[1]",
+        "--basetemp",
+        "tmp_base",
+        "-c",
+        "custom.ini",
+        "--dist=loadgroup",
+        "-p",
+        "my_plugin",
+        "-p",
+        "no:warnings",
+        "tests/",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode");
+    };
+    assert!(cfg.cov && cfg.no_cov_on_fail && cfg.cov_append);
+    assert_eq!(cfg.cov_config, Some(PathBuf::from("cov.ini")));
+    assert!(cfg.disable_warnings);
+    assert_eq!(cfg.import_mode.as_deref(), Some("importlib"));
+    assert_eq!(cfg.ignore_globs, vec!["*_slow.py", "tests/skip_*.py"]);
+    assert_eq!(
+        cfg.deselect,
+        vec!["tests/test_a.py::test_skip", "tests/test_b.py::test_p[1]"]
+    );
+    assert_eq!(cfg.basetemp, Some(PathBuf::from("tmp_base")));
+    assert_eq!(cfg.config_file, Some(PathBuf::from("custom.ini")));
+    assert_eq!(cfg.dist.as_deref(), Some("loadgroup"));
+    assert_eq!(cfg.plugins, vec!["my_plugin", "no:warnings"]);
+
+    let RunMode::Native(cfg2) = parse_run_args(&s(&[
+        "--disable-pytest-warnings",
+        "--config-file=alt.toml",
+        "--dist",
+        "no",
+        "-pno:cacheprovider",
+        "-ccustom2.ini",
+        "--cov-config=other.ini",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode");
+    };
+    assert!(!cfg2.cov);
+    assert!(cfg2.disable_warnings);
+    assert_eq!(cfg2.config_file, Some(PathBuf::from("custom2.ini")));
+    assert_eq!(cfg2.dist.as_deref(), Some("no"));
+    assert_eq!(cfg2.plugins, vec!["no:cacheprovider"]);
+    assert_eq!(cfg2.cov_config, Some(PathBuf::from("other.ini")));
+
+    for bad in [vec!["--import-mode=bogus"], vec!["--dist=unknown"]] {
+        assert!(
+            parse_run_args(&s(&bad)).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+
+    for pt in [
+        vec!["--cov", "--cov-branch", "tests/"],
+        vec!["--cov", "--cov-context=test", "tests/"],
+        vec!["--cov", "--cov-context", "test", "tests/"],
+        vec!["--dist=each", "tests/"],
+        vec!["--dist", "each", "tests/"],
+        vec!["-p", "pytest_cov", "--cov", "tests/"],
+        vec!["-p", "xdist", "-n", "2", "tests/"],
+        vec!["-p", "rerunfailures", "tests/"],
+        vec!["-p", "vscode_pytest", "tests/"],
+        vec!["-p", "sugar", "tests/"],
+        vec!["-p=pytest-clarity", "tests/"],
+        vec!["-pteamcity", "tests/"],
+    ] {
+        assert!(
+            matches!(
+                parse_run_args(&s(&pt)).unwrap(),
+                RunMode::Passthrough { .. }
+            ),
+            "expected passthrough for {pt:?}"
+        );
+    }
+
+    // `validate_and_prepare_basetemp` rejects root, ancestors, and symlinked root aliases.
+    let tmp = std::env::temp_dir().join(format!("ryjin_bt_val_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    assert!(crate::cli_flags::validate_and_prepare_basetemp(&tmp, Path::new(".")).is_err());
+    assert!(crate::cli_flags::validate_and_prepare_basetemp(&tmp, Path::new("..")).is_err());
+    assert!(crate::cli_flags::validate_and_prepare_basetemp(&tmp, Path::new("")).is_err());
+    #[cfg(unix)]
+    {
+        let link = tmp
+            .parent()
+            .unwrap()
+            .join(format!("ryjin_bt_link_{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&tmp, &link).unwrap();
+        assert!(crate::cli_flags::validate_and_prepare_basetemp(&tmp, &link).is_err());
+        let _ = std::fs::remove_file(&link);
+    }
+    let valid_bt = crate::cli_flags::validate_and_prepare_basetemp(&tmp, Path::new("nested/bt"))
+        .expect("nested basetemp should be created");
+    assert!(valid_bt.is_dir());
+    let _ = std::fs::remove_dir_all(&tmp);
 }

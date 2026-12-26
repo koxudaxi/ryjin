@@ -1,9 +1,9 @@
 # Comparison & Benchmarks
 
 Every benchmark below compares `ryjin` and upstream `pytest` with the same worker count
-(`-n auto`), the same Python interpreter, and line coverage enabled (`--cov`) — no single-core
-comparisons and no omitted coverage. Parity is verified first with `scripts/diff_oracle.py`
-(`DIFFS = 0`).
+(`-n auto`) and the same Python interpreter — no single-core comparisons. Results are reported
+both with line coverage (`--cov`) and without coverage. Parity is verified first with
+`scripts/diff_oracle.py` (`DIFFS = 0`).
 
 ## Environment & methodology
 
@@ -34,8 +34,8 @@ comparisons and no omitted coverage. Parity is verified first with `scripts/diff
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmark-dark.svg">
-    <img alt="Benchmark comparing ryjin and pytest -n auto --cov across packaging, click, and fastapi" src="../assets/benchmark-light.svg" width="720">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-dark.svg">
+    <img alt="Benchmark comparing ryjin and pytest -n auto --cov across packaging, click, and fastapi" src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-light.svg" width="720">
   </picture>
 </p>
 
@@ -44,6 +44,18 @@ comparisons and no omitted coverage. Parity is verified first with `scripts/diff
 | `pypa/packaging` | **1.89s** | 3.50s | 11.67s | 17.61s | **9.3×** / **6.2×** | 5.0× / 3.3× |
 | `pallets/click` | **0.25s** | 0.49s | 2.64s | 3.69s | **14.9×** / **10.6×** | 7.5× / 5.4× |
 | `fastapi/fastapi` | **6.20s** | 8.47s | 11.24s | 13.49s | **2.2×** / **1.8×** | 1.6× / 1.3× |
+
+## Three-suite results without coverage (`-n auto`)
+
+Best of 3 wall-clock runs measured on the same Apple M6 machine (`-n auto` = 12 workers,
+CPython `3.14.10`, `-o addopts=`, no `--cov` flag). On `pallets/click`, `pytest` prints
+`2,698 passed, 25 skipped, 2 xfailed`; `ryjin` combines `skipped` and `xfailed` as `27 skipped`.
+
+| Suite | `ryjin` (warm) | `ryjin` (cold) | `pytest -n auto` | Warm speedup | Cold speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pypa/packaging` | **1.87s** | 4.03s | 11.45s | **6.1×** | 2.8× |
+| `pallets/click` | **0.25s** | 0.51s | 2.43s | **9.6×** | 4.7× |
+| `fastapi/fastapi` | **6.11s** | 8.22s | 11.15s | **1.8×** | 1.4× |
 
 ## Runner feature & compatibility matrix
 
@@ -62,9 +74,29 @@ Python test runner, distinct from the Rust `rstest` crate.
 
 ## Reproduce the parity check & timings
 
-```console
-$ python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/repo -n 12 tests
-$ ryjin --cold -n auto --cov=<pkg> -o addopts= --no-progress tests
-$ COVERAGE_CORE=sysmon pytest -n auto --cov=<pkg> --cov-config=/dev/null -o addopts= -q tests
-$ COVERAGE_CORE=ctrace pytest -n auto --cov=<pkg> --cov-config=/dev/null -o addopts= -q tests
+```bash
+# pypa/packaging
+python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/packaging -n 12 --ignore=tests/property tests
+ryjin --cold -n auto --cov=packaging --ignore=tests/property -o addopts= --no-progress tests
+COVERAGE_CORE=sysmon pytest -n auto --cov=packaging --cov-config=/dev/null --ignore=tests/property -o addopts= -q tests
+COVERAGE_CORE=ctrace pytest -n auto --cov=packaging --cov-config=/dev/null --ignore=tests/property -o addopts= -q tests
+
+# pallets/click
+python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/click -n 12 -m "not stress" tests
+ryjin --cold -n auto --cov=click -m "not stress" -o addopts= --no-progress tests
+COVERAGE_CORE=sysmon pytest -n auto --cov=click --cov-config=/dev/null -m "not stress" -o addopts= -q tests
+COVERAGE_CORE=ctrace pytest -n auto --cov=click --cov-config=/dev/null -m "not stress" -o addopts= -q tests
+
+# fastapi/fastapi
+ryjin --cold -n auto --cov=fastapi -o addopts= --no-progress tests
+COVERAGE_CORE=sysmon pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests
+COVERAGE_CORE=ctrace pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests
+
+# Without coverage (-n auto)
+ryjin --cold -n auto --ignore=tests/property -o addopts= --no-progress tests
+pytest -n auto --ignore=tests/property -o addopts= -q tests
+ryjin --cold -n auto -m "not stress" -o addopts= --no-progress tests
+pytest -n auto -m "not stress" -o addopts= -q tests
+ryjin --cold -n auto -o addopts= --no-progress tests
+pytest -n auto --dist loadgroup -o addopts= -q tests
 ```

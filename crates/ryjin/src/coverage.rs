@@ -36,6 +36,87 @@ struct DynReachCache {
     edges: BTreeMap<String, Vec<String>>,
 }
 
+pub fn cov_lines_cache_path(root: &Path) -> PathBuf {
+    root.join(".ryjin_cache").join("cov_lines_v1.json")
+}
+
+pub fn load_and_merge_cov_cache(root: &Path, current: &mut FxHashMap<String, Vec<u32>>) {
+    let Ok(bytes) = std::fs::read(cov_lines_cache_path(root)) else {
+        return;
+    };
+    let Ok(prev) = serde_json::from_slice::<BTreeMap<String, Vec<u32>>>(&bytes) else {
+        return;
+    };
+    for (file, lines) in prev {
+        let entry = current.entry(file).or_default();
+        let mut set: FxHashSet<u32> = entry.iter().copied().collect();
+        set.extend(lines);
+        let mut merged: Vec<u32> = set.into_iter().collect();
+        merged.sort_unstable();
+        *entry = merged;
+    }
+}
+
+pub fn save_cov_cache(root: &Path, current: &FxHashMap<String, Vec<u32>>) {
+    let mut sorted = BTreeMap::new();
+    for (k, v) in current {
+        let mut lines = v.clone();
+        lines.sort_unstable();
+        lines.dedup();
+        sorted.insert(k.clone(), lines);
+    }
+    let path = cov_lines_cache_path(root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&sorted) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+pub use crate::cov_config::{ResolvedCovConfig, normalize_cov_source, resolve_cov_config};
+
+/// Apply coverage configuration defaults and normalize `cov_sources`.
+/// Returns `Ok(true)` when branch coverage is enabled by configuration.
+pub fn apply_cov_config_defaults(
+    root: &Path,
+    cov_config: Option<&Path>,
+    cov_sources: &mut Vec<String>,
+    cov_fail_under: &mut Option<f64>,
+) -> anyhow::Result<bool> {
+    let resolved = resolve_cov_config(root, cov_config, cov_sources, *cov_fail_under)?;
+    *cov_sources = resolved.sources;
+    *cov_fail_under = resolved.fail_under;
+    Ok(resolved.branch_enabled)
+}
+
+/// Parse `coverage.py` JSON output (`files.<path>.executed_lines`) into root-relative line hits.
+pub fn parse_coverage_py_json_lines(
+    root: &Path,
+    json_path: &Path,
+) -> Result<FxHashMap<String, Vec<u32>>> {
+    let raw_bytes = std::fs::read(json_path)?;
+    let doc: serde_json::Value = serde_json::from_slice(&raw_bytes)?;
+    let files = doc["files"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("coverage JSON missing `files` object"))?;
+    let mut out = FxHashMap::default();
+    for (raw_path, meta) in files {
+        let rel = normalize_cov_source(root, raw_path);
+        let Some(arr) = meta["executed_lines"].as_array() else {
+            continue;
+        };
+        let mut lines: Vec<u32> = arr
+            .iter()
+            .filter_map(|v| v.as_u64().map(|n| n as u32))
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        out.insert(rel, lines);
+    }
+    Ok(out)
+}
+
 pub fn dyn_reach_cache_path(root: &Path) -> std::path::PathBuf {
     root.join(".ryjin_cache").join("dyn_reach_v1.json")
 }
@@ -322,7 +403,14 @@ fn collect_executable_statements(
     }
 }
 
-fn is_source_file_in_scope(rel: &str, cov_sources: &[String]) -> bool {
+fn is_source_file_in_scope(
+    rel: &str,
+    cov_sources: &[String],
+    collected_test_files: &FxHashSet<String>,
+) -> bool {
+    if collected_test_files.contains(rel) {
+        return false;
+    }
     let fname = Path::new(rel)
         .file_name()
         .and_then(|n| n.to_str())
@@ -422,6 +510,35 @@ pub fn build_coverage_summary(
     raw_file_lines: &FxHashMap<String, Vec<u32>>,
     cov_sources: &[String],
 ) -> CoverageSummary {
+    build_coverage_summary_with_tests(root, raw_file_lines, cov_sources, &FxHashSet::default())
+}
+
+pub fn build_coverage_summary_with_tests(
+    root: &Path,
+    raw_file_lines: &FxHashMap<String, Vec<u32>>,
+    cov_sources: &[String],
+    collected_test_files: &FxHashSet<String>,
+) -> CoverageSummary {
+    build_coverage_summary_scoped(
+        root,
+        raw_file_lines,
+        cov_sources,
+        &[],
+        &[],
+        &[],
+        collected_test_files,
+    )
+}
+
+pub fn build_coverage_summary_scoped(
+    root: &Path,
+    raw_file_lines: &FxHashMap<String, Vec<u32>>,
+    cov_sources: &[String],
+    cov_omit: &[String],
+    cov_run_include: &[String],
+    cov_report_include: &[String],
+    collected_test_files: &FxHashSet<String>,
+) -> CoverageSummary {
     let all_py = resolve_cov_source_paths(root, cov_sources)
         .unwrap_or_else(|| discover_all_project_python_files(root));
     let mut files: Vec<FileCoverage> = all_py
@@ -432,7 +549,15 @@ pub fn build_coverage_summary(
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if !is_source_file_in_scope(&rel, cov_sources) {
+            if !is_source_file_in_scope(&rel, cov_sources, collected_test_files)
+                || !crate::cov_config::matches_cov_file_filters(
+                    root,
+                    &rel,
+                    cov_omit,
+                    cov_run_include,
+                    cov_report_include,
+                )
+            {
                 return None;
             }
             let src = read_source(path).ok()?;

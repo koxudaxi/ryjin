@@ -505,6 +505,8 @@ fn classify_hazard_flags(src: &str, parsed: Option<&heki_ast::ParsedModule>) -> 
         || src.contains("os.unsetenv(")
         || src.contains("tracemalloc")
         || src.contains("faulthandler")
+        || src.contains("time_machine")
+        || src.contains("_time_machine")
         || src.contains("pytester")
         || src.contains("testdir");
 
@@ -616,6 +618,7 @@ pub struct PruneAuditSummary {
     pub has_empty_snapshot_call: bool,
     pub uses_inline_snapshot: bool,
     pub has_async_tests: bool,
+    pub uses_hypothesis: bool,
 }
 
 pub fn audit_and_prune_test_files(
@@ -634,24 +637,94 @@ pub fn audit_and_prune_test_files_with_ignores(
     keyword: Option<&str>,
     markexpr: Option<&str>,
 ) -> PruneAuditSummary {
+    audit_and_prune_test_files_with_opts(root, targets, ignores, &[], keyword, markexpr)
+}
+
+pub fn audit_and_prune_test_files_with_opts(
+    root: &Path,
+    targets: &[String],
+    ignores: &[String],
+    ignore_globs: &[String],
+    keyword: Option<&str>,
+    markexpr: Option<&str>,
+) -> PruneAuditSummary {
+    audit_and_prune_test_files_full(
+        root,
+        targets,
+        ignores,
+        ignore_globs,
+        keyword,
+        markexpr,
+        None,
+    )
+}
+
+pub fn audit_and_prune_test_files_full(
+    root: &Path,
+    targets: &[String],
+    ignores: &[String],
+    ignore_globs: &[String],
+    keyword: Option<&str>,
+    markexpr: Option<&str>,
+    python_files: Option<&[String]>,
+) -> PruneAuditSummary {
+    let default_mark = read_pyproject_default_markexpr(root);
+    audit_and_prune_test_files_scoped(
+        root,
+        targets,
+        ignores,
+        ignore_globs,
+        keyword,
+        markexpr,
+        default_mark.as_deref(),
+        python_files,
+        None,
+        None,
+        false,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn audit_and_prune_test_files_scoped(
+    root: &Path,
+    targets: &[String],
+    ignores: &[String],
+    ignore_globs: &[String],
+    keyword: Option<&str>,
+    markexpr: Option<&str>,
+    default_markexpr: Option<&str>,
+    python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
+    norecursedirs_override: Option<&[String]>,
+    doctest_modules: bool,
+    allow_static_pruning: bool,
+    targets_are_explicit: bool,
+) -> PruneAuditSummary {
     let t0 = Instant::now();
-    let norecurse = read_norecursedirs(root);
+    let norecurse = match norecursedirs_override {
+        Some(pats) => crate::collector::build_norecursedirs_globset(pats),
+        None => read_norecursedirs(root),
+    };
     let effective_mark = markexpr
         .map(ToOwned::to_owned)
-        .or_else(|| read_pyproject_default_markexpr(root));
+        .or_else(|| default_markexpr.map(ToOwned::to_owned));
     let kw_expr = keyword.and_then(parse_filter_expr);
     let mk_expr = effective_mark.as_deref().and_then(parse_filter_expr);
 
     let search_roots: Vec<PathBuf> = if targets.is_empty() {
-        let mut found = Vec::new();
-        for cand in ["tests", "testing", "test"] {
-            let td = root.join(cand);
-            if td.exists() {
-                found.push(td);
-            }
-        }
-        if !found.is_empty() {
-            found
+        if let Some(tps) = testpaths.filter(|v| !v.is_empty()) {
+            tps.iter()
+                .map(|tp| {
+                    let p = Path::new(tp);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        root.join(p)
+                    }
+                })
+                .collect()
         } else {
             vec![root.to_path_buf()]
         }
@@ -677,15 +750,39 @@ pub fn audit_and_prune_test_files_with_ignores(
         .map(|ig| ig.trim_end_matches('/').replace('\\', "/"))
         .filter(|ig| !ig.is_empty())
         .collect();
+    // Match pytest's `fnmatch.fnmatch(str(collection_path), pattern)` semantics rather than
+    // globset's recursive `**/` behavior.
+    let abs_ignore_globs: Vec<String> = ignore_globs
+        .iter()
+        .filter_map(|g| {
+            let trimmed = g.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let abs_pat = if Path::new(trimmed).is_absolute() {
+                PathBuf::from(trimmed)
+            } else {
+                std::path::absolute(root.join(trimmed)).unwrap_or_else(|_| root.join(trimmed))
+            };
+            Some(abs_pat.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+    let mut explicit_files = FxHashSet::default();
     let mut all_py = Vec::new();
+    let mut ancestor_dirs: Vec<PathBuf> = Vec::new();
     for sroot in search_roots {
+        ancestor_dirs.push(sroot.clone());
         if sroot.is_file() {
+            if targets_are_explicit {
+                explicit_files.insert(sroot.clone());
+            }
             all_py.push(sroot);
             continue;
         }
         let root_c = root.to_path_buf();
         let norec_c = norecurse.clone();
         let norm_ignores_c = norm_ignores.clone();
+        let ig_globs_c = abs_ignore_globs.clone();
         let walker = WalkBuilder::new(&sroot)
             .hidden(false)
             .git_ignore(true)
@@ -694,6 +791,7 @@ pub fn audit_and_prune_test_files_with_ignores(
                     return true;
                 }
                 let p = entry.path();
+                let p_posix = p.to_string_lossy().replace('\\', "/");
                 let rel = p
                     .strip_prefix(&root_c)
                     .unwrap_or(p)
@@ -704,10 +802,27 @@ pub fn audit_and_prune_test_files_with_ignores(
                 if name == "data" && rel.starts_with("tests/") {
                     return false;
                 }
+                if entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && (matches!(
+                        name.as_ref(),
+                        ".git"
+                            | ".venv"
+                            | "venv"
+                            | "target"
+                            | "node_modules"
+                            | ".ryjin_cache"
+                            | ".pytest_cache"
+                    ) || name.starts_with(".venv"))
+                {
+                    return false;
+                }
                 if !has_explicit_node_ids
-                    && norm_ignores_c
+                    && (norm_ignores_c
                         .iter()
                         .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
+                        || ig_globs_c
+                            .iter()
+                            .any(|pat| crate::lastfailed::fnmatch_str(pat, &p_posix)))
                 {
                     return false;
                 }
@@ -721,28 +836,22 @@ pub fn audit_and_prune_test_files_with_ignores(
             }
         }
     }
-    if has_explicit_node_ids {
-        // Also audit applicable `conftest.py` files for process-global hazards.
-        for sroot in targets.iter().map(|t| {
-            let file_part = t.split("::").next().unwrap_or(t);
-            let p = Path::new(file_part);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                root.join(p)
+    // Always audit ancestor `conftest.py` files for narrowed search roots and explicit targets.
+    for sroot in ancestor_dirs {
+        let mut dir = if sroot.is_dir() {
+            Some(sroot.as_path())
+        } else {
+            sroot.parent()
+        };
+        while let Some(d) = dir {
+            let cf = d.join("conftest.py");
+            if cf.is_file() {
+                all_py.push(cf);
             }
-        }) {
-            let mut dir = sroot.parent();
-            while let Some(d) = dir {
-                let cf = d.join("conftest.py");
-                if cf.is_file() {
-                    all_py.push(cf);
-                }
-                if d == root {
-                    break;
-                }
-                dir = d.parent();
+            if d == root {
+                break;
             }
+            dir = d.parent();
         }
     }
     all_py.sort();
@@ -752,6 +861,7 @@ pub fn audit_and_prune_test_files_with_ignores(
         rel: String,
         is_test: bool,
         is_conftest: bool,
+        has_collection_hook: bool,
         keep_test: bool,
         zero_assert: bool,
         stateful_order_locked: bool,
@@ -759,8 +869,14 @@ pub fn audit_and_prune_test_files_with_ignores(
         has_empty_snapshot_call: bool,
         uses_inline_snapshot: bool,
         has_async_tests: bool,
+        uses_hypothesis: bool,
     }
 
+    let py_pats: Vec<String> = match python_files {
+        Some(pats) => pats.to_vec(),
+        None => crate::lastfailed::read_active_python_files(root)
+            .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
+    };
     let audits: Vec<FileAudit> = all_py
         .par_iter()
         .filter_map(|path| {
@@ -769,19 +885,35 @@ pub fn audit_and_prune_test_files_with_ignores(
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let p_posix = path.to_string_lossy().replace('\\', "/");
+            let fname = path.file_name()?.to_str()?;
+            let is_explicit_file = explicit_files.contains(path);
             if !has_explicit_node_ids
-                && norm_ignores
+                && !is_explicit_file
+                && (norm_ignores
                     .iter()
                     .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
+                    || abs_ignore_globs
+                        .iter()
+                        .any(|pat| crate::lastfailed::fnmatch_str(pat, &p_posix)))
             {
                 return None;
             }
-            let fname = path.file_name()?.to_str()?;
             let is_conftest = fname == "conftest.py";
-            let is_test = (fname.starts_with("test_") && fname.ends_with(".py"))
-                || fname.ends_with("_test.py");
+            // Explicitly targeted files are always collected by pytest regardless of python_files,
+            // so always audit them for process-global hazards.
+            let is_test = !is_conftest
+                && (is_explicit_file
+                    || crate::lastfailed::matches_pytest_python_files_path(
+                        path, &rel, fname, &py_pats,
+                    )
+                    || (doctest_modules && fname != "setup.py" && fname != "__main__.py"));
             let src = read_source(path).ok()?;
             let parsed = parse_module(&src).ok();
+            let has_collection_hook = is_conftest
+                && (src.contains("pytest_collection_modifyitems")
+                    || src.contains("pytest_generate_tests")
+                    || src.contains("pytest_collect_file"));
 
             let zero_assert = parsed
                 .as_ref()
@@ -789,8 +921,8 @@ pub fn audit_and_prune_test_files_with_ignores(
 
             let mut keep_test = is_test;
 
-            // Never prune explicit `::node_id` selections.
-            if !has_explicit_node_ids {
+            // Never prune explicit `::node_id` selections or when plugins/doctests can alter items.
+            if allow_static_pruning && !has_explicit_node_ids && !doctest_modules {
                 // Static `-m` file-level pruning via module `pytestmark`.
                 if keep_test
                     && let Some(ref mke) = mk_expr
@@ -860,11 +992,13 @@ pub fn audit_and_prune_test_files_with_ignores(
             let uses_inline_snapshot = (keep_test || is_conftest)
                 && (src.contains("inline_snapshot") || src.contains("inline-snapshot"));
             let has_async_tests = (keep_test || is_conftest) && src.contains("async def ");
+            let uses_hypothesis = (keep_test || is_conftest) && src.contains("hypothesis");
 
             Some(FileAudit {
                 rel,
                 is_test,
                 is_conftest,
+                has_collection_hook,
                 keep_test,
                 zero_assert,
                 stateful_order_locked,
@@ -872,10 +1006,14 @@ pub fn audit_and_prune_test_files_with_ignores(
                 has_empty_snapshot_call,
                 uses_inline_snapshot,
                 has_async_tests,
+                uses_hypothesis,
             })
         })
         .collect();
 
+    let conftest_alters_collection = audits
+        .iter()
+        .any(|a| a.is_conftest && a.has_collection_hook);
     let mut total_test_files = 0usize;
     let mut surviving_test_files = Vec::new();
     let mut zero_assert_files = Vec::new();
@@ -884,6 +1022,7 @@ pub fn audit_and_prune_test_files_with_ignores(
     let mut has_empty_snapshot_call = false;
     let mut uses_inline_snapshot = false;
     let mut has_async_tests = false;
+    let mut uses_hypothesis = false;
 
     for a in audits {
         if a.zero_assert && !has_explicit_node_ids {
@@ -901,12 +1040,15 @@ pub fn audit_and_prune_test_files_with_ignores(
         if a.has_async_tests {
             has_async_tests = true;
         }
+        if a.uses_hypothesis {
+            uses_hypothesis = true;
+        }
         if a.is_conftest && a.proc_global_hazard {
             requires_process_isolation = true;
         }
         if a.is_test {
             total_test_files += 1;
-            if a.keep_test {
+            if a.keep_test || conftest_alters_collection {
                 if a.proc_global_hazard {
                     requires_process_isolation = true;
                 }
@@ -927,6 +1069,7 @@ pub fn audit_and_prune_test_files_with_ignores(
             has_empty_snapshot_call,
             uses_inline_snapshot,
             has_async_tests,
+            uses_hypothesis,
         };
     }
 
@@ -942,6 +1085,7 @@ pub fn audit_and_prune_test_files_with_ignores(
         has_empty_snapshot_call,
         uses_inline_snapshot,
         has_async_tests,
+        uses_hypothesis,
     }
 }
 
@@ -1572,11 +1716,12 @@ pub fn semantic_hash_source(src: &str) -> Result<String> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct GreenSemCache {
-    files: FxHashMap<String, String>,
+    #[serde(default)]
+    scopes: FxHashMap<String, FxHashMap<String, String>>,
 }
 
 fn green_cache_path(root: &Path) -> PathBuf {
-    root.join(".ryjin_cache").join("sem_green_v1.json")
+    root.join(".ryjin_cache").join("sem_green_v2.json")
 }
 
 fn load_green_cache(root: &Path) -> GreenSemCache {
@@ -1601,9 +1746,19 @@ pub enum EarlyCutoffOutcome {
 }
 
 pub fn check_semantic_early_cutoff(root: &Path, changed_files: &[PathBuf]) -> EarlyCutoffOutcome {
+    let doctest_active = project_uses_doctest(root);
+    check_semantic_early_cutoff_scoped(root, changed_files, "default", doctest_active)
+}
+
+pub fn check_semantic_early_cutoff_scoped(
+    root: &Path,
+    changed_files: &[PathBuf],
+    scope_key: &str,
+    doctest_active: bool,
+) -> EarlyCutoffOutcome {
     let t0 = Instant::now();
     let cache = load_green_cache(root);
-    let doctest_active = project_uses_doctest(root);
+    let scoped = cache.scopes.get(scope_key);
     let mut semantically_changed = Vec::new();
     let mut computed_hashes = Vec::new();
 
@@ -1627,7 +1782,7 @@ pub fn check_semantic_early_cutoff(root: &Path, changed_files: &[PathBuf]) -> Ea
             semantically_changed.push(cf.clone());
             continue;
         };
-        if cache.files.get(&rel) != Some(&new_hash) {
+        if scoped.and_then(|m| m.get(&rel)) != Some(&new_hash) {
             semantically_changed.push(cf.clone());
         }
         computed_hashes.push((rel, new_hash));
@@ -1652,12 +1807,17 @@ pub fn check_semantic_early_cutoff(root: &Path, changed_files: &[PathBuf]) -> Ea
 }
 
 pub fn record_green_hashes(root: &Path, hashes: &[(String, String)]) {
+    record_green_hashes_scoped(root, "default", hashes);
+}
+
+pub fn record_green_hashes_scoped(root: &Path, scope_key: &str, hashes: &[(String, String)]) {
     if hashes.is_empty() {
         return;
     }
     let mut cache = load_green_cache(root);
+    let entry = cache.scopes.entry(scope_key.to_string()).or_default();
     for (rel, h) in hashes {
-        cache.files.insert(rel.clone(), h.clone());
+        entry.insert(rel.clone(), h.clone());
     }
     let path = green_cache_path(root);
     if let Some(p) = path.parent() {

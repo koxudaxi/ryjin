@@ -16,6 +16,8 @@ use std::process::Command;
 use std::time::{Instant, UNIX_EPOCH};
 
 const PYTEST_CONFIG_FILENAMES: &[&str] = &[
+    "pytest.toml",
+    ".pytest.toml",
     "pyproject.toml",
     "pytest.ini",
     ".pytest.ini",
@@ -51,7 +53,33 @@ fn to_rel_posix(root: &Path, path: &Path) -> String {
     }
 }
 
+fn matches_explicit_config(root: &Path, rel_posix: &str, explicit_cfg: Option<&Path>) -> bool {
+    let Some(cf) = explicit_cfg else {
+        return false;
+    };
+    let abs_cf = if cf.is_absolute() {
+        std::path::absolute(cf).unwrap_or_else(|_| cf.to_path_buf())
+    } else {
+        std::path::absolute(root.join(cf)).unwrap_or_else(|_| root.join(cf))
+    };
+    let abs_rel =
+        std::path::absolute(root.join(rel_posix)).unwrap_or_else(|_| root.join(rel_posix));
+    abs_cf == abs_rel
+        || std::fs::canonicalize(&abs_cf)
+            .ok()
+            .zip(std::fs::canonicalize(&abs_rel).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
 pub fn requires_full_suite_fallback(root: &Path, changed_paths: &[PathBuf]) -> bool {
+    requires_full_suite_fallback_with_cfg(root, changed_paths, None)
+}
+
+pub fn requires_full_suite_fallback_with_cfg(
+    root: &Path,
+    changed_paths: &[PathBuf],
+    explicit_config: Option<&Path>,
+) -> bool {
     for cpath in changed_paths {
         let rel = to_rel_posix(root, cpath);
         let abs = if cpath.is_absolute() {
@@ -59,7 +87,11 @@ pub fn requires_full_suite_fallback(root: &Path, changed_paths: &[PathBuf]) -> b
         } else {
             root.join(cpath)
         };
-        if is_config_or_root_conftest_rel(&rel) || !abs.is_file() || !rel.ends_with(".py") {
+        if is_config_or_root_conftest_rel(&rel)
+            || matches_explicit_config(root, &rel, explicit_config)
+            || !abs.is_file()
+            || !rel.ends_with(".py")
+        {
             return true;
         }
     }
@@ -107,6 +139,14 @@ fn run_git_nul_list(root: &Path, args: &[&str]) -> Option<Vec<String>> {
 }
 
 pub fn collect_git_affected_files(root: &Path, base_ref: Option<&str>) -> GitDiffOutcome {
+    collect_git_affected_files_with_cfg(root, base_ref, None)
+}
+
+pub fn collect_git_affected_files_with_cfg(
+    root: &Path,
+    base_ref: Option<&str>,
+    explicit_config: Option<&Path>,
+) -> GitDiffOutcome {
     let inside = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(root)
@@ -163,7 +203,9 @@ pub fn collect_git_affected_files(root: &Path, base_ref: Option<&str>) -> GitDif
         {
             continue;
         }
-        if is_config_or_root_conftest_rel(&rel) {
+        if is_config_or_root_conftest_rel(&rel)
+            || matches_explicit_config(root, &rel, explicit_config)
+        {
             force_full_suite = true;
             changed_files.push(PathBuf::from(&rel));
         } else if rel.ends_with(".py") {
@@ -270,17 +312,79 @@ pub fn unlink_stale_pycs_for_paths(root: &Path, paths: &[PathBuf]) {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DepGraphCache {
+    python_files: Vec<String>,
+    #[serde(default)]
+    testpaths: Option<Vec<String>>,
+    #[serde(default)]
+    norecursedirs: Vec<String>,
+    #[serde(default)]
+    doctest_modules: bool,
+    nodes: Vec<ModuleNode>,
+}
+
+pub(crate) fn rel_in_testpaths(rel_posix: &str, testpaths: Option<&[String]>) -> bool {
+    let Some(tps) = testpaths.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    tps.iter().any(|raw| {
+        let tp = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        tp.is_empty() || tp == "." || rel_posix == tp || rel_posix.starts_with(&format!("{tp}/"))
+    })
+}
+
 pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<AffectedSummary> {
+    compute_affected_tests_scoped(root, changed_paths, None, None, false, None)
+}
+
+pub fn compute_affected_tests_with_patterns(
+    root: &Path,
+    changed_paths: &[PathBuf],
+    python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
+) -> Result<AffectedSummary> {
+    compute_affected_tests_scoped(root, changed_paths, python_files, testpaths, false, None)
+}
+
+pub fn compute_affected_tests_scoped(
+    root: &Path,
+    changed_paths: &[PathBuf],
+    python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
+    doctest_modules: bool,
+    norecursedirs_override: Option<&[String]>,
+) -> Result<AffectedSummary> {
     let t0 = Instant::now();
     unlink_stale_pycs_for_paths(root, changed_paths);
-    let py_files = discover_all_project_python_files(root);
+    let norec_key: Vec<String> = norecursedirs_override
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    let py_files = discover_all_project_python_files_with_norecurse(root, norecursedirs_override);
+    let py_pats: Vec<String> = match python_files {
+        Some(pats) => pats.to_vec(),
+        None => crate::lastfailed::read_active_python_files(root)
+            .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
+    };
+    let tp_owned: Option<Vec<String>> = testpaths.filter(|v| !v.is_empty()).map(|v| v.to_vec());
     let profile = RuntimeProfile::from(PythonVersion::PY313);
 
     let cache_path = root.join(".ryjin_cache").join("dep_graph_v1.json");
     let cached_map: FxHashMap<String, ModuleNode> = std::fs::read(&cache_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<ModuleNode>>(&bytes).ok())
-        .map(|vec| vec.into_iter().map(|n| (n.rel_path.clone(), n)).collect())
+        .and_then(|bytes| serde_json::from_slice::<DepGraphCache>(&bytes).ok())
+        .filter(|c| {
+            c.python_files == py_pats
+                && c.testpaths == tp_owned
+                && c.norecursedirs == norec_key
+                && c.doctest_modules == doctest_modules
+        })
+        .map(|c| {
+            c.nodes
+                .into_iter()
+                .map(|n| (n.rel_path.clone(), n))
+                .collect()
+        })
         .unwrap_or_default();
 
     let outcomes: Vec<Option<(ModuleNode, bool)>> = py_files
@@ -298,9 +402,19 @@ pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<
                 }
                 unlink_stale_pyc_for_file(path);
             }
-            parse_module_node(root, path, rel_path, mtime_ns, size, profile)
-                .ok()
-                .map(|n| (n, false))
+            parse_module_node(
+                root,
+                path,
+                rel_path,
+                mtime_ns,
+                size,
+                profile,
+                &py_pats,
+                tp_owned.as_deref(),
+                doctest_modules,
+            )
+            .ok()
+            .map(|n| (n, false))
         })
         .collect();
 
@@ -326,7 +440,13 @@ pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<
         if let Some(parent) = cache_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(encoded) = serde_json::to_vec(&nodes) {
+        if let Ok(encoded) = serde_json::to_vec(&DepGraphCache {
+            python_files: py_pats.clone(),
+            testpaths: tp_owned.clone(),
+            norecursedirs: norec_key,
+            doctest_modules,
+            nodes: nodes.clone(),
+        }) {
             let _ = std::fs::write(&cache_path, encoded);
         }
     }
@@ -415,7 +535,11 @@ pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<
             // Union dynamic subprocess reachability edges (`.marshal` spool) for scripts / CLI modules.
             if let Some(tests) = dyn_reach.get(&n.rel_path) {
                 for t in tests {
-                    if path_to_idx.contains_key(t) && selected_set.insert(t.clone()) {
+                    if path_to_idx
+                        .get(t)
+                        .is_some_and(|&tidx| nodes[tidx].is_test_file)
+                        && selected_set.insert(t.clone())
+                    {
                         dynamic_edges_used += 1;
                     }
                 }
@@ -466,7 +590,17 @@ fn should_skip_dir(name: &str, rel_str: &str) -> bool {
 }
 
 pub fn discover_all_project_python_files(root: &Path) -> Vec<PathBuf> {
-    let norecurse = read_norecursedirs(root);
+    discover_all_project_python_files_with_norecurse(root, None)
+}
+
+pub fn discover_all_project_python_files_with_norecurse(
+    root: &Path,
+    norecursedirs_override: Option<&[String]>,
+) -> Vec<PathBuf> {
+    let norecurse = match norecursedirs_override {
+        Some(pats) => crate::collector::build_norecursedirs_globset(pats),
+        None => read_norecursedirs(root),
+    };
     let mut out = Vec::new();
     let root_clone = root.to_path_buf();
     let norec_clone = norecurse.clone();
@@ -500,6 +634,7 @@ pub fn discover_all_project_python_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_module_node(
     _root: &Path,
     path: &Path,
@@ -507,13 +642,18 @@ fn parse_module_node(
     mtime_ns: u128,
     size: u64,
     profile: RuntimeProfile,
+    py_pats: &[String],
+    testpaths: Option<&[String]>,
+    doctest_modules: bool,
 ) -> Result<ModuleNode> {
     let (module_name, is_package) = module_name_from_rel_path(&rel_path);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_conftest = file_name == "conftest.py";
     let is_test_file = !is_conftest
-        && ((file_name.starts_with("test_") && file_name.ends_with(".py"))
-            || file_name.ends_with("_test.py"));
+        && rel_in_testpaths(&rel_path, testpaths)
+        && (crate::lastfailed::matches_pytest_python_files_path(
+            path, &rel_path, file_name, py_pats,
+        ) || (doctest_modules && file_name != "setup.py" && file_name != "__main__.py"));
     let conftest_dir = is_conftest.then(|| {
         Path::new(&rel_path)
             .parent()

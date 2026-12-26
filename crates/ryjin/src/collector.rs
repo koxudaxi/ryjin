@@ -86,10 +86,37 @@ const STATEFUL_FIXTURES: &[&str] = &[
     "caplog",
 ];
 
-/// Read `norecursedirs` from `pyproject.toml` (`[tool.pytest]` or `[tool.pytest.ini_options]`).
-pub fn read_norecursedirs(root: &Path) -> GlobSet {
+/// Build a `GlobSet` from resolved `norecursedirs` patterns plus always-skipped VCS/venv dirs.
+pub fn build_norecursedirs_globset(patterns: &[String]) -> GlobSet {
     let mut builder = GlobSetBuilder::new();
     for default_pat in &[
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".ryjin_cache",
+        ".pytest_cache",
+    ] {
+        if let Ok(g) = Glob::new(default_pat) {
+            builder.add(g);
+        }
+    }
+    for item in patterns {
+        if let Ok(g) = Glob::new(item) {
+            builder.add(g);
+        }
+        let trimmed = item.trim_end_matches("/*");
+        if trimmed != item
+            && let Ok(g) = Glob::new(trimmed)
+        {
+            builder.add(g);
+        }
+    }
+    builder.build().unwrap_or_default()
+}
+
+/// Read `norecursedirs` from `pyproject.toml` (`[tool.pytest]` or `[tool.pytest.ini_options]`).
+pub fn read_norecursedirs(root: &Path) -> GlobSet {
+    let mut patterns: Vec<String> = [
         ".git",
         ".hg",
         ".svn",
@@ -102,11 +129,10 @@ pub fn read_norecursedirs(root: &Path) -> GlobSet {
         "build",
         "dist",
         "*.egg-info",
-    ] {
-        if let Ok(g) = Glob::new(default_pat) {
-            builder.add(g);
-        }
-    }
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     if let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml"))
         && let Ok(table) = toml::from_str::<toml::Table>(&text)
         && let Some(pytest_tbl) = table
@@ -123,20 +149,10 @@ pub fn read_norecursedirs(root: &Path) -> GlobSet {
             })
             .and_then(|v| v.as_array());
         if let Some(arr) = norec {
-            for item in arr.iter().filter_map(|x| x.as_str()) {
-                if let Ok(g) = Glob::new(item) {
-                    builder.add(g);
-                }
-                let trimmed = item.trim_end_matches("/*");
-                if trimmed != item
-                    && let Ok(g) = Glob::new(trimmed)
-                {
-                    builder.add(g);
-                }
-            }
+            patterns.extend(arr.iter().filter_map(|x| x.as_str().map(str::to_string)));
         }
     }
-    builder.build().unwrap_or_default()
+    build_norecursedirs_globset(&patterns)
 }
 
 pub fn discover_candidate_files(root: &Path, targets: &[PathBuf]) -> Vec<PathBuf> {

@@ -168,6 +168,19 @@ fn venv_candidates(base: &Path) -> Vec<PathBuf> {
     }
 }
 
+fn has_uv_workspace_table(pyproject_toml: &str) -> bool {
+    toml::from_str::<toml::Value>(pyproject_toml)
+        .ok()
+        .and_then(|doc| {
+            doc.get("tool")
+                .and_then(|t| t.get("uv"))
+                .and_then(|u| u.get("workspace"))
+                .and_then(toml::Value::as_table)
+                .map(|_| true)
+        })
+        .unwrap_or(false)
+}
+
 pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
     // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
@@ -203,8 +216,7 @@ pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     for ancestor in root.ancestors().skip(1) {
         let pyproject = ancestor.join("pyproject.toml");
         if pyproject.is_file()
-            && std::fs::read_to_string(&pyproject)
-                .is_ok_and(|txt| txt.contains("[tool.uv.workspace]"))
+            && std::fs::read_to_string(&pyproject).is_ok_and(|txt| has_uv_workspace_table(&txt))
         {
             for cand in venv_candidates(ancestor) {
                 if is_executable_file(&cand) {
@@ -366,7 +378,7 @@ fn exchange_framed_streaming<S: Read + Write, F: FnMut(&Value)>(
     }
 }
 
-fn synthesize_timeout_response(timeout_sec: f64) -> Value {
+pub(crate) fn synthesize_timeout_response(timeout_sec: f64) -> Value {
     json!({
         "ok": true,
         "timed_out": true,
@@ -492,6 +504,46 @@ pub fn send_rpc_endpoint_streaming<F: FnMut(&Value)>(
             }
         }
     }
+}
+
+pub fn send_rpc_with_restart<F: FnMut(&Value)>(
+    root: &Path,
+    python: Option<&Path>,
+    payload: &Value,
+    timeout_sec: Option<f64>,
+    on_progress: &mut F,
+) -> Result<Value> {
+    let deadline = timeout_sec.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
+    let (ep, _, _) = ensure_daemon(root, python)?;
+    let first = send_rpc_endpoint_streaming(&ep, payload, timeout_sec, on_progress);
+    if let Ok(ref v) = first
+        && v["restart_daemon"].as_bool() == Some(true)
+    {
+        let rem_before = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+            if rem <= 0.0 {
+                return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
+            }
+            Some(rem)
+        } else {
+            None
+        };
+        let (ep2, _, _) = ensure_daemon(root, python)?;
+        let (rem_timeout, retry_payload) = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+            if rem <= 0.0 {
+                return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
+            }
+            let mut p = payload.clone();
+            p["timeout_sec"] = json!(rem);
+            (Some(rem), p)
+        } else {
+            let _ = rem_before;
+            (None, payload.clone())
+        };
+        return send_rpc_endpoint_streaming(&ep2, &retry_payload, rem_timeout, on_progress);
+    }
+    first
 }
 
 pub fn send_rpc_endpoint(
@@ -644,7 +696,7 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
                 }
             };
             // Drain any final progress lines flushed just before process exit without hanging if a grandchild kept stdout open.
-            let drain_deadline = Instant::now() + Duration::from_millis(200);
+            let drain_deadline = Instant::now() + Duration::from_secs(2);
             while !reader_handle.is_finished() && Instant::now() < drain_deadline {
                 match rx.recv_timeout(Duration::from_millis(15)) {
                     Ok(ev) => on_progress(&ev),
@@ -844,6 +896,7 @@ mod tests {
         assert!(p.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_python_preserves_symlink_path_without_canonicalizing() {
         let dir = std::env::temp_dir().join(format!("ryjin_symtest_{}", std::process::id()));
@@ -853,15 +906,27 @@ mod tests {
         let target = dir.join("real_python");
         std::fs::write(&target, b"").unwrap();
         let link = venv_bin.join("python");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        #[cfg(unix)]
-        {
-            let resolved = resolve_python(&dir, Some(&link));
-            assert_eq!(resolved, std::path::absolute(&link).unwrap());
-            assert!(resolved.to_string_lossy().contains(".venv/bin/python"));
-        }
+        let resolved = resolve_python(&dir, Some(&link));
+        assert_eq!(resolved, std::path::absolute(&link).unwrap());
+        assert!(resolved.to_string_lossy().contains(".venv/bin/python"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_uv_workspace_table_parses_toml_headers_accurately() {
+        assert!(has_uv_workspace_table(
+            "[tool.uv.workspace ]\nmembers = [\"packages/*\"]\n"
+        ));
+        assert!(has_uv_workspace_table(
+            "[tool.uv]\n[tool.uv.workspace]\nmembers = [\"a\"]\n"
+        ));
+        assert!(!has_uv_workspace_table(
+            "# [tool.uv.workspace]\n[project]\nname = \"demo\"\n"
+        ));
+        assert!(!has_uv_workspace_table(
+            "[project]\ndescription = \"mentions [tool.uv.workspace]\"\n"
+        ));
     }
 
     #[test]
