@@ -1330,3 +1330,313 @@ assert not (root / ".ryjin_cache" / "durations_v1.json").exists(), "ci_shard_wei
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn direct_async_sync_fixture_usefixtures_order_teardown_skip_and_sys_exit() {
+    let repo = TempRepo::new("parity_edge_cases");
+    let has_anyio = repo.has_module("anyio");
+    repo.write(
+        "tests/test_edges.py",
+        &format!(
+            r#"
+import asyncio
+import sys
+import pytest
+
+ORDER = []
+
+@pytest.fixture
+def a():
+    ORDER.append("a")
+    return 1
+
+@pytest.fixture
+def b():
+    ORDER.append("b")
+    return 2
+
+@pytest.mark.usefixtures("b")
+def test_ab(a, b):
+    assert ORDER == ["b", "a"]
+    assert (a, b) == (1, 2)
+
+@pytest.fixture
+def sk_td():
+    yield "ok"
+    pytest.skip("td skip")
+
+@pytest.fixture
+def xf_td():
+    yield "ok"
+    pytest.xfail("td xfail")
+
+def test_td_skip(sk_td):
+    assert sk_td == "ok"
+
+def test_td_xfail(xf_td):
+    assert xf_td == "ok"
+
+def test_calls_sys_exit():
+    sys.exit(2)
+
+def test_after_sys_exit():
+    assert 2 + 2 == 4
+{}
+"#,
+            if has_anyio {
+                r#"
+@pytest.fixture(params=["asyncio"])
+def anyio_backend(request):
+    return request.param
+
+@pytest.fixture
+def sync_uses_asyncio_run():
+    async def _compute():
+        await asyncio.sleep(0.01)
+        return 42
+    return asyncio.run(_compute())
+
+@pytest.mark.anyio
+async def test_async_with_sync_asyncio_run_fixture(sync_uses_asyncio_run):
+    await asyncio.sleep(0.01)
+    assert sync_uses_asyncio_run == 42
+"#
+            } else {
+                ""
+            }
+        ),
+    );
+
+    let r_out = repo.run_ryjin(&[
+        "--cold",
+        "--python",
+        &repo.python,
+        "-n",
+        "1",
+        "--llm",
+        "tests/test_edges.py",
+    ]);
+    let p_out = repo.run_python(&["-m", "pytest", "-q", "tests/test_edges.py"]);
+    assert_eq!(
+        r_out.status.code(),
+        p_out.status.code(),
+        "ryjin:\n{}\npytest:\n{}",
+        String::from_utf8_lossy(&r_out.stdout),
+        String::from_utf8_lossy(&p_out.stdout)
+    );
+    let r_sum = parse_llm_summary(&String::from_utf8_lossy(&r_out.stdout));
+    let expected_passed = if has_anyio { 5 } else { 4 };
+    assert_eq!(r_sum["passed"], expected_passed, "summary: {r_sum}");
+    assert_eq!(r_sum["failed"], 1, "summary: {r_sum}");
+    assert_eq!(r_sum["skipped"], 2, "summary: {r_sum}");
+}
+
+#[test]
+fn mock_patch_excluded_batch_hits_isolated_and_diamond_dag_is_fast() {
+    let repo = TempRepo::new("lanes_and_dag");
+    repo.write(
+        "tests/test_mock_patch.py",
+        r#"
+import asyncio
+from unittest.mock import patch
+
+def helper():
+    return -1
+
+async def test_patched_a():
+    with patch(f"{__name__}.helper", return_value=1):
+        await asyncio.sleep(0.02)
+        assert helper() == 1
+"#,
+    );
+    let mut dag_py = String::from("import pytest\n\n");
+    for i in 0..35usize {
+        if i == 0 {
+            dag_py.push_str("@pytest.fixture\ndef f0():\n    return 1\n\n");
+        } else {
+            let deps: Vec<String> = (0..i).map(|j| format!("f{j}")).collect();
+            dag_py.push_str(&format!(
+                "@pytest.fixture\ndef f{i}({}):\n    return 1\n\n",
+                deps.join(", ")
+            ));
+        }
+    }
+    dag_py.push_str("def test_dag(f34):\n    assert f34 == 1\n");
+    repo.write("tests/test_diamond_dag.py", &dag_py);
+
+    let t0 = Instant::now();
+    let audit = audit_and_prune_test_files(&repo.path, &[], None, None);
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(
+        !audit
+            .hermetic_async_files
+            .contains(&"tests/test_mock_patch.py".to_string()),
+        "unittest.mock.patch must exclude file from hermetic_async_files: {:?}",
+        audit.hermetic_async_files
+    );
+    assert!(
+        elapsed_ms < 500,
+        "35-node dense fixture DAG classification took {elapsed_ms}ms (expected < 500ms)"
+    );
+
+    if repo.has_module("anyio") {
+        repo.write("pkg/__init__.py", "");
+        repo.write(
+            "pkg/real.py",
+            "def boom():\n    raise ValueError('from pkg')\n",
+        );
+        repo.write(
+            "tests/test_slot_hits.py",
+            r#"
+import asyncio
+import pytest
+from pkg.real import boom
+
+@pytest.fixture(params=["asyncio"])
+def anyio_backend(request):
+    return request.param
+
+@pytest.mark.anyio
+async def test_hits_project():
+    await asyncio.sleep(0.01)
+    boom()
+
+@pytest.mark.anyio
+async def test_no_project_hit():
+    await asyncio.sleep(0.02)
+    assert False
+"#,
+        );
+        let host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let probe = format!(
+            r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, {host_dir:?})
+import zygote_host as zh
+root = Path({root:?})
+hf = ["tests/test_slot_hits.py"]
+plan = zh._build_session_and_plan(root, ["tests/test_slot_hits.py"], None, None, [], 2, hermetic_async_files=hf, async_io_concurrency=4)
+res = zh._execute_plan_forked(root, plan, 2, False, llm=True, hermetic_async_files=hf, async_io_concurrency=4)
+by_name = {{f["node_id"].split("::")[-1].split("[")[0]: f["hit_project_code"] for f in res["failures"]}}
+assert by_name == {{"test_hits_project": True, "test_no_project_hit": False}}, by_name
+"#,
+            host_dir = host_dir.to_string_lossy(),
+            root = repo.path.to_string_lossy(),
+        );
+        let out = repo.run_python(&["-c", &probe]);
+        assert!(
+            out.status.success(),
+            "slot hit probe failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn subproc_fork_server_shadow_dash_e_bytecode_argv_and_sigint_parity() {
+    let repo = TempRepo::new("sz_parity_edges");
+    repo.write(
+        "tests/test_sz_edges.py",
+        r#"
+import os
+import signal
+import subprocess
+import sys
+
+def test_external_pythonpath_shadowing_json_falls_back(tmp_path):
+    (tmp_path / "json.py").write_text("SHADOW_MARKER = 'from_override'\n", encoding="utf-8")
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import json; print(json.SHADOW_MARKER)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+    )
+    out, err = p.communicate()
+    assert p.returncode == 0, err
+    assert getattr(p, "_zygote_mode", False) is False
+    assert out.strip() == "from_override"
+
+def test_dash_e_under_pythonoptimize_hits_deps_e():
+    code = (
+        "import sys; "
+        "assert sys.flags.ignore_environment == 1; "
+        "assert sys.flags.optimize == 0; "
+        "assert __debug__ is True"
+    )
+    p = subprocess.Popen(
+        [sys.executable, "-E", "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONOPTIMIZE": "1"},
+    )
+    _, err = p.communicate()
+    assert p.returncode == 0, err
+    assert getattr(p, "_zygote_mode", False) is True
+
+def test_dont_write_bytecode_flag_matches_cpython(tmp_path):
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import sys; print(sys.dont_write_bytecode, sys.flags.dont_write_bytecode)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(tmp_path)},
+    )
+    out, err = p.communicate()
+    assert p.returncode == 0, err
+    assert getattr(p, "_zygote_mode", False) is True
+    assert out.strip() == "True 1"
+
+def test_sitecustomize_sees_child_argv(tmp_path):
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os, sys; open(os.environ['ARGV_OUT'], 'w', encoding='utf-8').write(sys.argv[0])\n",
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "argv0.txt"
+    p = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(tmp_path), "ARGV_OUT": str(out_file)},
+    )
+    _, err = p.communicate()
+    assert p.returncode == 0, err
+    assert getattr(p, "_zygote_mode", False) is True
+    assert out_file.read_text(encoding="utf-8") == "-c"
+
+def test_unhandled_sigint_preserves_negative_signal_returncode():
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGINT)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p.communicate()
+    assert getattr(p, "_zygote_mode", False) is True
+    assert p.returncode == -signal.SIGINT
+"#,
+    );
+    let out = repo.run_ryjin(&[
+        "--cold",
+        "--python",
+        &repo.python,
+        "-n",
+        "1",
+        "--llm",
+        "tests/test_sz_edges.py",
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sum = parse_llm_summary(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(sum["passed"], 5);
+    assert_eq!(sum["failed"], 0);
+}

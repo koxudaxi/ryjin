@@ -43,7 +43,7 @@ fn sym_flags(sym: &str) -> u8 {
     bit(has_word(MOCK_NAMES, sym), F_MOCK)
         | bit(
             has_word(
-                "time_machine _time_machine tracemalloc faulthandler inline_snapshot",
+                "time_machine _time_machine tracemalloc faulthandler inline_snapshot patch stopall mocker",
                 sym,
             ),
             F_NH,
@@ -78,7 +78,102 @@ struct TestItem(bool, u8, Vec<String>, Vec<String>, Vec<Fix>);
 #[derive(Clone, Default)]
 struct Slots(u8, Vec<String>, Vec<Fix>);
 
-struct ScopeScanner<'s>(&'s SemanticModel, &'s [(u32, u32)], AliasMap, u8);
+fn root_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(n) => Some(n.id.as_str()),
+        Expr::Attribute(a) => root_name(&a.value),
+        Expr::Subscript(s) => root_name(&s.value),
+        _ => None,
+    }
+}
+
+fn collect_target_names(expr: &Expr, out: &mut FxHashSet<String>) {
+    match expr {
+        Expr::Name(n) => {
+            out.insert(n.id.to_string());
+        }
+        Expr::Tuple(t) => t.elts.iter().for_each(|e| collect_target_names(e, out)),
+        Expr::List(l) => l.elts.iter().for_each(|e| collect_target_names(e, out)),
+        Expr::Starred(s) => collect_target_names(&s.value, out),
+        _ => {}
+    }
+}
+
+fn collect_stmt_locals(stmts: &[Stmt], out: &mut FxHashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+            Stmt::Assign(a) => a.targets.iter().for_each(|t| collect_target_names(t, out)),
+            Stmt::AnnAssign(a) => collect_target_names(&a.target, out),
+            Stmt::AugAssign(a) => collect_target_names(&a.target, out),
+            Stmt::For(f) => {
+                collect_target_names(&f.target, out);
+                collect_stmt_locals(&f.body, out);
+                collect_stmt_locals(&f.orelse, out);
+            }
+            Stmt::With(w) => {
+                for item in &w.items {
+                    if let Some(ref vars) = item.optional_vars {
+                        collect_target_names(vars, out);
+                    }
+                }
+                collect_stmt_locals(&w.body, out);
+            }
+            Stmt::If(i) => {
+                collect_stmt_locals(&i.body, out);
+                for clause in &i.elif_else_clauses {
+                    collect_stmt_locals(&clause.body, out);
+                }
+            }
+            Stmt::While(w) => {
+                collect_stmt_locals(&w.body, out);
+                collect_stmt_locals(&w.orelse, out);
+            }
+            Stmt::Try(t) => {
+                collect_stmt_locals(&t.body, out);
+                for h in &t.handlers {
+                    let heki_ast::raw_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ref name) = eh.name {
+                        out.insert(name.id.to_string());
+                    }
+                    collect_stmt_locals(&eh.body, out);
+                }
+                collect_stmt_locals(&t.orelse, out);
+                collect_stmt_locals(&t.finalbody, out);
+            }
+            Stmt::Match(m) => {
+                for case in &m.cases {
+                    collect_stmt_locals(&case.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_bound_locals(f: &StmtFunctionDef) -> FxHashSet<String> {
+    let mut out = FxHashSet::default();
+    let ps = &f.parameters;
+    for p in ps.posonlyargs.iter().chain(&ps.args).chain(&ps.kwonlyargs) {
+        out.insert(p.parameter.name.to_string());
+    }
+    if let Some(ref va) = ps.vararg {
+        out.insert(va.name.to_string());
+    }
+    if let Some(ref kw) = ps.kwarg {
+        out.insert(kw.name.to_string());
+    }
+    collect_stmt_locals(&f.body, &mut out);
+    out
+}
+
+struct ScopeScanner<'s>(
+    &'s SemanticModel,
+    &'s [(u32, u32)],
+    AliasMap,
+    Option<FxHashSet<String>>,
+    u8,
+);
 
 impl<'s> ScopeScanner<'s> {
     fn canon(&self, expr: &Expr) -> Option<String> {
@@ -98,14 +193,22 @@ impl<'s> ScopeScanner<'s> {
             .is_some_and(|c| has_word("os.environ sys.modules sys.path", &c))
     }
 
+    fn is_nonlocal_target(&self, expr: &Expr) -> bool {
+        self.is_cont(expr)
+            || self
+                .3
+                .as_ref()
+                .is_some_and(|locs| root_name(expr).is_none_or(|r| !locs.contains(r)))
+    }
+
     fn scan_target(&mut self, expr: &Expr) {
         match expr {
             Expr::Subscript(s) => {
-                self.3 |= bit(self.is_cont(&s.value), F_NH);
+                self.4 |= bit(self.is_nonlocal_target(&s.value), F_NH);
                 visitor::Visitor::visit_expr(self, &s.slice);
             }
             Expr::Attribute(a) => {
-                self.3 |= bit(self.is_cont(expr), F_NH);
+                self.4 |= bit(self.is_nonlocal_target(&a.value), F_NH);
                 visitor::Visitor::visit_expr(self, &a.value);
             }
             Expr::Tuple(t) => t.elts.iter().for_each(|e| self.scan_target(e)),
@@ -123,7 +226,7 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
             return;
         }
         match stmt {
-            Stmt::Global(_) => self.3 |= F_NH,
+            Stmt::Global(_) | Stmt::Nonlocal(_) => self.4 |= F_NH,
             Stmt::Import(im) => im.names.iter().for_each(|al| {
                 let n = al.name.as_str();
                 if matches!(n, "os" | "sys" | "signal" | "importlib") {
@@ -135,24 +238,33 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
                 let m = im.module.as_deref().unwrap_or("");
                 for al in &im.names {
                     if al.name.as_str() == "*" {
-                        self.3 |= F_NH;
+                        self.4 |= F_NH;
                     } else if im.level == 0 && matches!(m, "os" | "sys" | "signal" | "importlib") {
                         let b = al.asname.as_ref().unwrap_or(&al.name).as_str();
                         self.2.insert(b.into(), format!("{m}.{}", al.name.as_str()));
                     }
                 }
             }
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
-                let saved = self.2.clone();
+            Stmt::FunctionDef(f) => {
+                let saved_al = self.2.clone();
+                let saved_locs = self.3.replace(collect_bound_locals(f));
                 visitor::walk_stmt(self, stmt);
-                self.2 = saved;
+                self.2 = saved_al;
+                self.3 = saved_locs;
+            }
+            Stmt::ClassDef(_) => {
+                let saved_al = self.2.clone();
+                let saved_locs = self.3.take();
+                visitor::walk_stmt(self, stmt);
+                self.2 = saved_al;
+                self.3 = saved_locs;
             }
             Stmt::Assign(a) => {
                 a.targets.iter().for_each(|t| self.scan_target(t));
                 visitor::Visitor::visit_expr(self, &a.value);
             }
             Stmt::AugAssign(a) => {
-                self.3 |= bit(self.is_cont(&a.target), F_NH);
+                self.4 |= bit(self.is_cont(&a.target), F_NH);
                 self.scan_target(&a.target);
                 visitor::Visitor::visit_expr(self, &a.value);
             }
@@ -169,10 +281,15 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
         if let Expr::Call(call) = expr {
             let nh = self.canon(&call.func).is_some_and(|c| {
                 has_word(
-                    "__import__ importlib.import_module os.chdir os.umask os.putenv os.unsetenv signal.signal",
+                    "__import__ importlib.import_module os.chdir os.umask os.putenv os.unsetenv signal.signal setattr delattr",
                     &c,
                 )
-            }) || matches!(&*call.func, Expr::Attribute(a) if has_word(MUT_METHODS, a.attr.as_str()) && self.is_cont(&a.value));
+            }) || sym_of(&call.func).is_some_and(|n| {
+                has_word(
+                    "set_debug set_exception_handler set_task_factory set_event_loop set_event_loop_policy",
+                    n,
+                )
+            }) || matches!(&*call.func, Expr::Attribute(a) if has_word(MUT_METHODS, a.attr.as_str()) && self.is_nonlocal_target(&a.value));
             let io = sym_of(&call.func).is_some_and(|n| {
                 has_word(REAL_IO_CALLS, n)
                     || (n == "sleep"
@@ -181,9 +298,9 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
                             is_zero_lit,
                         ))
             });
-            self.3 |= bit(nh, F_NH) | bit(io, F_IO);
+            self.4 |= bit(nh, F_NH) | bit(io, F_IO);
         } else if let Some(sym) = sym_of(expr) {
-            self.3 |= sym_flags(sym);
+            self.4 |= sym_flags(sym);
         }
         visitor::walk_expr(self, expr);
     }
@@ -322,7 +439,7 @@ fn fn_parts(
     cls: bool,
     al: &AliasMap,
 ) -> (u8, Vec<String>, Vec<String>) {
-    let mut sc = ScopeScanner(ctx.0, ctx.1, al.clone(), 0);
+    let mut sc = ScopeScanner(ctx.0, ctx.1, al.clone(), Some(collect_bound_locals(f)), 0);
     f.body
         .iter()
         .for_each(|s| visitor::Visitor::visit_stmt(&mut sc, s));
@@ -330,7 +447,7 @@ fn fn_parts(
     let (mut repos, mut deps) = (Vec::new(), Vec::new());
     for (off, fl, tgts) in ctx.2 {
         if *off >= s && *off < e {
-            sc.3 |= *fl;
+            sc.4 |= *fl;
             repos.extend(tgts.iter().cloned());
         }
     }
@@ -344,7 +461,7 @@ fn fn_parts(
     f.decorator_list
         .iter()
         .for_each(|d| collect_uf(&d.expression, &mut deps));
-    (sc.3, repos, deps)
+    (sc.4, repos, deps)
 }
 
 struct Analyzer<'a> {
@@ -409,11 +526,11 @@ impl<'a> Analyzer<'a> {
             let (fl, nexts) = self.helpers.get(&rel).cloned().unwrap_or_else(|| {
                 let mut res = (0u8, Vec::new());
                 if let Some(FileAst(p, sem, tc, imps)) = self.parse_file(&rel) {
-                    let mut sc = ScopeScanner(&sem, &tc, AliasMap::default(), 0);
+                    let mut sc = ScopeScanner(&sem, &tc, AliasMap::default(), None, 0);
                     p.suite()
                         .iter()
                         .for_each(|s| visitor::Visitor::visit_stmt(&mut sc, s));
-                    res.0 = sc.3 | bit(sem.scopes.iter().any(|s| !s.global_decls.is_empty()), F_NH);
+                    res.0 = sc.4 | bit(sem.scopes.iter().any(|s| !s.global_decls.is_empty()), F_NH);
                     for (_, ifl, tgts) in imps {
                         res.0 |= ifl;
                         res.1.extend(tgts);
@@ -439,7 +556,7 @@ impl<'a> Analyzer<'a> {
         let (is_cf, is_cls) = (mode == 1, mode == 2);
         let (mut uf, mut fn_spans, mut slots, mut tests) =
             (uf0.to_vec(), Vec::new(), Slots::default(), Vec::new());
-        let mut sc = ScopeScanner(ctx.0, ctx.1, al.clone(), 0);
+        let mut sc = ScopeScanner(ctx.0, ctx.1, al.clone(), None, 0);
         for stmt in stmts {
             if !is_cls
                 && let Stmt::Assign(a) = stmt
@@ -461,7 +578,7 @@ impl<'a> Analyzer<'a> {
                         }
                     } else if is_cls {
                         let (fl, r, _) = fn_parts(ctx, f, true, &sc.2);
-                        sc.3 |= fl;
+                        sc.4 |= fl;
                         slots.1.extend(r);
                     } else {
                         visitor::Visitor::visit_stmt(&mut sc, stmt);
@@ -490,7 +607,7 @@ impl<'a> Analyzer<'a> {
         tests
             .iter_mut()
             .for_each(|t| t.3.extend(uf.iter().cloned()));
-        slots.0 = sc.3;
+        slots.0 = sc.4;
         (slots, fn_spans, tests)
     }
 
@@ -526,32 +643,54 @@ impl<'a> Analyzer<'a> {
         (stacks, cfix): FixEnv<'_>,
         deps: &[String],
         vis: &mut FxHashSet<usize>,
-    ) -> u8 {
+        memo: &mut FxHashMap<usize, u8>,
+    ) -> (u8, bool) {
         let mut flags = 0u8;
+        let mut hit_cycle = false;
         for name in deps {
             flags |= bit(
                 has_word(
-                    "monkeypatch capsys capfd capsysbinary capfdbinary caplog recwarn pytester testdir httpserver",
+                    "monkeypatch capsys capfd capsysbinary capfdbinary caplog recwarn pytester testdir httpserver mocker",
                     name,
                 ),
                 F_NH,
             ) | bit(has_word(MOCK_NAMES, name), F_MOCK);
-            let picked = cfix
+            let mut has_cand = false;
+            let mut picked = None;
+            for f in cfix
                 .iter()
                 .rev()
                 .filter(|f| f.1 == *name)
                 .chain(stacks.get(name).into_iter().flat_map(|st| st.iter().rev()))
-                .find(|f| !vis.contains(&f.0));
-            if let Some(fd) = picked
-                && vis.insert(fd.0)
             {
-                flags |= fd.3
-                    | self.resolve_helpers(&fd.4)
-                    | self.resolve_deps((stacks, cfix), &fd.5, vis);
-                vis.remove(&fd.0);
+                has_cand = true;
+                if !vis.contains(&f.0) {
+                    picked = Some(f);
+                    break;
+                }
+            }
+            if has_cand && picked.is_none() {
+                hit_cycle = true;
+                continue;
+            }
+            if let Some(fd) = picked {
+                if let Some(&cached) = memo.get(&fd.0) {
+                    flags |= cached;
+                    continue;
+                }
+                if vis.insert(fd.0) {
+                    let (sub_fl, sub_cyc) = self.resolve_deps((stacks, cfix), &fd.5, vis, memo);
+                    let own = fd.3 | self.resolve_helpers(&fd.4) | sub_fl;
+                    vis.remove(&fd.0);
+                    if !sub_cyc {
+                        memo.insert(fd.0, own);
+                    }
+                    flags |= own;
+                    hit_cycle |= sub_cyc;
+                }
             }
         }
-        flags
+        (flags, hit_cycle)
     }
 }
 
@@ -611,19 +750,25 @@ pub fn classify_surviving_test_files(
                 stacks.entry(f.1.clone()).or_default().push(f);
             }
         }
+        let mut file_memo = FxHashMap::default();
         for af in &autouse {
-            base |=
-                af.3 | az.resolve_helpers(&af.4) | az.resolve_deps((&stacks, &[]), &af.5, &mut vis);
+            let (dep_fl, _) = az.resolve_deps((&stacks, &[]), &af.5, &mut vis, &mut file_memo);
+            base |= af.3 | az.resolve_helpers(&af.4) | dep_fl;
         }
         let ex_nh = existing_flags.get(&rel).is_some_and(|e| {
             e.proc_global_hazard || e.stateful_order_locked || e.uses_inline_snapshot
         });
         let (mut file_flags, mut async_io, mut sync_io) = (base | bit(ex_nh, F_NH), 0, 0);
         for t in tests {
-            let fl = base
-                | t.1
-                | az.resolve_helpers(&t.2)
-                | az.resolve_deps((&stacks, &t.4), &t.3, &mut vis);
+            let dep_fl = if t.4.is_empty() {
+                az.resolve_deps((&stacks, &t.4), &t.3, &mut vis, &mut file_memo)
+                    .0
+            } else {
+                let mut local_memo = FxHashMap::default();
+                az.resolve_deps((&stacks, &t.4), &t.3, &mut vis, &mut local_memo)
+                    .0
+            };
+            let fl = base | t.1 | az.resolve_helpers(&t.2) | dep_fl;
             file_flags |= fl;
             if (fl & F_IO) != 0 {
                 async_io += usize::from(t.0);

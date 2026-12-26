@@ -751,6 +751,26 @@ pub fn compute_prewarm_cexts(root: &Path, python: Option<&Path>) -> Vec<String> 
     if roots.is_empty() {
         return Vec::new();
     }
+    let cache_dir = root.join(".ryjin_cache");
+    let cache_path = cache_dir.join("prewarm_cexts_v1.json");
+    let has_dep_graph = cache_dir.join("dep_graph_v2.json").is_file();
+    let dist_fp = if !has_dep_graph {
+        compute_dist_info_fingerprint(root, python)
+    } else {
+        None
+    };
+    if !has_dep_graph
+        && let Some(ref fp) = dist_fp
+        && let Ok(raw) = std::fs::read(&cache_path)
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+        && val.get("dist_fp").and_then(serde_json::Value::as_str) == Some(fp.as_str())
+        && let Some(arr) = val.get("cexts").and_then(serde_json::Value::as_array)
+    {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+    }
     let native_ext_tops: BTreeSet<String> = native_extensions(&roots)
         .into_iter()
         .filter_map(|ext| {
@@ -785,7 +805,7 @@ pub fn compute_prewarm_cexts(root: &Path, python: Option<&Path>) -> Vec<String> 
             }
         }
     }
-    candidates
+    let result: Vec<String> = candidates
         .into_iter()
         .filter(|name| {
             is_valid_prewarm_ident(name)
@@ -793,7 +813,15 @@ pub fn compute_prewarm_cexts(root: &Path, python: Option<&Path>) -> Vec<String> 
                 && !PREWARM_CEXT_DENYLIST.contains(&name.as_str())
         })
         .take(32)
-        .collect()
+        .collect();
+    if !has_dep_graph
+        && cache_dir.is_dir()
+        && let Some(ref fp) = dist_fp
+    {
+        let payload = serde_json::json!({ "dist_fp": fp, "cexts": result });
+        let _ = std::fs::write(&cache_path, payload.to_string());
+    }
+    result
 }
 
 /// Discover `[pytest11]` entry points across active `site-packages` (via `heki_env::pytest_plugins`),

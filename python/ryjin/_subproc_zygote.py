@@ -73,6 +73,9 @@ _ENV_INTERPRETER_SENSITIVE = (
     "PYTHONDEVMODE",
     "PYTHONWARNDEFAULTENCODING",
     "PYTHONINTMAXSTRDIGITS",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LANG",
 )
 _SERVER_BOOT_STRIP_ENV = frozenset({
     "PYTHONPATH",
@@ -88,6 +91,94 @@ _STARTUP_WARNING_FILTERS = list(warnings.filters)
 _SELF_DIR_REAL = os.path.realpath(os.path.dirname(os.path.realpath(__file__)))
 _BOOT_SITECUSTOMIZE_FILE = getattr(sys.modules.get("sitecustomize"), "__file__", None)
 _BOOT_USERCUSTOMIZE_FILE = getattr(sys.modules.get("usercustomize"), "__file__", None)
+_DEFAULT_STDIN_ENC = getattr(sys.__stdin__, "encoding", None) or "utf-8"
+_DEFAULT_STDIN_ERR = getattr(sys.__stdin__, "errors", None) or "surrogateescape"
+_DEFAULT_STDOUT_ENC = getattr(sys.__stdout__, "encoding", None) or "utf-8"
+_DEFAULT_STDOUT_ERR = getattr(sys.__stdout__, "errors", None) or "surrogateescape"
+_DEFAULT_STDERR_ENC = getattr(sys.__stderr__, "encoding", None) or "utf-8"
+_SERVER_INJECTED_SYS_PATH: set[str] = set()
+_LAYER_MODS_CACHE: dict[str, frozenset[str]] = {}
+_VALID_BASE_LAYERS = ("isolated", "project", "deps", "deps_hs0", "deps_e")
+
+
+def _split_layer(layer: str) -> tuple[str, bool]:
+    if layer.endswith("_b"):
+        return (layer[:-2], True)
+    return (layer, False)
+
+
+def _process_threads_count() -> int:
+    count = max(1, threading.active_count())
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Threads:"):
+                    count = max(count, int(line.split()[1]))
+                    break
+    except OSError:
+        pass
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            buf = ctypes.create_string_buffer(256)
+            if lib.proc_pidinfo(os.getpid(), 4, 0, buf, 256) >= 88:
+                (n_threads,) = struct.unpack_from("<I", buf.raw, 84)
+                if n_threads > count:
+                    count = int(n_threads)
+        except Exception:
+            pass
+    return count
+
+
+def _get_layer_loaded_mods(sock_path: str) -> frozenset[str]:
+    cached = _LAYER_MODS_CACHE.get(sock_path)
+    if cached is not None:
+        return cached
+    mods = set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names)
+    mods_file = f"{sock_path}.mods"
+    try:
+        with open(mods_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                mods.update(str(m) for m in data if isinstance(m, str) and m)
+    except Exception:
+        pass
+    mods.discard("sitecustomize")
+    mods.discard("usercustomize")
+    mods.discard("__main__")
+    frozen = frozenset(mods)
+    _LAYER_MODS_CACHE[sock_path] = frozen
+    return frozen
+
+
+def _external_dirs_shadow_loaded(ext_dirs: list[str], loaded_mods: frozenset[str]) -> bool:
+    for d in ext_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for entry in entries:
+            if (
+                not entry
+                or entry.startswith(".")
+                or entry in ("__pycache__", "sitecustomize.py", "usercustomize.py", "__init__.py")
+            ):
+                continue
+            if entry.endswith(".py"):
+                stem = entry[:-3]
+            elif ".cpython-" in entry or entry.endswith((".so", ".abi3.so", ".pyd")):
+                stem = entry.split(".", 1)[0]
+            elif os.path.isdir(os.path.join(d, entry)):
+                stem = entry
+            else:
+                continue
+            if stem in loaded_mods:
+                return True
+    return False
 
 _ACTIVE_CONFIG: dict[str, Any] | None = None
 _INSTALLED = False
@@ -162,13 +253,15 @@ def _recv_frame_fds(sock: socket.socket, expect_fds: int = 0) -> tuple[dict[str,
 
 
 def _has_open_inet_sockets() -> bool:
+    sock_cls = socket.socket
     for obj in gc.get_objects():
-        if isinstance(obj, socket.socket):
-            try:
-                if obj.fileno() >= 0 and obj.family in (socket.AF_INET, socket.AF_INET6):
-                    return True
-            except Exception:
+        try:
+            if not issubclass(type(obj), sock_cls):
                 continue
+            if obj.fileno() >= 0 and obj.family in (socket.AF_INET, socket.AF_INET6):
+                return True
+        except BaseException:
+            continue
     return False
 
 
@@ -247,6 +340,15 @@ def _discover_project_preimports(
     allow_project_scripts: bool = True,
 ) -> list[str]:
     root_real = os.path.realpath(str(root))
+    blocked_threaded: set[str] = set()
+    try:
+        cache_path = root / ".ryjin_cache" / "threaded_cexts_v1.json"
+        if cache_path.is_file():
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                blocked_threaded = {str(x) for x in raw if isinstance(x, str) and x}
+    except Exception:
+        blocked_threaded = set()
     mods: list[str] = []
     for raw_m in prewarm_cexts or ():
         if not isinstance(raw_m, str):
@@ -254,12 +356,13 @@ def _discover_project_preimports(
         m = raw_m.strip()
         if (
             m
+            and m not in blocked_threaded
             and m.split(".", 1)[0] not in _EXCLUDED_MODULE_PREFIXES
             and not _spec_resolves_inside_root(m, root_real)
         ):
             mods.append(m)
     for dep_m in _discover_third_party_deps(root):
-        if not _spec_resolves_inside_root(dep_m, root_real):
+        if dep_m not in blocked_threaded and not _spec_resolves_inside_root(dep_m, root_real):
             mods.append(dep_m)
     if allow_project_scripts:
         pp = root / "pyproject.toml"
@@ -604,6 +707,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
 
 def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int], isolated: bool) -> None:
     exit_code = 0
+    unhandled_sigint = False
     flush_cov = lambda: None
     try:
         in_fd, out_fd, err_fd = fds[0], fds[1], fds[2]
@@ -683,12 +787,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             warnings._processoptions(wopts)
 
         clean_sys_path: list[str] = []
-        root_dir_req = req.get("root_dir")
-        drop_paths = {_SELF_DIR_REAL}
-        if isinstance(root_dir_req, str) and root_dir_req:
-            rr = os.path.realpath(root_dir_req)
-            drop_paths.add(rr)
-            drop_paths.add(os.path.join(rr, "src"))
+        drop_paths = {_SELF_DIR_REAL, *_SERVER_INJECTED_SYS_PATH}
         for entry in sys.path:
             if not entry:
                 continue
@@ -714,37 +813,55 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                     if abs_e not in sys.path:
                         sys.path.insert(0, abs_e)
 
-        # Rebind stdio to fresh wrappers honoring PYTHONIOENCODING and strict errors.
+        # Rebind stdio to fresh wrappers preserving interpreter defaults unless PYTHONIOENCODING overrides.
         unbuf = bool(req.get("unbuffered", False))
         io_enc_raw = "" if ignore_env else os.environ.get("PYTHONIOENCODING", "")
         if ":" in io_enc_raw:
             io_enc, io_err = io_enc_raw.split(":", 1)
         else:
             io_enc, io_err = io_enc_raw, ""
-        stdio_enc = io_enc or "utf-8"
-        stdio_err = io_err or "strict"
-        sys.stdin = open(0, "r", closefd=False, encoding=stdio_enc, errors=stdio_err)
+        if io_enc_raw:
+            in_enc = io_enc or _DEFAULT_STDIN_ENC
+            out_enc = io_enc or _DEFAULT_STDOUT_ENC
+            err_enc = io_enc or _DEFAULT_STDERR_ENC
+            in_err = io_err or ("strict" if io_enc else _DEFAULT_STDIN_ERR)
+            out_err = io_err or ("strict" if io_enc else _DEFAULT_STDOUT_ERR)
+            err_err = io_err or "backslashreplace"
+        else:
+            in_enc, in_err = _DEFAULT_STDIN_ENC, _DEFAULT_STDIN_ERR
+            out_enc, out_err = _DEFAULT_STDOUT_ENC, _DEFAULT_STDOUT_ERR
+            err_enc, err_err = _DEFAULT_STDERR_ENC, "backslashreplace"
+        sys.stdin = open(0, "r", closefd=False, encoding=in_enc, errors=in_err)
         sys.stdout = open(
             1,
             "w",
             buffering=(1 if (unbuf or os.isatty(1)) else -1),
             closefd=False,
-            encoding=stdio_enc,
-            errors=stdio_err,
+            encoding=out_enc,
+            errors=out_err,
         )
         sys.stderr = open(
             2,
             "w",
             buffering=1,
             closefd=False,
-            encoding=stdio_enc,
-            errors="backslashreplace",
+            encoding=err_enc,
+            errors=err_err,
         )
 
         flush_cov = _install_grandchild_coverage(req)
 
+        mode = str(req["mode"])
+        target = str(req["target"])
+        extra_args = [str(a) for a in (req.get("args") or ())]
+        if mode == "c":
+            sys.argv = ["-c", *extra_args]
+        else:
+            sys.argv = [target, *extra_args]
+
         if not isolated and not ignore_env and (
-            req.get("layer") in ("deps", "deps_hs0") or req.get("has_external_pythonpath")
+            _split_layer(str(req.get("layer") or ""))[0] in ("deps", "deps_hs0")
+            or req.get("has_external_pythonpath")
         ):
             import importlib.machinery as _machinery
             import site as _site
@@ -785,23 +902,17 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                             f"{uc_err.__class__.__name__}: {uc_err}\n"
                         )
 
-        mode = str(req["mode"])
-        target = str(req["target"])
-        extra_args = [str(a) for a in (req.get("args") or ())]
         if mode == "c":
-            sys.argv = ["-c", *extra_args]
             if not isolated:
                 sys.path.insert(0, "")
             ns: dict[str, Any] = {"__name__": "__main__", "__package__": None}
             exec(compile(target, "<string>", "exec"), ns)
         elif mode == "m":
-            sys.argv = [target, *extra_args]
             if not isolated:
                 sys.path.insert(0, os.getcwd())
             runpy.run_module(target, run_name="__main__", alter_sys=True)
         else:
             script_abs = os.path.abspath(target)
-            sys.argv = [target, *extra_args]
             if not isolated:
                 sys.path.insert(0, os.path.dirname(script_abs))
             runpy.run_path(script_abs, run_name="__main__")
@@ -824,6 +935,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             sys.stderr.flush()
         except Exception:
             pass
+        unhandled_sigint = True
         exit_code = 130
     except BaseException as exc:
         try:
@@ -854,6 +966,12 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             sys.stderr.flush()
         except Exception:
             pass
+        if unhandled_sigint:
+            try:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                os.kill(os.getpid(), signal.SIGINT)
+            except OSError:
+                pass
         os._exit(exit_code & 0xFF)
 
 
@@ -868,10 +986,13 @@ def _server_main(
     global _BOOT_SITECUSTOMIZE_FILE, _BOOT_USERCUSTOMIZE_FILE
     _BOOT_SITECUSTOMIZE_FILE = getattr(sys.modules.get("sitecustomize"), "__file__", None)
     _BOOT_USERCUSTOMIZE_FILE = getattr(sys.modules.get("usercustomize"), "__file__", None)
-    isolated = layer == "isolated"
-    deps_only = layer in ("deps", "deps_hs0")
+    _SERVER_INJECTED_SYS_PATH.clear()
+    sys.path[:] = [e for e in sys.path if not e or os.path.realpath(e) != _SELF_DIR_REAL]
+    base_layer, _no_bc = _split_layer(layer)
+    isolated = base_layer == "isolated"
+    deps_only = base_layer in ("deps", "deps_hs0", "deps_e")
     if isolated:
-        if threading.active_count() != 1:
+        if _process_threads_count() != 1:
             return 2
         if any(m in sys.modules for m in _FORBIDDEN_ISO_MODULES):
             return 3
@@ -898,7 +1019,7 @@ def _server_main(
                                 sys.modules.pop(added, None)
             except Exception:
                 pass
-        if threading.active_count() != 1 or _has_open_inet_sockets():
+        if _process_threads_count() != 1 or _has_open_inet_sockets():
             return 4
         gc.collect()
         if hasattr(gc, "freeze"):
@@ -906,11 +1027,15 @@ def _server_main(
     else:
         root = Path(root_dir)
         if allow_project_scripts:
+            existing_real = {os.path.realpath(x) for x in sys.path if x}
             for p_cand in (root / "src", root):
                 if p_cand.is_dir():
                     ps = str(p_cand)
-                    if ps not in sys.path:
+                    ps_real = os.path.realpath(ps)
+                    if ps_real not in existing_real:
                         sys.path.insert(0, ps)
+                        existing_real.add(ps_real)
+                        _SERVER_INJECTED_SYS_PATH.add(ps_real)
         for mod_name in _discover_project_preimports(
             root,
             prewarm_cexts=prewarm_cexts,
@@ -928,7 +1053,7 @@ def _server_main(
                 black_mod.format_str("x=1\n", mode=black_mod.Mode())
             except Exception:
                 pass
-        if threading.active_count() != 1 or _has_open_inet_sockets():
+        if _process_threads_count() != 1 or _has_open_inet_sockets():
             return 4
         gc.collect()
         if hasattr(gc, "freeze"):
@@ -939,6 +1064,21 @@ def _server_main(
     os.set_blocking(wake_w, False)
     signal.signal(signal.SIGCHLD, lambda *_: None)
     signal.set_wakeup_fd(wake_w)
+
+    mods_path = f"{sock_path}.mods"
+    try:
+        loaded_tops = sorted({
+            m.split(".", 1)[0]
+            for m in sys.modules
+            if m and m not in ("sitecustomize", "usercustomize", "__main__")
+        })
+        mods_tmp = f"{mods_path}.tmp"
+        with open(mods_tmp, "w", encoding="utf-8") as mf:
+            json.dump(loaded_tops, mf)
+        os.chmod(mods_tmp, 0o600)
+        os.replace(mods_tmp, mods_path)
+    except OSError:
+        pass
 
     try:
         os.unlink(sock_path)
@@ -1065,6 +1205,10 @@ def _server_main(
             os.unlink(sock_path)
         except OSError:
             pass
+        try:
+            os.unlink(mods_path)
+        except OSError:
+            pass
     return 0
 
 
@@ -1093,10 +1237,11 @@ class _ForkServerProc:
                 self.proc.wait(timeout=1.0)
             except Exception:
                 pass
-        try:
-            os.unlink(self.sock_path)
-        except OSError:
-            pass
+        for p in (self.sock_path, f"{self.sock_path}.mods"):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 class SubprocZygoteManager:
@@ -1176,14 +1321,21 @@ class SubprocZygoteManager:
     def _spawn_layer(self, layer: str, allow_project_scripts: bool = True) -> _ForkServerProc | None:
         if not self.enabled:
             return None
-        eff_allow_scripts = False if layer in ("deps", "deps_hs0") else bool(allow_project_scripts)
+        base_layer, no_bc = _split_layer(layer)
+        eff_allow_scripts = (
+            False if base_layer in ("deps", "deps_hs0", "deps_e") else bool(allow_project_scripts)
+        )
         d = self._ensure_dir()
         sock_path = os.path.join(d, f"{layer}_{time.time_ns()}.sock")
         life_r, life_w = os.pipe()
         os.set_inheritable(life_r, True)
         cmd = [sys.executable]
-        if layer == "isolated":
+        if base_layer == "isolated":
             cmd.append("-I")
+        elif base_layer == "deps_e":
+            cmd.append("-E")
+        if no_bc:
+            cmd.append("-B")
         cmd.extend([os.path.realpath(__file__), "--server", layer, sock_path, str(life_r), str(self.root)])
         if self._prewarm_cexts:
             cmd.extend(["--prewarm-cexts", json.dumps(self._prewarm_cexts)])
@@ -1194,7 +1346,7 @@ class SubprocZygoteManager:
             for k, v in os.environ.items()
             if k not in _INTERNAL_ENV_KEYS and k not in _SERVER_BOOT_STRIP_ENV
         }
-        if layer == "deps_hs0":
+        if base_layer == "deps_hs0":
             env["PYTHONHASHSEED"] = "0"
         try:
             proc = _ORIG_POPEN(
@@ -1228,9 +1380,10 @@ class SubprocZygoteManager:
         return None
 
     def _ensure_layer_locked(self, layer: str, allow_project_scripts: bool | None = None) -> str | None:
-        if layer not in ("isolated", "project", "deps", "deps_hs0"):
+        base_layer, _no_bc = _split_layer(layer)
+        if base_layer not in _VALID_BASE_LAYERS:
             return None
-        if layer in ("deps", "deps_hs0"):
+        if base_layer in ("deps", "deps_hs0", "deps_e"):
             eff_allow_scripts = False
         else:
             eff_allow_scripts = (
@@ -1238,7 +1391,7 @@ class SubprocZygoteManager:
             )
         proc = self._layers.get(layer)
         needs_restart = (
-            layer == "project"
+            base_layer == "project"
             and proc is not None
             and self._project_layer_allow_scripts is not None
             and self._project_layer_allow_scripts != eff_allow_scripts
@@ -1249,11 +1402,11 @@ class SubprocZygoteManager:
             proc = self._spawn_layer(layer, allow_project_scripts=eff_allow_scripts)
             if proc is None:
                 self._layers.pop(layer, None)
-                if layer == "project":
+                if base_layer == "project":
                     self._project_layer_allow_scripts = None
                 return None
             self._layers[layer] = proc
-            if layer == "project":
+            if base_layer == "project":
                 self._project_layer_allow_scripts = eff_allow_scripts
         return proc.sock_path
 
@@ -1337,10 +1490,11 @@ class SubprocZygoteManager:
 
     def restart_project_server(self) -> dict[str, Any]:
         with self._lock:
-            for layer in ("project", "deps", "deps_hs0"):
-                proc = self._layers.pop(layer, None)
-                if proc is not None:
-                    proc.stop()
+            for layer in list(self._layers.keys()):
+                if _split_layer(layer)[0] in ("project", "deps", "deps_hs0", "deps_e"):
+                    proc = self._layers.pop(layer, None)
+                    if proc is not None:
+                        proc.stop()
         return self.prepare_config()
 
     def close(self) -> None:
@@ -1547,6 +1701,7 @@ class _ZygotePopen(_ORIG_POPEN):
 
         use_sock: str | None = None
         has_external_pythonpath = False
+        external_pp_dirs: list[str] = []
         layer = "isolated"
         if parsed is not None:
             isolated, ignore_env, unbuffered, dont_write_bytecode, warnopts, mode, target, extra_args = parsed
@@ -1580,7 +1735,7 @@ class _ZygotePopen(_ORIG_POPEN):
                             pr = os.path.realpath(cand)
                             if pr != boot_dir and pr != root_r and pr != os.path.join(root_r, "src"):
                                 has_external_pythonpath = True
-                                break
+                                external_pp_dirs.append(pr)
                 if parsed is not None:
                     ctrl_sock = cfg.get("ctrl_sock")
                     if not isinstance(ctrl_sock, str) or not os.path.exists(ctrl_sock):
@@ -1590,25 +1745,35 @@ class _ZygotePopen(_ORIG_POPEN):
                             eff_env.get("RYJIN_SUBPROC_COV", "0") == "1"
                             or bool(cfg.get("subproc_cov", False))
                         )
+                        want_no_bc = bool(
+                            dont_write_bytecode
+                            or ((not isolated and not ignore_env) and eff_env.get("PYTHONDONTWRITEBYTECODE"))
+                        )
                         if isolated:
-                            layer = "isolated"
+                            base_layer = "isolated"
+                        elif ignore_env:
+                            base_layer = "deps_e"
                         elif (
-                            not ignore_env
-                            and eff_env.get("PYTHONHASHSEED") == "0"
+                            eff_env.get("PYTHONHASHSEED") == "0"
                             and sens.get("PYTHONHASHSEED") != "0"
                         ):
-                            layer = "deps_hs0"
-                        elif subproc_cov_active or ignore_env or has_external_pythonpath:
-                            layer = "deps"
+                            base_layer = "deps_hs0"
+                        elif subproc_cov_active or has_external_pythonpath:
+                            base_layer = "deps"
                         else:
-                            layer = "project"
+                            base_layer = "project"
+                        layer = f"{base_layer}_b" if want_no_bc else base_layer
                         use_sock = _request_layer_sock(
                             ctrl_sock,
                             layer,
-                            allow_project_scripts=(layer == "project"),
+                            allow_project_scripts=(base_layer == "project"),
                         )
-                        if not use_sock:
+                        if not use_sock or (
+                            external_pp_dirs
+                            and _external_dirs_shadow_loaded(external_pp_dirs, _get_layer_loaded_mods(use_sock))
+                        ):
                             parsed = None
+                            use_sock = None
 
         if parsed is None or use_sock is None:
             super().__init__(

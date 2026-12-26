@@ -334,13 +334,18 @@ def _is_first_party_missing_symbol(
 
     return False
 _EXCLUDED_PATH_PARTS = frozenset({".venv", "venv", "site-packages", "_pytest", "pluggy"})
-def _canonical_fs_key(path_str: str) -> str:
-    real = os.path.realpath(path_str)
+def _strip_win_verbatim_path(path_str: str) -> str:
     if os.name == "nt":
-        if real.startswith("\\\\?\\UNC\\"):
-            real = "\\\\" + real[8:]
-        elif real.startswith("\\\\?\\"):
-            real = real[4:]
+        if path_str.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + path_str[8:]
+        if path_str.startswith("\\\\?\\"):
+            return path_str[4:]
+    return path_str
+
+
+def _canonical_fs_key(path_str: str) -> str:
+    real = _strip_win_verbatim_path(os.path.realpath(path_str))
+    if os.name == "nt":
         real = os.path.normcase(real)
     return real
 
@@ -936,6 +941,12 @@ def _resolve_branch_arc(
     return (fl, tl)
 
 
+_ACTIVE_SLOT_HIT_CV: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "_ryjin_slot_hit",
+    default=None,
+)
+
+
 class _ScopedCoverageController:
     """Target-scoped local `LINE`/branch coverage, dynamic reachability, and project-hit tracker on `COVERAGE_TOOL_ID = 1`, with Python 3.11 `sys.settrace` fallback."""
 
@@ -956,8 +967,8 @@ class _ScopedCoverageController:
         replay_record: bool = False,
         basetemp: str | None = None,
     ) -> None:
-        self.root_real = root_real
-        self.root_key = _canonical_fs_key(root_real)
+        self.root_real = _strip_win_verbatim_path(root_real)
+        self.root_key = _canonical_fs_key(self.root_real)
         self.prefix = self.root_key if self.root_key.endswith(os.sep) else self.root_key + os.sep
         self.cov_sources = list(cov_sources or ())
         self._compiled_cov_paths = _compile_cov_path_aliases(root_real, cov_paths)
@@ -996,7 +1007,11 @@ class _ScopedCoverageController:
             if norm in ("", "."):
                 cov_all_first_party = True
                 continue
-            cand_abs = cs if os.path.isabs(cs) else os.path.join(self.root_real, norm)
+            cand_abs = (
+                _strip_win_verbatim_path(cs)
+                if os.path.isabs(cs)
+                else os.path.normpath(os.path.join(self.root_real, *norm.split("/")))
+            )
             if os.path.exists(cand_abs):
                 cand_rel = _normalize_rel_posix(cand_abs, self.root_real).rstrip("/")
                 if cand_rel in ("", "."):
@@ -1017,7 +1032,11 @@ class _ScopedCoverageController:
             for cs in self.cov_sources:
                 if not cs:
                     continue
-                cs_abs = cs if os.path.isabs(cs) else os.path.join(self.root_real, cs)
+                cs_abs = (
+                    _strip_win_verbatim_path(cs)
+                    if os.path.isabs(cs)
+                    else os.path.normpath(os.path.join(self.root_real, *cs.replace("\\", "/").split("/")))
+                )
                 if os.path.exists(cs_abs):
                     try:
                         csk = _canonical_fs_key(cs_abs)
@@ -1173,7 +1192,10 @@ class _ScopedCoverageController:
             if obs is not None and rel:
                 obs(frame.f_code, rel)
             if in_proj:
-                if item_hit_project is not None:
+                slot_box = _ACTIVE_SLOT_HIT_CV.get()
+                if slot_box is not None:
+                    slot_box[0] = True
+                elif item_hit_project is not None:
                     item_hit_project[0] = True
                 if track_dyn_reach:
                     t = active_test_rel[0]
@@ -1240,9 +1262,14 @@ class _ScopedCoverageController:
                 prev_prof = sys.getprofile()
 
                 def _prof(frame: Any, event: str, arg: Any) -> Any:
-                    if not item_hit_project[0] and event == "call":
-                        if classify(frame.f_code.co_filename)[1]:
-                            item_hit_project[0] = True
+                    if event == "call":
+                        slot_box = _ACTIVE_SLOT_HIT_CV.get()
+                        if slot_box is not None:
+                            if not slot_box[0] and classify(frame.f_code.co_filename)[1]:
+                                slot_box[0] = True
+                        elif not item_hit_project[0]:
+                            if classify(frame.f_code.co_filename)[1]:
+                                item_hit_project[0] = True
                     if prev_prof is not None:
                         return prev_prof(frame, event, arg)
                     return None
@@ -1328,7 +1355,10 @@ class _ScopedCoverageController:
             if in_cov and cid not in self._bound_code_ids:
                 _bind_code(code, rel)
             if in_proj:
-                if item_hit_project is not None:
+                slot_box = _ACTIVE_SLOT_HIT_CV.get()
+                if slot_box is not None:
+                    slot_box[0] = True
+                elif item_hit_project is not None:
                     item_hit_project[0] = True
                 if track_dyn_reach:
                     t = active_test_rel[0]
@@ -1340,7 +1370,7 @@ class _ScopedCoverageController:
                         ds.add(t)
                     return None
                 if self.track_project_hit:
-                    if not enable_cov and self._replay_observer is None:
+                    if not enable_cov and self._replay_observer is None and slot_box is None:
                         try:
                             mon.set_events(COVERAGE_TOOL_ID, 0)
                         except Exception:
@@ -5914,6 +5944,9 @@ def _new_attempt_state() -> dict[str, Any]:
         "call_was_xfail": False,
         "call_skip_msg": "",
         "teardown_failed": False,
+        "teardown_skipped": False,
+        "teardown_was_xfail": False,
+        "teardown_skip_msg": "",
         "subtest_failed": False,
         "subtest_skipped": 0,
         "attempt_failures": [],
@@ -5986,7 +6019,14 @@ def _record_attempt_report(
             entry = build_fail_entry_fn(report, prefix_txt="")
             state["attempt_failures"].append((entry, raw_txt, "", False))
     elif when == "teardown":
-        if report.failed:
+        if report.skipped:
+            state["teardown_skipped"] = True
+            if hasattr(report, "wasxfail"):
+                state["teardown_was_xfail"] = True
+                state["teardown_skip_msg"] = str(getattr(report, "wasxfail", "") or "").removeprefix("reason: ")
+            else:
+                state["teardown_skip_msg"] = _extract_skip_reason(report)
+        elif report.failed:
             state["teardown_failed"] = True
             raw_txt = f"error_teardown: {getattr(report, 'longreprtext', None) or str(report.longrepr)}"
             entry = build_fail_entry_fn(report, prefix_txt="error_teardown: ")
@@ -6162,6 +6202,12 @@ def _run_item_with_retry(
     elif final_state["setup_skipped"]:
         counts[1] += 1
         s_inc += 1
+    if final_state["teardown_skipped"]:
+        if final_state["teardown_was_xfail"]:
+            counts[2] += 1
+        else:
+            counts[1] += 1
+        s_inc += 1
 
     if prog_batcher is not None:
         prog_batcher.record(
@@ -6177,9 +6223,9 @@ def _run_item_with_retry(
             outcome = "error"
         elif final_state["attempt_failures"]:
             outcome = "failed"
-        elif final_state["call_was_xfail"]:
+        elif final_state["call_was_xfail"] or final_state["teardown_was_xfail"]:
             outcome = "xfailed"
-        elif final_state["setup_skipped"] or call_out == "skipped":
+        elif final_state["setup_skipped"] or call_out == "skipped" or final_state["teardown_skipped"]:
             outcome = "skipped"
         else:
             outcome = "passed"
@@ -6190,10 +6236,10 @@ def _run_item_with_retry(
             longrepr_val = first_entry.get("longrepr") or first_raw
             msg = first_exc or _extract_short_failure_message(first_raw)
         elif outcome == "xfailed":
-            msg = final_state["call_skip_msg"] or final_state["setup_skip_msg"]
+            msg = final_state["call_skip_msg"] or final_state["setup_skip_msg"] or final_state["teardown_skip_msg"]
             longrepr_val = ""
         elif outcome == "skipped":
-            skip_msg = final_state["call_skip_msg"] or final_state["setup_skip_msg"]
+            skip_msg = final_state["call_skip_msg"] or final_state["setup_skip_msg"] or final_state["teardown_skip_msg"]
             msg = skip_msg
             longrepr_val = skip_msg
         else:
@@ -6299,8 +6345,80 @@ _PYTEST_ASYNCIO_FN_RUNNERS = frozenset({
 })
 
 
+def _is_identity_anyio_backend_fixture(name2fds: Any) -> bool:
+    fds = name2fds.get("anyio_backend")
+    if not fds:
+        return False
+    fd = fds[-1]
+    ffn = fd.func
+    if getattr(ffn, "__name__", "") == "get_direct_param_fixture_func" and fd.params is None:
+        return True
+    if (getattr(ffn, "__module__", "") or "").startswith("anyio.") and tuple(getattr(fd, "argnames", ())) == ("request",):
+        return True
+    if not inspect.isfunction(ffn) or tuple(getattr(fd, "argnames", ())) != ("request",):
+        return False
+    co = ffn.__code__
+    if (
+        co.co_argcount != 1
+        or co.co_kwonlyargcount != 0
+        or (co.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS | inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR))
+    ):
+        return False
+    ops = [(i.opname, i.argval) for i in dis.get_instructions(co) if i.opname not in ("RESUME", "NOP")]
+    return (
+        len(ops) == 3
+        and ops[0][0] in ("LOAD_FAST", "LOAD_FAST_BORROW")
+        and ops[0][1] == "request"
+        and ops[1] == ("LOAD_ATTR", "param")
+        and ops[2][0] == "RETURN_VALUE"
+    )
+
+
+def _has_non_function_loop_scope(obj: Any) -> bool:
+    for attr in ("loop_scope", "_loop_scope", "_pytest_asyncio_loop_scope"):
+        lscope = getattr(obj, attr, None)
+        if lscope is not None and lscope != "function":
+            return True
+    return False
+
+
+def _effective_pa_fixture_loop_scope(cfg: Any, fd: Any, ffn: Any, raw_fx_fn: Any) -> str:
+    for obj in (ffn, raw_fx_fn, fd):
+        for attr in ("loop_scope", "_loop_scope", "_pytest_asyncio_loop_scope"):
+            lscope = getattr(obj, attr, None)
+            if lscope is not None:
+                return str(lscope)
+    opt_val = getattr(getattr(cfg, "option", None), "asyncio_default_fixture_loop_scope", None)
+    if opt_val:
+        return str(opt_val)
+    try:
+        ini_val = cfg.getini("asyncio_default_fixture_loop_scope")
+        if ini_val:
+            return str(ini_val)
+    except (ValueError, KeyError):
+        pass
+    return "function"
+
+
+def _effective_pa_asyncio_mode(cfg: Any) -> str:
+    opt_val = getattr(getattr(cfg, "option", None), "asyncio_mode", None)
+    if opt_val:
+        return str(opt_val).lower()
+    try:
+        ini_val = cfg.getini("asyncio_mode")
+        if ini_val:
+            return str(ini_val).lower()
+    except (ValueError, KeyError):
+        pass
+    return "strict"
+
+
 def _unwrap_pytest_asyncio_fixture(fd: Any, ffn: Any) -> tuple[Any, bool] | None:
     """Return `(raw_fx_fn, is_pytest_asyncio_wrapped)` or `None` if unsupported."""
+    if _has_non_function_loop_scope(ffn) or _has_non_function_loop_scope(fd):
+        return None
+    if any(a in _PYTEST_ASYNCIO_NON_FN_RUNNERS for a in getattr(fd, "argnames", ())):
+        return None
     wrapped = getattr(ffn, "__wrapped__", None)
     if wrapped is None:
         return (ffn, False)
@@ -6313,14 +6431,7 @@ def _unwrap_pytest_asyncio_fixture(fd: Any, ffn: Any) -> tuple[Any, bool] | None
     )
     if not is_pa:
         return None
-    for attr in ("loop_scope", "_loop_scope", "_pytest_asyncio_loop_scope"):
-        lscope = getattr(ffn, attr, None)
-        if lscope is not None and lscope != "function":
-            return None
-    fd_lscope = getattr(fd, "_loop_scope", None)
-    if fd_lscope is not None and fd_lscope != "function":
-        return None
-    if any(a in _PYTEST_ASYNCIO_NON_FN_RUNNERS for a in getattr(fd, "argnames", ())):
+    if _has_non_function_loop_scope(wrapped):
         return None
     if getattr(wrapped, "__wrapped__", None) is not None:
         return None
@@ -6430,26 +6541,26 @@ def _compile_direct_item_plan(
     fi = getattr(it, "_fixtureinfo", None)
     if fi is None:
         return None
-    argname_set = set(fi.argnames)
     autouse_list = (
         list(fm._getautousenames(it))
         if (fm is not None and hasattr(fm, "_getautousenames"))
         else []
     )
-    ordered_extras: list[str] = []
-    seen_extras: set[str] = set()
-    for ename in (*autouse_list, *fi.initialnames):
-        if ename in seen_extras:
+    ordered_initial: list[str] = []
+    seen_initial: set[str] = set()
+    for fname in (*autouse_list, *fi.initialnames, *fi.argnames):
+        if fname in seen_initial:
             continue
-        if ename not in argname_set or ename in autouse_list:
-            seen_extras.add(ename)
-            ordered_extras.append(ename)
+        seen_initial.add(fname)
+        ordered_initial.append(fname)
 
     cs = getattr(it, "callspec", None)
     pkeys = set(cs.params.keys()) if cs else set()
     has_anyio_param = is_async_fn and (not is_pytest_asyncio_coro) and ("anyio_backend" in pkeys)
     anyio_backend_val = cs.params["anyio_backend"] if has_anyio_param else None
     name2fds = fi.name2fixturedefs
+    if has_anyio_param and not _is_identity_anyio_backend_fixture(name2fds):
+        return None
     has_tmp_factory = hasattr(cfg, "_tmp_path_factory")
     uses_tmp_path = False
 
@@ -6589,6 +6700,20 @@ def _compile_direct_item_plan(
             fx_kind = "async_gen"
         else:
             fx_kind = "sync_val"
+        if fx_kind in ("async_val", "async_gen"):
+            is_pa_fixture = is_pa_wrapped or any(
+                bool(getattr(o, "_is_pytest_asyncio_fixture", False))
+                or hasattr(o, "_pytest_asyncio_scope")
+                or hasattr(o, "_loop_scope")
+                for o in (ffn, raw_fx_fn, fd)
+            )
+            if is_pytest_asyncio_coro:
+                if not is_pa_fixture and _effective_pa_asyncio_mode(cfg) != "auto":
+                    return False
+                if _effective_pa_fixture_loop_scope(cfg, fd, ffn, raw_fx_fn) != "function":
+                    return False
+            elif is_pa_fixture:
+                return False
         try:
             sig = inspect.signature(raw_fx_fn)
         except (TypeError, ValueError):
@@ -6626,34 +6751,49 @@ def _compile_direct_item_plan(
         topo_steps.append((k, fx_kind, raw_fx_fn, tuple(f_deps)))
         return True
 
-    # Resolve autouse and usefixtures in pytest order before explicit test parameters.
-    for extra in ordered_extras:
-        if extra in _BUILTIN_AUTOUSE_OK:
+    # Resolve autouse, usefixtures, and explicit test parameters in pytest order.
+    for fname in ordered_initial:
+        if fname in _BUILTIN_AUTOUSE_OK:
             continue
-        if extra == "anyio_backend" and has_anyio_param:
+        if fname == "anyio_backend" and has_anyio_param:
+            visited.add("anyio_backend")
             continue
-        efds = name2fds.get(extra)
-        if not efds:
+        fds = name2fds.get(fname)
+        if not fds:
             return None
-        efd = efds[-1]
-        if efd.scope == "session":
-            if not _resolve_pure_session_fixture(extra):
+        fd0 = fds[-1]
+        if fd0.scope == "session" and fname not in pkeys:
+            if not _resolve_pure_session_fixture(fname):
                 return None
-        elif efd.scope == "function" and efd.params is None:
-            if not _resolve(extra):
-                return None
-        else:
+        elif not _resolve(fname):
             return None
 
-    for a in fi.argnames:
-        if not _resolve(a):
-            return None
+    if is_async_fn:
+        async_step_names: set[str] = set()
+        sync_prefix: list[tuple[str, str, Any, tuple[str, ...]]] = []
+        async_suffix: list[tuple[str, str, Any, tuple[str, ...]]] = []
+        for step in topo_steps:
+            st_name, st_kind, _st_fn, st_deps = step
+            if st_kind in ("async_val", "async_gen"):
+                async_step_names.add(st_name)
+                async_suffix.append(step)
+            elif any(d in async_step_names for d in st_deps):
+                return None
+            else:
+                sync_prefix.append(step)
+        topo_steps = [*sync_prefix, *async_suffix]
+
     sanitized_prefix = re.sub(r"[\W]", "_", it.name)[:30]
     has_item_filterwarnings = it.get_closest_marker("filterwarnings") is not None
     has_teardown_or_mp = any(
         kind in ("sync_gen", "async_gen", "monkeypatch") for _, kind, _, _ in topo_steps
     )
-    batch_async_safe = bool(is_async_fn and not has_item_filterwarnings and not has_teardown_or_mp)
+    batch_async_safe = bool(
+        is_async_fn
+        and not is_pytest_asyncio_coro
+        and not has_item_filterwarnings
+        and not has_teardown_or_mp
+    )
     return (
         is_async_fn,
         is_pytest_asyncio_coro,
@@ -7234,6 +7374,7 @@ def _run_direct_item(
     devnull_out: io.StringIO | None = None,
     devnull_err: io.StringIO | None = None,
     junit_log_pass: bool = False,
+    td_skip_sink: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     if test_cases_out is not None:
         _reset_capture_bufs(devnull_out, devnull_err)
@@ -7262,8 +7403,13 @@ def _run_direct_item(
     created_tmp = None
     call_outcome = "passed"
     fail_entries: list[dict[str, Any]] = []
-    finalizers: list[tuple[str, str, Any]] = []
+    sync_steps = [st for st in topo_steps if st[1] not in ("async_val", "async_gen")]
+    async_steps = [st for st in topo_steps if st[1] in ("async_val", "async_gen")]
+    sync_finalizers: list[tuple[str, str, Any]] = []
+    async_finalizers: list[tuple[str, str, Any]] = []
     td_excs: list[BaseException] = []
+    td_skip_outcome = ""
+    td_skip_msg = ""
     direct_skip_msg = ""
     direct_exc_short = ""
     t_setup0 = t_it0
@@ -7347,8 +7493,30 @@ def _run_direct_item(
                 kw["nextitem"] = nxt
             tfn(**kw) if kw else tfn()
 
+    def _run_sync_prefix_setup() -> None:
+        _run_common_setup()
+        for fx_name, fx_kind, fx_fn, fx_deps in sync_steps:
+            if fx_kind == "monkeypatch":
+                from _pytest.monkeypatch import MonkeyPatch
+                mp = MonkeyPatch()
+                env_vals["monkeypatch"] = mp
+                sync_finalizers.append(("monkeypatch", "monkeypatch", mp))
+            elif fx_kind == "sync_gen":
+                fkw = {d: env_vals[d] for d in fx_deps}
+                gen = fx_fn(**fkw)
+                try:
+                    val = next(gen)
+                except StopIteration:
+                    raise ValueError(f"{fx_name} did not yield a value")
+                env_vals[fx_name] = val
+                sync_finalizers.append(("sync_gen", fx_name, gen))
+            else:
+                fkw = {d: env_vals[d] for d in fx_deps}
+                env_vals[fx_name] = fx_fn(**fkw)
+
     def _unwind_sync_finalizers() -> None:
-        for fin_kind, fin_name, fin_obj in reversed(finalizers):
+        nonlocal td_skip_outcome, td_skip_msg
+        for fin_kind, fin_name, fin_obj in reversed(sync_finalizers):
             try:
                 if fin_kind == "monkeypatch":
                     fin_obj.undo()
@@ -7367,32 +7535,36 @@ def _run_direct_item(
                             f"fixture function has more than one 'yield': {fin_name}",
                             pytrace=False,
                         )
-            except (KeyboardInterrupt, SystemExit):
+            except Skipped as td_sk:
+                if not td_skip_outcome:
+                    td_skip_outcome = "skipped"
+                    td_skip_msg = str(getattr(td_sk, "msg", None) or td_sk or "")
+                if td_skip_sink is not None:
+                    td_skip_sink.append("skipped")
+            except XFailed as td_xf:
+                if not td_skip_outcome:
+                    td_skip_outcome = "xfailed"
+                    td_skip_msg = str(getattr(td_xf, "msg", None) or td_xf or "").removeprefix("reason: ")
+                if td_skip_sink is not None:
+                    td_skip_sink.append("xfailed")
+            except KeyboardInterrupt:
+                raise
+            except BaseException as td_e:
+                td_excs.append(td_e)
+
+    def _run_all_sync_teardown() -> None:
+        _unwind_sync_finalizers()
+        if t_direct:
+            try:
+                _run_t_direct_hooks()
+            except KeyboardInterrupt:
                 raise
             except BaseException as td_e:
                 td_excs.append(td_e)
 
     def _do_sync_setup_and_call() -> None:
         nonlocal in_setup, t_call0, t_call_end
-        _run_common_setup()
-        for fx_name, fx_kind, fx_fn, fx_deps in topo_steps:
-            if fx_kind == "monkeypatch":
-                from _pytest.monkeypatch import MonkeyPatch
-                mp = MonkeyPatch()
-                env_vals["monkeypatch"] = mp
-                finalizers.append(("monkeypatch", "monkeypatch", mp))
-            elif fx_kind == "sync_gen":
-                fkw = {d: env_vals[d] for d in fx_deps}
-                gen = fx_fn(**fkw)
-                try:
-                    val = next(gen)
-                except StopIteration:
-                    raise ValueError(f"{fx_name} did not yield a value")
-                env_vals[fx_name] = val
-                finalizers.append(("sync_gen", fx_name, gen))
-            else:
-                fkw = {d: env_vals[d] for d in fx_deps}
-                env_vals[fx_name] = fx_fn(**fkw)
+        _run_sync_prefix_setup()
         in_setup = False
         t_call0 = time.perf_counter()
         if record_phase_fn is not None:
@@ -7414,41 +7586,22 @@ def _run_direct_item(
         if record_phase_fn is not None:
             record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
 
-    async def _drive_async() -> None:
+    async def _drive_async_suffix_and_call() -> None:
         nonlocal in_setup, t_call0, t_call_end, t_td0
-        nonlocal call_outcome, direct_skip_msg, direct_exc_short
+        nonlocal call_outcome, direct_skip_msg, direct_exc_short, td_skip_outcome, td_skip_msg
         try:
-            _run_common_setup()
-            for fx_name, fx_kind, fx_fn, fx_deps in topo_steps:
-                if fx_kind == "monkeypatch":
-                    from _pytest.monkeypatch import MonkeyPatch
-                    mp = MonkeyPatch()
-                    env_vals["monkeypatch"] = mp
-                    finalizers.append(("monkeypatch", "monkeypatch", mp))
-                elif fx_kind == "sync_gen":
-                    fkw = {d: env_vals[d] for d in fx_deps}
-                    gen = fx_fn(**fkw)
-                    try:
-                        val = next(gen)
-                    except StopIteration:
-                        raise ValueError(f"{fx_name} did not yield a value")
-                    env_vals[fx_name] = val
-                    finalizers.append(("sync_gen", fx_name, gen))
-                elif fx_kind == "async_gen":
-                    fkw = {d: env_vals[d] for d in fx_deps}
+            for fx_name, fx_kind, fx_fn, fx_deps in async_steps:
+                fkw = {d: env_vals[d] for d in fx_deps}
+                if fx_kind == "async_gen":
                     agen = fx_fn(**fkw)
                     try:
                         val = await agen.__anext__()
                     except StopAsyncIteration:
                         raise ValueError(f"{fx_name} did not yield a value")
                     env_vals[fx_name] = val
-                    finalizers.append(("async_gen", fx_name, agen))
-                elif fx_kind == "async_val":
-                    fkw = {d: env_vals[d] for d in fx_deps}
-                    env_vals[fx_name] = await fx_fn(**fkw)
+                    async_finalizers.append(("async_gen", fx_name, agen))
                 else:
-                    fkw = {d: env_vals[d] for d in fx_deps}
-                    env_vals[fx_name] = fx_fn(**fkw)
+                    env_vals[fx_name] = await fx_fn(**fkw)
             in_setup = False
             t_call0 = time.perf_counter()
             if record_phase_fn is not None:
@@ -7456,13 +7609,7 @@ def _run_direct_item(
             call_kwargs = {a: env_vals[a] for a in item_argnames}
             target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
             with call_timeout_ctx:
-                if use_thread_timeout and t_func_only and t_sec is not None:
-                    try:
-                        res = await asyncio.wait_for(target_fn(**call_kwargs), timeout=t_sec)
-                    except TimeoutError:
-                        raise TimeoutError(f"Failed: Timeout >{t_sec}s")
-                else:
-                    res = await target_fn(**call_kwargs)
+                res = await target_fn(**call_kwargs)
             if not has_anyio_param:
                 _warn_if_return_not_none(res, it.nodeid)
             t_call_end = time.perf_counter()
@@ -7488,7 +7635,7 @@ def _run_direct_item(
                 else:
                     t_call_end = t_now
                     record_phase_fn(t_now - t_call0, "call", it.nodeid)
-        except (KeyboardInterrupt, SystemExit):
+        except KeyboardInterrupt:
             raise
         except BaseException as exc:
             call_outcome = "setup_error" if in_setup else "failed"
@@ -7502,27 +7649,10 @@ def _run_direct_item(
                     record_phase_fn(t_now - t_call0, "call", it.nodeid)
             fail_entries.append(_make_direct_fail_entry(exc, "setup" if in_setup else "call", t_now))
         finally:
-            t_td0 = time.perf_counter()
-            for fin_kind, fin_name, fin_obj in reversed(finalizers):
-                try:
-                    if fin_kind == "monkeypatch":
-                        fin_obj.undo()
-                    elif fin_kind == "sync_gen":
-                        try:
-                            next(fin_obj)
-                        except StopIteration:
-                            pass
-                        else:
-                            try:
-                                fin_obj.close()
-                            except BaseException:
-                                pass
-                            import pytest as _pt
-                            _pt.fail(
-                                f"fixture function has more than one 'yield': {fin_name}",
-                                pytrace=False,
-                            )
-                    elif fin_kind == "async_gen":
+            if async_finalizers:
+                t_td0 = time.perf_counter()
+                for _fin_kind, fin_name, fin_obj in reversed(async_finalizers):
+                    try:
                         try:
                             await fin_obj.__anext__()
                         except StopAsyncIteration:
@@ -7537,118 +7667,169 @@ def _run_direct_item(
                                 f"fixture function has more than one 'yield': {fin_name}",
                                 pytrace=False,
                             )
-                except (KeyboardInterrupt, SystemExit):
-                    raise
-                except BaseException as td_e:
-                    td_excs.append(td_e)
-            if t_direct:
-                try:
-                    _run_t_direct_hooks()
-                except (KeyboardInterrupt, SystemExit):
-                    raise
-                except BaseException as td_e:
-                    td_excs.append(td_e)
+                    except Skipped as td_sk:
+                        if not td_skip_outcome:
+                            td_skip_outcome = "skipped"
+                            td_skip_msg = str(getattr(td_sk, "msg", None) or td_sk or "")
+                        if td_skip_sink is not None:
+                            td_skip_sink.append("skipped")
+                    except XFailed as td_xf:
+                        if not td_skip_outcome:
+                            td_skip_outcome = "xfailed"
+                            td_skip_msg = str(getattr(td_xf, "msg", None) or td_xf or "").removeprefix("reason: ")
+                        if td_skip_sink is not None:
+                            td_skip_sink.append("xfailed")
+                    except KeyboardInterrupt:
+                        raise
+                    except BaseException as td_e:
+                        td_excs.append(td_e)
 
-    def _run_async_in_runner() -> None:
-        nonlocal async_runner_box
-        item_ctx = contextvars.Context()
-        # Function-scoped pytest-asyncio closes its event loop at teardown; anyio reuses the runner.
-        if is_pytest_asyncio_coro:
-            with asyncio.Runner() as local_runner:
-                try:
-                    local_runner.run(_drive_async(), context=item_ctx)
-                finally:
-                    _drain_runner_pending_tasks(local_runner, contextvars)
-            return
-        if async_runner_box is None:
-            async_runner_box = [None]
-        runner = async_runner_box[0]
-        if runner is not None and runner.get_loop().is_closed():
-            try:
-                runner.__exit__(None, None, None)
-            except Exception:
-                pass
-            runner = None
-            async_runner_box[0] = None
-        if runner is None:
-            runner = asyncio.Runner()
-            runner.__enter__()
-            async_runner_box[0] = runner
+    def _run_async_item_full() -> None:
+        nonlocal async_runner_box, in_setup, t_call0, t_call_end, t_td0
+        nonlocal call_outcome, direct_skip_msg, direct_exc_short
+        item_ctx = thread_to_ctx if thread_to_ctx is not None else contextvars.Context()
         try:
-            runner.run(_drive_async(), context=item_ctx)
-        finally:
-            _drain_runner_pending_tasks(runner, contextvars)
-            loop = runner.get_loop()
-            if (
-                loop.is_closed()
-                or loop.get_exception_handler() is not None
-                or loop.get_task_factory() is not None
-                or loop.get_debug()
-            ):
-                try:
-                    runner.__exit__(None, None, None)
-                except Exception:
-                    pass
-                async_runner_box[0] = None
+            # Run synchronous fixtures outside any running event loop so asyncio.run() works.
+            item_ctx.run(_run_sync_prefix_setup)
+            if not async_steps and use_thread_timeout and t_func_only and t_sec is not None:
+                in_setup = False
+                t_call0 = time.perf_counter()
+                if record_phase_fn is not None:
+                    record_phase_fn(t_call0 - t_setup0, "setup", it.nodeid)
+                call_kwargs = {a: env_vals[a] for a in item_argnames}
+                target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
 
-    with _fast_direct_warnings_context(cfg, it, base_warn_filters, has_item_filterwarnings):
-        if is_async_fn:
-            try:
-                with outer_timeout_ctx:
-                    if use_thread_timeout and not t_func_only and t_sec is not None:
-                        _call_with_timeout(
+                async def _await_call_only() -> Any:
+                    return await target_fn(**call_kwargs)
+
+                if is_pytest_asyncio_coro:
+                    local_runner = asyncio.Runner()
+                    local_runner.__enter__()
+                    wedged = False
+                    try:
+                        res = _call_with_timeout(
                             t_sec,
                             t_method,
-                            _run_async_in_runner,
-                            ctx=thread_to_ctx,
+                            lambda: local_runner.run(_await_call_only(), context=item_ctx),
                             display_sec=t_sec,
                         )
-                    else:
-                        _run_async_in_runner()
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except BaseException as exc:
-                if not fail_entries and call_outcome == "passed":
-                    call_outcome = "setup_error" if in_setup else "failed"
-                    direct_exc_short = f"{type(exc).__name__}: {exc}"
-                    t_now = time.perf_counter()
-                    fail_entries.append(_make_direct_fail_entry(exc, "setup" if in_setup else "call", t_now))
-        else:
-            try:
-                with outer_timeout_ctx:
-                    if use_thread_timeout and not t_func_only and t_sec is not None:
-                        _call_with_timeout(
+                    except TimeoutError:
+                        wedged = True
+                        raise
+                    finally:
+                        if not wedged:
+                            try:
+                                _drain_runner_pending_tasks(local_runner, contextvars)
+                            finally:
+                                local_runner.__exit__(None, None, None)
+                else:
+                    if async_runner_box is None:
+                        async_runner_box = [None]
+                    runner = async_runner_box[0]
+                    if runner is not None and runner.get_loop().is_closed():
+                        try:
+                            runner.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                        runner = None
+                        async_runner_box[0] = None
+                    if runner is None:
+                        runner = asyncio.Runner()
+                        runner.__enter__()
+                        async_runner_box[0] = runner
+                    wedged = False
+                    try:
+                        res = _call_with_timeout(
                             t_sec,
                             t_method,
-                            _do_sync_setup_and_call,
-                            ctx=thread_to_ctx,
+                            lambda: runner.run(_await_call_only(), context=item_ctx),
                             display_sec=t_sec,
                         )
-                    else:
-                        _do_sync_setup_and_call()
-            except Skipped as sk_exc:
-                call_outcome = "skipped"
-                direct_skip_msg = str(getattr(sk_exc, "msg", None) or sk_exc or "")
-                t_now = time.perf_counter()
+                    except TimeoutError:
+                        wedged = True
+                        async_runner_box[0] = None
+                        raise
+                    finally:
+                        if not wedged:
+                            _drain_runner_pending_tasks(runner, contextvars)
+                            loop = runner.get_loop()
+                            if (
+                                loop.is_closed()
+                                or loop.get_exception_handler() is not None
+                                or loop.get_task_factory() is not None
+                                or loop.get_debug()
+                            ):
+                                try:
+                                    runner.__exit__(None, None, None)
+                                except Exception:
+                                    pass
+                                async_runner_box[0] = None
+                if not has_anyio_param:
+                    _warn_if_return_not_none(res, it.nodeid)
+                t_call_end = time.perf_counter()
                 if record_phase_fn is not None:
-                    if t_call0 is None:
-                        record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
-                    else:
-                        t_call_end = t_now
-                        record_phase_fn(t_now - t_call0, "call", it.nodeid)
-            except XFailed as xf_exc:
-                call_outcome = "xfailed"
-                direct_skip_msg = str(getattr(xf_exc, "msg", None) or xf_exc or "").removeprefix("reason: ")
-                t_now = time.perf_counter()
-                if record_phase_fn is not None:
-                    if t_call0 is None:
-                        record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
-                    else:
-                        t_call_end = t_now
-                        record_phase_fn(t_now - t_call0, "call", it.nodeid)
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except BaseException as exc:
+                    record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
+            elif is_pytest_asyncio_coro:
+                with asyncio.Runner() as local_runner:
+                    try:
+                        local_runner.run(_drive_async_suffix_and_call(), context=item_ctx)
+                    finally:
+                        _drain_runner_pending_tasks(local_runner, contextvars)
+            else:
+                if async_runner_box is None:
+                    async_runner_box = [None]
+                runner = async_runner_box[0]
+                if runner is not None and runner.get_loop().is_closed():
+                    try:
+                        runner.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    runner = None
+                    async_runner_box[0] = None
+                if runner is None:
+                    runner = asyncio.Runner()
+                    runner.__enter__()
+                    async_runner_box[0] = runner
+                try:
+                    runner.run(_drive_async_suffix_and_call(), context=item_ctx)
+                finally:
+                    _drain_runner_pending_tasks(runner, contextvars)
+                    loop = runner.get_loop()
+                    if (
+                        loop.is_closed()
+                        or loop.get_exception_handler() is not None
+                        or loop.get_task_factory() is not None
+                        or loop.get_debug()
+                    ):
+                        try:
+                            runner.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                        async_runner_box[0] = None
+        except Skipped as sk_exc:
+            call_outcome = "skipped"
+            direct_skip_msg = str(getattr(sk_exc, "msg", None) or sk_exc or "")
+            t_now = time.perf_counter()
+            if record_phase_fn is not None:
+                if t_call0 is None:
+                    record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
+                else:
+                    t_call_end = t_now
+                    record_phase_fn(t_now - t_call0, "call", it.nodeid)
+        except XFailed as xf_exc:
+            call_outcome = "xfailed"
+            direct_skip_msg = str(getattr(xf_exc, "msg", None) or xf_exc or "").removeprefix("reason: ")
+            t_now = time.perf_counter()
+            if record_phase_fn is not None:
+                if t_call0 is None:
+                    record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
+                else:
+                    t_call_end = t_now
+                    record_phase_fn(t_now - t_call0, "call", it.nodeid)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:
+            if not fail_entries and call_outcome == "passed":
                 call_outcome = "setup_error" if in_setup else "failed"
                 direct_exc_short = f"{type(exc).__name__}: {exc}"
                 t_now = time.perf_counter()
@@ -7659,30 +7840,153 @@ def _run_direct_item(
                         t_call_end = t_now
                         record_phase_fn(t_now - t_call0, "call", it.nodeid)
                 fail_entries.append(_make_direct_fail_entry(exc, "setup" if in_setup else "call", t_now))
-            finally:
+        finally:
+            if t_td0 is None:
                 t_td0 = time.perf_counter()
-                _unwind_sync_finalizers()
-                if t_direct:
+            if sync_finalizers or t_direct:
+                item_ctx.run(_run_all_sync_teardown)
+
+    with _fast_direct_warnings_context(cfg, it, base_warn_filters, has_item_filterwarnings):
+        if is_async_fn:
+            try:
+                with outer_timeout_ctx:
+                    if use_thread_timeout and not t_func_only and t_sec is not None:
+                        try:
+                            _call_with_timeout(
+                                t_sec,
+                                t_method,
+                                _run_async_item_full,
+                                ctx=thread_to_ctx,
+                                display_sec=t_sec,
+                            )
+                        except TimeoutError as exc:
+                            if not fail_entries and call_outcome == "passed":
+                                call_outcome = "setup_error" if in_setup else "failed"
+                                direct_exc_short = f"{type(exc).__name__}: {exc}"
+                                t_now = time.perf_counter()
+                                fail_entries.append(_make_direct_fail_entry(exc, "setup" if in_setup else "call", t_now))
+                            if sync_finalizers or t_direct:
+                                if t_td0 is None:
+                                    t_td0 = time.perf_counter()
+                                try:
+                                    _call_with_timeout(
+                                        max(0.05, min(t_sec, 0.5)),
+                                        t_method,
+                                        _run_all_sync_teardown,
+                                        ctx=thread_to_ctx,
+                                        display_sec=t_sec,
+                                    )
+                                except TimeoutError:
+                                    pass
+                    else:
+                        _run_async_item_full()
+            except KeyboardInterrupt:
+                raise
+            except TimeoutError as td_to:
+                td_excs.append(td_to)
+            except BaseException as exc:
+                if not fail_entries and call_outcome == "passed":
+                    call_outcome = "setup_error" if in_setup else "failed"
+                    direct_exc_short = f"{type(exc).__name__}: {exc}"
+                    t_now = time.perf_counter()
+                    fail_entries.append(_make_direct_fail_entry(exc, "setup" if in_setup else "call", t_now))
+        else:
+            setup_or_call_timed_out = False
+            try:
+                with outer_timeout_ctx:
                     try:
-                        if td_deadline is not None and t_sec is not None:
-                            rem_td = td_deadline - time.monotonic()
-                            if rem_td <= 0.0:
-                                if not fail_entries:
-                                    raise TimeoutError(f"Failed: Timeout >{t_sec}s")
-                            else:
-                                _call_with_timeout(
-                                    rem_td,
-                                    t_method,
-                                    _run_t_direct_hooks,
-                                    ctx=thread_to_ctx,
-                                    display_sec=t_sec,
-                                )
+                        if use_thread_timeout and not t_func_only and t_sec is not None:
+                            _call_with_timeout(
+                                t_sec,
+                                t_method,
+                                _do_sync_setup_and_call,
+                                ctx=thread_to_ctx,
+                                display_sec=t_sec,
+                            )
                         else:
-                            _run_t_direct_hooks()
-                    except (KeyboardInterrupt, SystemExit):
+                            _do_sync_setup_and_call()
+                    except Skipped as sk_exc:
+                        call_outcome = "skipped"
+                        direct_skip_msg = str(getattr(sk_exc, "msg", None) or sk_exc or "")
+                        t_now = time.perf_counter()
+                        if record_phase_fn is not None:
+                            if t_call0 is None:
+                                record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
+                            else:
+                                t_call_end = t_now
+                                record_phase_fn(t_now - t_call0, "call", it.nodeid)
+                    except XFailed as xf_exc:
+                        call_outcome = "xfailed"
+                        direct_skip_msg = str(getattr(xf_exc, "msg", None) or xf_exc or "").removeprefix("reason: ")
+                        t_now = time.perf_counter()
+                        if record_phase_fn is not None:
+                            if t_call0 is None:
+                                record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
+                            else:
+                                t_call_end = t_now
+                                record_phase_fn(t_now - t_call0, "call", it.nodeid)
+                    except KeyboardInterrupt:
                         raise
-                    except BaseException as td_e:
-                        td_excs.append(td_e)
+                    except BaseException as exc:
+                        if isinstance(exc, TimeoutError):
+                            setup_or_call_timed_out = True
+                        call_outcome = "setup_error" if in_setup else "failed"
+                        direct_exc_short = f"{type(exc).__name__}: {exc}"
+                        t_now = time.perf_counter()
+                        if record_phase_fn is not None:
+                            if t_call0 is None:
+                                record_phase_fn(t_now - t_setup0, "setup", it.nodeid)
+                            else:
+                                t_call_end = t_now
+                                record_phase_fn(t_now - t_call0, "call", it.nodeid)
+                        fail_entries.append(_make_direct_fail_entry(exc, "setup" if in_setup else "call", t_now))
+                    finally:
+                        t_td0 = time.perf_counter()
+                        if sync_finalizers or t_direct:
+                            if td_deadline is not None and t_sec is not None:
+                                if setup_or_call_timed_out:
+                                    try:
+                                        _call_with_timeout(
+                                            max(0.05, min(t_sec, 0.5)),
+                                            t_method,
+                                            _run_all_sync_teardown,
+                                            ctx=thread_to_ctx,
+                                            display_sec=t_sec,
+                                        )
+                                    except TimeoutError:
+                                        pass
+                                else:
+                                    rem_td = td_deadline - time.monotonic()
+                                    if rem_td <= 0.0:
+                                        if not fail_entries:
+                                            td_excs.append(TimeoutError(f"Failed: Timeout >{t_sec}s"))
+                                        try:
+                                            _call_with_timeout(
+                                                0.05,
+                                                t_method,
+                                                _run_all_sync_teardown,
+                                                ctx=thread_to_ctx,
+                                                display_sec=t_sec,
+                                            )
+                                        except TimeoutError:
+                                            pass
+                                    else:
+                                        try:
+                                            _call_with_timeout(
+                                                rem_td,
+                                                t_method,
+                                                _run_all_sync_teardown,
+                                                ctx=thread_to_ctx,
+                                                display_sec=t_sec,
+                                            )
+                                        except TimeoutError as td_to:
+                                            td_excs.append(td_to)
+                            else:
+                                _run_all_sync_teardown()
+            except KeyboardInterrupt:
+                raise
+            except TimeoutError as td_to:
+                td_excs.append(td_to)
 
         if td_excs:
             td_exc = (
@@ -7708,7 +8012,12 @@ def _run_direct_item(
         td_fe = next((fe for fe in fail_entries if fe.get("stage") == "teardown"), None)
         setup_fe = next((fe for fe in fail_entries if fe.get("stage") == "setup"), None)
         junit_fe = td_fe or setup_fe or (fail_entries[0] if fail_entries else None)
-        junit_outcome = "failed" if junit_fe is not None else call_outcome
+        if junit_fe is not None:
+            junit_outcome = "failed"
+        elif td_skip_outcome:
+            junit_outcome = td_skip_outcome
+        else:
+            junit_outcome = call_outcome
         junit_exc_short = (
             f"{junit_fe.get('exc_type', '')}: {_extract_short_failure_message(str(junit_fe.get('longrepr') or ''))}"
             if (junit_fe is not None and td_fe is not None and call_outcome != "passed")
@@ -7723,7 +8032,7 @@ def _run_direct_item(
             junit_outcome,
             dur_ms,
             fail_entry=junit_fe,
-            skip_msg=direct_skip_msg,
+            skip_msg=(td_skip_msg or direct_skip_msg) if junit_fe is None else direct_skip_msg,
             exc_short=junit_exc_short,
             devnull_out=devnull_out,
             devnull_err=devnull_err,
@@ -7811,6 +8120,97 @@ def _run_direct_async_batch(
         ("passed", None, None, None, 0.0)
     ] * n_slots
     ctx_aware_warn = bool(getattr(sys.flags, "context_aware_warnings", 0))
+    slot_hits: list[list[bool]] = [[False] for _ in range(n_slots)]
+    slot_ctxs: list[contextvars.Context] = [contextvars.Context() for _ in range(n_slots)]
+    slot_envs: list[dict[str, Any]] = [{} for _ in range(n_slots)]
+    slot_t_s0: list[float] = [0.0] * n_slots
+    slot_ready: list[bool] = [False] * n_slots
+
+    def _run_slot_sync_setup(slot: int) -> None:
+        idx = batch_indices[slot]
+        it = all_items[idx]
+        dp = direct_plans[idx]
+        (
+            _is_async_fn,
+            _is_pa_coro,
+            uses_tmp_path,
+            _sanitized_prefix,
+            sess_autouse_steps,
+            topo_steps,
+            _item_argnames,
+            has_anyio_param,
+            anyio_backend_val,
+            _has_item_fw,
+            _batch_safe,
+        ) = dp
+        params = it.callspec.params if hasattr(it, "callspec") else {}
+        env_vals = dict(params)
+        if has_anyio_param:
+            env_vals["anyio_backend"] = anyio_backend_val
+        if uses_tmp_path:
+            env_vals["tmp_path"] = created_tmps[slot]
+        slot_envs[slot] = env_vals
+        t_s0 = time.perf_counter()
+        slot_t_s0[slot] = t_s0
+        warn_cm = _configured_warnings_context(cfg, item=None) if ctx_aware_warn else contextlib.nullcontext()
+        with warn_cm:
+            try:
+                for s_name, s_fd, _s_fn, _s_deps in sess_autouse_steps:
+                    cached = getattr(s_fd, "cached_result", None)
+                    if cached is not None:
+                        if len(cached) >= 3 and cached[2] is not None:
+                            exc_info = cached[2]
+                            if isinstance(exc_info, tuple) and len(exc_info) == 2:
+                                exc_obj, exc_tb = exc_info
+                                raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
+                            raise exc_info
+                        env_vals[s_name] = cached[0]
+                for fx_name, fx_kind, fx_fn, fx_deps in topo_steps:
+                    if fx_kind != "async_val":
+                        fkw = {d: env_vals[d] for d in fx_deps}
+                        env_vals[fx_name] = fx_fn(**fkw)
+                slot_ready[slot] = True
+            except Skipped:
+                t_now = time.perf_counter()
+                slot_results[slot] = ("skipped", None, t_now - t_s0, None, (t_now - t_s0) * 1000.0)
+            except XFailed:
+                t_now = time.perf_counter()
+                slot_results[slot] = ("xfailed", None, t_now - t_s0, None, (t_now - t_s0) * 1000.0)
+            except KeyboardInterrupt:
+                raise
+            except BaseException as exc:
+                t_now = time.perf_counter()
+                tb = exc.__traceback__
+                extra_secrets = _collect_tb_secret_values(tb, root_real)
+                msg = (
+                    _format_llm_traceback(type(exc), exc, tb, root_real)
+                    if (llm and not llm_full_tb)
+                    else "".join(traceback.format_exception(type(exc), exc, tb))
+                )
+                msg = f"error_setup: {msg}"
+                fail_entry = {
+                    "node_id": it.nodeid,
+                    "duration_ms": round((t_now - t_s0) * 1000.0, 2),
+                    "stage": "setup",
+                    "exc_type": type(exc).__name__,
+                    "hit_project_code": bool(slot_hits[slot][0] or _tb_hits_project_code(tb, root_real)),
+                    "longrepr": msg,
+                }
+                if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
+                    fail_entry["first_party_missing_symbol"] = True
+                if capture_locals:
+                    fail_entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
+                _scrub_failure_entry(fail_entry, extra_secrets)
+                if (
+                    created_tmps[slot] is not None
+                    and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
+                ):
+                    pass
+                slot_results[slot] = ("setup_error", fail_entry, t_now - t_s0, None, (t_now - t_s0) * 1000.0)
+
+    for slot in range(n_slots):
+        slot_ctxs[slot].run(_ACTIVE_SLOT_HIT_CV.set, slot_hits[slot])
+        slot_ctxs[slot].run(_run_slot_sync_setup, slot)
 
     async def _drive_batch() -> None:
         loop = asyncio.get_running_loop()
@@ -7823,23 +8223,18 @@ def _run_direct_async_batch(
             (
                 _is_async_fn,
                 _is_pa_coro,
-                uses_tmp_path,
+                _uses_tmp_path,
                 _sanitized_prefix,
-                sess_autouse_steps,
+                _sess_autouse_steps,
                 topo_steps,
                 item_argnames,
                 has_anyio_param,
-                anyio_backend_val,
+                _anyio_backend_val,
                 _has_item_fw,
                 _batch_safe,
             ) = dp
             cls_p = it.getparent(Class)
-            params = it.callspec.params if hasattr(it, "callspec") else {}
-            env_vals = dict(params)
-            if has_anyio_param:
-                env_vals["anyio_backend"] = anyio_backend_val
-            if uses_tmp_path:
-                env_vals["tmp_path"] = created_tmps[slot]
+            env_vals = slot_envs[slot]
             in_setup = True
             outcome = "passed"
             fail_entry: dict[str, Any] | None = None
@@ -7848,25 +8243,13 @@ def _run_direct_async_batch(
             t_c0: float | None = None
             warn_cm = _configured_warnings_context(cfg, item=None) if ctx_aware_warn else contextlib.nullcontext()
             async with sem:
-                t_s0 = time.perf_counter()
+                t_s0 = slot_t_s0[slot]
                 with warn_cm:
                     try:
-                        for s_name, s_fd, _s_fn, _s_deps in sess_autouse_steps:
-                            cached = getattr(s_fd, "cached_result", None)
-                            if cached is not None:
-                                if len(cached) >= 3 and cached[2] is not None:
-                                    exc_info = cached[2]
-                                    if isinstance(exc_info, tuple) and len(exc_info) == 2:
-                                        exc_obj, exc_tb = exc_info
-                                        raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
-                                    raise exc_info
-                                env_vals[s_name] = cached[0]
                         for fx_name, fx_kind, fx_fn, fx_deps in topo_steps:
-                            fkw = {d: env_vals[d] for d in fx_deps}
                             if fx_kind == "async_val":
+                                fkw = {d: env_vals[d] for d in fx_deps}
                                 env_vals[fx_name] = await fx_fn(**fkw)
-                            else:
-                                env_vals[fx_name] = fx_fn(**fkw)
                         in_setup = False
                         t_c0 = time.perf_counter()
                         setup_dur_s = t_c0 - t_s0
@@ -7890,7 +8273,7 @@ def _run_direct_async_batch(
                             setup_dur_s = t_now - t_s0
                         else:
                             call_dur_s = t_now - t_c0
-                    except (KeyboardInterrupt, SystemExit):
+                    except KeyboardInterrupt:
                         raise
                     except BaseException as exc:
                         outcome = "setup_error" if in_setup else "failed"
@@ -7914,10 +8297,7 @@ def _run_direct_async_batch(
                             "duration_ms": round((t_now - t_s0) * 1000.0, 2),
                             "stage": stage,
                             "exc_type": type(exc).__name__,
-                            "hit_project_code": bool(
-                                (item_hit_project and item_hit_project[0])
-                                or _tb_hits_project_code(tb, root_real)
-                            ),
+                            "hit_project_code": bool(slot_hits[slot][0] or _tb_hits_project_code(tb, root_real)),
                             "longrepr": msg,
                         }
                         if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
@@ -7936,10 +8316,12 @@ def _run_direct_async_batch(
                 slot_results[slot] = (outcome, fail_entry, setup_dur_s, call_dur_s, total_ms)
 
         tasks = [
-            loop.create_task(_slot_coro(slot), context=contextvars.Context())
+            loop.create_task(_slot_coro(slot), context=slot_ctxs[slot])
             for slot in range(n_slots)
+            if slot_ready[slot]
         ]
-        await asyncio.gather(*tasks)
+        if tasks:
+            await asyncio.gather(*tasks)
 
     outer_warn_cm = (
         contextlib.nullcontext()
@@ -10559,8 +10941,11 @@ def _execute_shard_in_current_subinterp(
                     if prog_batcher is not None:
                         prog_batcher.record(failed=1, file=active_test_rel[0])
                     _record_final_failure(1)
-            elif report.when == "setup" and report.skipped:
-                counts[1] += 1
+            elif report.when in ("setup", "teardown") and report.skipped:
+                if hasattr(report, "wasxfail"):
+                    counts[2] += 1
+                else:
+                    counts[1] += 1
                 if prog_batcher is not None:
                     prog_batcher.record(skipped=1, file=active_test_rel[0])
             elif report.failed:
@@ -10638,6 +11023,7 @@ def _execute_shard_in_current_subinterp(
         and not emit_test_cases
         and eff_maxfail <= 0
         and not probes
+        and not expect_red
         and plan.get("randomly_seed") is None
         and not s_direct
         and not t_direct
@@ -10645,11 +11031,18 @@ def _execute_shard_in_current_subinterp(
     )
 
     def _can_direct(idx: int) -> bool:
-        return bool(
+        dp = direct_plans[idx]
+        if not (
             direct_single[idx]
-            and direct_plans[idx] is not None
+            and dp is not None
             and not (hyp_plugin_loaded and "hypothesis" in sys.modules)
-        )
+        ):
+            return False
+        if dp[0] and any(st[1] in ("async_val", "async_gen") for st in dp[5]):
+            t_sec, t_method, t_fo = _resolve_item_timeout(all_items[idx], cfg)
+            if t_sec is not None and t_sec > 0.0 and t_fo and not _can_use_signal_timeout(t_method):
+                return False
+        return True
 
     def _can_batch_item(idx: int, rel_path: str) -> bool:
         if not lane1_batch_allowed or rel_path not in hermetic_async_set:
@@ -10737,6 +11130,7 @@ def _execute_shard_in_current_subinterp(
                     # Rebind around each direct item because capturemanager may swap stdio during prior protocol items.
                     prev_d_out, prev_d_err = sys.stdout, sys.stderr
                     sys.stdout, sys.stderr = devnull_out, devnull_err
+                    td_skips: list[str] = []
                     try:
                         call_outcome, fail_entries = _run_direct_item(
                             it=it,
@@ -10762,6 +11156,7 @@ def _execute_shard_in_current_subinterp(
                             devnull_out=devnull_out,
                             devnull_err=devnull_err,
                             junit_log_pass=junit_log_pass,
+                            td_skip_sink=td_skips,
                         )
                     finally:
                         sys.stdout, sys.stderr = prev_d_out, prev_d_err
@@ -10775,6 +11170,10 @@ def _execute_shard_in_current_subinterp(
                             prog_batcher.record(skipped=1, file=rel_it)
                     elif call_outcome == "xfailed":
                         counts[2] += 1
+                        if prog_batcher is not None:
+                            prog_batcher.record(skipped=1, file=rel_it)
+                    for td_sk_kind in td_skips:
+                        counts[2 if td_sk_kind == "xfailed" else 1] += 1
                         if prog_batcher is not None:
                             prog_batcher.record(skipped=1, file=rel_it)
                     for fe in fail_entries:
@@ -11051,7 +11450,7 @@ gc.freeze = lambda: None
 sys.path[:] = list(_ryjin_sys_path)
 import zygote_host as _zh
 
-_RYJIN_ROOT = pathlib.Path(_ryjin_root_str).resolve()
+_RYJIN_ROOT = pathlib.Path(_zh._strip_win_verbatim_path(str(pathlib.Path(_ryjin_root_str).resolve())))
 _cext_err = None
 if int(_ryjin_wid) == 0:
     for _m in _ryjin_preloaded_cexts:
@@ -12695,7 +13094,7 @@ def _execute_plan_spawned(
 def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> None:
     wid = int(wid_str)
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    root = Path(spec["root"]).resolve()
+    root = Path(_strip_win_verbatim_path(str(Path(spec["root"]).resolve())))
     if "env_baseline" in spec:
         _ENV_OVERLAY_MGR.seed_baseline(spec["env_baseline"], spec.get("env_last_overlay"))
     _, _env_overlay = _ENV_OVERLAY_MGR.apply_for_root(
@@ -13745,8 +14144,11 @@ def _execute_plan_forked(
                                         if prog_batcher is not None:
                                             prog_batcher.record(failed=1, file=active_test_rel[0])
                                         _record_final_failure(1)
-                                elif report.when == "setup" and report.skipped:
-                                    counts[1] += 1
+                                elif report.when in ("setup", "teardown") and report.skipped:
+                                    if hasattr(report, "wasxfail"):
+                                        counts[2] += 1
+                                    else:
+                                        counts[1] += 1
                                     if prog_batcher is not None:
                                         prog_batcher.record(skipped=1, file=active_test_rel[0])
                                 elif report.failed:
@@ -13836,6 +14238,7 @@ def _execute_plan_forked(
                             and not emit_test_cases
                             and eff_maxfail <= 0
                             and not probes
+                            and not expect_red
                             and plan.get("randomly_seed") is None
                             and not s_direct
                             and not t_direct
@@ -13843,11 +14246,18 @@ def _execute_plan_forked(
                         )
 
                         def _can_direct(idx: int) -> bool:
-                            return bool(
+                            dp = direct_plans[idx]
+                            if not (
                                 direct_single[idx]
-                                and direct_plans[idx] is not None
+                                and dp is not None
                                 and not (hyp_plugin_loaded and "hypothesis" in sys.modules)
-                            )
+                            ):
+                                return False
+                            if dp[0] and any(st[1] in ("async_val", "async_gen") for st in dp[5]):
+                                t_sec, t_method, t_fo = _resolve_item_timeout(all_items[idx], cfg)
+                                if t_sec is not None and t_sec > 0.0 and t_fo and not _can_use_signal_timeout(t_method):
+                                    return False
+                            return True
 
                         def _can_batch_item(idx: int, rel_path: str) -> bool:
                             if not lane1_batch_allowed or rel_path not in hermetic_async_set:
@@ -13943,6 +14353,7 @@ def _execute_plan_forked(
                                         nxt = all_items[indices[pos_i + 1]] if pos_i + 1 < n_indices else unit_next
                                         orig_out, orig_err = sys.stdout, sys.stderr
                                         sys.stdout, sys.stderr = devnull_out, devnull_err
+                                        td_skips: list[str] = []
                                         try:
                                             call_outcome, fail_entries = _run_direct_item(
                                                 it=it,
@@ -13968,6 +14379,7 @@ def _execute_plan_forked(
                                                 devnull_out=devnull_out,
                                                 devnull_err=devnull_err,
                                                 junit_log_pass=junit_log_pass,
+                                                td_skip_sink=td_skips,
                                             )
                                         finally:
                                             sys.stdout, sys.stderr = orig_out, orig_err
@@ -13987,6 +14399,10 @@ def _execute_plan_forked(
                                                 prog_batcher.record(skipped=1, file=rel_it)
                                         elif call_outcome == "xfailed":
                                             counts[2] += 1
+                                            if prog_batcher is not None:
+                                                prog_batcher.record(skipped=1, file=rel_it)
+                                        for td_sk_kind in td_skips:
+                                            counts[2 if td_sk_kind == "xfailed" else 1] += 1
                                             if prog_batcher is not None:
                                                 prog_batcher.record(skipped=1, file=rel_it)
                                         for fe in fail_entries:
@@ -14654,13 +15070,15 @@ def _compute_repo_py_manifest(
 
 
 def _has_open_inet_sockets() -> bool:
+    sock_cls = socket.socket
     for obj in gc.get_objects():
-        if isinstance(obj, socket.socket):
-            try:
-                if obj.fileno() >= 0 and obj.family in (socket.AF_INET, socket.AF_INET6):
-                    return True
-            except Exception:
+        try:
+            if not issubclass(type(obj), sock_cls):
                 continue
+            if obj.fileno() >= 0 and obj.family in (socket.AF_INET, socket.AF_INET6):
+                return True
+        except BaseException:
+            continue
     return False
 
 
@@ -15914,7 +16332,7 @@ def _serve_loop(
 
 def serve_daemon(sock_path: str, root_dir: str) -> None:
     t_boot0 = time.perf_counter()
-    root = Path(root_dir).resolve()
+    root = Path(_strip_win_verbatim_path(str(Path(root_dir).resolve())))
     if os.path.exists(sock_path):
         os.unlink(sock_path)
 
@@ -15929,7 +16347,7 @@ def serve_daemon(sock_path: str, root_dir: str) -> None:
 
 def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
     t_boot0 = time.perf_counter()
-    root = Path(root_dir).resolve()
+    root = Path(_strip_win_verbatim_path(str(Path(root_dir).resolve())))
     token = os.environ.pop("RYJIN_RPC_TOKEN")
 
     manifest = _prewarm_deps_only(root)
@@ -15955,7 +16373,7 @@ def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
 def run_cold_cli(root_dir: str, resp_path: str) -> None:
     t0 = time.perf_counter()
     orig_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
-    root = Path(root_dir).resolve()
+    root = Path(_strip_win_verbatim_path(str(Path(root_dir).resolve())))
     req = json.loads(sys.stdin.read())
     cold_sz_mgr: Any = None
     try:
@@ -16120,14 +16538,6 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     else ("cow-fork (heki-isolated)" if requested_backend == "fork-heki" else "cow-fork")
                 )
             )
-            if (
-                not use_spawn
-                and eff_workers_req >= 2
-                and hasattr(os, "fork")
-                and _process_threads_count() == 1
-                and not _torch_cuda_initialized()
-            ):
-                _prewarm_deps_only(root, prewarm_cexts=opts["prewarm_cexts"], build_manifest=False)
             _safe_emit(emit_progress, {"phase": "collecting"})
             plan = _build_session_and_plan(
                 root=root,
@@ -16803,7 +17213,7 @@ class DapDebugServer:
 
 
 def run_dap_cli(addr: str, root_dir: str) -> None:
-    root = Path(root_dir).resolve()
+    root = Path(_strip_win_verbatim_path(str(Path(root_dir).resolve())))
     req_cfg = json.loads(os.environ.get("RYJIN_DAP_REQUEST", "{}"))
     if ":" in addr:
         host, port_s = addr.rsplit(":", 1)

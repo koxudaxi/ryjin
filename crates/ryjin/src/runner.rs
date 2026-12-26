@@ -453,7 +453,22 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["cli_args"] = json!(cfg.extra_cli_args);
     req_payload["log_cli_level"] = json!(cfg.log_cli_level);
     let py_override = cfg.python.as_deref();
-    let prewarm_cexts = prefetch::compute_prewarm_cexts(input.root, py_override);
+    let no_subproc_zygote = cfg.no_subproc_zygote
+        || std::env::var("RYJIN_NO_SUBPROC_ZYGOTE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+    let need_prewarm_cexts = cfg!(unix)
+        && ((dispatched_backend != "spawn" && effective_workers >= 2) || !no_subproc_zygote);
+    let prewarm_cexts = if need_prewarm_cexts {
+        prefetch::compute_prewarm_cexts(input.root, py_override)
+    } else {
+        Vec::new()
+    };
     req_payload["async_io_concurrency"] = json!(async_io_concurrency);
     req_payload["hermetic_async_files"] = json!(audit.hermetic_async_files);
     req_payload["prewarm_cexts"] = json!(prewarm_cexts);
@@ -476,15 +491,6 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     if let Some(ref fp) = dist_info_fp {
         req_payload["dist_info_fingerprint"] = json!(fp);
     }
-    let no_subproc_zygote = cfg.no_subproc_zygote
-        || std::env::var("RYJIN_NO_SUBPROC_ZYGOTE")
-            .ok()
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            });
     req_payload["no_fast_asgi"] = json!(no_fast_asgi);
     req_payload["no_subproc_zygote"] = json!(no_subproc_zygote);
     req_payload["replay_record"] = json!(input.replay_record);
