@@ -525,6 +525,7 @@ def test_two():
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut ready = false;
     while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
         let st = repo.run(&["daemon", "status", "--python", &repo.python]);
         if let Ok(v) = serde_json::from_slice::<Value>(&st.stdout)
             && v["bg_prewarm_ready"].as_bool() == Some(true)
@@ -532,7 +533,6 @@ def test_two():
             ready = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(120));
     }
     assert!(
         ready,
@@ -556,6 +556,34 @@ def test_two():
     assert!(
         sv["bg_prewarm_hits"].as_u64().unwrap_or(0) >= 1,
         "expected bg_prewarm_hits >= 1, got {sv}"
+    );
+
+    // Introducing a process-global hazard skips idle background prewarming.
+    std::thread::sleep(Duration::from_millis(50));
+    repo.write(
+        "tests/test_reg.py",
+        r#"
+import os
+import reg
+
+def test_one():
+    old = os.umask(0o022)
+    os.umask(old)
+    assert reg.alpha() == 2
+"#,
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let st_haz = repo.run(&["daemon", "status", "--python", &repo.python]);
+    let hz: Value = serde_json::from_slice(&st_haz.stdout).unwrap();
+    assert_eq!(
+        hz["bg_prewarm_ready"].as_bool(),
+        Some(false),
+        "expected hazard edit to skip background prewarm, got {hz}"
+    );
+    assert_eq!(
+        hz["bg_prewarm_running"].as_bool(),
+        Some(false),
+        "expected hazard edit not to start background prewarm, got {hz}"
     );
 }
 

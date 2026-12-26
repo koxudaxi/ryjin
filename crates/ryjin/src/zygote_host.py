@@ -2114,6 +2114,23 @@ BUILTIN_SAFE_PLUGINS = {
 }
 
 
+_CONFTEST_HOOK_RE = re.compile(r"(?m)^(?:async\s+)?def\s+pytest_")
+_PROC_GLOBAL_HAZARD_MARKERS = (
+    "os.umask(",
+    "os.chdir(",
+    "monkeypatch.chdir(",
+    "monkeypatch.setenv(",
+    "monkeypatch.delenv(",
+    "os.putenv(",
+    "os.unsetenv(",
+    "tracemalloc",
+    "faulthandler",
+    "pytester",
+    "testdir",
+)
+_ENV_MUTATING_METHODS = frozenset({"update", "pop", "setdefault", "clear", "popitem"})
+
+
 def _repo_has_conftest_hooks(root: Path) -> bool:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
@@ -2125,9 +2142,125 @@ def _repo_has_conftest_hooks(root: Path) -> bool:
                 txt = Path(dirpath, "conftest.py").read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 return True
-            if "def pytest_" in txt:
+            if _CONFTEST_HOOK_RE.search(txt):
                 return True
     return False
+
+
+def _should_prefer_cow_fork(requested_backend: str, has_conftest_hooks: bool) -> bool:
+    return (
+        requested_backend == "auto"
+        and hasattr(os, "fork")
+        and fcntl is not None
+        and _process_threads_count() == 1
+        and has_conftest_hooks
+    )
+
+
+def _file_has_proc_global_hazard(path: str) -> bool:
+    if not path.endswith(".py"):
+        return True
+    try:
+        src = Path(path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True
+    if any(marker in src for marker in _PROC_GLOBAL_HAZARD_MARKERS):
+        return True
+    if "environ" not in src:
+        return False
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return True
+    os_aliases = {"os"}
+    env_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    os_aliases.add(alias.asname or "os")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+            for alias in node.names:
+                if alias.name == "environ":
+                    env_aliases.add(alias.asname or "environ")
+
+    def _is_env_expr(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in env_aliases
+        if isinstance(expr, ast.Attribute) and expr.attr == "environ":
+            return isinstance(expr.value, ast.Name) and expr.value.id in os_aliases
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if _is_env_expr(node.value):
+                return True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in _ENV_MUTATING_METHODS and _is_env_expr(node.func.value):
+                return True
+    return False
+
+
+def _make_sessionfinish_failure(exc: Any) -> dict[str, Any]:
+    exc_type = type(exc).__name__ if isinstance(exc, BaseException) else "SessionFinishError"
+    return {
+        "node_id": "<sessionfinish>",
+        "duration_ms": 0.0,
+        "stage": "teardown",
+        "exc_type": exc_type,
+        "hit_project_code": False,
+        "longrepr": str(exc),
+    }
+
+
+def _build_collection_error_response(
+    backend_label: str,
+    raw_failures: list[Any],
+    collect_ms: float,
+    root_real: str,
+    llm: bool = False,
+    llm_full_tb: bool = False,
+    include_snapshot_updates: bool = True,
+    include_phase_durations: bool = False,
+) -> dict[str, Any]:
+    formatted = _format_collection_failures(
+        raw_failures,
+        collect_ms,
+        root_real,
+        llm=llm,
+        llm_full_tb=llm_full_tb,
+    )
+    resp: dict[str, Any] = {
+        "ok": True,
+        "collection_error": True,
+        "backend_used": backend_label,
+        "workers_used": 1,
+        "passed": 0,
+        "failed": max(1, len(formatted)),
+        "skipped": 0,
+        "failures": formatted,
+        "probes": [],
+        "cov_files_hit": 0,
+        "cov_lines_hit": 0,
+        "cov_file_lines": {},
+        "dyn_reach": {},
+        "file_durations_ms": {},
+        "reruns": 0,
+        "flaky": 0,
+        "test_cases": [],
+        "collect_ms": collect_ms,
+        "exec_ms": 0.0,
+        "sym_cases": 0,
+        "direct_cases": 0,
+        "maxfail_reached": False,
+        "cleared_lastfailed": [],
+    }
+    if include_snapshot_updates:
+        resp["snapshot_updates"] = []
+    if include_phase_durations:
+        resp["phase_durations"] = []
+        resp["hidden_durations"] = 0
+    return resp
 
 
 def _configure_sys_path(root: Path) -> None:
@@ -5106,14 +5239,7 @@ def _execute_shard_in_current_subinterp(
             except (KeyboardInterrupt, SystemExit):
                 raise
             except BaseException as _sf_exc:
-                failures.append({
-                    "node_id": "<sessionfinish>",
-                    "duration_ms": 0.0,
-                    "stage": "teardown",
-                    "exc_type": type(_sf_exc).__name__,
-                    "hit_project_code": False,
-                    "longrepr": str(_sf_exc),
-                })
+                failures.append(_make_sessionfinish_failure(_sf_exc))
             finally:
                 cfg._ensure_unconfigure()
 
@@ -5454,37 +5580,15 @@ class SubInterpreterPlanPool:
                         it.close()
                     except Exception:
                         pass
-                return None, {
-                    "ok": True,
-                    "collection_error": True,
-                    "backend_used": "pep734-subinterp",
-                    "workers_used": 1,
-                    "passed": 0,
-                    "failed": 1,
-                    "skipped": 0,
-                    "failures": _format_collection_failures(
-                        list(meta0.get("collect_failures") or ()),
-                        float(meta0["collect_ms"]),
-                        os.path.realpath(str(root)),
-                        llm=False,
-                        llm_full_tb=False,
-                    ),
-                    "probes": [],
-                    "cov_files_hit": 0,
-                    "cov_lines_hit": 0,
-                    "cov_file_lines": {},
-                    "dyn_reach": {},
-                    "file_durations_ms": {},
-                    "reruns": 0,
-                    "flaky": 0,
-                    "test_cases": [],
-                    "collect_ms": meta0["collect_ms"],
-                    "exec_ms": 0.0,
-                    "sym_cases": 0,
-                    "direct_cases": 0,
-                    "maxfail_reached": False,
-                    "cleared_lastfailed": [],
-                }, None
+                return None, _build_collection_error_response(
+                    backend_label="pep734-subinterp",
+                    raw_failures=list(meta0.get("collect_failures") or ()),
+                    collect_ms=float(meta0["collect_ms"]),
+                    root_real=os.path.realpath(str(root)),
+                    llm=False,
+                    llm_full_tb=False,
+                    include_snapshot_updates=False,
+                ), None
 
             n_units = int(meta0["n_units"])
             has_pinned_w0 = bool(meta0["has_pinned_w0"])
@@ -5800,14 +5904,11 @@ class SubInterpreterPlanPool:
                         iw.exec(_SUBINTERP_FINALIZE_SNIPPET)
                         fmeta = json.loads(fin_q.get())
                         if not fmeta.get("ok", True):
-                            all_failures.append({
-                                "node_id": "<sessionfinish>",
-                                "duration_ms": 0.0,
-                                "stage": "teardown",
-                                "exc_type": "SessionFinishError",
-                                "hit_project_code": False,
-                                "longrepr": fmeta.get("error", "pytest_sessionfinish failed"),
-                            })
+                            all_failures.append(
+                                _make_sessionfinish_failure(
+                                    fmeta.get("error", "pytest_sessionfinish failed")
+                                )
+                            )
 
                 spool_env.merge_into(merged_cov, merged_dyn_reach)
         finally:
@@ -5931,38 +6032,14 @@ def _execute_plan_spawned(
             cfg.pluginmanager.unregister(tr)
         cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1)
         cfg._ensure_unconfigure()
-        return {
-            "ok": True,
-            "collection_error": True,
-            "backend_used": backend_label,
-            "workers_used": 1,
-            "passed": 0,
-            "failed": 1,
-            "skipped": 0,
-            "failures": _format_collection_failures(
-                list(plan.get("collect_failures") or ()),
-                float(plan["collect_ms"]),
-                root_real,
-                llm=bool(opts.get("llm", False)),
-                llm_full_tb=bool(opts.get("llm_full_tb", False)),
-            ),
-            "probes": [],
-            "snapshot_updates": [],
-            "cov_files_hit": 0,
-            "cov_lines_hit": 0,
-            "cov_file_lines": {},
-            "dyn_reach": {},
-            "file_durations_ms": {},
-            "reruns": 0,
-            "flaky": 0,
-            "test_cases": [],
-            "collect_ms": plan["collect_ms"],
-            "exec_ms": 0.0,
-            "sym_cases": 0,
-            "direct_cases": 0,
-            "maxfail_reached": False,
-            "cleared_lastfailed": [],
-        }
+        return _build_collection_error_response(
+            backend_label=backend_label,
+            raw_failures=list(plan.get("collect_failures") or ()),
+            collect_ms=float(plan["collect_ms"]),
+            root_real=root_real,
+            llm=bool(opts.get("llm", False)),
+            llm_full_tb=bool(opts.get("llm_full_tb", False)),
+        )
 
     cfg = plan["cfg"]
     sess = plan["sess"]
@@ -6568,11 +6645,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as _sf_exc:
-            part["failures"].append({
-                "node_id": "<sessionfinish>",
-                "duration_ms": 0.0,
-                "longrepr": str(_sf_exc),
-            })
+            part["failures"].append(_make_sessionfinish_failure(_sf_exc))
         finally:
             try:
                 plan["cfg"]._ensure_unconfigure()
@@ -6634,40 +6707,15 @@ def _execute_plan_forked(
             cfg.pluginmanager.unregister(tr)
         cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1)
         cfg._ensure_unconfigure()
-        return {
-            "ok": True,
-            "collection_error": True,
-            "backend_used": backend_label,
-            "workers_used": 1,
-            "passed": 0,
-            "failed": 1,
-            "skipped": 0,
-            "failures": _format_collection_failures(
-                list(plan.get("collect_failures") or ()),
-                float(plan["collect_ms"]),
-                root_real,
-                llm=llm,
-                llm_full_tb=llm_full_tb,
-            ),
-            "probes": [],
-            "snapshot_updates": [],
-            "cov_files_hit": 0,
-            "cov_lines_hit": 0,
-            "cov_file_lines": {},
-            "dyn_reach": {},
-            "file_durations_ms": {},
-            "reruns": 0,
-            "flaky": 0,
-            "test_cases": [],
-            "collect_ms": plan["collect_ms"],
-            "exec_ms": 0.0,
-            "sym_cases": 0,
-            "direct_cases": 0,
-            "maxfail_reached": False,
-            "cleared_lastfailed": [],
-            "phase_durations": [],
-            "hidden_durations": 0,
-        }
+        return _build_collection_error_response(
+            backend_label=backend_label,
+            raw_failures=list(plan.get("collect_failures") or ()),
+            collect_ms=float(plan["collect_ms"]),
+            root_real=root_real,
+            llm=llm,
+            llm_full_tb=llm_full_tb,
+            include_phase_durations=True,
+        )
 
     from _pytest.outcomes import Skipped, XFailed
     from _pytest.python import Class
@@ -7449,14 +7497,7 @@ def _execute_plan_forked(
                                 except (KeyboardInterrupt, SystemExit):
                                     raise
                                 except BaseException as _sf_exc:
-                                    failures.append({
-                                        "node_id": "<sessionfinish>",
-                                        "duration_ms": 0.0,
-                                        "stage": "teardown",
-                                        "exc_type": type(_sf_exc).__name__,
-                                        "hit_project_code": False,
-                                        "longrepr": str(_sf_exc),
-                                    })
+                                    failures.append(_make_sessionfinish_failure(_sf_exc))
                                 finally:
                                     try:
                                         cfg._ensure_unconfigure()
@@ -7468,14 +7509,7 @@ def _execute_plan_forked(
                             except (KeyboardInterrupt, SystemExit):
                                 raise
                             except BaseException as _sf_exc:
-                                failures.append({
-                                    "node_id": "<sessionfinish>",
-                                    "duration_ms": 0.0,
-                                    "stage": "teardown",
-                                    "exc_type": type(_sf_exc).__name__,
-                                    "hit_project_code": False,
-                                    "longrepr": str(_sf_exc),
-                                })
+                                failures.append(_make_sessionfinish_failure(_sf_exc))
                             finally:
                                 cfg._ensure_unconfigure()
                         child_snap_updates = snap_mod._drain_records() if snap_mod is not None else []
@@ -7997,6 +8031,7 @@ def _serve_loop(
     manifest_gen = 0
     last_pep734_opts: dict[str, Any] | None = None
     last_pep734_key: tuple[Any, ...] | None = None
+    conftest_hooks_cache: list[tuple[int, bool] | None] = [None]
     bg_lock = threading.Lock()
     bg_state: dict[str, Any] = {
         "thread": None,
@@ -8007,19 +8042,22 @@ def _serve_loop(
         "hits": 0,
     }
 
-    def _harvest_bg_prewarm(
-        expected_gen: int | None = None,
-        expected_key: tuple[Any, ...] | None = None,
-        install_if_match: bool = True,
-    ) -> None:
+    def _get_conftest_hooks() -> bool:
+        cached = conftest_hooks_cache[0]
+        if cached is not None and cached[0] == manifest_gen:
+            return cached[1]
+        val = _repo_has_conftest_hooks(root)
+        conftest_hooks_cache[0] = (manifest_gen, val)
+        return val
+
+    def _pop_bg_prewarm(cancel_if_running: bool = False) -> tuple[int, tuple[Any, ...] | None, SubInterpreterPlanPool | None]:
         with bg_lock:
             th = bg_state["thread"]
             cancel = bg_state["cancel"]
-            if cancel is not None and not install_if_match:
+            if cancel is not None and cancel_if_running:
                 cancel.set()
         if th is not None:
             th.join()
-        stale_pool: SubInterpreterPlanPool | None = None
         with bg_lock:
             pool = bg_state["pool"]
             p_gen = bg_state["gen"]
@@ -8029,20 +8067,38 @@ def _serve_loop(
             bg_state["pool"] = None
             bg_state["gen"] = -1
             bg_state["key"] = None
-            if pool is not None:
-                if (
-                    install_if_match
-                    and p_gen == expected_gen
-                    and p_key == expected_key
-                    and expected_key is not None
-                    and expected_key not in subinterp_pools
-                ):
-                    subinterp_pools[p_key] = pool
-                    bg_state["hits"] += 1
-                else:
-                    stale_pool = pool
-        if stale_pool is not None:
-            stale_pool.close()
+        return p_gen, p_key, pool
+
+    def _harvest_bg_prewarm(
+        expected_gen: int | None = None,
+        expected_key: tuple[Any, ...] | None = None,
+        install_if_match: bool = True,
+    ) -> None:
+        p_gen, p_key, pool = _pop_bg_prewarm(cancel_if_running=not install_if_match)
+        _install_or_close_bg_pool(p_gen, p_key, pool, expected_gen, expected_key, install_if_match)
+
+    def _install_or_close_bg_pool(
+        p_gen: int,
+        p_key: tuple[Any, ...] | None,
+        pool: SubInterpreterPlanPool | None,
+        expected_gen: int | None,
+        expected_key: tuple[Any, ...] | None,
+        install_if_match: bool,
+    ) -> None:
+        if pool is None:
+            return
+        if (
+            install_if_match
+            and p_gen == expected_gen
+            and p_key == expected_key
+            and expected_key is not None
+            and expected_key not in subinterp_pools
+        ):
+            subinterp_pools[p_key] = pool
+            with bg_lock:
+                bg_state["hits"] += 1
+        else:
+            pool.close()
 
     def _start_bg_prewarm(my_gen: int, my_key: tuple[Any, ...], spec_opts: dict[str, Any]) -> None:
         if daemon_pep734_cext_incompatible or not _should_attempt_pep734(spec_opts["requested_backend"]):
@@ -8141,46 +8197,56 @@ def _serve_loop(
     srv.settimeout(0.2)
     last_idle_check = time.monotonic()
 
+    def _maybe_check_idle_edits(min_interval: float) -> None:
+        nonlocal manifest, manifest_gen, last_pep734_opts, last_idle_check
+        now = time.monotonic()
+        if (
+            last_pep734_opts is None
+            or last_pep734_key is None
+            or daemon_pep734_cext_incompatible
+            or (now - last_idle_check) < min_interval
+        ):
+            return
+        last_idle_check = now
+        try:
+            idle_manifest = _compute_repo_py_manifest(
+                root, override_ini=last_pep734_opts["override_ini"]
+            )
+            idle_changed = (
+                {fp for fp, st in idle_manifest.items() if manifest.get(fp) != st}
+                | (set(manifest.keys()) - set(idle_manifest.keys()))
+            )
+            if not idle_changed:
+                return
+            _harvest_bg_prewarm(install_if_match=False)
+            _evict_all_first_party_modules(root)
+            plan_cache.clear()
+            _close_all_subinterp_pools()
+            pep734_incompatible_keys.clear()
+            changed_rels = {
+                os.path.relpath(fp, str(root)).replace("\\", "/")
+                for fp in idle_changed
+            }
+            manifest = idle_manifest
+            manifest_gen += 1
+            safe_opts = dict(last_pep734_opts)
+            safe_opts["zero_assert"] = [
+                z for z in safe_opts["zero_assert"] if z not in changed_rels
+            ]
+            last_pep734_opts = safe_opts
+            if _should_prefer_cow_fork(safe_opts["requested_backend"], _get_conftest_hooks()):
+                return
+            if any(_file_has_proc_global_hazard(fp) for fp in idle_changed):
+                return
+            _start_bg_prewarm(manifest_gen, last_pep734_key, safe_opts)
+        except Exception:
+            pass
+
     while True:
         try:
             conn, _ = srv.accept()
         except socket.timeout:
-            now = time.monotonic()
-            if (
-                last_pep734_opts is not None
-                and last_pep734_key is not None
-                and not daemon_pep734_cext_incompatible
-                and (now - last_idle_check) >= 0.25
-            ):
-                last_idle_check = now
-                try:
-                    idle_manifest = _compute_repo_py_manifest(
-                        root, override_ini=last_pep734_opts["override_ini"]
-                    )
-                    idle_changed = (
-                        {fp for fp, st in idle_manifest.items() if manifest.get(fp) != st}
-                        | (set(manifest.keys()) - set(idle_manifest.keys()))
-                    )
-                    if idle_changed:
-                        _harvest_bg_prewarm(install_if_match=False)
-                        _evict_all_first_party_modules(root)
-                        plan_cache.clear()
-                        _close_all_subinterp_pools()
-                        pep734_incompatible_keys.clear()
-                        changed_rels = {
-                            os.path.relpath(fp, str(root)).replace("\\", "/")
-                            for fp in idle_changed
-                        }
-                        manifest = idle_manifest
-                        manifest_gen += 1
-                        safe_opts = dict(last_pep734_opts)
-                        safe_opts["zero_assert"] = [
-                            z for z in safe_opts["zero_assert"] if z not in changed_rels
-                        ]
-                        last_pep734_opts = safe_opts
-                        _start_bg_prewarm(manifest_gen, last_pep734_key, safe_opts)
-                except Exception:
-                    pass
+            _maybe_check_idle_edits(0.25)
             continue
         with conn:
             try:
@@ -8200,6 +8266,7 @@ def _serve_loop(
                     continue
             cmd = req.get("cmd")
             if cmd == "status":
+                _maybe_check_idle_edits(0.15)
                 with bg_lock:
                     bg_ready = bg_state["pool"] is not None
                     bg_hits = int(bg_state["hits"])
@@ -8304,26 +8371,21 @@ def _serve_loop(
                         tuple(opts["lf_nodeids"]),
                         opts["has_async_tests"],
                         opts["capture_durations"],
-                        opts["requested_backend"] == "spawn",
+                        opts["requested_backend"],
                     )
-                    # Always join any background prewarm thread before checking thread count or forking.
-                    _harvest_bg_prewarm(
-                        expected_gen=manifest_gen,
-                        expected_key=cache_key,
-                        install_if_match=True,
-                    )
-                    prefer_cow_fork = (
-                        opts["requested_backend"] == "auto"
-                        and hasattr(os, "fork")
-                        and fcntl is not None
-                        and _process_threads_count() == 1
-                        and _repo_has_conftest_hooks(root)
+                    # Join any background prewarm thread before checking thread count or forking.
+                    p_gen, p_key, bg_pool = _pop_bg_prewarm(cancel_if_running=False)
+                    prefer_cow_fork = _should_prefer_cow_fork(
+                        opts["requested_backend"], _get_conftest_hooks()
                     )
                     use_pep734 = (
                         not prefer_cow_fork
                         and not daemon_pep734_cext_incompatible
                         and _should_attempt_pep734(opts["requested_backend"])
                         and cache_key not in pep734_incompatible_keys
+                    )
+                    _install_or_close_bg_pool(
+                        p_gen, p_key, bg_pool, manifest_gen, cache_key, use_pep734
                     )
 
                     res: dict[str, Any] | None = None
@@ -8648,12 +8710,8 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
         res: dict[str, Any] | None = None
         fallback_reason: str | None = None
 
-        prefer_cow_fork = (
-            opts["requested_backend"] == "auto"
-            and hasattr(os, "fork")
-            and fcntl is not None
-            and _process_threads_count() == 1
-            and _repo_has_conftest_hooks(root)
+        prefer_cow_fork = _should_prefer_cow_fork(
+            opts["requested_backend"], _repo_has_conftest_hooks(root)
         )
         if not prefer_cow_fork and _should_attempt_pep734(opts["requested_backend"]):
             _safe_emit(emit_progress, {"phase": "collecting"})
