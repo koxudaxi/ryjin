@@ -316,6 +316,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
 name = "globset"
 version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -343,6 +349,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "heki_ast"
 version = "0.39.0"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.40.0#09e6808f23dc927e841d47f90a5ff050b1613346"
 dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
@@ -355,23 +362,24 @@ dependencies = [
 [[package]]
 name = "heki_env"
 version = "0.39.0"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.40.0#09e6808f23dc927e841d47f90a5ff050b1613346"
 dependencies = [
+ "blake3",
+ "glob",
  "globset",
- "regex-syntax",
+ "ignore",
  "rustc-hash",
- "schemars",
  "serde",
- "serde_json",
- "strsim",
  "thiserror",
  "toml",
- "toml_edit",
 ]
 
 [[package]]
 name = "heki_semantic"
 version = "0.39.0"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.40.0#09e6808f23dc927e841d47f90a5ff050b1613346"
 dependencies = [
+ "blake3",
  "heki_ast",
  "heki_env",
  "rustc-hash",
@@ -1036,18 +1044,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml_edit"
-version = "0.25.22+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
-dependencies = [
- "indexmap",
- "toml_datetime",
- "toml_parser",
- "winnow",
-]
-
-[[package]]
 name = "toml_parser"
 version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1155,9 +1151,6 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "xxhash-rust"

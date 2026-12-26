@@ -1,28 +1,17 @@
 [workspace]
-members = [
-    "crates/ryjin",
-    "crates/heki_ast",
-    "crates/heki_env",
-    "crates/heki_semantic",
-]
+members = ["crates/ryjin"]
 resolver = "2"
 
 [workspace.package]
-version = "0.39.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 
 [workspace.dependencies]
-# Vendored lightweight crates from koxudaxi/heki (keep 0.39.0 so heki_env's `>=0.2` schema test passes)
-heki_ast = { path = "crates/heki_ast", version = "0.39.0" }
-heki_env = { path = "crates/heki_env", version = "0.39.0" }
-heki_semantic = { path = "crates/heki_semantic", version = "0.39.0" }
-
-# Frontend parser (STRICTLY isolated to heki_ast)
-ruff_python_parser = { git = "https://github.com/astral-sh/ruff", tag = "0.17.8" }
-ruff_python_ast = { git = "https://github.com/astral-sh/ruff", tag = "0.17.8" }
-ruff_text_size = { git = "https://github.com/astral-sh/ruff", tag = "0.17.8" }
+heki_ast = { git = "https://github.com/koxudaxi/heki", tag = "v0.40.0" }
+heki_env = { git = "https://github.com/koxudaxi/heki", tag = "v0.40.0", default-features = false }
+heki_semantic = { git = "https://github.com/koxudaxi/heki", tag = "v0.40.0" }
 
 anyhow = "1.0"
 blake3 = "1.5"
@@ -31,15 +20,10 @@ globset = "0.4"
 ignore = "0.4"
 notify = "9"
 rayon = "1.10"
-regex-syntax = "0.8"
 rustc-hash = "2.1"
-schemars = "1.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
-strsim = "0.11"
-thiserror = "2.0"
 toml = "1.2"
-toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

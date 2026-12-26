@@ -29,75 +29,9 @@ pub struct ActivePytestSettings {
     pub allow_pytest9: bool,
 }
 
-/// Split a shell-like option string following POSIX `shlex.split(..., posix=True)` rules,
-/// preserving backslash-escaped spaces (`\ `) and quoted tokens.
+/// Split a shell-like option string using `heki_env::pytest_settings::shell_words`.
 pub fn split_shlex_words(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Some('"') => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    match chars.peek().copied() {
-                        Some(next @ ('"' | '\\' | '$' | '`')) => {
-                            chars.next();
-                            cur.push(next);
-                        }
-                        Some('\n') => {
-                            chars.next();
-                        }
-                        _ => cur.push('\\'),
-                    }
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Some(_) => unreachable!(),
-            None => match ch {
-                '\'' | '"' => {
-                    in_token = true;
-                    quote = Some(ch);
-                }
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        if next != '\n' {
-                            in_token = true;
-                            cur.push(next);
-                        }
-                    } else {
-                        in_token = true;
-                        cur.push('\\');
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if in_token {
-                        out.push(std::mem::take(&mut cur));
-                        in_token = false;
-                    }
-                }
-                c => {
-                    in_token = true;
-                    cur.push(c);
-                }
-            },
-        }
-    }
-    if in_token {
-        out.push(cur);
-    }
-    out
+    heki_env::pytest_settings::shell_words(s)
 }
 
 fn split_words(raw: &str) -> Vec<String> {
@@ -746,6 +680,8 @@ fn resolve_active_settings_inner(
     let effective_config_file: Option<PathBuf> =
         config_file.map(Path::to_path_buf).or(env_cfg_file);
 
+    let heki_settings =
+        heki_env::pytest_settings::resolve_pytest_settings(root, effective_config_file.as_deref());
     let mut invalid_explicit_config: Option<String> = None;
     let (active_config_path, table, cfg_rootdir) = if let Some(ref cf) = effective_config_file {
         let joined = if cf.is_absolute() {
@@ -760,12 +696,20 @@ fn resolve_active_settings_inner(
                 full.display()
             ));
         }
-        let rootdir = full.parent().unwrap_or(root).to_path_buf();
         let tbl = lastfailed::read_explicit_cfg_table_mode(root, &full, allow_pytest9);
-        (Some(full), tbl, rootdir)
-    } else {
-        let (path, tbl) = lastfailed::read_active_cfg_path_and_table_mode(root, allow_pytest9);
+        (Some(full), tbl, heki_settings.rootdir.clone())
+    } else if !allow_pytest9
+        && heki_settings.format == Some(heki_env::pytest_settings::PytestFormat::Toml)
+    {
+        let (path, tbl) = lastfailed::read_active_cfg_path_and_table_mode(root, false);
         (path, tbl, root.to_path_buf())
+    } else {
+        let tbl = lastfailed::read_active_cfg_path_and_table_mode(root, allow_pytest9).1;
+        (
+            heki_settings.config_path.clone(),
+            tbl,
+            heki_settings.rootdir.clone(),
+        )
     };
 
     let ov_addopts = cli_override_ini
@@ -777,17 +721,23 @@ fn resolve_active_settings_inner(
         .map(|(_, v)| split_words(v));
 
     let cfg_addopts_toks = ov_addopts.unwrap_or_else(|| {
-        table
-            .as_ref()
-            .and_then(|t| t.get("addopts"))
-            .map(|v| match v.as_array() {
-                Some(a) => a
-                    .iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect(),
-                None => v.as_str().map(split_words).unwrap_or_default(),
-            })
-            .unwrap_or_default()
+        if allow_pytest9
+            || heki_settings.format != Some(heki_env::pytest_settings::PytestFormat::Toml)
+        {
+            heki_settings.addopts()
+        } else {
+            table
+                .as_ref()
+                .and_then(|t| t.get("addopts"))
+                .map(|v| match v.as_array() {
+                    Some(a) => a
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect(),
+                    None => v.as_str().map(split_words).unwrap_or_default(),
+                })
+                .unwrap_or_default()
+        }
     });
     let cfg_addopts_ov = extract_override_inis(&cfg_addopts_toks);
 
@@ -820,47 +770,77 @@ fn resolve_active_settings_inner(
         None => cfg_rootdir,
     };
 
-    let python_files = effective_ini_list(
-        table.as_ref(),
-        &cfg_addopts_ov,
-        &env_ov,
-        cli_override_ini,
-        "python_files",
-    )
-    .filter(|v| !v.is_empty())
-    .or_else(|| {
-        table
-            .as_ref()
-            .and_then(|t| read_table_string_list(t, "python_files"))
-    })
-    .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
+    let use_heki_settings = allow_pytest9
+        || heki_settings.format != Some(heki_env::pytest_settings::PytestFormat::Toml);
+    let effective_heki = if use_heki_settings {
+        let mut all_ov: Vec<&str> = Vec::new();
+        for ov in cfg_addopts_ov.iter().chain(&env_ov).chain(cli_override_ini) {
+            all_ov.push(ov.as_str());
+        }
+        heki_settings.clone().with_overrides(all_ov).ok()
+    } else {
+        None
+    };
 
-    let norecursedirs_patterns = effective_ini_list(
-        table.as_ref(),
-        &cfg_addopts_ov,
-        &env_ov,
-        cli_override_ini,
-        "norecursedirs",
-    )
-    .filter(|v| !v.is_empty())
-    .unwrap_or_else(|| {
-        [
-            ".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-    });
+    let python_files = effective_heki
+        .as_ref()
+        .and_then(|s| s.python_files())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            effective_ini_list(
+                table.as_ref(),
+                &cfg_addopts_ov,
+                &env_ov,
+                cli_override_ini,
+                "python_files",
+            )
+            .filter(|v| !v.is_empty())
+        })
+        .or_else(|| {
+            table
+                .as_ref()
+                .and_then(|t| read_table_string_list(t, "python_files"))
+        })
+        .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
+
+    let norecursedirs_patterns = effective_heki
+        .as_ref()
+        .and_then(|s| s.norecursedirs())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            effective_ini_list(
+                table.as_ref(),
+                &cfg_addopts_ov,
+                &env_ov,
+                cli_override_ini,
+                "norecursedirs",
+            )
+            .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| {
+            [
+                ".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        });
     let norecursedirs = crate::collector::build_norecursedirs_globset(&norecursedirs_patterns);
 
-    let raw_testpaths = effective_ini_list(
-        table.as_ref(),
-        &cfg_addopts_ov,
-        &env_ov,
-        cli_override_ini,
-        "testpaths",
-    )
-    .filter(|v| !v.is_empty());
+    let raw_testpaths = effective_heki
+        .as_ref()
+        .map(|s| s.testpaths())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            effective_ini_list(
+                table.as_ref(),
+                &cfg_addopts_ov,
+                &env_ov,
+                cli_override_ini,
+                "testpaths",
+            )
+            .filter(|v| !v.is_empty())
+        });
     // Match pytest `Config._decide_args`: apply `testpaths` only when invocation dir == rootdir.
     let testpaths = if same_dir(root, &effective_rootdir) {
         raw_testpaths.and_then(|entries| expand_testpaths_for_root(root, &entries))

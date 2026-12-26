@@ -24,6 +24,7 @@ def _copy_checkout(tmp_path: Path) -> Path:
     (checkout / "crates" / "ryjin").mkdir(parents=True)
     (checkout / "python" / "ryjin").mkdir(parents=True)
     for rel in (
+        "Cargo.toml",
         "crates/ryjin/Cargo.toml",
         "pyproject.toml",
         "Cargo.lock",
@@ -49,7 +50,7 @@ def test_updates_ryjin_manifests_and_preserves_heki_crates(tmp_path: Path, capsy
         elif pkg["name"] == "ryjin" and "source" not in pkg:
             assert pkg["version"] == "99.0.0"
     assert (checkout / "CHANGELOG.md").read_text(encoding="utf-8") == before_changelog
-    assert "wrote Cargo.toml, pyproject.toml, Cargo.lock, __init__.py." in capsys.readouterr().out
+    assert "wrote Cargo.toml, Cargo.toml, pyproject.toml, Cargo.lock, __init__.py." in capsys.readouterr().out
 
 
 def test_dates_changelog_and_is_idempotent(tmp_path: Path, capsys) -> None:

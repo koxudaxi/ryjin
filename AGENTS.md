@@ -11,10 +11,12 @@ change in this repository keeps the rules and invariants below.
 1. **Rust safety & dependency boundaries**:
    - `unsafe_code = "forbid"` across the entire Cargo workspace.
    - `crates/ryjin` never depends on `heki_effect`.
-   - Only `crates/heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or
+   - Only `heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or
      `ruff_text_size`.
-   - Keep vendored `heki_*` crates at workspace version `0.39.0` while `crates/ryjin`,
-     `pyproject.toml`, and `python/ryjin/__init__.py` carry the `ryjin` release version (`0.3.0`).
+   - Consume `heki_ast`, `heki_env` (`default-features = false`), and `heki_semantic` directly
+     from `https://github.com/koxudaxi/heki` at tag `v0.40.0` (never vendor `crates/heki_*`), and
+     keep root `Cargo.toml`, `crates/ryjin`, `pyproject.toml`, and `python/ryjin/__init__.py` on
+     the `ryjin` release version (`0.3.0`).
    - Keep new `.rs` source files under `crates/ryjin/src/` modular and at or below 1,200 lines.
 2. **Preserve `.venv/bin/python` symlinks**:
    - Never call `Path::canonicalize()` on a Python interpreter path in `daemon.rs`, `dev.rs`, or
