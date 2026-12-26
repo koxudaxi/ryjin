@@ -225,3 +225,51 @@ def test_runner_shlex_splitting(tmp_path: Path) -> None:
     )
     assert runner.run_ryjin(sys.executable, f'{script} --cold -k "fast and not slow" -n 2') == 0
     assert out_file.read_text(encoding="utf-8") == '["--cold", "-k", "fast and not slow", "-n", "2"]'
+
+    assert (
+        runner.run_ryjin(
+            sys.executable,
+            f'{script} tests\\test_app.py -k "foo bar"',
+            runner_os="Windows",
+        )
+        == 0
+    )
+    assert out_file.read_text(encoding="utf-8") == '["tests\\\\test_app.py", "-k", "foo bar"]'
+
+
+def test_installer_requires_github_release_sha256_and_https_redirects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installer = _load_python_heredoc(0)
+    wheel_name = "ryjin-0.3.0-py3-none-manylinux_2_28_x86_64.whl"
+
+    def fake_get_json(_url: str, _headers: dict | None = None) -> dict:
+        return {
+            "assets": [
+                {
+                    "name": wheel_name,
+                    "browser_download_url": f"https://github.com/koxudaxi/ryjin/releases/download/v0.3.0/{wheel_name}",
+                    "digest": "",
+                }
+            ]
+        }
+
+    def fake_download(_url: str, dest: Path, _headers: dict | None = None) -> None:
+        dest.write_bytes(b"placeholder")
+
+    monkeypatch.setattr(installer, "_http_get_json", fake_get_json)
+    monkeypatch.setattr(installer, "_download_file", fake_download)
+    with pytest.raises(ValueError, match="missing sha256 digest"):
+        installer._download_from_github_release("0.3.0", "Linux", "X64", "", tmp_path)
+    assert not (tmp_path / wheel_name).exists()
+
+    handler = installer._HttpsOnlyRedirectHandler()
+    req = installer.urllib.request.Request("https://example.com/start")
+    with pytest.raises(ValueError, match="non-HTTPS redirect"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/wheel.whl")
+    redirected = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://objects.githubusercontent.com/wheel.whl"
+    )
+    assert redirected is not None
+    assert redirected.full_url == "https://objects.githubusercontent.com/wheel.whl"
