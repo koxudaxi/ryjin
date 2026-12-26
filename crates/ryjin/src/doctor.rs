@@ -372,12 +372,160 @@ pub struct DoctorCompatReport {
     pub pytest_version: Option<String>,
     pub plugins: Vec<PluginCompatEntry>,
     pub single_phase_c_extensions: Vec<String>,
+    pub custom_runtest_hooks: Vec<String>,
+    pub unsupported_cov_plugins: Vec<String>,
     pub active_config_path: Option<String>,
     pub active_addopts: Vec<String>,
     pub coverage_config: CovCompatInfo,
     pub recommended_backend: String,
     pub migration_safe: bool,
     pub warnings: Vec<String>,
+}
+
+const CONFTEST_RUNTEST_HOOKS: &[&str] = &[
+    "pytest_runtest_protocol",
+    "pytest_runtest_call",
+    "pytest_runtest_setup",
+];
+
+fn find_custom_conftest_runtest_hooks(root: &Path) -> Vec<String> {
+    let files = discover_all_project_python_files(root);
+    let mut found = Vec::new();
+    for path in files {
+        if path.file_name().and_then(|n| n.to_str()) != Some("conftest.py") {
+            continue;
+        }
+        let Ok(src) = read_source(&path) else {
+            continue;
+        };
+        let Ok(parsed) = parse_module(&src) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for stmt in parsed.suite() {
+            if let Stmt::FunctionDef(f) = stmt {
+                let name = f.name.as_str();
+                if CONFTEST_RUNTEST_HOOKS.contains(&name) {
+                    found.push(format!("{rel}:{name}"));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn parse_ini_cov_run_plugins(txt: &str, run_sections: &[&str]) -> Vec<String> {
+    let mut plugins = Vec::new();
+    let mut section = String::new();
+    let mut lines = txt.lines().peekable();
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(h) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = h.trim().to_ascii_lowercase();
+            continue;
+        }
+        if !run_sections.contains(&section.as_str()) {
+            continue;
+        }
+        let sep_pos = match (t.find('='), t.find(':')) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(pos) = sep_pos else {
+            continue;
+        };
+        let key = t[..pos].trim().to_ascii_lowercase();
+        if key != "plugins" {
+            continue;
+        }
+        let mut val = t[pos + 1..].trim().to_string();
+        while let Some(next_line) = lines.peek() {
+            let nt = next_line.trim();
+            if nt.is_empty() || nt.starts_with(['#', ';']) {
+                lines.next();
+                continue;
+            }
+            if next_line.starts_with([' ', '\t']) {
+                lines.next();
+                if !val.is_empty() {
+                    val.push('\n');
+                }
+                val.push_str(nt);
+            } else {
+                break;
+            }
+        }
+        for item in val.split([',', '\n']) {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                plugins.push(trimmed.to_string());
+            }
+        }
+    }
+    plugins
+}
+
+fn discover_coverage_run_plugins(root: &Path) -> Vec<String> {
+    let covrc = root.join(".coveragerc");
+    if covrc.is_file()
+        && let Ok(txt) = std::fs::read_to_string(&covrc)
+    {
+        return parse_ini_cov_run_plugins(&txt, &["run", "coverage:run"]);
+    }
+    for ini_name in ["setup.cfg", "tox.ini"] {
+        let p = root.join(ini_name);
+        if p.is_file()
+            && let Ok(txt) = std::fs::read_to_string(&p)
+        {
+            let has_cov = txt.lines().any(|line| {
+                let t = line.trim();
+                t.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .is_some_and(|hdr| hdr.trim().to_ascii_lowercase().starts_with("coverage:"))
+            });
+            if has_cov {
+                return parse_ini_cov_run_plugins(&txt, &["coverage:run"]);
+            }
+        }
+    }
+    let pyproject = root.join("pyproject.toml");
+    if pyproject.is_file()
+        && let Ok(txt) = std::fs::read_to_string(&pyproject)
+        && let Ok(doc) = toml::from_str::<toml::Value>(&txt)
+        && let Some(val) = doc
+            .get("tool")
+            .and_then(|t| t.get("coverage"))
+            .and_then(|c| c.get("run"))
+            .and_then(|r| r.get("plugins"))
+    {
+        if let Some(arr) = val.as_array() {
+            return arr
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+        if let Some(s) = val.as_str() {
+            return s
+                .split([',', '\n'])
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+    }
+    Vec::new()
 }
 
 fn probe_python_and_pytest_versions(
@@ -470,6 +618,36 @@ pub fn run_doctor_compat(root: &Path, python: Option<&Path>) -> Result<DoctorCom
             .push("addopts includes --cov-context which delegates to pytest passthrough".into());
     }
 
+    let custom_runtest_hooks = find_custom_conftest_runtest_hooks(root);
+    for hook in &custom_runtest_hooks {
+        warnings.push(format!(
+            "custom conftest.py runtest hook `{hook}` disables direct-call fast path"
+        ));
+    }
+
+    let unsupported_cov_plugins: Vec<String> = discover_coverage_run_plugins(root)
+        .into_iter()
+        .filter(|p| !p.trim().eq_ignore_ascii_case("covdefaults"))
+        .collect();
+    let has_pytest_cov = if unsupported_cov_plugins.is_empty() {
+        true
+    } else {
+        crate::cov_config::python_has_pytest_cov(root, python)
+    };
+    if !unsupported_cov_plugins.is_empty() {
+        if has_pytest_cov {
+            warnings.push(format!(
+                "unsupported [tool.coverage.run] coverage plugin(s) ({}); native coverage will not run them (use pytest-cov passthrough)",
+                unsupported_cov_plugins.join(", ")
+            ));
+        } else {
+            warnings.push(format!(
+                "unsupported [tool.coverage.run] coverage plugin(s) ({}) require `pytest-cov`, which is not installed",
+                unsupported_cov_plugins.join(", ")
+            ));
+        }
+    }
+
     let has_isolated_plugin = plugins
         .iter()
         .any(|p| p.status == PluginCompatClass::ProcessIsolated);
@@ -483,7 +661,8 @@ pub fn run_doctor_compat(root: &Path, python: Option<&Path>) -> Result<DoctorCom
     };
     let migration_safe = python_version.is_some()
         && pytest_version.is_some()
-        && settings.invalid_explicit_config.is_none();
+        && settings.invalid_explicit_config.is_none()
+        && (unsupported_cov_plugins.is_empty() || has_pytest_cov);
 
     Ok(DoctorCompatReport {
         python_path,
@@ -491,6 +670,8 @@ pub fn run_doctor_compat(root: &Path, python: Option<&Path>) -> Result<DoctorCom
         pytest_version,
         plugins,
         single_phase_c_extensions: ast_rep.single_phase_c_extensions,
+        custom_runtest_hooks,
+        unsupported_cov_plugins,
         active_config_path: settings
             .active_config_path
             .map(|p| p.to_string_lossy().into_owned()),
@@ -539,6 +720,18 @@ pub fn print_doctor_compat(rep: &DoctorCompatReport, json_out: bool) {
         "  single-phase C-extensions: {}",
         rep.single_phase_c_extensions.len()
     );
+    if !rep.custom_runtest_hooks.is_empty() {
+        println!(
+            "  custom runtest hooks:      {}",
+            rep.custom_runtest_hooks.join(", ")
+        );
+    }
+    if !rep.unsupported_cov_plugins.is_empty() {
+        println!(
+            "  unsupported cov plugins:   {}",
+            rep.unsupported_cov_plugins.join(", ")
+        );
+    }
     println!("  discovered pytest11:       {}", rep.plugins.len());
     for p in &rep.plugins {
         let label = match p.status {

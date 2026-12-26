@@ -716,6 +716,13 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
         return;
     }
 
+    if let Some(hdrs) = c.resp["report_header_lines"].as_array() {
+        for line in hdrs {
+            if let Some(s) = line.as_str() {
+                println!("{s}");
+            }
+        }
+    }
     if let Some(parr) = probes {
         for p in parr {
             println!("PROBE {p}");
@@ -753,6 +760,13 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
             durations::format_durations_term(dr, limit, c.cfg.durations_min)
         );
     }
+    if let Some(summary_lines) = c.resp["terminal_summary_lines"].as_array() {
+        for line in summary_lines {
+            if let Some(s) = line.as_str() {
+                println!("{s}");
+            }
+        }
+    }
     let cov_note = if let Some(pct) = c.cov_pct_opt {
         format!(
             " | cov: {pct:.1}% ({} lines, {} files)",
@@ -761,6 +775,30 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
         )
     } else {
         String::new()
+    };
+    let backend_display = if c.backend_used.contains("(pep734-fallback)")
+        && let Some(reason) = c
+            .fallback_reason
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let summary_line = reason
+            .lines()
+            .map(str::trim)
+            .find(|l| {
+                l.contains("does not support loading in subinterpreters")
+                    || l.contains("requires OS process isolation")
+            })
+            .or_else(|| reason.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or(reason);
+        c.backend_used.replacen(
+            "(pep734-fallback)",
+            &format!("(pep734-fallback: {summary_line})"),
+            1,
+        )
+    } else {
+        c.backend_used.to_string()
     };
     let opt_note = format!(
         " [mode={}, backend={}, workers={}{}]",
@@ -771,7 +809,7 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
         } else {
             "warm"
         },
-        c.backend_used,
+        backend_display,
         c.workers_used,
         if c.graph_ms > 0.0 {
             format!(", graph={:.1}ms", c.graph_ms)

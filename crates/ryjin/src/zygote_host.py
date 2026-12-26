@@ -30,6 +30,7 @@ import itertools
 import json
 import linecache
 import marshal
+import math
 import mmap
 import os
 import pickle
@@ -2396,6 +2397,280 @@ def _durations_file_mtime_ns(root: Path) -> int:
         return 0
 
 
+_FIXED_PORT_SERVER_NAMES = frozenset({
+    "bind",
+    "HTTPServer",
+    "ThreadingHTTPServer",
+    "TCPServer",
+    "socketserver",
+})
+
+
+def _code_has_fixed_port_server(code: Any) -> bool:
+    seen_codes: set[int] = set()
+    stack: list[Any] = [code]
+    has_server_name = False
+    has_literal_port = False
+
+    def _scan_const(val: Any) -> None:
+        nonlocal has_literal_port
+        if isinstance(val, types.CodeType):
+            if id(val) not in seen_codes:
+                stack.append(val)
+            return
+        if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 65535:
+            has_literal_port = True
+            return
+        if isinstance(val, (tuple, frozenset)):
+            for elem in val:
+                _scan_const(elem)
+
+    while stack:
+        co = stack.pop()
+        if not isinstance(co, types.CodeType) or id(co) in seen_codes:
+            continue
+        seen_codes.add(id(co))
+        names = getattr(co, "co_names", ()) or ()
+        if any(n in _FIXED_PORT_SERVER_NAMES for n in names):
+            has_server_name = True
+        for c in getattr(co, "co_consts", ()) or ():
+            _scan_const(c)
+        if has_server_name and has_literal_port:
+            return True
+    return has_server_name and has_literal_port
+
+
+def _is_fixed_port_session_fixture(fd: Any) -> bool:
+    fn = getattr(fd, "func", None)
+    visited: set[int] = set()
+    while fn is not None and id(fn) not in visited:
+        visited.add(id(fn))
+        code = getattr(fn, "__code__", None)
+        if code is not None and _code_has_fixed_port_server(code):
+            return True
+        fn = getattr(fn, "__wrapped__", None)
+    return False
+
+
+def _is_first_party_conftest_hookimpl(impl: Any, root_real: str) -> bool:
+    pname = impl.plugin_name or ""
+    fmod = getattr(impl.function, "__module__", "") or ""
+    if pname.startswith("_pytest.") or fmod.startswith("_pytest.") or pname in BUILTIN_SAFE_PLUGINS:
+        return False
+    plug = getattr(impl, "plugin", None)
+    if getattr(plug, "_ryjin_internal_token", None) is _INTERNAL_PLUGIN_TOKEN:
+        return False
+    raw_file = getattr(plug, "__file__", None)
+    if not raw_file:
+        code = getattr(impl.function, "__code__", None)
+        raw_file = getattr(code, "co_filename", None) if code is not None else None
+    if not raw_file or not isinstance(raw_file, str):
+        return False
+    if os.path.basename(raw_file) != "conftest.py":
+        return False
+    try:
+        real_file = os.path.realpath(raw_file)
+        if os.path.commonpath([root_real, real_file]) != root_real:
+            return False
+        rel_parts = Path(real_file).relative_to(root_real).parts
+    except (OSError, ValueError):
+        return False
+    if any(p in ("site-packages", "dist-packages", ".venv", "venv") for p in rel_parts):
+        return False
+    return True
+
+
+def _get_hook_impls(cfg: Any, hname: str) -> list[Any]:
+    pm_hook = getattr(getattr(cfg, "pluginmanager", None), "hook", None)
+    for relay in (pm_hook, getattr(cfg, "hook", None)):
+        if relay is None:
+            continue
+        caller = getattr(relay, hname, None)
+        get_impls = getattr(caller, "get_hookimpls", None)
+        if callable(get_impls):
+            return list(get_impls())
+    return []
+
+
+def _has_conftest_hook(cfg: Any, hname: str, root_real: str) -> bool:
+    return any(
+        _is_first_party_conftest_hookimpl(impl, root_real)
+        for impl in _get_hook_impls(cfg, hname)
+    )
+
+
+def _call_hookimpl_with_avail(impl: Any, avail: dict[str, Any]) -> Any:
+    pos_args = [avail[a] for a in getattr(impl, "argnames", ()) if a in avail]
+    kw_args = {a: avail[a] for a in getattr(impl, "kwargnames", ()) if a in avail}
+    return impl.function(*pos_args, **kw_args)
+
+
+def _collect_report_header_lines(cfg: Any, root_real: str) -> list[str]:
+    impls = [
+        impl
+        for impl in _get_hook_impls(cfg, "pytest_report_header")
+        if _is_first_party_conftest_hookimpl(impl, root_real)
+    ]
+    if not impls:
+        return []
+    inv_params = getattr(cfg, "invocation_params", None)
+    start_path = getattr(inv_params, "dir", None) or Path(root_real)
+    startdir = getattr(cfg, "invocation_dir", start_path)
+    avail = {
+        "config": cfg,
+        "start_path": start_path,
+        "startdir": startdir,
+    }
+    lines: list[str] = []
+    for impl in reversed(impls):
+        try:
+            res = _call_hookimpl_with_avail(impl, avail)
+        except Exception:
+            continue
+        if res is None:
+            continue
+        if isinstance(res, str):
+            lines.extend(res.splitlines() if "\n" in res else [res])
+        elif isinstance(res, (list, tuple)):
+            for item in res:
+                if item is None:
+                    continue
+                text = str(item)
+                lines.extend(text.splitlines() if "\n" in text else [text])
+        else:
+            text = str(res)
+            lines.extend(text.splitlines() if "\n" in text else [text])
+    return lines
+
+
+class _RyjinTerminalSummaryShim:
+    """Lightweight TerminalReporter shim for first-party conftest pytest_terminal_summary hooks."""
+
+    def __init__(
+        self,
+        config: Any,
+        *,
+        passed: int = 0,
+        failed: int = 0,
+        skipped: int = 0,
+        failures: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.config = config
+        self.verbosity = 0
+        self.showfspath = False
+        self._lines: list[str] = []
+        self._buf: list[str] = []
+        self.stats: dict[str, list[Any]] = {
+            "passed": [None] * max(0, int(passed)),
+            "failed": list(failures or ()) if failures else [None] * max(0, int(failed)),
+            "skipped": [None] * max(0, int(skipped)),
+            "error": [],
+            "xfailed": [],
+            "xpassed": [],
+        }
+
+    def _flush_buf(self) -> None:
+        if self._buf:
+            self._lines.append("".join(self._buf))
+            self._buf.clear()
+
+    def write(self, content: Any, *, flush: bool = False, **markup: Any) -> None:
+        text = str(content)
+        if not text:
+            return
+        if "\n" not in text:
+            self._buf.append(text)
+            return
+        parts = text.split("\n")
+        self._buf.append(parts[0])
+        self._flush_buf()
+        for mid in parts[1:-1]:
+            self._lines.append(mid)
+        if parts[-1]:
+            self._buf.append(parts[-1])
+
+    def write_line(self, line: Any, **markup: Any) -> None:
+        self._flush_buf()
+        text = str(line)
+        if "\n" in text:
+            self._lines.extend(text.splitlines())
+        else:
+            self._lines.append(text)
+
+    def ensure_newline(self) -> None:
+        self._flush_buf()
+
+    def section(self, title: Any, sep: str = "=", **kw: Any) -> None:
+        self._flush_buf()
+        title_str = str(title).strip()
+        if title_str:
+            self._lines.append(f"{sep * 3} {title_str} {sep * 3}")
+        else:
+            self._lines.append(sep * 20)
+
+    def write_sep(self, sep: str, title: Any = None, **markup: Any) -> None:
+        if title:
+            self.section(title, sep=sep)
+        else:
+            self._flush_buf()
+            self._lines.append(sep * 20)
+
+    def get_lines(self) -> list[str]:
+        self._flush_buf()
+        return list(self._lines)
+
+
+def _collect_terminal_summary_lines(
+    cfg: Any,
+    root_real: str,
+    *,
+    passed: int = 0,
+    failed: int = 0,
+    skipped: int = 0,
+    failures: list[dict[str, Any]] | None = None,
+    exitstatus: int | None = None,
+) -> list[str]:
+    impls = [
+        impl
+        for impl in _get_hook_impls(cfg, "pytest_terminal_summary")
+        if _is_first_party_conftest_hookimpl(impl, root_real)
+    ]
+    if not impls:
+        return []
+    if exitstatus is None:
+        if failed > 0:
+            code_val = 1
+        elif passed == 0 and skipped == 0:
+            code_val = 5
+        else:
+            code_val = 0
+    else:
+        code_val = int(exitstatus)
+    try:
+        import pytest as _pt_mod
+        eff_exitstatus: Any = _pt_mod.ExitCode(code_val)
+    except Exception:
+        eff_exitstatus = code_val
+    shim = _RyjinTerminalSummaryShim(
+        cfg,
+        passed=passed,
+        failed=failed,
+        skipped=skipped,
+        failures=failures,
+    )
+    avail = {
+        "terminalreporter": shim,
+        "exitstatus": eff_exitstatus,
+        "config": cfg,
+    }
+    for impl in reversed(impls):
+        try:
+            _call_hookimpl_with_avail(impl, avail)
+        except Exception:
+            continue
+    return shim.get_lines()
+
+
 def _partition_fine_lpt_units(
     root: Path,
     item_paths_rel: list[str],
@@ -2411,21 +2686,45 @@ def _partition_fine_lpt_units(
     front_units: list[tuple[str, Any]] | None = None,
 ) -> tuple[list[tuple[str, Any]], int]:
     durations, dur_mtime_ns = _load_unit_durations_with_mtime(root)
+    std_total = (
+        sum(len(v) for v in stateful_buckets_list)
+        + sum(len(v) for v in stateless_cls_list)
+        + sum(len(v) for v in free_by_file_list)
+    )
 
     def _est_item_ms(idx_i: int) -> float:
         rel_it = item_paths_rel[idx_i]
         dur = durations.get(rel_it)
         if dur is not None and dur > 0.0:
             return dur / max(1, file_counts.get(rel_it, 1))
-        return 25.0 if item_is_async[idx_i] else 1.0
+        return (
+            25.0
+            if item_is_async[idx_i]
+            else max(1.0, 20.0 / math.sqrt(max(1, file_counts.get(rel_it, 1))))
+        )
+
+    def _has_measured_duration(idx_i: int) -> bool:
+        dur = durations.get(item_paths_rel[idx_i])
+        return dur is not None and dur > 0.0
 
     def _split_stateless_bucket(idxs: list[int]) -> list[list[int]]:
         if w_eff <= 1 or len(idxs) <= 1 or any(item_paths_rel[i] in locked_rel_set for i in idxs):
             return [list(idxs)]
         est_ms = sum(_est_item_ms(i) for i in idxs)
         has_async = any(item_is_async[i] for i in idxs)
+        has_measured = any(_has_measured_duration(i) for i in idxs)
         if (est_ms >= 150.0 and est_ms / len(idxs) >= 80.0) or has_async:
             csz = 1
+        elif not has_measured:
+            unmeasured_cap = max(1, min(16, std_total // (8 * w_eff)))
+            if len(idxs) <= 16:
+                csz = 1
+            elif len(idxs) <= 32:
+                csz = max(1, min(2, unmeasured_cap))
+            elif len(idxs) <= 128:
+                csz = max(1, min(4, unmeasured_cap))
+            else:
+                csz = max(1, min(16, unmeasured_cap))
         elif est_ms >= 150.0:
             csz = max(1, min(4, len(idxs) // max(2, w_eff)))
         elif len(idxs) > dominant_thresh:
@@ -7259,7 +7558,14 @@ def _build_session_and_plan(
             for ax in axes_vals[1:]:
                 inner_prod *= len(ax)
             outer_len = len(axes_vals[0])
-            outer_step = max(1, target_slice // max(1, inner_prod))
+            eff_target_slice = target_slice
+            total_param_cases = outer_len * inner_prod
+            if n_workers > 1 and total_param_cases <= 256:
+                eff_target_slice = min(
+                    eff_target_slice,
+                    max(1, total_param_cases // (4 * max(1, n_workers))),
+                )
+            outer_step = max(1, eff_target_slice // max(1, inner_prod))
             groups = []
             am_tup = tuple(axis_multi)
             an_arg = None if positional_exact else flat_argnames
@@ -7399,6 +7705,7 @@ def _build_session_and_plan(
 
     all_items = sess.items
     non_autouse_session: set[str] = set()
+    fixed_port_session: set[str] = set()
     autouse_custom_session = False
     has_autouse_pkg_fixture = False
     has_autouse_mod_fixture = False
@@ -7422,6 +7729,8 @@ def _build_session_and_plan(
                         autouse_custom_session = True
                     else:
                         non_autouse_session.add(fname)
+                        if _is_fixed_port_session_fixture(fd):
+                            fixed_port_session.add(fname)
             elif fd.scope == "package":
                 if getattr(fd, "_autouse", False):
                     has_autouse_pkg_fixture = True
@@ -7545,7 +7854,9 @@ def _build_session_and_plan(
                         and not getattr(fd, "_autouse", False)
                         and not _is_builtin_xdist_fixture_func(fd.func)
                     ):
-                        item_has_session = True
+                        used_custom_session_fixture = True
+                        if _is_fixed_port_session_fixture(fd):
+                            item_has_session = True
                 elif sc == "package":
                     item_has_pkg = True
                 elif sc == "module":
@@ -7554,7 +7865,9 @@ def _build_session_and_plan(
                     item_has_cls = True
             use_global_autouse = False
         else:
-            item_has_session = bool(non_autouse_session and (fnames & non_autouse_session))
+            if non_autouse_session and (fnames & non_autouse_session):
+                used_custom_session_fixture = True
+            item_has_session = bool(fixed_port_session and (fnames & fixed_port_session))
             item_has_pkg = bool(has_autouse_pkg_fixture or (fnames & pkg_fixtures))
             item_has_mod = bool(fnames & mod_fixtures)
             item_has_cls = bool(fnames & cls_fixtures)
@@ -7587,19 +7900,7 @@ def _build_session_and_plan(
         else:
             free_std.append(idx)
 
-    # Only pin session fixtures to worker 0 when a proper subset of items requests them.
-    if pinned_w0 and len(pinned_w0) == len(all_items):
-        for idx in pinned_w0:
-            it_p = all_items[idx]
-            xg_name = _xdist_group_name(it_p)
-            if xg_name is not None:
-                stateful_buckets.setdefault(("xdist_group", xg_name), []).append(idx)
-            elif eff_dist == "loadscope" and (cp := it_p.getparent(Class)) is not None:
-                stateful_buckets.setdefault(("cls", str(it_p.path), cp.nodeid), []).append(idx)
-            else:
-                free_std.append(idx)
-        pinned_w0 = []
-    elif pinned_w0 and pinned_xdist_groups:
+    if pinned_w0 and pinned_xdist_groups:
         # Propagate worker-0 pinning across the entire xdist_group to preserve group affinity.
         for xg_name in pinned_xdist_groups:
             extra_idxs = stateful_buckets.pop(("xdist_group", xg_name), None)
@@ -7678,7 +7979,11 @@ def _build_session_and_plan(
             if dur is not None and dur > 0.0:
                 w_val += dur / max(1, file_counts.get(rel_it, 1))
             else:
-                w_val += 25.0 if item_is_async[idx_i] else 1.0
+                w_val += (
+                    25.0
+                    if item_is_async[idx_i]
+                    else max(1.0, 20.0 / math.sqrt(max(1, file_counts.get(rel_it, 1))))
+                )
         return w_val
 
     ff_front_units: list[tuple[str, Any]] = []
@@ -7941,6 +8246,12 @@ def _build_session_and_plan(
         and not basetemp
     )
 
+    has_conftest_report_header = _has_conftest_hook(cfg, "pytest_report_header", root_real)
+    has_conftest_terminal_summary = _has_conftest_hook(cfg, "pytest_terminal_summary", root_real)
+    report_header_lines = (
+        _collect_report_header_lines(cfg, root_real) if has_conftest_report_header else []
+    )
+
     return {
         "collection_failed": False,
         "cfg": cfg,
@@ -7965,6 +8276,9 @@ def _build_session_and_plan(
         "has_hypothesis": has_hypothesis,
         "hyp_plugin_loaded": bool(cfg.pluginmanager.hasplugin("hypothesispytest")),
         "has_custom_sessionfinish": has_custom_sessionfinish or mutating_inline_snapshot or serialize_syrupy_update,
+        "has_conftest_report_header": has_conftest_report_header,
+        "has_conftest_terminal_summary": has_conftest_terminal_summary,
+        "report_header_lines": report_header_lines,
         "mutating_inline_snapshot": mutating_inline_snapshot,
         "can_reuse_subinterp_plan": can_reuse_subinterp_plan,
         "collect_ms": collect_ms,
@@ -9145,6 +9459,7 @@ def _execute_shard_in_current_subinterp(
             probe_mgr.uninstall()
         else:
             collected_probes = []
+        terminal_summary_lines: list[str] = []
         if finalize_session:
             try:
                 cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
@@ -9153,6 +9468,17 @@ def _execute_shard_in_current_subinterp(
             except BaseException as _sf_exc:
                 failures.append(_make_sessionfinish_failure(_sf_exc))
             finally:
+                try:
+                    terminal_summary_lines = _collect_terminal_summary_lines(
+                        cfg,
+                        root_real,
+                        passed=counts[0],
+                        failed=len(failures),
+                        skipped=counts[1] + counts[2],
+                        failures=failures,
+                    )
+                except Exception:
+                    terminal_summary_lines = []
                 cfg._ensure_unconfigure()
 
     snapshot_updates = snap_mod._drain_records() if snap_mod is not None else []
@@ -9169,6 +9495,7 @@ def _execute_shard_in_current_subinterp(
         "passed": counts[0],
         "skipped": counts[1] + counts[2],
         "failures": failures,
+        "terminal_summary_lines": terminal_summary_lines,
         "cov": cov_hits if enable_cov else {},
         "branch_arcs": branch_arcs if (enable_cov and cov_branch) else {},
         "dyn_reach": dyn_reach if track_dyn_reach else {},
@@ -9330,6 +9657,9 @@ else:
                 "n_units": len(_RYJIN_PLAN["units"]),
                 "has_pinned_w0": bool(_RYJIN_PLAN["pinned_w0"]),
                 "has_custom_sessionfinish": bool(_RYJIN_PLAN["has_custom_sessionfinish"]),
+                "has_conftest_report_header": bool(_RYJIN_PLAN.get("has_conftest_report_header", False)),
+                "has_conftest_terminal_summary": bool(_RYJIN_PLAN.get("has_conftest_terminal_summary", False)),
+                "report_header_lines": list(_RYJIN_PLAN.get("report_header_lines") or ()),
                 "cap_workers_one": bool(_RYJIN_PLAN.get("cap_workers_one", False)),
                 "can_reuse": bool(_RYJIN_PLAN["can_reuse_subinterp_plan"]),
                 "sym_cases": _RYJIN_PLAN["sym_cases"],
@@ -9403,10 +9733,43 @@ try:
     _cfg = _RYJIN_PLAN["cfg"]
     _sess = _RYJIN_PLAN["sess"]
     _cfg.hook.pytest_sessionfinish(session=_sess, exitstatus=1 if _ryjin_last_failed else 0)
-    _cfg._ensure_unconfigure()
+    if bool(_ryjin_unconfigure):
+        _cfg._ensure_unconfigure()
     _ryjin_fin_q.put(json.dumps({"ok": True}))
 except BaseException as _exc:
     _ryjin_fin_q.put(json.dumps({"ok": False, "error": str(_exc)}))
+"""
+
+_SUBINTERP_SUMMARY_SNIPPET = """
+import json
+import os
+import zygote_host as _zh
+try:
+    _cfg = _RYJIN_PLAN["cfg"]
+    _args = json.loads(_ryjin_summary_args)
+    _rr = os.path.realpath(str(_RYJIN_ROOT))
+    _hdr = (
+        _zh._collect_report_header_lines(_cfg, _rr)
+        if bool(_args.get("refresh_header", False))
+        else []
+    )
+    _sum = (
+        _zh._collect_terminal_summary_lines(
+            _cfg,
+            _rr,
+            passed=int(_args.get("passed", 0)),
+            failed=int(_args.get("failed", 0)),
+            skipped=int(_args.get("skipped", 0)),
+            failures=list(_args.get("failures") or ()),
+        )
+        if bool(_args.get("run_summary", False))
+        else []
+    )
+    if bool(_args.get("unconfigure", False)):
+        _cfg._ensure_unconfigure()
+    _ryjin_sum_q.put(json.dumps({"ok": True, "header": _hdr, "summary": _sum}))
+except BaseException as _exc:
+    _ryjin_sum_q.put(json.dumps({"ok": False, "header": [], "summary": [], "error": str(_exc)}))
 """
 
 
@@ -9442,6 +9805,9 @@ class SubInterpreterPlanPool:
         import_branches: dict[str, set[tuple[int, int]]] | None = None,
         collection_data_files: dict[str, tuple[int, int]] | None = None,
         collect_skipped_cases: list[dict[str, Any]] | None = None,
+        has_conftest_report_header: bool = False,
+        has_conftest_terminal_summary: bool = False,
+        report_header_lines: list[str] | None = None,
     ) -> None:
         self.root = root
         self.root_real = os.path.realpath(str(root))
@@ -9450,6 +9816,9 @@ class SubInterpreterPlanPool:
         self.n_units = n_units
         self.has_pinned_w0 = has_pinned_w0
         self.has_custom_sessionfinish = has_custom_sessionfinish
+        self.has_conftest_report_header = has_conftest_report_header
+        self.has_conftest_terminal_summary = has_conftest_terminal_summary
+        self.report_header_lines = list(report_header_lines or ())
         self.can_reuse = can_reuse
         self.sym_cases = sym_cases
         self.direct_cases = direct_cases
@@ -9735,6 +10104,9 @@ class SubInterpreterPlanPool:
                 import_branches=imp_br_0,
                 collection_data_files=col_data_0,
                 collect_skipped_cases=list(meta0.get("collect_skipped_cases") or ()),
+                has_conftest_report_header=bool(meta0.get("has_conftest_report_header", False)),
+                has_conftest_terminal_summary=bool(meta0.get("has_conftest_terminal_summary", False)),
+                report_header_lines=list(meta0.get("report_header_lines") or ()),
             )
             return pool, None, None
         except BaseException as exc:
@@ -9792,6 +10164,31 @@ class SubInterpreterPlanPool:
                     "plan_hit": plan_hit,
                 },
             )
+            header_lines_0 = list(self.report_header_lines)
+            summary_lines_0: list[str] = []
+            if active_interps and (
+                self.has_conftest_terminal_summary
+                or (self.has_conftest_report_header and plan_hit)
+            ):
+                sum_q0 = _pep734_ci.create_queue()
+                active_interps[0].prepare_main(
+                    _ryjin_sum_q=sum_q0,
+                    _ryjin_summary_args=json.dumps({
+                        "refresh_header": bool(self.has_conftest_report_header and plan_hit),
+                        "run_summary": bool(self.has_conftest_terminal_summary),
+                        "unconfigure": False,
+                        "passed": 0,
+                        "failed": 0,
+                        "skipped": 0,
+                        "failures": [],
+                    }),
+                )
+                active_interps[0].exec(_SUBINTERP_SUMMARY_SNIPPET)
+                smeta0 = json.loads(sum_q0.get())
+                if smeta0.get("ok", False):
+                    if self.has_conftest_report_header and plan_hit:
+                        header_lines_0 = list(smeta0.get("header") or ())
+                    summary_lines_0 = list(smeta0.get("summary") or ())
             if finalize_and_close and not process_exiting:
                 self.close()
             cov_file_lines_0 = _normalize_cov_hits(self.import_cov, self.root_real) if enable_cov else {}
@@ -9825,6 +10222,8 @@ class SubInterpreterPlanPool:
                 "direct_cases": 0,
                 "maxfail_reached": False,
                 "cleared_lastfailed": [],
+                "report_header_lines": header_lines_0,
+                "terminal_summary_lines": summary_lines_0,
             }
 
         _safe_emit(
@@ -10013,10 +10412,20 @@ class SubInterpreterPlanPool:
                     tot_hidden_durs += int(part.get("hidden_durations", 0))
 
                 # Run custom `pytest_sessionfinish` hooks sequentially after worker threads join.
+                need_summary_step = bool(
+                    active_interps
+                    and (
+                        self.has_conftest_terminal_summary
+                        or (self.has_conftest_report_header and plan_hit)
+                    )
+                )
                 if finalize_and_close and self.has_custom_sessionfinish:
                     fin_q = _pep734_ci.create_queue()
-                    for iw in active_interps:
-                        iw.prepare_main(_ryjin_fin_q=fin_q)
+                    for idx_iw, iw in enumerate(active_interps):
+                        iw.prepare_main(
+                            _ryjin_fin_q=fin_q,
+                            _ryjin_unconfigure=not (idx_iw == 0 and need_summary_step),
+                        )
                         iw.exec(_SUBINTERP_FINALIZE_SNIPPET)
                         fmeta = json.loads(fin_q.get())
                         if not fmeta.get("ok", True):
@@ -10025,6 +10434,29 @@ class SubInterpreterPlanPool:
                                     fmeta.get("error", "pytest_sessionfinish failed")
                                 )
                             )
+
+                header_lines = list(self.report_header_lines)
+                summary_lines: list[str] = []
+                if need_summary_step:
+                    sum_q = _pep734_ci.create_queue()
+                    active_interps[0].prepare_main(
+                        _ryjin_sum_q=sum_q,
+                        _ryjin_summary_args=json.dumps({
+                            "refresh_header": bool(self.has_conftest_report_header and plan_hit),
+                            "run_summary": bool(self.has_conftest_terminal_summary),
+                            "unconfigure": bool(finalize_and_close and self.has_custom_sessionfinish),
+                            "passed": tot_pass,
+                            "failed": len(all_failures),
+                            "skipped": tot_skip,
+                            "failures": all_failures,
+                        }),
+                    )
+                    active_interps[0].exec(_SUBINTERP_SUMMARY_SNIPPET)
+                    smeta = json.loads(sum_q.get())
+                    if smeta.get("ok", False):
+                        if self.has_conftest_report_header and plan_hit:
+                            header_lines = list(smeta.get("header") or ())
+                        summary_lines = list(smeta.get("summary") or ())
 
                 spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
         finally:
@@ -10089,6 +10521,8 @@ class SubInterpreterPlanPool:
             "collected_test_files": list(self.collected_test_files),
             "phase_durations": all_phase_durs,
             "hidden_durations": tot_hidden_durs,
+            "report_header_lines": header_lines,
+            "terminal_summary_lines": summary_lines,
         }
 
     def close(self) -> None:
@@ -10181,11 +10615,11 @@ def _execute_plan_spawned(
     all_items = plan["all_items"]
     units = plan["units"]
     pinned_w0 = plan["pinned_w0"]
+    report_header_lines = list(plan.get("report_header_lines") or ())
     tr = cfg.pluginmanager.get_plugin("terminalreporter")
     if tr is not None:
         cfg.pluginmanager.unregister(tr)
     cfg.hook.pytest_sessionfinish(session=sess, exitstatus=0)
-    cfg._ensure_unconfigure()
 
     if not units and not pinned_w0:
         _safe_emit(
@@ -10198,6 +10632,10 @@ def _execute_plan_spawned(
                 "plan_hit": plan_hit,
             },
         )
+        terminal_summary_lines_0 = _collect_terminal_summary_lines(
+            cfg, root_real, passed=0, failed=0, skipped=0, failures=[]
+        )
+        cfg._ensure_unconfigure()
         enable_cov_0 = bool(opts.get("enable_cov", False))
         cov_branch_0 = bool(opts.get("cov_branch", False))
         cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real) if enable_cov_0 else {}
@@ -10231,6 +10669,8 @@ def _execute_plan_spawned(
             "direct_cases": 0,
             "maxfail_reached": False,
             "cleared_lastfailed": [],
+            "report_header_lines": report_header_lines,
+            "terminal_summary_lines": terminal_summary_lines_0,
         }
 
     pinned_nodeids = [all_items[i].nodeid for i in pinned_w0]
@@ -10592,8 +11032,10 @@ def _execute_plan_spawned(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if timed_out_resp is not None:
+        cfg._ensure_unconfigure()
         return timed_out_resp
     if worker_errors:
+        cfg._ensure_unconfigure()
         return {
             "ok": False,
             "error": "; ".join(worker_errors),
@@ -10614,6 +11056,15 @@ def _execute_plan_spawned(
         or maxfail_triggered[0]
         or (eff_maxfail > 0 and len(all_failures) >= eff_maxfail)
     )
+    terminal_summary_lines = _collect_terminal_summary_lines(
+        cfg,
+        root_real,
+        passed=tot_pass,
+        failed=len(all_failures),
+        skipped=tot_skip,
+        failures=all_failures,
+    )
+    cfg._ensure_unconfigure()
     return {
         "ok": True,
         "backend_used": backend_label,
@@ -10642,6 +11093,8 @@ def _execute_plan_spawned(
         "collected_test_files": list(plan.get("collected_test_files") or ()),
         "phase_durations": all_phase_durs,
         "hidden_durations": tot_hidden_durs,
+        "report_header_lines": report_header_lines,
+        "terminal_summary_lines": terminal_summary_lines,
     }
 
 
@@ -11018,6 +11471,10 @@ def _execute_plan_forked(
             "direct_cases": 0,
             "maxfail_reached": False,
             "cleared_lastfailed": [],
+            "report_header_lines": _collect_report_header_lines(cfg, root_real),
+            "terminal_summary_lines": _collect_terminal_summary_lines(
+                cfg, root_real, passed=0, failed=0, skipped=0, failures=[]
+            ),
         }
 
     # Do not fork if OS lacks fork or background threads exist (`Threads > 1`).
@@ -11203,6 +11660,8 @@ def _execute_plan_forked(
             "collected_test_files": list(plan.get("collected_test_files") or ()),
             "phase_durations": list(part.get("phase_durations") or ()),
             "hidden_durations": int(part.get("hidden_durations", 0)),
+            "report_header_lines": list(plan.get("report_header_lines") or ()),
+            "terminal_summary_lines": list(part.get("terminal_summary_lines") or ()),
         }
 
     call_setup = (
@@ -12113,6 +12572,15 @@ def _execute_plan_forked(
     durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
     maxfail_reached = any_maxfail or shm_aborted or (eff_maxfail > 0 and len(all_failures) >= eff_maxfail)
+    report_header_lines = _collect_report_header_lines(cfg, root_real)
+    terminal_summary_lines = _collect_terminal_summary_lines(
+        cfg,
+        root_real,
+        passed=tot_pass,
+        failed=len(all_failures),
+        skipped=tot_skip,
+        failures=all_failures,
+    )
     return {
         "ok": True,
         "backend_used": backend_label,
@@ -12141,6 +12609,8 @@ def _execute_plan_forked(
         "collected_test_files": list(plan.get("collected_test_files") or ()),
         "phase_durations": all_phase_durs,
         "hidden_durations": tot_hidden_durs,
+        "report_header_lines": report_header_lines,
+        "terminal_summary_lines": terminal_summary_lines,
     }
 
 
@@ -12890,6 +13360,7 @@ def _serve_loop(
                 _send_msg(conn, {
                     "ok": True,
                     "pid": os.getpid(),
+                    "root": str(root),
                     "boot_ms": boot_ms,
                     "cached_plans": len(plan_cache) + len(subinterp_pools),
                     "pep734_pools": len(subinterp_pools),
@@ -13277,7 +13748,9 @@ def _serve_loop(
                                 root,
                                 plan,
                                 opts,
-                                backend_label="spawn",
+                                backend_label=(
+                                    "spawn (pep734-fallback)" if fallback_reason else "spawn"
+                                ),
                                 emit_progress=emit_progress,
                                 plan_hit=False,
                             )
@@ -13673,7 +14146,9 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     root,
                     plan,
                     opts,
-                    backend_label="spawn",
+                    backend_label=(
+                        "spawn (pep734-fallback)" if fallback_reason else "spawn"
+                    ),
                     emit_progress=emit_progress,
                     plan_hit=False,
                 )
