@@ -301,11 +301,21 @@ mod tests {
     #[test]
     fn discovers_first_party_and_site_package_pyc() {
         let d = tmp("disc");
-        let py = d.join(".venv/bin/python");
-        let sp = d.join(".venv/lib/python3.13/site-packages");
+        #[cfg(windows)]
+        let (py, sp, bin_dir) = (
+            d.join(".venv/Scripts/python.exe"),
+            d.join(".venv/Lib/site-packages"),
+            d.join(".venv/Scripts"),
+        );
+        #[cfg(not(windows))]
+        let (py, sp, bin_dir) = (
+            d.join(".venv/bin/python"),
+            d.join(".venv/lib/python3.13/site-packages"),
+            d.join(".venv/bin"),
+        );
         for p in [
             d.join("t/__pycache__"),
-            d.join(".venv/bin"),
+            bin_dir,
             sp.join("httpx/__pycache__"),
             sp.join("pytest/__pycache__"),
         ] {
@@ -326,7 +336,7 @@ mod tests {
             "httpx/__pycache__/i.pyc",
             "pytest/__pycache__/i.pyc",
         ] {
-            assert!(cands.iter().any(|p| p.ends_with(e)));
+            assert!(cands.iter().any(|p| p.ends_with(Path::new(e))));
         }
         let _ = std::fs::remove_dir_all(&d);
     }
