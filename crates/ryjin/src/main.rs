@@ -272,6 +272,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             changed_files = cfg.affected.clone();
             force_full_suite = affected::requires_full_suite_fallback(root, &changed_files);
         }
+        affected::unlink_stale_pycs_for_paths(root, &changed_files);
     }
 
     let mut workspace_mode = false;
