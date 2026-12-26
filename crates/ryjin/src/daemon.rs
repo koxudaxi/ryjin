@@ -114,57 +114,74 @@ fn path_without_pre_commit() -> Option<std::ffi::OsString> {
     std::env::join_paths(kept).ok()
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn find_exe_in_path(name: &Path, skip_pre_commit: bool) -> Option<PathBuf> {
+    let raw_path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&raw_path) {
+        if skip_pre_commit && is_pre_commit_env_path(&dir) {
+            continue;
+        }
+        let cand = dir.join(name);
+        if is_executable_file(&cand) {
+            return Some(std::path::absolute(&cand).unwrap_or(cand));
+        }
+        #[cfg(windows)]
+        if cand.extension().is_none() {
+            let exe = dir.join(format!("{}.exe", name.to_string_lossy()));
+            if is_executable_file(&exe) {
+                return Some(std::path::absolute(&exe).unwrap_or(exe));
+            }
+        }
+    }
+    None
+}
+
+fn venv_candidates(base: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        vec![
+            base.join(".venv").join("Scripts").join("python.exe"),
+            base.join(".venv-314t").join("Scripts").join("python.exe"),
+            base.join("venv").join("Scripts").join("python.exe"),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        vec![
+            base.join(".venv/bin/python"),
+            base.join(".venv-314t/bin/python"),
+            base.join("venv/bin/python"),
+            base.join(".venv/bin/python3"),
+            base.join("venv/bin/python3"),
+        ]
+    }
+}
+
 pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
     // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
-    // while leaving bare executable names untouched for `PATH` lookup.
+    // resolving bare executable names via PATH before child env scrubbing.
     if let Some(p) = explicit {
         if has_path_component(p) {
             return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
         }
         return p.to_path_buf();
     }
-    #[cfg(windows)]
-    let candidates = [
-        root.join(".venv").join("Scripts").join("python.exe"),
-        root.join(".venv-314t").join("Scripts").join("python.exe"),
-        root.join("venv").join("Scripts").join("python.exe"),
-    ];
-    #[cfg(not(windows))]
-    let candidates = [
-        root.join(".venv/bin/python"),
-        root.join(".venv-314t/bin/python"),
-        root.join("venv/bin/python"),
-        root.join(".venv/bin/python3"),
-        root.join("venv/bin/python3"),
-    ];
-    for cand in candidates {
-        if cand.exists() {
+    for cand in venv_candidates(root) {
+        if is_executable_file(&cand) {
             return std::path::absolute(&cand).unwrap_or(cand);
-        }
-    }
-    for ancestor in root.ancestors().skip(1) {
-        #[cfg(windows)]
-        let anc_cands = [
-            ancestor.join(".venv").join("Scripts").join("python.exe"),
-            ancestor
-                .join(".venv-314t")
-                .join("Scripts")
-                .join("python.exe"),
-            ancestor.join("venv").join("Scripts").join("python.exe"),
-        ];
-        #[cfg(not(windows))]
-        let anc_cands = [
-            ancestor.join(".venv/bin/python"),
-            ancestor.join(".venv-314t/bin/python"),
-            ancestor.join("venv/bin/python"),
-            ancestor.join(".venv/bin/python3"),
-            ancestor.join("venv/bin/python3"),
-        ];
-        for cand in anc_cands {
-            if cand.exists() {
-                return std::path::absolute(&cand).unwrap_or(cand);
-            }
         }
     }
 
@@ -177,29 +194,37 @@ pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
         let cand = venv.join("Scripts").join("python.exe");
         #[cfg(not(windows))]
         let cand = venv.join("bin").join("python");
-        if cand.exists() {
+        if is_executable_file(&cand) {
             return std::path::absolute(&cand).unwrap_or(cand);
+        }
+    }
+
+    // Only walk ancestors up to an enclosing `[tool.uv.workspace]` root.
+    for ancestor in root.ancestors().skip(1) {
+        let pyproject = ancestor.join("pyproject.toml");
+        if pyproject.is_file()
+            && std::fs::read_to_string(&pyproject)
+                .is_ok_and(|txt| txt.contains("[tool.uv.workspace]"))
+        {
+            for cand in venv_candidates(ancestor) {
+                if is_executable_file(&cand) {
+                    return std::path::absolute(&cand).unwrap_or(cand);
+                }
+            }
+            break;
         }
     }
 
     let path_has_pre_commit = std::env::var_os("PATH")
         .is_some_and(|raw| std::env::split_paths(&raw).any(|d| is_pre_commit_env_path(&d)));
-    if (venv_is_pre_commit || path_has_pre_commit)
-        && let Some(raw_path) = std::env::var_os("PATH")
-    {
+    if venv_is_pre_commit || path_has_pre_commit {
         #[cfg(windows)]
         let names = ["python.exe", "python3.exe"];
         #[cfg(not(windows))]
         let names = ["python3", "python"];
-        for dir in std::env::split_paths(&raw_path) {
-            if is_pre_commit_env_path(&dir) {
-                continue;
-            }
-            for name in names {
-                let cand = dir.join(name);
-                if cand.is_file() {
-                    return std::path::absolute(&cand).unwrap_or(cand);
-                }
+        for name in names {
+            if let Some(found) = find_exe_in_path(Path::new(name), true) {
+                return found;
             }
         }
     }
@@ -530,10 +555,15 @@ pub(crate) fn configure_python_child_env(cmd: &mut Command, resolved_py: &Path) 
             cmd.env("PATH", joined);
         }
     } else {
-        if venv_is_pre_commit {
+        let bare_in_pre_commit = !has_path_component(resolved_py)
+            && find_exe_in_path(resolved_py, false)
+                .is_some_and(|p| is_pre_commit_env_path(&p));
+        if venv_is_pre_commit && !bare_in_pre_commit {
             cmd.env_remove("VIRTUAL_ENV");
         }
-        if let Some(joined) = path_without_pre_commit() {
+        if !bare_in_pre_commit
+            && let Some(joined) = path_without_pre_commit()
+        {
             cmd.env("PATH", joined);
         }
     }
