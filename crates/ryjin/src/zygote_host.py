@@ -34,6 +34,7 @@ import mmap
 import os
 import pickle
 import platform
+import queue
 import random
 import re
 import secrets
@@ -2330,14 +2331,39 @@ def _pytest_major_version() -> int:
         return 9
 
 
+def _extract_pytest_env_toml_lines(tbl: dict[str, Any]) -> list[Any]:
+    """Convert `[tool.pytest_env]` / `[pytest_env]` TOML entries into structured overlay specs.
+    Unlike INI `env`, TOML disables `{VAR}` expansion unless `transform = true`."""
+    out: list[Any] = []
+    for raw_key, raw_spec in tbl.items():
+        key = str(raw_key).strip()
+        if not key:
+            continue
+        if isinstance(raw_spec, dict):
+            if _parse_ini_bool(raw_spec.get("unset", False)):
+                out.append((key, None, False, False))
+                continue
+            if "value" not in raw_spec:
+                continue
+            skip_if_set = _parse_ini_bool(raw_spec.get("skip_if_set", False))
+            transform = _parse_ini_bool(raw_spec.get("transform", False))
+            val = "" if raw_spec["value"] is None else str(raw_spec["value"])
+            out.append((key, val, skip_if_set, transform))
+        else:
+            val = "" if raw_spec is None else str(raw_spec)
+            out.append((key, val, False, False))
+    return out
+
+
 def _parse_env_config(
     root: Path,
     override_ini: list[str] | None = None,
     config_file: str | None = None,
-) -> tuple[list[str], list[str], bool]:
-    """Parse `env_files`, `env`, and `env_override_existing_values` from pytest config and `-o` overrides."""
+) -> tuple[list[str], list[Any], bool]:
+    """Parse `env_files`, `env`, `env_override_existing_values`, and `[tool.pytest_env]`."""
     env_files: list[str] = []
-    env_lines: list[str] = []
+    env_lines: list[Any] = []
+    toml_env_lines: list[Any] = []
     override_existing = False
     allow_pytest_toml = _pytest_major_version() >= 9
 
@@ -2377,6 +2403,13 @@ def _parse_env_config(
                     env_lines = _split_ini_linelist(pytest_tbl.get("env"))
                 if "env_override_existing_values" in pytest_tbl:
                     override_existing = _parse_ini_bool(pytest_tbl.get("env_override_existing_values"))
+            raw_ptenv = data.get("pytest_env")
+            if isinstance(raw_ptenv, dict):
+                toml_env_lines = _extract_pytest_env_toml_lines(raw_ptenv)
+            else:
+                raw_tool_ptenv = data.get("tool", {}).get("pytest_env")
+                if isinstance(raw_tool_ptenv, dict):
+                    toml_env_lines = _extract_pytest_env_toml_lines(raw_tool_ptenv)
             break
         if cfg_name == "pyproject.toml":
             try:
@@ -2384,12 +2417,20 @@ def _parse_env_config(
                 data = tomllib.loads(cp_path.read_text(encoding="utf-8", errors="ignore"))
             except Exception:
                 continue
-            pytest_tbl = data.get("tool", {}).get("pytest", {})
+            tool_tbl = data.get("tool", {})
+            raw_tool_ptenv = tool_tbl.get("pytest_env") if isinstance(tool_tbl, dict) else None
+            if isinstance(raw_tool_ptenv, dict):
+                toml_env_lines = _extract_pytest_env_toml_lines(raw_tool_ptenv)
+            pytest_tbl = tool_tbl.get("pytest", {}) if isinstance(tool_tbl, dict) else {}
             if not isinstance(pytest_tbl, dict):
+                if toml_env_lines:
+                    break
                 continue
             ini_opts = pytest_tbl.get("ini_options")
             has_ini_opts = isinstance(ini_opts, dict)
             if not has_ini_opts and (not allow_pytest_toml or not pytest_tbl):
+                if toml_env_lines:
+                    break
                 continue
             tbl = ini_opts if has_ini_opts else pytest_tbl
             if "env_files" in tbl:
@@ -2422,8 +2463,22 @@ def _parse_env_config(
             override_existing = _parse_ini_bool(raw_ov)
         break
 
+    if not toml_env_lines and not config_file:
+        for tname, tpath in (("pyproject.toml", root / "pyproject.toml"), ("pytest.toml", root / "pytest.toml"), (".pytest.toml", root / ".pytest.toml")):
+            if not tpath.is_file():
+                continue
+            try:
+                import tomllib
+                tdata = tomllib.loads(tpath.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                continue
+            raw_tbl = tdata.get("tool", {}).get("pytest_env") if tname == "pyproject.toml" else tdata.get("pytest_env")
+            if isinstance(raw_tbl, dict):
+                toml_env_lines = _extract_pytest_env_toml_lines(raw_tbl)
+                break
+
     ov_env_files: list[str] = []
-    ov_env_lines: list[str] = []
+    ov_env_lines: list[Any] = []
     saw_ov_files = False
     saw_ov_env = False
     for raw_entry in (override_ini or ()):
@@ -2443,6 +2498,8 @@ def _parse_env_config(
         env_files = ov_env_files
     if saw_ov_env:
         env_lines = ov_env_lines
+    elif toml_env_lines:
+        env_lines = [*env_lines, *toml_env_lines]
     return env_files, env_lines, override_existing
 
 
@@ -2534,17 +2591,44 @@ def _apply_dotenv_file(
 
 
 def _apply_pytest_env_lines(
-    env_lines: list[str],
+    env_lines: list[Any],
     live_env: dict[str, str],
-    overlay: dict[str, str],
+    overlay: dict[str, str | None],
 ) -> None:
     for entry in env_lines:
-        if "=" not in entry:
+        if isinstance(entry, tuple):
+            key, val_opt, skip_if_set, transform = entry
+            if not key:
+                continue
+            if val_opt is None:
+                live_env.pop(key, None)
+                overlay[key] = None
+                continue
+            if skip_if_set and key in live_env:
+                continue
+            val = (
+                _PYTEST_ENV_VAR_RE.sub(lambda m: live_env.get(m.group(1), m.group(0)), val_opt)
+                if transform
+                else val_opt
+            )
+            live_env[key] = val
+            overlay[key] = val
             continue
-        raw_key, raw_val = entry.split("=", 1)
+        raw_entry = str(entry)
+        is_unset_only = raw_entry.lstrip().startswith("U:") and "=" not in raw_entry
+        if is_unset_only:
+            key = raw_entry.lstrip()[2:].strip()
+            if key:
+                live_env.pop(key, None)
+                overlay[key] = None
+            continue
+        if "=" not in raw_entry:
+            continue
+        raw_key, raw_val = raw_entry.split("=", 1)
         key = raw_key.strip()
         is_default = False
         is_raw = False
+        is_unset = False
         while True:
             if key.startswith("D:"):
                 is_default = True
@@ -2552,10 +2636,17 @@ def _apply_pytest_env_lines(
             elif key.startswith("R:"):
                 is_raw = True
                 key = key[2:]
+            elif key.startswith("U:"):
+                is_unset = True
+                key = key[2:]
             else:
                 break
         key = key.strip()
         if not key:
+            continue
+        if is_unset:
+            live_env.pop(key, None)
+            overlay[key] = None
             continue
         if is_default and key in live_env:
             continue
@@ -2571,9 +2662,9 @@ class _EnvOverlayManager:
 
     def __init__(self) -> None:
         self.baseline: dict[str, str | None] = {}
-        self.last_overlay: dict[str, str] = {}
+        self.last_overlay: dict[str, str | None] = {}
 
-    def seed_baseline(self, baseline: dict[str, str | None], last_overlay: dict[str, str] | None = None) -> None:
+    def seed_baseline(self, baseline: dict[str, str | None], last_overlay: dict[str, str | None] | None = None) -> None:
         self.baseline = dict(baseline)
         if last_overlay is not None:
             self.last_overlay = dict(last_overlay)
@@ -2592,7 +2683,7 @@ class _EnvOverlayManager:
         root: Path,
         override_ini: list[str] | None = None,
         config_file: str | None = None,
-    ) -> tuple[bool, dict[str, str]]:
+    ) -> tuple[bool, dict[str, str | None]]:
         env_files, env_lines, override_existing = _parse_env_config(
             root, override_ini, config_file=config_file
         )
@@ -2604,7 +2695,7 @@ class _EnvOverlayManager:
                 base_env[key] = orig_val
 
         live_env = dict(base_env)
-        new_overlay: dict[str, str] = {}
+        new_overlay: dict[str, str | None] = {}
         for rel_or_abs in env_files:
             ep = Path(rel_or_abs)
             if not ep.is_absolute():
@@ -2625,7 +2716,10 @@ class _EnvOverlayManager:
                 else:
                     os.environ[key] = orig_val
         for key, val in new_overlay.items():
-            os.environ[key] = val
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
 
         self.last_overlay = dict(new_overlay)
         return overlay_changed, new_overlay
@@ -3521,6 +3615,13 @@ def _patch_starlette_testclient(tc_mod: Any) -> bool:
         if asyncio._get_running_loop() is not None:
             return orig_handle_request(self, request)
 
+        if not (
+            hasattr(self, "root_path")
+            and hasattr(self, "app_state")
+            and hasattr(self, "app")
+            and hasattr(self, "raise_server_exceptions")
+        ):
+            return orig_handle_request(self, request)
         host = request.url.raw_host.decode(encoding="ascii")
         path = request.url.path
         raw_path = request.url.raw_path
@@ -3543,7 +3644,7 @@ def _patch_starlette_testclient(tc_mod: Any) -> bool:
             "scheme": scheme,
             "query_string": query.encode(),
             "headers": headers,
-            "client": self.client,
+            "client": getattr(self, "client", ("testclient", 50000)),
             "server": [host, port],
             "extensions": {"http.response.debug": {}, "http.response.trailers": {}},
             "state": self.app_state.copy(),
@@ -3625,7 +3726,7 @@ def _patch_starlette_testclient(tc_mod: Any) -> bool:
         runner = _fast_asgi_get_runner()
         _FAST_ASGI_TLS.runner_busy = True
         try:
-            runner.run(_drive(), context=contextvars.Context())
+            runner.run(_drive(), context=contextvars.copy_context())
         except BaseException as exc:
             if self.raise_server_exceptions:
                 raise exc
@@ -5395,18 +5496,131 @@ def _resolve_item_timeout(it: Any, cfg: Any) -> tuple[float | None, str, bool]:
     return (sec, method, func_only)
 
 
-@contextlib.contextmanager
-def _item_timeout_guard(timeout_sec: float | None, method: str = "signal") -> Any:
-    if timeout_sec is None or timeout_sec <= 0.0:
-        yield
-        return
-    use_signal = (
+_TIMEOUT_RUNNER_TLS = threading.local()
+_THREAD_TIMEOUT_ABANDONED = False
+
+
+def _can_use_signal_timeout(method: str = "signal") -> bool:
+    return (
         method != "thread"
         and hasattr(signal, "setitimer")
         and hasattr(signal, "SIGALRM")
         and threading.current_thread() is threading.main_thread()
     )
-    if use_signal:
+
+
+class _PersistentTimeoutRunner:
+    """Single reusable daemon thread per worker for thread timeouts that also interrupt blocking C calls."""
+
+    def __init__(self) -> None:
+        self._q: queue.SimpleQueue[
+            tuple[Any, dict[str, Any], threading.Event, contextvars.Context, Any] | None
+        ] = queue.SimpleQueue()
+        self._tid: int | None = None
+        self._retired = False
+        self._thread = threading.Thread(target=self._loop, name="ryjin-timeout-runner", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        self._tid = threading.get_ident()
+        _TIMEOUT_RUNNER_TLS.in_runner = True
+        while True:
+            task = self._q.get()
+            if task is None:
+                return
+            fn, box, done_ev, ctx, trace_fn = task
+            if trace_fn is not None:
+                sys.settrace(trace_fn)
+            try:
+                box["val"] = ctx.run(fn)
+            except BaseException as exc:
+                box["exc"] = exc
+            finally:
+                if trace_fn is not None:
+                    sys.settrace(None)
+                done_ev.set()
+            if self._retired:
+                return
+
+    def run(
+        self,
+        fn: Any,
+        timeout_sec: float,
+        ctx: contextvars.Context | None = None,
+        display_sec: float | None = None,
+    ) -> Any:
+        global _THREAD_TIMEOUT_ABANDONED
+        shown = display_sec if display_sec is not None else timeout_sec
+        done_ev = threading.Event()
+        box: dict[str, Any] = {}
+        eff_ctx = ctx if ctx is not None else contextvars.copy_context()
+        trace_fn = sys.gettrace()
+        self._q.put((fn, box, done_ev, eff_ctx, trace_fn))
+        if done_ev.wait(timeout=timeout_sec):
+            if "exc" in box:
+                raise box["exc"]
+            return box.get("val")
+        # Caller returns immediately even if the runner thread is wedged inside a native call.
+        self._retired = True
+        _TIMEOUT_RUNNER_TLS.runner = None
+        _THREAD_TIMEOUT_ABANDONED = True
+        tid = self._tid
+        if tid is not None:
+            try:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(tid),
+                    ctypes.py_object(TimeoutError),
+                )
+            except Exception:
+                pass
+        self._q.put(None)
+        raise TimeoutError(f"Failed: Timeout >{shown}s")
+
+
+def _call_with_timeout(
+    timeout_sec: float | None,
+    method: str,
+    fn: Any,
+    ctx: contextvars.Context | None = None,
+    display_sec: float | None = None,
+) -> Any:
+    if timeout_sec is None:
+        return fn()
+    shown = display_sec if display_sec is not None else timeout_sec
+    if timeout_sec <= 0.0:
+        if display_sec is not None and display_sec > 0.0:
+            raise TimeoutError(f"Failed: Timeout >{shown}s")
+        return fn()
+    if _can_use_signal_timeout(method):
+        def _on_alarm(_signum: int, _frame: Any) -> None:
+            raise TimeoutError(f"Failed: Timeout >{shown}s")
+
+        prev_handler = signal.getsignal(signal.SIGALRM)
+        prev_timer = signal.getitimer(signal.ITIMER_REAL)
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, timeout_sec)
+        try:
+            return fn()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            signal.signal(signal.SIGALRM, prev_handler)
+            if prev_timer[0] > 0.0:
+                signal.setitimer(signal.ITIMER_REAL, prev_timer[0], prev_timer[1])
+    if getattr(_TIMEOUT_RUNNER_TLS, "in_runner", False):
+        return fn()
+    runner = getattr(_TIMEOUT_RUNNER_TLS, "runner", None)
+    if runner is None or runner._retired or not runner._thread.is_alive():
+        runner = _PersistentTimeoutRunner()
+        _TIMEOUT_RUNNER_TLS.runner = runner
+    return runner.run(fn, timeout_sec, ctx=ctx, display_sec=shown)
+
+
+@contextlib.contextmanager
+def _item_timeout_guard(timeout_sec: float | None, method: str = "signal") -> Any:
+    if timeout_sec is None or timeout_sec <= 0.0:
+        yield
+        return
+    if _can_use_signal_timeout(method):
         def _on_alarm(_signum: int, _frame: Any) -> None:
             raise TimeoutError(f"Failed: Timeout >{timeout_sec}s")
 
@@ -5533,97 +5747,132 @@ def _run_direct_item(
     t_call0: float | None = None
     t_call_end: float | None = None
     t_sec, t_method, t_func_only = _resolve_item_timeout(it, cfg)
-    outer_timeout_ctx = _item_timeout_guard(None if t_func_only else t_sec, t_method)
-    call_timeout_ctx = _item_timeout_guard(t_sec if t_func_only else None, t_method)
+    use_thread_timeout = t_sec is not None and t_sec > 0.0 and not _can_use_signal_timeout(t_method)
+    outer_timeout_ctx = (
+        contextlib.nullcontext()
+        if (use_thread_timeout or t_func_only or t_sec is None)
+        else _item_timeout_guard(t_sec, t_method)
+    )
+    call_timeout_ctx = (
+        contextlib.nullcontext()
+        if (use_thread_timeout or not t_func_only or t_sec is None)
+        else _item_timeout_guard(t_sec, t_method)
+    )
+    td_deadline = (time.monotonic() + t_sec) if (use_thread_timeout and not t_func_only and t_sec is not None) else None
+    thread_to_ctx = contextvars.copy_context() if (use_thread_timeout and not t_func_only) else None
+
+    def _exec_target_call(target_fn_arg: Any, call_kwargs_arg: dict[str, Any], ctx_pair: Any) -> Any:
+        if is_async_fn:
+            _ctxvars_inner, item_ctx_inner = ctx_pair
+            assert _ctxvars_inner is not None and item_ctx_inner is not None
+            if is_pytest_asyncio_coro:
+                with asyncio.Runner() as local_runner:
+                    try:
+                        return local_runner.run(target_fn_arg(**call_kwargs_arg), context=item_ctx_inner)
+                    finally:
+                        _drain_runner_pending_tasks(local_runner, _ctxvars_inner)
+            nonlocal async_runner_box
+            if async_runner_box is None:
+                async_runner_box = [None]
+            runner = async_runner_box[0]
+            if runner is not None and runner.get_loop().is_closed():
+                try:
+                    runner.__exit__(None, None, None)
+                except Exception:
+                    pass
+                runner = None
+                async_runner_box[0] = None
+            if runner is None:
+                runner = asyncio.Runner()
+                runner.__enter__()
+                async_runner_box[0] = runner
+            try:
+                return runner.run(target_fn_arg(**call_kwargs_arg), context=item_ctx_inner)
+            finally:
+                _drain_runner_pending_tasks(runner, _ctxvars_inner)
+                loop = runner.get_loop()
+                if (
+                    loop.is_closed()
+                    or loop.get_exception_handler() is not None
+                    or loop.get_task_factory() is not None
+                    or loop.get_debug()
+                ):
+                    try:
+                        runner.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    async_runner_box[0] = None
+        return target_fn_arg(**call_kwargs_arg)
+
+    def _do_setup_and_call() -> None:
+        nonlocal in_setup, created_tmp, t_call0, t_call_end
+        for sfn, sargs in s_direct:
+            sfn(item=it) if "item" in sargs else sfn()
+        for s_name, s_fd, s_fn, s_deps in sess_autouse_steps:
+            cached = getattr(s_fd, "cached_result", None)
+            if cached is not None:
+                if len(cached) >= 3 and cached[2] is not None:
+                    exc_info = cached[2]
+                    if isinstance(exc_info, tuple) and len(exc_info) == 2:
+                        exc_obj, exc_tb = exc_info
+                        raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
+                    raise exc_info
+                env_vals[s_name] = cached[0]
+            else:
+                try:
+                    s_val = s_fn(*(env_vals[d] for d in s_deps))
+                except BaseException as s_exc:
+                    s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
+                    raise
+                s_fd.cached_result = (s_val, None, None)
+                env_vals[s_name] = s_val
+        if uses_tmp_path:
+            created_tmp = cfg._tmp_path_factory.mktemp(sanitized_prefix, numbered=True)
+            env_vals["tmp_path"] = created_tmp
+        item_ctx = None
+        _ctxvars = None
+        if is_async_fn:
+            _ctxvars = contextvars
+            item_ctx = _ctxvars.Context()
+        for fx_name, fx_fn, fx_deps in topo_steps:
+            if item_ctx is not None:
+                env_vals[fx_name] = item_ctx.run(fx_fn, *(env_vals[d] for d in fx_deps))
+            else:
+                env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
+        in_setup = False
+        t_call0 = time.perf_counter()
+        if record_phase_fn is not None:
+            record_phase_fn(t_call0 - t_setup0, "setup", it.nodeid)
+        call_kwargs = {a: env_vals[a] for a in item_argnames}
+        target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
+        with call_timeout_ctx:
+            if use_thread_timeout and t_func_only and t_sec is not None:
+                res = _call_with_timeout(
+                    t_sec,
+                    t_method,
+                    lambda: _exec_target_call(target_fn, call_kwargs, (_ctxvars, item_ctx)),
+                    display_sec=t_sec,
+                )
+            else:
+                res = _exec_target_call(target_fn, call_kwargs, (_ctxvars, item_ctx))
+        _warn_if_return_not_none(res, it.nodeid)
+        t_call_end = time.perf_counter()
+        if record_phase_fn is not None:
+            record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
+
     with _configured_warnings_context(cfg, item=it):
         try:
             with outer_timeout_ctx:
-                for sfn, sargs in s_direct:
-                    sfn(item=it) if "item" in sargs else sfn()
-                for s_name, s_fd, s_fn, s_deps in sess_autouse_steps:
-                    cached = getattr(s_fd, "cached_result", None)
-                    if cached is not None:
-                        if len(cached) >= 3 and cached[2] is not None:
-                            exc_info = cached[2]
-                            if isinstance(exc_info, tuple) and len(exc_info) == 2:
-                                exc_obj, exc_tb = exc_info
-                                raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
-                            raise exc_info
-                        env_vals[s_name] = cached[0]
-                    else:
-                        try:
-                            s_val = s_fn(*(env_vals[d] for d in s_deps))
-                        except BaseException as s_exc:
-                            s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
-                            raise
-                        s_fd.cached_result = (s_val, None, None)
-                        env_vals[s_name] = s_val
-                if uses_tmp_path:
-                    created_tmp = cfg._tmp_path_factory.mktemp(sanitized_prefix, numbered=True)
-                    env_vals["tmp_path"] = created_tmp
-                item_ctx = None
-                _ctxvars = None
-                if is_async_fn:
-                    import contextvars as _ctxvars_mod
-                    _ctxvars = _ctxvars_mod
-                    item_ctx = _ctxvars.Context()
-                for fx_name, fx_fn, fx_deps in topo_steps:
-                    if item_ctx is not None:
-                        env_vals[fx_name] = item_ctx.run(fx_fn, *(env_vals[d] for d in fx_deps))
-                    else:
-                        env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
-                in_setup = False
-                t_call0 = time.perf_counter()
-                if record_phase_fn is not None:
-                    record_phase_fn(t_call0 - t_setup0, "setup", it.nodeid)
-                call_kwargs = {a: env_vals[a] for a in item_argnames}
-                target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
-                with call_timeout_ctx:
-                    if is_async_fn:
-                        assert _ctxvars is not None and item_ctx is not None
-                        if is_pytest_asyncio_coro:
-                            with asyncio.Runner() as local_runner:
-                                try:
-                                    res = local_runner.run(target_fn(**call_kwargs), context=item_ctx)
-                                finally:
-                                    _drain_runner_pending_tasks(local_runner, _ctxvars)
-                        else:
-                            if async_runner_box is None:
-                                async_runner_box = [None]
-                            runner = async_runner_box[0]
-                            if runner is not None and runner.get_loop().is_closed():
-                                try:
-                                    runner.__exit__(None, None, None)
-                                except Exception:
-                                    pass
-                                runner = None
-                                async_runner_box[0] = None
-                            if runner is None:
-                                runner = asyncio.Runner()
-                                runner.__enter__()
-                                async_runner_box[0] = runner
-                            try:
-                                res = runner.run(target_fn(**call_kwargs), context=item_ctx)
-                            finally:
-                                _drain_runner_pending_tasks(runner, _ctxvars)
-                                loop = runner.get_loop()
-                                if (
-                                    loop.is_closed()
-                                    or loop.get_exception_handler() is not None
-                                    or loop.get_task_factory() is not None
-                                    or loop.get_debug()
-                                ):
-                                    try:
-                                        runner.__exit__(None, None, None)
-                                    except Exception:
-                                        pass
-                                    async_runner_box[0] = None
-                    else:
-                        res = target_fn(**call_kwargs)
-                _warn_if_return_not_none(res, it.nodeid)
-                t_call_end = time.perf_counter()
-                if record_phase_fn is not None:
-                    record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
+                if use_thread_timeout and not t_func_only and t_sec is not None:
+                    _call_with_timeout(
+                        t_sec,
+                        t_method,
+                        _do_setup_and_call,
+                        ctx=thread_to_ctx,
+                        display_sec=t_sec,
+                    )
+                else:
+                    _do_setup_and_call()
         except Skipped:
             outcome = "skipped"
             t_now = time.perf_counter()
@@ -5678,13 +5927,31 @@ def _run_direct_item(
         finally:
             t_td0 = time.perf_counter()
             try:
-                for tfn, targs in t_direct:
-                    kw = {}
-                    if "item" in targs:
-                        kw["item"] = it
-                    if "nextitem" in targs:
-                        kw["nextitem"] = nxt
-                    tfn(**kw) if kw else tfn()
+                def _run_t_direct() -> None:
+                    for tfn, targs in t_direct:
+                        kw = {}
+                        if "item" in targs:
+                            kw["item"] = it
+                        if "nextitem" in targs:
+                            kw["nextitem"] = nxt
+                        tfn(**kw) if kw else tfn()
+
+                if t_direct:
+                    if td_deadline is not None and t_sec is not None:
+                        rem_td = td_deadline - time.monotonic()
+                        if rem_td <= 0.0:
+                            if fail_entry is None:
+                                raise TimeoutError(f"Failed: Timeout >{t_sec}s")
+                        else:
+                            _call_with_timeout(
+                                rem_td,
+                                t_method,
+                                _run_t_direct,
+                                ctx=thread_to_ctx,
+                                display_sec=t_sec,
+                            )
+                    else:
+                        _run_t_direct()
             except BaseException as td_exc:
                 if fail_entry is None:
                     outcome = "failed"
@@ -7202,6 +7469,16 @@ def _run_symbolic_group(
     vc_cfg = getattr(vc, "config", None)
     sym_warn_ctx = _configured_warnings_context(vc_cfg, item=vc)
     sym_t_sec, sym_t_method, _ = _resolve_item_timeout(vc, vc_cfg)
+    sym_use_thread_to = sym_t_sec is not None and sym_t_sec > 0.0 and not _can_use_signal_timeout(sym_t_method)
+
+    def _run_sym_call(invoke_fn: Any) -> None:
+        if sym_use_thread_to and sym_t_sec is not None:
+            _call_with_timeout(sym_t_sec, sym_t_method, invoke_fn, display_sec=sym_t_sec)
+        elif sym_t_sec is not None and sym_t_sec > 0.0:
+            with _item_timeout_guard(sym_t_sec, sym_t_method):
+                invoke_fn()
+        else:
+            invoke_fn()
 
     def _check_ret(res: Any, idx_tuple: tuple[int, ...]) -> None:
         if res is not None:
@@ -7243,12 +7520,13 @@ def _run_symbolic_group(
                         break
                     _reset_hit()
                     try:
-                        with _item_timeout_guard(sym_t_sec, sym_t_method):
+                        def _inv() -> None:
                             if s_call is not None:
                                 s_call()
                             _res = fn(v0)
                             if _res is not None:
                                 _check_ret(_res, (o_lo + i0_rel,))
+                        _run_sym_call(_inv)
                         passed += 1
                         if track_cleared:
                             _clear_label((o_lo + i0_rel,))
@@ -7273,12 +7551,13 @@ def _run_symbolic_group(
                         break
                     _reset_hit()
                     try:
-                        with _item_timeout_guard(sym_t_sec, sym_t_method):
+                        def _inv() -> None:
                             if s_call is not None:
                                 s_call()
                             _res = fn(*v0)
                             if _res is not None:
                                 _check_ret(_res, (o_lo + i0_rel,))
+                        _run_sym_call(_inv)
                         passed += 1
                         if track_cleared:
                             _clear_label((o_lo + i0_rel,))
@@ -7303,12 +7582,13 @@ def _run_symbolic_group(
                         break
                     _reset_hit()
                     try:
-                        with _item_timeout_guard(sym_t_sec, sym_t_method):
+                        def _inv() -> None:
                             if s_call is not None:
                                 s_call()
                             _res = fn(c_cls(), v0)
                             if _res is not None:
                                 _check_ret(_res, (o_lo + i0_rel,))
+                        _run_sym_call(_inv)
                         passed += 1
                         if track_cleared:
                             _clear_label((o_lo + i0_rel,))
@@ -7333,12 +7613,13 @@ def _run_symbolic_group(
                         break
                     _reset_hit()
                     try:
-                        with _item_timeout_guard(sym_t_sec, sym_t_method):
+                        def _inv() -> None:
                             if s_call is not None:
                                 s_call()
                             _res = fn(c_cls(), *v0)
                             if _res is not None:
                                 _check_ret(_res, (o_lo + i0_rel,))
+                        _run_sym_call(_inv)
                         passed += 1
                         if track_cleared:
                             _clear_label((o_lo + i0_rel,))
@@ -7371,12 +7652,13 @@ def _run_symbolic_group(
                             break
                         _reset_hit()
                         try:
-                            with _item_timeout_guard(sym_t_sec, sym_t_method):
+                            def _inv() -> None:
                                 if s_call is not None:
                                     s_call()
                                 _res = fn(v0, v1)
                                 if _res is not None:
                                     _check_ret(_res, (g0, i1))
+                            _run_sym_call(_inv)
                             passed += 1
                             if track_cleared:
                                 _clear_label((g0, i1))
@@ -7406,12 +7688,13 @@ def _run_symbolic_group(
                             break
                         _reset_hit()
                         try:
-                            with _item_timeout_guard(sym_t_sec, sym_t_method):
+                            def _inv() -> None:
                                 if s_call is not None:
                                     s_call()
                                 _res = fn(c_cls(), v0, v1)
                                 if _res is not None:
                                     _check_ret(_res, (g0, i1))
+                            _run_sym_call(_inv)
                             passed += 1
                             if track_cleared:
                                 _clear_label((g0, i1))
@@ -7443,7 +7726,7 @@ def _run_symbolic_group(
                         args = t0_part + (tuple(v1) if m1 else (v1,))
                         _reset_hit()
                         try:
-                            with _item_timeout_guard(sym_t_sec, sym_t_method):
+                            def _inv() -> None:
                                 if s_call is not None:
                                     s_call()
                                 if c_cls is not None:
@@ -7452,6 +7735,7 @@ def _run_symbolic_group(
                                     _res = fn(*args)
                                 if _res is not None:
                                     _check_ret(_res, (g0, i1))
+                            _run_sym_call(_inv)
                             passed += 1
                             if track_cleared:
                                 _clear_label((g0, i1))
@@ -7485,7 +7769,7 @@ def _run_symbolic_group(
                         flat.append(val)
                 _reset_hit()
                 try:
-                    with _item_timeout_guard(sym_t_sec, sym_t_method):
+                    def _inv() -> None:
                         if s_call is not None:
                             s_call()
                         if anames is None:
@@ -7501,6 +7785,7 @@ def _run_symbolic_group(
                                 _res = fn(**kw)
                         if _res is not None:
                             _check_ret(_res, global_idxs)
+                    _run_sym_call(_inv)
                     passed += 1
                     if track_cleared:
                         _clear_label(global_idxs)
@@ -7532,20 +7817,98 @@ def _make_native_timeout_plugin(cfg: Any) -> Any:
         @_pt.hookimpl(hookwrapper=True, tryfirst=True)
         def pytest_runtest_protocol(self, item: Any) -> Any:
             t_sec, t_method, t_fo = _resolve_item_timeout(item, cfg)
-            if t_sec is not None and not t_fo:
+            if t_sec is None or t_sec <= 0.0 or t_fo:
+                yield
+                return
+            if _can_use_signal_timeout(t_method):
                 with _item_timeout_guard(t_sec, t_method):
                     yield
-            else:
+                return
+            deadline = time.monotonic() + t_sec
+            item_ctx = contextvars.copy_context()
+            setupstate = item.session._setupstate
+            orig_ss_setup = setupstate.setup
+            orig_runtest = item.runtest
+            orig_ss_teardown = setupstate.teardown_exact
+            timed_out = [False]
+
+            def _wrapped_setup(target_item: Any) -> Any:
+                try:
+                    return _call_with_timeout(
+                        deadline - time.monotonic(),
+                        t_method,
+                        lambda: orig_ss_setup(target_item),
+                        ctx=item_ctx,
+                        display_sec=t_sec,
+                    )
+                except TimeoutError:
+                    timed_out[0] = True
+                    raise
+
+            def _wrapped_runtest() -> Any:
+                try:
+                    return _call_with_timeout(
+                        deadline - time.monotonic(),
+                        t_method,
+                        orig_runtest,
+                        ctx=item_ctx,
+                        display_sec=t_sec,
+                    )
+                except TimeoutError:
+                    timed_out[0] = True
+                    raise
+
+            def _wrapped_teardown(nextitem: Any) -> Any:
+                rem = deadline - time.monotonic()
+                if timed_out[0]:
+                    try:
+                        return _call_with_timeout(
+                            max(0.05, min(t_sec, 0.5)),
+                            t_method,
+                            lambda: orig_ss_teardown(nextitem),
+                            ctx=item_ctx,
+                            display_sec=t_sec,
+                        )
+                    except TimeoutError:
+                        return None
+                return _call_with_timeout(
+                    rem,
+                    t_method,
+                    lambda: orig_ss_teardown(nextitem),
+                    ctx=item_ctx,
+                    display_sec=t_sec,
+                )
+
+            setupstate.setup = _wrapped_setup
+            item.runtest = _wrapped_runtest
+            setupstate.teardown_exact = _wrapped_teardown
+            try:
                 yield
+            finally:
+                setupstate.setup = orig_ss_setup
+                item.runtest = orig_runtest
+                setupstate.teardown_exact = orig_ss_teardown
 
         @_pt.hookimpl(hookwrapper=True, tryfirst=True)
         def pytest_runtest_call(self, item: Any) -> Any:
             t_sec, t_method, t_fo = _resolve_item_timeout(item, cfg)
-            if t_sec is not None and t_fo:
+            if t_sec is None or t_sec <= 0.0 or not t_fo:
+                yield
+                return
+            if _can_use_signal_timeout(t_method):
                 with _item_timeout_guard(t_sec, t_method):
                     yield
-            else:
+                return
+            orig_runtest = item.runtest
+
+            def _wrapped_runtest() -> Any:
+                return _call_with_timeout(t_sec, t_method, orig_runtest, display_sec=t_sec)
+
+            item.runtest = _wrapped_runtest
+            try:
                 yield
+            finally:
+                item.runtest = orig_runtest
 
     return _RyjinNativeTimeoutPlugin()
 
@@ -8134,6 +8497,8 @@ def _execute_shard_in_current_subinterp(
         phase_durations = heapq.nlargest(eff_dur_n, phase_durations)
 
     return {
+        "wid": int(wid),
+        "abandoned_timeout_thread": bool(_THREAD_TIMEOUT_ABANDONED),
         "ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "passed": counts[0],
         "skipped": counts[1] + counts[2],
@@ -8427,6 +8792,7 @@ class SubInterpreterPlanPool:
             k: set(v) for k, v in (import_branches or {}).items()
         }
         self.collection_data_files: dict[str, tuple[int, int]] = dict(collection_data_files or {})
+        self._retain_interps: set[int] = set()
         self.closed = False
 
     @classmethod
@@ -8943,6 +9309,8 @@ class SubInterpreterPlanPool:
 
                 for _ in range(n_active):
                     part = pickle.loads(res_q.get())
+                    if part.get("abandoned_timeout_thread"):
+                        self._retain_interps.add(int(part.get("wid", -1)))
                     tot_pass += int(part["passed"])
                     tot_skip += int(part["skipped"])
                     tot_reruns += int(part.get("reruns", 0))
@@ -9047,7 +9415,10 @@ class SubInterpreterPlanPool:
         if self.closed:
             return
         self.closed = True
-        for it in self.interps:
+        for wid, it in enumerate(self.interps):
+            if wid in self._retain_interps:
+                _DEAD_SUBINTERPRETERS.append(it)
+                continue
             try:
                 it.close()
             except Exception:
@@ -11488,6 +11859,7 @@ def _serve_loop(
 
     def _pop_bg_prewarm(
         cancel_if_running: bool = False,
+        cancel_join_timeout: float = 0.5,
     ) -> tuple[int, tuple[Any, ...] | None, SubInterpreterPlanPool | None, bool]:
         with bg_lock:
             th = bg_state["thread"]
@@ -11496,7 +11868,7 @@ def _serve_loop(
                 cancel.set()
         if th is not None:
             if cancel_if_running:
-                th.join(timeout=0.5)
+                th.join(timeout=cancel_join_timeout)
             else:
                 th.join(timeout=3.0)
                 if th.is_alive() and cancel is not None:
@@ -11519,8 +11891,12 @@ def _serve_loop(
         expected_gen: int | None = None,
         expected_key: tuple[Any, ...] | None = None,
         install_if_match: bool = True,
+        cancel_join_timeout: float = 0.5,
     ) -> bool:
-        p_gen, p_key, pool, hung = _pop_bg_prewarm(cancel_if_running=not install_if_match)
+        p_gen, p_key, pool, hung = _pop_bg_prewarm(
+            cancel_if_running=not install_if_match,
+            cancel_join_timeout=cancel_join_timeout,
+        )
         if hung:
             return True
         _install_or_close_bg_pool(p_gen, p_key, pool, expected_gen, expected_key, install_if_match)
@@ -11688,8 +12064,9 @@ def _serve_loop(
             if not idle_changed:
                 return
             _unlink_stale_pycs(idle_changed)
-            if _harvest_bg_prewarm(install_if_match=False):
-                _abort_wedged_daemon(None)
+            if _harvest_bg_prewarm(install_if_match=False, cancel_join_timeout=0.1):
+                # Keep the daemon alive so status checks still respond and the next run replaces it cleanly.
+                return
             _evict_all_first_party_modules(root)
             plan_cache.clear()
             _close_all_subinterp_pools()

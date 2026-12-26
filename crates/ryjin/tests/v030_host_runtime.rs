@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -956,6 +956,7 @@ fn native_timeout_preserves_direct_call_and_enforces_timeouts() {
     repo.write(
         "tests/test_to.py",
         r#"
+import threading
 import time
 import pytest
 
@@ -969,9 +970,21 @@ def test_slow_signal():
 @pytest.mark.timeout(0.15, method="thread")
 def test_slow_thread():
     time.sleep(2.0)
+
+@pytest.fixture
+def simple_val():
+    return 42
+
+@pytest.mark.timeout(0.15, method="thread")
+def test_deadlock_thread(simple_val):
+    assert simple_val == 42
+    lk = threading.Lock()
+    lk.acquire()
+    lk.acquire()
 "#,
     );
 
+    let t0 = Instant::now();
     let resp = run_cold_host_rpc(
         &repo,
         &json!({
@@ -982,9 +995,14 @@ def test_slow_thread():
         }),
         &[],
     );
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "thread timeout did not interrupt blocking calls quickly: {elapsed:?} resp={resp}"
+    );
     assert_eq!(resp["ok"].as_bool(), Some(true), "{resp}");
     assert_eq!(resp["passed"].as_u64(), Some(1), "{resp}");
-    assert_eq!(resp["failed"].as_u64(), Some(2), "{resp}");
+    assert_eq!(resp["failed"].as_u64(), Some(3), "{resp}");
     assert!(
         resp["direct_cases"].as_u64().unwrap_or(0) >= 1,
         "timeout = 20 must NOT disable direct-call fast path: {resp}"
@@ -993,6 +1011,52 @@ def test_slow_thread():
     for f in fails {
         assert_eq!(f["exc_type"].as_str(), Some("TimeoutError"), "{f}");
     }
+}
+
+#[test]
+fn native_pytest_env_toml_table_supports_scalar_transform_skip_and_unset() {
+    let repo = TempRepo::new("pytest_env_toml");
+    repo.write(
+        "pyproject.toml",
+        r#"
+[tool.pytest_env]
+SCALAR = "hello"
+RAW_BRACE = "{BASE_VAR}/literal"
+EXPANDED = { value = "{BASE_VAR}/sub", transform = true }
+EXISTING = { value = "fallback", skip_if_set = true }
+REMOVE_ME = { value = "ignored", unset = true }
+"#,
+    );
+    repo.write(
+        "tests/test_env_toml.py",
+        r#"
+import os
+
+def test_env_toml():
+    assert os.environ["SCALAR"] == "hello"
+    assert os.environ["RAW_BRACE"] == "{BASE_VAR}/literal"
+    assert os.environ["EXPANDED"] == "base_val/sub"
+    assert os.environ["EXISTING"] == "keep_me"
+    assert "REMOVE_ME" not in os.environ
+"#,
+    );
+    let resp = run_cold_host_rpc(
+        &repo,
+        &json!({
+            "cmd": "run",
+            "targets": ["tests/test_env_toml.py"],
+            "workers": 1,
+            "backend": "fork",
+        }),
+        &[
+            ("BASE_VAR", "base_val"),
+            ("EXISTING", "keep_me"),
+            ("REMOVE_ME", "should_be_unset"),
+        ],
+    );
+    assert_eq!(resp["ok"].as_bool(), Some(true), "{resp}");
+    assert_eq!(resp["passed"].as_u64(), Some(1), "{resp}");
+    assert_eq!(resp["failed"].as_u64(), Some(0), "{resp}");
 }
 
 #[test]
@@ -1343,6 +1407,39 @@ def test_module_level_get_head_stream_trailers_debug():
     with TestClient(raw_asgi_app) as life_client:
         assert life_client.portal is not None
         assert life_client.get("/state").text == "booted"
+
+def test_contextvar_propagation_and_missing_transport_client():
+    import contextvars
+    cv = contextvars.ContextVar("tenant", default="none")
+
+    async def ctx_app(scope, receive, send):
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"text/plain")],
+        })
+        body = f"{cv.get()}|{scope['client'][0]}".encode()
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    ctx_client = TestClient(ctx_app)
+    token = cv.set("acme")
+    try:
+        resp = ctx_client.get("/ctx")
+        assert resp.status_code == 200
+        assert resp.text.startswith("acme|")
+    finally:
+        cv.reset(token)
+
+    transport = getattr(ctx_client, "_transport", None)
+    if transport is not None and hasattr(transport, "client"):
+        orig_client = transport.client
+        delattr(transport, "client")
+        try:
+            resp2 = ctx_client.get("/legacy")
+            assert resp2.status_code == 200
+            assert resp2.text == "none|testclient"
+        finally:
+            transport.client = orig_client
 "#,
         );
         let asgi_out = asgi_repo.run_with_env(
@@ -1355,7 +1452,7 @@ def test_module_level_get_head_stream_trailers_debug():
             String::from_utf8_lossy(&asgi_out.stdout),
             String::from_utf8_lossy(&asgi_out.stderr)
         );
-        assert_eq!(parse_summary(&asgi_out.stdout)["passed"].as_u64(), Some(1));
+        assert_eq!(parse_summary(&asgi_out.stdout)["passed"].as_u64(), Some(2));
 
         // Verify RYJIN_NO_FAST_ASGI=1 opts out cleanly without patching starlette.testclient.
         let optout_repo = TempRepo::new("starlette_optout");
