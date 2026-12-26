@@ -5,10 +5,9 @@ use crate::affected;
 use crate::cli::RunConfig;
 use crate::daemon;
 use crate::lastfailed;
-use crate::prefetch;
-use crate::progress::ProgressRenderer;
 use crate::pure_opt::{self, EarlyCutoffOutcome};
-use anyhow::{Result, bail};
+use crate::runner::{self, SuiteRunInput, SuiteRunOutcome};
+use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -34,6 +33,23 @@ pub struct WorkspaceMember {
     pub rel_path: String,
     pub root: PathBuf,
     pub deps: Vec<String>,
+    pub extra_ignores: Vec<String>,
+}
+
+pub struct WorkspaceExecParams<'a> {
+    pub root: &'a Path,
+    pub cfg: &'a RunConfig,
+    pub effective_backend: &'a str,
+    pub effective_inline_snapshot: Option<&'a str>,
+    pub eff_maxfail: Option<usize>,
+    pub eff_lf: bool,
+    pub eff_ff: bool,
+    pub eff_lfnf: &'a str,
+    pub emit_test_cases: bool,
+    pub changed_files: &'a [PathBuf],
+    pub affected_active: bool,
+    pub force_full_suite: bool,
+    pub t_wall: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -250,50 +266,155 @@ pub fn discover_uv_workspace(root: &Path) -> Result<Option<Vec<WorkspaceMember>>
             rel_path: rel_posix,
             root: d,
             deps,
+            extra_ignores: Vec::new(),
         });
     }
     if members.is_empty() {
         return Ok(None);
     }
     members.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let descendant_rels: Vec<String> = members.iter().map(|m| m.rel_path.clone()).collect();
+    if root_has_own_tests(root, root, 6, &descendant_rels, &exc_set) {
+        let (name, deps) = parse_member_metadata(root);
+        members.insert(
+            0,
+            WorkspaceMember {
+                name,
+                rel_path: ".".to_string(),
+                root: root.to_path_buf(),
+                deps,
+                extra_ignores: descendant_rels,
+            },
+        );
+    }
     Ok(Some(members))
 }
 
+fn root_has_own_tests(
+    ws_root: &Path,
+    dir: &Path,
+    max_depth: usize,
+    descendant_rels: &[String],
+    exc_set: &GlobSet,
+) -> bool {
+    if max_depth == 0 {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if WORKSPACE_SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(ws_root) else {
+                continue;
+            };
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if exc_set.is_match(&rel_posix)
+                || descendant_rels
+                    .iter()
+                    .any(|m| rel_posix == *m || rel_posix.starts_with(&format!("{m}/")))
+            {
+                continue;
+            }
+            if root_has_own_tests(ws_root, &path, max_depth - 1, descendant_rels, exc_set) {
+                return true;
+            }
+        } else if path.is_file() && name.ends_with(".py") {
+            let is_test_name = name.starts_with("test_") || name.ends_with("_test.py");
+            if is_test_name {
+                return true;
+            }
+            if let Ok(rel) = path.strip_prefix(ws_root) {
+                let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                if rel_posix.starts_with("tests/")
+                    || rel_posix.starts_with("testing/")
+                    || rel_posix.starts_with("test/")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn normalize_target_against_root(ws_root: &Path, raw_path_part: &str) -> String {
+    let p = Path::new(raw_path_part);
+    let stripped = if p.is_absolute() {
+        if let Ok(rel) = p.strip_prefix(ws_root) {
+            rel.to_string_lossy().into_owned()
+        } else if let Ok(canon_root) = std::fs::canonicalize(ws_root)
+            && let Ok(rel) = p.strip_prefix(&canon_root)
+        {
+            rel.to_string_lossy().into_owned()
+        } else {
+            return raw_path_part.replace('\\', "/");
+        }
+    } else {
+        raw_path_part.to_string()
+    };
+    stripped
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .replace('\\', "/")
+}
+
 pub fn route_paths_to_members(
+    ws_root: &Path,
     members: &[WorkspaceMember],
     paths: &[String],
 ) -> Vec<(usize, Vec<String>)> {
     if paths.is_empty() {
         return (0..members.len()).map(|i| (i, Vec::new())).collect();
     }
+    let root_idx = members.iter().position(|m| m.rel_path == ".");
     let mut routed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for raw in paths {
         let (path_part, node_suffix) = match raw.split_once("::") {
             Some((a, b)) => (a, Some(b)),
             None => (raw.as_str(), None),
         };
-        let norm = path_part
-            .trim_start_matches("./")
-            .trim_end_matches('/')
-            .replace('\\', "/");
+        let norm = normalize_target_against_root(ws_root, path_part);
         if norm.is_empty() || norm == "." {
             for idx in 0..members.len() {
                 routed.entry(idx).or_default();
             }
             continue;
         }
+        let mut matched_descendant = false;
         for (idx, m) in members.iter().enumerate() {
+            if m.rel_path == "." {
+                continue;
+            }
             if norm == m.rel_path {
                 routed.entry(idx).or_default();
+                matched_descendant = true;
             } else if let Some(rest) = norm.strip_prefix(&format!("{}/", m.rel_path)) {
                 let target = match node_suffix {
                     Some(suf) => format!("{rest}::{suf}"),
                     None => rest.to_string(),
                 };
                 routed.entry(idx).or_default().push(target);
+                matched_descendant = true;
             } else if m.rel_path.starts_with(&format!("{norm}/")) {
                 routed.entry(idx).or_default();
+                matched_descendant = true;
             }
+        }
+        if !matched_descendant
+            && !Path::new(&norm).is_absolute()
+            && let Some(ridx) = root_idx
+        {
+            let target = match node_suffix {
+                Some(suf) => format!("{norm}::{suf}"),
+                None => norm,
+            };
+            routed.entry(ridx).or_default().push(target);
         }
     }
     routed.into_iter().collect()
@@ -335,7 +456,11 @@ fn prefix_rel_path(member_rel: &str, raw: &str) -> String {
     if raw.is_empty() || raw.starts_with('<') || Path::new(raw).is_absolute() {
         return raw.to_string();
     }
-    format!("{member_rel}/{}", raw.replace('\\', "/"))
+    let norm = raw.replace('\\', "/");
+    if member_rel.is_empty() || member_rel == "." {
+        return norm;
+    }
+    format!("{member_rel}/{norm}")
 }
 
 fn merge_member_response(member_rel: &str, part: &Value, agg: &mut Value) {
@@ -494,6 +619,9 @@ pub fn stop_workspace_daemons(root: &Path, python: Option<&Path>) -> usize {
     };
     let mut stopped = 0usize;
     for m in members {
+        if m.rel_path == "." {
+            continue;
+        }
         if daemon::stop_daemon(&m.root, python).unwrap_or(false) {
             stopped += 1;
         }
@@ -501,31 +629,34 @@ pub fn stop_workspace_daemons(root: &Path, python: Option<&Path>) -> usize {
     stopped
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn try_execute_workspace(
-    root: &Path,
-    cfg: &RunConfig,
-    effective_backend: &str,
-    effective_inline_snapshot: Option<&str>,
-    eff_maxfail: Option<usize>,
-    eff_lf: bool,
-    eff_ff: bool,
-    eff_lfnf: &str,
-    emit_test_cases: bool,
-    changed_files: &[PathBuf],
-    affected_active: bool,
-    force_full_suite: bool,
-    t_wall: Instant,
-) -> Result<Option<WorkspaceOutcome>> {
+pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<WorkspaceOutcome>> {
+    let WorkspaceExecParams {
+        root,
+        cfg,
+        effective_backend,
+        effective_inline_snapshot,
+        eff_maxfail,
+        eff_lf,
+        eff_ff,
+        eff_lfnf,
+        emit_test_cases,
+        changed_files,
+        affected_active,
+        force_full_suite,
+        t_wall,
+    } = *params;
+
     let Some(members) = discover_uv_workspace(root)? else {
         return Ok(None);
     };
 
     let mut plan_items: Vec<WorkspacePlanItem> = Vec::new();
+    let mut deferred_seed_green: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
     let mut cutoff_checked = 0usize;
     let mut total_graph_ms = 0.0;
 
     if affected_active && !force_full_suite && !changed_files.is_empty() {
+        let root_idx = members.iter().position(|m| m.rel_path == ".");
         let mut owned_changes: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
         let mut root_wide = false;
         for cf in changed_files {
@@ -540,7 +671,7 @@ pub fn try_execute_workspace(
             if let Some((idx, m)) = members
                 .iter()
                 .enumerate()
-                .find(|(_, m)| rel.starts_with(&format!("{}/", m.rel_path)))
+                .find(|(_, m)| m.rel_path != "." && rel.starts_with(&format!("{}/", m.rel_path)))
             {
                 let inner = rel
                     .strip_prefix(&format!("{}/", m.rel_path))
@@ -549,6 +680,11 @@ pub fn try_execute_workspace(
                     .entry(idx)
                     .or_default()
                     .push(PathBuf::from(inner));
+            } else if let Some(ridx) = root_idx {
+                owned_changes
+                    .entry(ridx)
+                    .or_default()
+                    .push(PathBuf::from(rel));
             } else {
                 root_wide = true;
             }
@@ -565,6 +701,7 @@ pub fn try_execute_workspace(
             }
         } else {
             let mut active_seeds = BTreeSet::new();
+            let mut force_all_members = false;
             let mut seed_targets: BTreeMap<usize, Vec<String>> = BTreeMap::new();
             let mut seed_hashes: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
             let mut seed_record: BTreeMap<usize, bool> = BTreeMap::new();
@@ -588,7 +725,18 @@ pub fn try_execute_workspace(
                         computed_hashes,
                         ..
                     } => {
-                        let aff = affected::compute_affected_tests(&m.root, &semantically_changed)?;
+                        let mut aff =
+                            affected::compute_affected_tests(&m.root, &semantically_changed)?;
+                        if !m.extra_ignores.is_empty() {
+                            aff.affected_test_files.retain(|tf| {
+                                !m.extra_ignores
+                                    .iter()
+                                    .any(|ig| tf == ig || tf.starts_with(&format!("{ig}/")))
+                            });
+                        }
+                        if m.rel_path == "." && aff.fallback_full_suite {
+                            force_all_members = true;
+                        }
                         total_graph_ms += aff.elapsed_ms;
                         active_seeds.insert(idx);
                         seed_targets.insert(idx, aff.affected_test_files);
@@ -613,7 +761,10 @@ pub fn try_execute_workspace(
                     },
                 }));
             }
-            let selected = expand_reverse_dependents(&members, &active_seeds);
+            let mut selected = expand_reverse_dependents(&members, &active_seeds);
+            if force_all_members {
+                selected.extend(0..members.len());
+            }
             for idx in selected {
                 let m = members[idx].clone();
                 let is_seed = active_seeds.contains(&idx);
@@ -624,9 +775,12 @@ pub fn try_execute_workspace(
                 };
                 if is_seed && targets.is_empty() {
                     if seed_record.get(&idx).copied().unwrap_or(false)
-                        && let Some(hs) = seed_hashes.get(&idx)
+                        && !cfg.expect_red
+                        && eff_maxfail.is_none()
+                        && let Some(hs) = seed_hashes.remove(&idx)
+                        && !hs.is_empty()
                     {
-                        pure_opt::record_green_hashes(&m.root, hs);
+                        deferred_seed_green.push((m.root.clone(), hs));
                     }
                     continue;
                 }
@@ -643,7 +797,7 @@ pub fn try_execute_workspace(
             }
         }
     } else {
-        for (idx, targets) in route_paths_to_members(&members, &cfg.paths) {
+        for (idx, targets) in route_paths_to_members(root, &members, &cfg.paths) {
             plan_items.push(WorkspacePlanItem {
                 member: members[idx].clone(),
                 targets,
@@ -694,9 +848,8 @@ pub fn try_execute_workspace(
 
     let mut backends_seen = BTreeSet::new();
     let mut members_ran = Vec::new();
-    let mut pending_green = Vec::new();
+    let mut pending_green = deferred_seed_green;
     let mut accum_failed = 0usize;
-    let progress_enabled = cfg.progress.is_enabled(cfg.llm);
 
     for item in plan_items {
         if let Some(limit) = eff_maxfail
@@ -712,47 +865,6 @@ pub fn try_execute_workspace(
             lastfailed::clear_caches(&m.root, &lf_opts.cache_dir);
         }
         let prev_lf = lastfailed::load_lastfailed(&m.root, &lf_opts.cache_dir);
-        let mut m_targets = item.targets.clone();
-        let mut lf_active = false;
-        let mut lf_nodeids = Vec::new();
-        if eff_lf {
-            match lastfailed::plan_last_failed(&m.root, &m_targets, &prev_lf, eff_lfnf) {
-                lastfailed::LastFailedPlan::DeselectAll => continue,
-                lastfailed::LastFailedPlan::Selected {
-                    target_files,
-                    nodeids,
-                } => {
-                    m_targets = target_files;
-                    lf_nodeids = nodeids;
-                    lf_active = true;
-                }
-                lastfailed::LastFailedPlan::RunAll => {}
-            }
-        } else if eff_ff {
-            lf_nodeids = prev_lf.iter().cloned().collect();
-        }
-
-        let audit = pure_opt::audit_and_prune_test_files_with_ignores(
-            &m.root,
-            &m_targets,
-            &cfg.ignores,
-            cfg.keyword.as_deref(),
-            cfg.markexpr.as_deref(),
-        );
-        if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
-            continue;
-        }
-        let eff_targets = if audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty() {
-            audit.surviving_test_files
-        } else {
-            m_targets
-        };
-        let dispatched_backend = if effective_backend == "auto" && audit.requires_process_isolation
-        {
-            "fork-heki"
-        } else {
-            effective_backend
-        };
         let rem_maxfail = eff_maxfail.map(|l| {
             if l == 0 {
                 0
@@ -760,98 +872,27 @@ pub fn try_execute_workspace(
                 l.saturating_sub(accum_failed)
             }
         });
-        let shard_val = cfg.shard.map(|(mi, n)| json!([mi, n]));
-        let seed_val = cfg.randomly_seed.as_ref().map(|s| match s {
-            crate::cli::RandomlySeed::Seed(v) => json!(v),
-            crate::cli::RandomlySeed::Last => json!("last"),
-            crate::cli::RandomlySeed::Default => json!("default"),
-        });
-
-        let mut req = json!({
-            "cmd": "run",
-            "targets": eff_targets,
-            "keyword": cfg.keyword,
-            "markexpr": cfg.markexpr,
-            "workers": cfg.workers,
-            "backend": dispatched_backend,
-            "cov": cfg.cov,
-            "cov_sources": cfg.cov_sources,
-            "stream_progress": progress_enabled,
-            "track_dyn_reach": cfg.cov || !changed_files.is_empty(),
-            "ignores": cfg.ignores,
-            "override_ini": cfg.override_ini,
-            "warnings": cfg.warnings,
-            "zero_assert_files": audit.zero_assert_files,
-            "stateful_order_locked_files": audit.stateful_order_locked_files,
-            "inline_snapshot_mode": effective_inline_snapshot,
-            "has_empty_snapshot_call": audit.has_empty_snapshot_call,
-            "uses_inline_snapshot": audit.uses_inline_snapshot,
-            "has_async_tests": audit.has_async_tests,
-            "snapshot_update": cfg.snapshot_update,
-            "snapshot_warn_unused": cfg.snapshot_warn_unused,
-            "snapshot_details": cfg.snapshot_details,
-            "emit_test_cases": emit_test_cases,
-            "reruns": cfg.reruns,
-            "reruns_delay": cfg.reruns_delay,
-            "only_rerun": cfg.only_rerun,
-            "timeout_sec": cfg.timeout_sec,
-            "shard": shard_val,
-            "randomly_seed": seed_val,
-        });
-        req["llm"] = json!(cfg.llm);
-        req["llm_full_tb"] = json!(cfg.llm_full_tb);
-        req["locals"] = json!(cfg.locals);
-        req["probes"] = json!(cfg.probes);
-        req["probe_vars"] = json!(cfg.probe_vars);
-        req["max_hits"] = json!(cfg.max_hits);
-        req["benchmark_disable"] = json!(cfg.benchmark_disable);
-        req["benchmark_skip"] = json!(cfg.benchmark_skip);
-        req["benchmark_only"] = json!(cfg.benchmark_only);
-        req["maxfail"] = json!(rem_maxfail);
-        req["expect_red"] = json!(cfg.expect_red);
-        req["lf_active"] = json!(lf_active);
-        req["ff_active"] = json!(eff_ff && !lf_active);
-        req["lf_nodeids"] = json!(lf_nodeids);
-        req["prev_lastfailed"] = json!(prev_lf.iter().cloned().collect::<Vec<_>>());
-        req["capture_durations"] = json!(cfg.durations.is_some());
-        req["durations_n"] = json!(cfg.durations);
-        req["durations_min"] = json!(cfg.durations_min);
-
-        let py_override = cfg.python.as_deref();
-        let starting_daemon = !cfg.cold && !daemon::endpoint_for(&m.root, py_override).exists();
-        let _prefetch = (cfg.cold || starting_daemon)
-            .then(|| prefetch::spawn_cold_page_cache_prefetch(&m.root, py_override, &eff_targets));
-        let mut progress = ProgressRenderer::new(cfg.progress, cfg.llm, cfg.quiet);
-        progress.begin_startup(starting_daemon);
-        let resp_res = if cfg.cold {
-            daemon::run_cold_once_streaming(
-                &m.root,
-                py_override,
-                &req,
-                cfg.timeout_sec,
-                &mut |ev| progress.handle_event(ev),
-            )
-        } else {
-            daemon::ensure_daemon(&m.root, py_override).and_then(|(ep, _, _)| {
-                daemon::send_rpc_endpoint_streaming(&ep, &req, cfg.timeout_sec, &mut |ev| {
-                    progress.handle_event(ev)
-                })
-            })
+        let err_ctx = format!("Worker error in workspace member `{}`", m.rel_path);
+        let outcome = runner::execute_single_suite(&SuiteRunInput {
+            root: &m.root,
+            cfg,
+            targets: &item.targets,
+            extra_ignores: &m.extra_ignores,
+            effective_backend,
+            effective_inline_snapshot,
+            eff_maxfail: rem_maxfail,
+            eff_lf,
+            eff_ff,
+            eff_lfnf,
+            emit_test_cases,
+            track_dyn_reach: cfg.cov || !changed_files.is_empty(),
+            cache_dir: &lf_opts.cache_dir,
+            prev_lastfailed: &prev_lf,
+            error_context: &err_ctx,
+        })?;
+        let SuiteRunOutcome::Executed { resp: part, .. } = outcome else {
+            continue;
         };
-        progress.finish();
-        drop(_prefetch);
-        let part = resp_res?;
-        if !part["ok"].as_bool().unwrap_or(false) {
-            bail!("Worker error in workspace member `{}`: {part}", m.rel_path);
-        }
-        if !part["timed_out"].as_bool().unwrap_or(false) {
-            lastfailed::save_lastfailed_from_response(
-                &m.root,
-                &lf_opts.cache_dir,
-                &prev_lf,
-                &part,
-            )?;
-        }
         if let Some(b) = part["backend_used"].as_str() {
             backends_seen.insert(b.to_string());
         }
@@ -893,31 +934,58 @@ mod tests {
             Some("alpha-lib".to_string())
         );
 
+        let mk = |name: &str, rel: &str, root: &str, deps: &[&str], ign: &[&str]| WorkspaceMember {
+            name: Some(name.into()),
+            rel_path: rel.into(),
+            root: PathBuf::from(root),
+            deps: deps.iter().map(|s| (*s).into()).collect(),
+            extra_ignores: ign.iter().map(|s| (*s).into()).collect(),
+        };
         let members = vec![
-            WorkspaceMember {
-                name: Some("alpha".to_string()),
-                rel_path: "packages/alpha".to_string(),
-                root: PathBuf::from("/ws/packages/alpha"),
-                deps: vec![],
-            },
-            WorkspaceMember {
-                name: Some("beta".to_string()),
-                rel_path: "packages/beta".to_string(),
-                root: PathBuf::from("/ws/packages/beta"),
-                deps: vec!["alpha".to_string()],
-            },
+            mk(
+                "root",
+                ".",
+                "/ws",
+                &[],
+                &["packages/alpha", "packages/beta"],
+            ),
+            mk("alpha", "packages/alpha", "/ws/packages/alpha", &[], &[]),
+            mk(
+                "beta",
+                "packages/beta",
+                "/ws/packages/beta",
+                &["alpha"],
+                &[],
+            ),
         ];
+        let ws_root = Path::new("/ws");
         let routed = route_paths_to_members(
+            ws_root,
             &members,
             &["packages/alpha/tests/test_a.py::test_one".to_string()],
         );
         assert_eq!(
             routed,
-            vec![(0, vec!["tests/test_a.py::test_one".to_string()])]
+            vec![(1, vec!["tests/test_a.py::test_one".to_string()])]
         );
-        let seeds: BTreeSet<usize> = [0].into_iter().collect();
+        let abs_routed = route_paths_to_members(
+            ws_root,
+            &members,
+            &[
+                "/ws/packages/alpha/tests/test_a.py".to_string(),
+                "/ws/tests/test_root.py::test_r".to_string(),
+            ],
+        );
+        assert_eq!(
+            abs_routed,
+            vec![
+                (0, vec!["tests/test_root.py::test_r".to_string()]),
+                (1, vec!["tests/test_a.py".to_string()]),
+            ]
+        );
+        let seeds: BTreeSet<usize> = [1].into_iter().collect();
         let all = expand_reverse_dependents(&members, &seeds);
-        assert_eq!(all, [0, 1].into_iter().collect());
+        assert_eq!(all, [1, 2].into_iter().collect());
     }
 
     #[test]

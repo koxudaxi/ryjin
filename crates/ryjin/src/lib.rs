@@ -13,6 +13,7 @@ pub mod progress;
 pub mod pure_opt;
 pub mod red_green;
 pub mod reports;
+pub mod runner;
 pub mod snapshot;
 pub mod uv_workspace;
 pub mod watch;

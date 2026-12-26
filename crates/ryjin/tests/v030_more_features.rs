@@ -732,6 +732,108 @@ fn uv_workspace_isolates_colliding_members_and_aggregates_reports() {
 }
 
 #[test]
+fn uv_workspace_includes_root_tests_and_defers_seed_green_hashes() {
+    let repo = TempRepo::new("uv_ws_root_defer");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"ws-root\"\nversion = \"0.1.0\"\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+    );
+    repo.write("tests/test_root.py", "def test_root():\n    assert True\n");
+    repo.write(
+        "packages/lib/pyproject.toml",
+        "[project]\nname = \"ws-lib\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write(
+        "packages/lib/wslib/__init__.py",
+        "def val():\n    return 1\n",
+    );
+    repo.write(
+        "packages/lib/tests/test_lib.py",
+        "def test_lib_unrelated():\n    assert True\n",
+    );
+    repo.write(
+        "packages/app/pyproject.toml",
+        "[project]\nname = \"ws-app\"\nversion = \"0.1.0\"\ndependencies = [\"ws-lib>=0.1.0\"]\n",
+    );
+    repo.write(
+        "packages/app/tests/test_app.py",
+        "import sys, pathlib\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'lib'))\nfrom wslib import val\n\ndef test_app():\n    assert val() == 1\n",
+    );
+
+    // Full run includes root AND both descendant members without double-collecting members.
+    let full = repo.run(&["--cold", "-n", "1", "--llm", "--python", &repo.python]);
+    assert!(
+        full.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&full.stdout),
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let fsum = parse_jsonl(&full.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(fsum["passed"].as_u64(), Some(3));
+    assert_eq!(fsum["failed"].as_u64(), Some(0));
+
+    // Direct target pointing to root test executes only root test.
+    let root_only = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+        "tests/test_root.py",
+    ]);
+    assert!(root_only.status.success());
+    let rsum = parse_jsonl(&root_only.stdout)
+        .into_iter()
+        .find(|e| e["t"] == "summary")
+        .unwrap();
+    assert_eq!(rsum["passed"].as_u64(), Some(1));
+
+    // Break wslib without breaking wslib's own unrelated test: ws-app fails and wslib's green hash must NOT be cached.
+    repo.write(
+        "packages/lib/wslib/__init__.py",
+        "def val():\n    return 2\n",
+    );
+    let aff1 = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+        "--affected",
+        "packages/lib/wslib/__init__.py",
+    ]);
+    assert_eq!(
+        aff1.status.code(),
+        Some(1),
+        "expected reverse-dependent failure, stdout={}",
+        String::from_utf8_lossy(&aff1.stdout)
+    );
+
+    // Re-running affected must NOT early-cutoff as green!
+    let aff2 = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--python",
+        &repo.python,
+        "--affected",
+        "packages/lib/wslib/__init__.py",
+    ]);
+    assert_eq!(
+        aff2.status.code(),
+        Some(1),
+        "broken library hash was prematurely recorded green! stdout={}",
+        String::from_utf8_lossy(&aff2.stdout)
+    );
+}
+
+#[test]
 fn durations_prints_slowest_phases_in_term_and_llm_modes() {
     let repo = TempRepo::new("durations");
     repo.write(

@@ -1,11 +1,10 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
-use rustc_hash::FxHashMap;
-use ryjin::cli::{self, RandomlySeed, RunConfig, RunMode};
+use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, collector, coverage, daemon, dev, diff_cov, doctor, durations, lastfailed, prefetch,
-    pure_opt, red_green, reports, snapshot, uv_workspace, watch,
+    affected, collector, coverage, daemon, dev, diff_cov, doctor, durations, lastfailed, pure_opt,
+    red_green, reports, runner, snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -126,77 +125,6 @@ enum Commands {
     },
 }
 
-fn resolve_effective_backend(backend: &str, subinterp_flag: bool) -> &'static str {
-    if subinterp_flag || backend == "subinterp" {
-        "subinterp"
-    } else if backend == "spawn" {
-        "spawn"
-    } else if backend == "fork" {
-        "fork"
-    } else {
-        "auto"
-    }
-}
-
-fn extract_cov_file_lines(resp: &serde_json::Value) -> FxHashMap<String, Vec<u32>> {
-    let mut out = FxHashMap::default();
-    if let Some(obj) = resp["cov_file_lines"].as_object() {
-        for (k, v) in obj {
-            if let Some(arr) = v.as_array() {
-                let lines: Vec<u32> = arr
-                    .iter()
-                    .filter_map(|x| x.as_u64().map(|n| n as u32))
-                    .collect();
-                out.insert(k.clone(), lines);
-            }
-        }
-    }
-    out
-}
-
-fn extract_dyn_reach(resp: &serde_json::Value) -> FxHashMap<String, Vec<String>> {
-    let mut out = FxHashMap::default();
-    if let Some(obj) = resp["dyn_reach"].as_object() {
-        for (k, v) in obj {
-            if let Some(arr) = v.as_array() {
-                let tests: Vec<String> = arr
-                    .iter()
-                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                    .collect();
-                if !tests.is_empty() {
-                    out.insert(k.clone(), tests);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn persist_unit_durations(root: &Path, resp: &serde_json::Value) {
-    let Some(obj) = resp["file_durations_ms"].as_object() else {
-        return;
-    };
-    if obj.is_empty() {
-        return;
-    }
-    let path = root.join(".ryjin_cache").join("durations_v1.json");
-    let mut merged: std::collections::BTreeMap<String, f64> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    for (k, v) in obj {
-        if let Some(ms) = v.as_f64() {
-            merged.insert(k.clone(), ms);
-        }
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(bytes) = serde_json::to_vec(&merged) {
-        let _ = std::fs::write(path, bytes);
-    }
-}
-
 fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> {
     let t_wall = Instant::now();
     let effective_inline_snapshot = cfg
@@ -282,7 +210,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     }
     let prev_lastfailed = lastfailed::load_lastfailed(root, &lf_opts.cache_dir);
 
-    let effective_backend = resolve_effective_backend(&cfg.backend, cfg.subinterp);
+    let effective_backend = runner::resolve_effective_backend(&cfg.backend, cfg.subinterp);
     let user_paths_was_empty = cfg.paths.is_empty();
     let mut targets = cfg.paths.clone();
     let mut changed_files: Vec<PathBuf> = Vec::new();
@@ -354,21 +282,22 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         && !cfg.expect_red
         && eff_maxfail.is_none();
 
-    let (resp, plan_hit) = if let Some(ws_out) = uv_workspace::try_execute_workspace(
-        root,
-        cfg,
-        effective_backend,
-        effective_inline_snapshot.as_deref(),
-        eff_maxfail,
-        eff_lf,
-        eff_ff,
-        &eff_lfnf,
-        eff_junitxml.is_some() || eff_ctrf.is_some(),
-        &changed_files,
-        affected_active,
-        force_full_suite,
-        t_wall,
-    )? {
+    let (resp, plan_hit) = if let Some(ws_out) =
+        uv_workspace::try_execute_workspace(&uv_workspace::WorkspaceExecParams {
+            root,
+            cfg,
+            effective_backend,
+            effective_inline_snapshot: effective_inline_snapshot.as_deref(),
+            eff_maxfail,
+            eff_lf,
+            eff_ff,
+            eff_lfnf: &eff_lfnf,
+            emit_test_cases: eff_junitxml.is_some() || eff_ctrf.is_some(),
+            changed_files: &changed_files,
+            affected_active,
+            force_full_suite,
+            t_wall,
+        })? {
         workspace_mode = true;
         match ws_out {
             uv_workspace::WorkspaceOutcome::EarlyExit {
@@ -482,162 +411,47 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             }
         }
 
-        let mut lf_active = false;
-        let mut lf_nodeids: Vec<String> = Vec::new();
-        if eff_lf {
-            match lastfailed::plan_last_failed(root, &targets, &prev_lastfailed, &eff_lfnf) {
-                lastfailed::LastFailedPlan::DeselectAll => {
-                    return emit_zero_tests(
-                        "ryjin: 0 tests ran (no previously failed tests; --lfnf=none)",
-                        None,
-                    );
-                }
-                lastfailed::LastFailedPlan::Selected {
-                    target_files,
-                    nodeids,
-                } => {
-                    targets = target_files;
-                    lf_nodeids = nodeids;
-                    lf_active = true;
-                }
-                lastfailed::LastFailedPlan::RunAll => {}
-            }
-        } else if eff_ff {
-            lf_nodeids = prev_lastfailed.iter().cloned().collect();
-        }
-
-        let audit = pure_opt::audit_and_prune_test_files_with_ignores(
+        match runner::execute_single_suite(&runner::SuiteRunInput {
             root,
-            &targets,
-            &cfg.ignores,
-            cfg.keyword.as_deref(),
-            cfg.markexpr.as_deref(),
-        );
-        if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
-            return emit_zero_tests(
-                &format!(
-                    "ryjin: 0 tests matched filter (pruned all {} files in {:.2} ms)",
-                    audit.total_test_files,
-                    t_wall.elapsed().as_secs_f64() * 1000.0
-                ),
-                Some(("kleene_pruned_files", audit.pruned_by_kleene as u64)),
-            );
+            cfg,
+            targets: &targets,
+            extra_ignores: &[],
+            effective_backend,
+            effective_inline_snapshot: effective_inline_snapshot.as_deref(),
+            eff_maxfail,
+            eff_lf,
+            eff_ff,
+            eff_lfnf: &eff_lfnf,
+            emit_test_cases: eff_junitxml.is_some() || eff_ctrf.is_some(),
+            track_dyn_reach: cfg.cov || !changed_files.is_empty(),
+            cache_dir: &lf_opts.cache_dir,
+            prev_lastfailed: &prev_lastfailed,
+            error_context: "Worker error",
+        })? {
+            runner::SuiteRunOutcome::DeselectedByLastFailed => {
+                return emit_zero_tests(
+                    "ryjin: 0 tests ran (no previously failed tests; --lfnf=none)",
+                    None,
+                );
+            }
+            runner::SuiteRunOutcome::PrunedAll {
+                total_test_files,
+                pruned_by_kleene,
+            } => {
+                return emit_zero_tests(
+                    &format!(
+                        "ryjin: 0 tests matched filter (pruned all {} files in {:.2} ms)",
+                        total_test_files,
+                        t_wall.elapsed().as_secs_f64() * 1000.0
+                    ),
+                    Some(("kleene_pruned_files", pruned_by_kleene as u64)),
+                );
+            }
+            runner::SuiteRunOutcome::Executed {
+                resp,
+                plan_cache_hit,
+            } => (resp, plan_cache_hit),
         }
-        let effective_targets =
-            if audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty() {
-                audit.surviving_test_files
-            } else {
-                targets
-            };
-
-        let dispatched_backend = if effective_backend == "auto" && audit.requires_process_isolation
-        {
-            "fork-heki"
-        } else {
-            effective_backend
-        };
-
-        let seed_val = cfg.randomly_seed.as_ref().map(|s| match s {
-            RandomlySeed::Seed(v) => json!(v),
-            RandomlySeed::Last => json!("last"),
-            RandomlySeed::Default => json!("default"),
-        });
-        let shard_val = cfg.shard.map(|(m, n)| json!([m, n]));
-        let track_dyn_reach = cfg.cov || !changed_files.is_empty();
-        let progress_enabled = cfg.progress.is_enabled(cfg.llm);
-
-        let mut req_payload = json!({
-            "cmd": "run",
-            "targets": effective_targets,
-            "keyword": cfg.keyword,
-            "markexpr": cfg.markexpr,
-            "workers": cfg.workers,
-            "backend": dispatched_backend,
-            "cov": cfg.cov,
-            "cov_sources": cfg.cov_sources,
-            "stream_progress": progress_enabled,
-            "track_dyn_reach": track_dyn_reach,
-            "ignores": cfg.ignores,
-            "override_ini": cfg.override_ini,
-            "warnings": cfg.warnings,
-            "zero_assert_files": audit.zero_assert_files,
-            "stateful_order_locked_files": audit.stateful_order_locked_files,
-            "inline_snapshot_mode": effective_inline_snapshot,
-            "has_empty_snapshot_call": audit.has_empty_snapshot_call,
-            "uses_inline_snapshot": audit.uses_inline_snapshot,
-            "has_async_tests": audit.has_async_tests,
-            "snapshot_update": cfg.snapshot_update,
-            "snapshot_warn_unused": cfg.snapshot_warn_unused,
-            "snapshot_details": cfg.snapshot_details,
-            "emit_test_cases": eff_junitxml.is_some() || eff_ctrf.is_some(),
-            "reruns": cfg.reruns,
-            "reruns_delay": cfg.reruns_delay,
-            "only_rerun": cfg.only_rerun,
-            "timeout_sec": cfg.timeout_sec,
-            "shard": shard_val,
-            "randomly_seed": seed_val,
-            "llm": cfg.llm,
-            "llm_full_tb": cfg.llm_full_tb,
-            "locals": cfg.locals,
-            "probes": cfg.probes,
-            "probe_vars": cfg.probe_vars,
-            "max_hits": cfg.max_hits,
-            "benchmark_disable": cfg.benchmark_disable,
-            "benchmark_skip": cfg.benchmark_skip,
-            "benchmark_only": cfg.benchmark_only,
-            "capture_durations": cfg.durations.is_some(),
-            "durations_n": cfg.durations,
-            "durations_min": cfg.durations_min,
-        });
-        req_payload["maxfail"] = json!(eff_maxfail);
-        req_payload["expect_red"] = json!(cfg.expect_red);
-        req_payload["lf_active"] = json!(lf_active);
-        req_payload["ff_active"] = json!(eff_ff && !lf_active);
-        req_payload["lf_nodeids"] = json!(lf_nodeids);
-        req_payload["prev_lastfailed"] = json!(prev_lastfailed.iter().cloned().collect::<Vec<_>>());
-
-        let starting_daemon =
-            !cfg.cold && !daemon::endpoint_for(root, cfg.python.as_deref()).exists();
-        let _prefetch = (cfg.cold || starting_daemon).then(|| {
-            prefetch::spawn_cold_page_cache_prefetch(
-                root,
-                cfg.python.as_deref(),
-                &effective_targets,
-            )
-        });
-        let mut progress = ryjin::progress::ProgressRenderer::new(cfg.progress, cfg.llm, cfg.quiet);
-        progress.begin_startup(starting_daemon);
-        let resp_res = if cfg.cold {
-            daemon::run_cold_once_streaming(
-                root,
-                cfg.python.as_deref(),
-                &req_payload,
-                cfg.timeout_sec,
-                &mut |ev| progress.handle_event(ev),
-            )
-        } else {
-            daemon::ensure_daemon(root, cfg.python.as_deref()).and_then(|(ep, _started, _)| {
-                daemon::send_rpc_endpoint_streaming(&ep, &req_payload, cfg.timeout_sec, &mut |ev| {
-                    progress.handle_event(ev)
-                })
-            })
-        };
-        progress.finish();
-        drop(_prefetch);
-        let r = resp_res?;
-        if !r["ok"].as_bool().unwrap_or(false) {
-            bail!("Worker error: {r}");
-        }
-        if !r["timed_out"].as_bool().unwrap_or(false) {
-            lastfailed::save_lastfailed_from_response(
-                root,
-                &lf_opts.cache_dir,
-                &prev_lastfailed,
-                &r,
-            )?;
-        }
-        let ph = r["plan_cache_hit"].as_bool().unwrap_or(false);
-        (r, ph)
     };
 
     let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
@@ -651,49 +465,13 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     let workers_used = resp["workers_used"].as_u64().unwrap_or(1);
     let backend_used = resp["backend_used"].as_str().unwrap_or("fork");
 
-    let parsed_cases: Vec<reports::TestCaseRecord> = resp
-        .get("test_cases")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let has_non_empty_failures = resp["failures"]
-        .as_array()
-        .is_some_and(|arr| !arr.is_empty());
-    let report_cases = if parsed_cases.is_empty()
-        && (has_non_empty_failures
-            || resp["timed_out"].as_bool().unwrap_or(false)
-            || resp["collection_error"].as_bool().unwrap_or(false))
-    {
-        reports::synthesize_fallback_cases(&resp)
-    } else if has_non_empty_failures {
-        let mut combined = parsed_cases;
-        let mut remaining_represented: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for case in &combined {
-            if matches!(case.status.as_str(), "failed" | "error") {
-                *remaining_represented
-                    .entry(case.node_id.clone())
-                    .or_insert(0) += 1;
-            }
-        }
-        for fallback in reports::synthesize_fallback_cases(&resp) {
-            if let Some(count) = remaining_represented.get_mut(&fallback.node_id)
-                && *count > 0
-            {
-                *count -= 1;
-                continue;
-            }
-            combined.push(fallback);
-        }
-        combined
-    } else {
-        parsed_cases
-    };
+    let report_cases = runner::build_report_cases(&resp);
     emit_reports(&report_cases, wall_ms)?;
 
     if !workspace_mode && cfg.shard.is_none() {
-        persist_unit_durations(root, &resp);
+        runner::persist_unit_durations(root, &resp);
     }
-    let dyn_reach = extract_dyn_reach(&resp);
+    let dyn_reach = runner::extract_dyn_reach(&resp);
     if !workspace_mode {
         coverage::merge_and_save_dyn_reach(root, &dyn_reach);
     }
@@ -724,7 +502,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     let mut diff_cov_summary: Option<diff_cov::DiffCoverageSummary> = None;
     let mut diff_cov_fail_under_failed = false;
     if cfg.cov {
-        let raw_cov = extract_cov_file_lines(&resp);
+        let raw_cov = runner::extract_cov_file_lines(&resp);
         let summary = coverage::build_coverage_summary(root, &raw_cov, &cfg.cov_sources);
         cov_pct_opt = Some(summary.percent);
         cov_term = coverage::emit_coverage_reports(root, &summary, &cfg.cov_reports, cfg.llm)?;
@@ -1184,7 +962,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use ryjin::runner::resolve_effective_backend;
 
     #[test]
     fn backend_resolution_prioritizes_subinterp_flag_and_explicit_modes() {
