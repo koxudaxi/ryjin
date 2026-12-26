@@ -1194,6 +1194,30 @@ daemon.
 | `pallets/click` | 0.72s | 2.67s | 3.66s | **3.7×** / 5.1× | **0.44s** | **6.1×** / 8.3× |
 | `fastapi/fastapi` | 8.38s | 12.15s | 14.38s | **1.5×** / 1.7× | **6.36s** | **1.9×** / 2.3× |
 
+### Time breakdown: pure test execution vs. runner & coverage overhead
+
+Each bar in the chart above splits total wall-clock time into two segments:
+
+- **Pure test & fixture execution (solid)** — critical-path time spent inside test functions and
+  fixture setup/call/teardown across 12 workers with coverage disabled (measured per worker with
+  warm duration-weighted scheduling enabled).
+- **Runner, collection & `--cov` overhead (hatched)** — total wall-clock time minus pure test
+  execution: interpreter startup, collection, worker dispatch/IPC, hook framing, coverage tracing,
+  and report merging.
+
+This highlights Amdahl's law across different test workloads. On matrix and CLI suites
+(`packaging`, `click`), runner and coverage overhead accounts for **91–95%** of `pytest`'s total
+wall-clock time. On `fastapi/fastapi`, **94.7%** of `ryjin`'s warm runtime (`6.02s` of `6.36s`)
+is spent inside FastAPI, Pydantic V2, Starlette ASGI, and Trio test bodies themselves — yet
+`ryjin` cuts the runner and coverage overhead from `6.13s` (`sysmon`) / `8.36s` (`ctrace`) down to
+**`0.34s`** (**18.0×** / **24.6×** smaller).
+
+| Suite | Pure test & fixture execution (12-worker floor) | `ryjin --cov` (warm) overhead | `ryjin --cov` (cold) overhead | `pytest --cov` (`sysmon`) overhead | `pytest --cov` (`ctrace`) overhead | Warm overhead reduction (vs `sysmon` / `ctrace`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pypa/packaging` | 0.99s | **1.19s** | 3.39s | 9.88s | 15.98s | **8.3×** / 13.4× |
+| `pallets/click` | 0.18s | **0.26s** | 0.54s | 2.49s | 3.48s | **9.6×** / 13.4× |
+| `fastapi/fastapi` | 6.02s | **0.34s** | 2.36s | 6.13s | 8.36s | **18.0×** / 24.6× |
+
 ## Three-suite results without coverage (`-n auto`)
 
 Best of 3 wall-clock runs measured on the same Apple M6 machine (`-n auto` = 12 workers,
