@@ -76,7 +76,7 @@ pub fn format_durations_term(report: &DurationsReport, limit: usize, min_sec: f6
     if report.hidden > 0 {
         let _ = writeln!(
             out,
-            "({} durations < {:.3}s hidden. Use -o or --durations-min=0 to show them.)",
+            "({} durations < {:.3}s hidden. Use --durations-min=0 to show them.)",
             report.hidden, min_sec
         );
     }

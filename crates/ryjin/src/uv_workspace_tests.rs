@@ -112,3 +112,74 @@ fn discovers_members_honoring_excludes() {
     assert_eq!(ws[0].rel_path, "packages/alpha");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
+    let dir = std::env::temp_dir().join(format!("ryjin_ws_coords_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("packages/alpha/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("checks")).unwrap();
+    std::fs::write(
+        dir.join("pyproject.toml"),
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n[tool.pytest.ini_options]\npython_files = [\"check_*.py\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("checks/check_health.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("packages/check_shared.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("packages/alpha/pyproject.toml"),
+        "[project]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let ws = discover_uv_workspace(&dir).unwrap().unwrap();
+    assert_eq!(ws.len(), 2);
+    assert_eq!(ws[0].rel_path, ".");
+    assert_eq!(ws[1].rel_path, "packages/alpha");
+
+    // Ancestor directory containing a root-owned test routes to both root and descendant.
+    let routed = route_paths_to_members(&dir, &ws, &["packages".into()]);
+    assert_eq!(routed, vec![(0, vec!["packages".into()]), (1, Vec::new())]);
+
+    // File-line probes become absolute workspace paths; module-qualified probes stay unchanged.
+    let probes = rebase_probes_for_member(
+        &dir,
+        &[
+            "packages/alpha/app/service.py:2".into(),
+            "alpha.service:run".into(),
+        ],
+    );
+    assert_eq!(
+        probes[0],
+        format!(
+            "{}:2",
+            std::path::absolute(dir.join("packages/alpha/app/service.py"))
+                .unwrap()
+                .display()
+        )
+    );
+    assert_eq!(probes[1], "alpha.service:run");
+
+    // Ignores rebase into member coordinates and skip members excluded completely.
+    assert_eq!(
+        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha/tests/test_bad.py".into()]),
+        Some(vec!["tests/test_bad.py".into()])
+    );
+    assert_eq!(
+        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha".into()]),
+        None
+    );
+    assert_eq!(
+        rebase_ignores_for_member(&dir, &ws[1], &["packages".into()]),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

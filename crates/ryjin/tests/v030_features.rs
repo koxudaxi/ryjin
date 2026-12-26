@@ -1057,7 +1057,18 @@ fn pre_commit_isolated_venv_prefers_project_venv_and_exits_zero_on_unaffected_or
 
         // Link project `.venv` to the test interpreter's virtualenv so `pyvenv.cfg` stays intact.
         let py_path = Path::new(&repo.python);
-        let real_venv = py_path.parent().and_then(|p| p.parent());
+        let resolved_py = if py_path.components().count() == 1 {
+            std::env::var_os("PATH")
+                .into_iter()
+                .flat_map(|raw| std::env::split_paths(&raw).collect::<Vec<_>>())
+                .map(|dir| dir.join(py_path))
+                .find(|cand| cand.is_file())
+                .map(|cand| std::path::absolute(&cand).unwrap_or(cand))
+                .unwrap_or_else(|| py_path.to_path_buf())
+        } else {
+            std::path::absolute(py_path).unwrap_or_else(|_| py_path.to_path_buf())
+        };
+        let real_venv = resolved_py.parent().and_then(|p| p.parent());
         if let Some(rv) = real_venv
             && rv.join("pyvenv.cfg").is_file()
         {
@@ -1065,8 +1076,12 @@ fn pre_commit_isolated_venv_prefers_project_venv_and_exits_zero_on_unaffected_or
         } else {
             let vbin = repo.path.join(".venv").join("bin");
             fs::create_dir_all(&vbin).unwrap();
-            std::os::unix::fs::symlink(py_path, vbin.join("python")).unwrap();
+            std::os::unix::fs::symlink(&resolved_py, vbin.join("python")).unwrap();
         }
+        assert!(
+            repo.path.join(".venv").join("bin").join("python").is_file(),
+            "expected executable project .venv/bin/python symlink"
+        );
 
         let base_path = std::env::var_os("PATH").unwrap_or_default();
         let poisoned_path = std::env::join_paths(

@@ -16,6 +16,8 @@ use std::process::Command;
 use std::time::{Instant, UNIX_EPOCH};
 
 const PYTEST_CONFIG_FILENAMES: &[&str] = &[
+    "pytest.toml",
+    ".pytest.toml",
     "pyproject.toml",
     "pytest.ini",
     ".pytest.ini",

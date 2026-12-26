@@ -157,7 +157,14 @@ pub fn parse_unified_diff_lines(diff_text: &str) -> FxHashMap<String, FxHashSet<
 
 fn run_git_checked(root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
-        .args(["-c", "core.quotepath=false"])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+        ])
         .args(args)
         .current_dir(root)
         .output()
@@ -672,5 +679,41 @@ diff --git a/src/pkg/old.py b/src/pkg/old.py
             Some(ChangedLines::Lines(s)) if s.contains(&1)
         ));
         let _ = std::fs::remove_dir_all(&unborn);
+    }
+
+    #[test]
+    fn forces_standard_prefixes_despite_user_git_diff_config() {
+        let dir = std::env::temp_dir().join(format!("ryjin_diff_prefix_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/calc.py"), "x = 1\n").unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "diff.mnemonicPrefix", "true"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("src/calc.py"), "x = 1\ny = 2\n").unwrap();
+        let (_lbl, changed_mn) = collect_changed_lines(&dir, None).unwrap();
+        assert!(matches!(
+            changed_mn.get("src/calc.py"),
+            Some(ChangedLines::Lines(s)) if s.contains(&2)
+        ));
+        git(&["config", "diff.mnemonicPrefix", "false"]);
+        git(&["config", "diff.noprefix", "true"]);
+        let (_lbl2, changed_np) = collect_changed_lines(&dir, None).unwrap();
+        assert!(matches!(
+            changed_np.get("src/calc.py"),
+            Some(ChangedLines::Lines(s)) if s.contains(&2)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
