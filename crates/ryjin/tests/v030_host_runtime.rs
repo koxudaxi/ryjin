@@ -1243,11 +1243,21 @@ def test_bm(benchmark, pytestconfig):
     );
     assert_eq!(cuda_resp["ok"].as_bool(), Some(true), "{cuda_resp}");
     assert_eq!(cuda_resp["passed"].as_u64(), Some(1), "{cuda_resp}");
-    assert_eq!(
-        cuda_resp["backend_used"].as_str(),
-        Some("spawn"),
-        "torch.cuda.is_initialized() must force spawn: {cuda_resp}"
-    );
+    if cfg!(unix) {
+        assert_eq!(
+            cuda_resp["backend_used"].as_str(),
+            Some("spawn"),
+            "torch.cuda.is_initialized() must force spawn on POSIX: {cuda_resp}"
+        );
+    } else {
+        assert!(
+            matches!(
+                cuda_resp["backend_used"].as_str(),
+                Some("spawn" | "pep734-subinterp")
+            ),
+            "Windows has no os.fork() so subinterp or spawn is expected: {cuda_resp}"
+        );
+    }
 
     // 3. Starlette TestClient fast-path (module-level client, HEAD, trailers, debug, lifespan, opt-out).
     let asgi_repo = TempRepo::new("starlette_fast_asgi");
