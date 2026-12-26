@@ -68,6 +68,22 @@ Paste this snippet directly into `AGENTS.md` or a TDD skill for Claude Code, Cod
 See [Debugging & Live Probing](debugging.md) for `--probe`, `ryjin watch --dap`, `ryjin dev`, and
 `ryjin attach`.
 
+## Bootstrapping, verification guards, and parallel `git worktree` daemons
+
+Use these CLI helpers when running coding agents across repositories or concurrent `git worktree`
+checkouts:
+
+- **`ryjin init`**: generate starter `ryjin` configuration and `AGENTS.md` TDD instructions for a
+  repository.
+- **`ryjin doctor --compat`**: audit `pytest` plugins, hooks, and config options before delegating
+  automated runs.
+- **`--require-tests`**: pass on targeted agent runs (`ryjin tests/test_orders.py --require-tests --llm`)
+  to fail instead of exiting `0` when zero tests match a path, `-k`, or `-m` expression.
+- **`--no-fast-asgi`**: disable the fast ASGI direct execution path when diagnosing ASGI plugin or
+  lifespan interactions.
+- **`ryjin daemon list` / `ryjin daemon stop --all`**: inspect active warm daemons across parallel
+  `git worktree` checkouts and shut them all down cleanly after agent sessions finish.
+
 ## Pydantic AI V2 (`RyjinCapability`)
 
 [Pydantic AI](https://ai.pydantic.dev/) (`pydantic-ai`) is a type-safe Python agent framework for

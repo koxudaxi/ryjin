@@ -169,7 +169,7 @@ fn active_config_inline_snapshot_and_branch_diff_cov_gate() {
         ]);
         assert_eq!(
             out.status.code(),
-            Some(2),
+            Some(1),
             "branch coverage passthrough must enforce --diff-cov-fail-under=100: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
@@ -939,17 +939,39 @@ fn branch_passthrough_constraints_implicit_cov_positional_and_llm_diagnostics() 
         );
     }
 
-    // Missing `pytest-cov` with `branch = true` returns an error instead of line-only coverage.
+    // Missing `pytest-cov` with `branch = true` falls back to native branch coverage.
     let no_cov = TempRepo::new("branch_missing_pytest_cov");
     no_cov.write(".coveragerc", "[run]\nsource = pkg\nbranch = true\n");
     no_cov.write("pkg/__init__.py", "");
-    no_cov.write("pkg/mod.py", "def f(): return 1\n");
-    no_cov.write("tests/test_ok.py", "def test_ok(): assert True\n");
+    no_cov.write(
+        "pkg/mod.py",
+        "def f(x):\n    if x:\n        return 1\n    return 2\n",
+    );
+    no_cov.write(
+        "tests/test_ok.py",
+        "from pkg.mod import f\ndef test_ok():\n    assert f(True) == 1\n",
+    );
     let has_cov = has_module(&no_cov.python, "pytest_cov");
     if !has_cov {
-        let out = no_cov.run(&["--cold", "-n", "1", "--cov", "--python", &no_cov.python]);
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("pytest-cov"));
+        let out = no_cov.run(&[
+            "--cold",
+            "-n",
+            "1",
+            "--cov",
+            "--cov-report=json:cov.json",
+            "--python",
+            &no_cov.python,
+        ]);
+        assert!(
+            out.status.success(),
+            "native branch fallback must succeed without pytest-cov: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(no_cov.path.join("cov.json")).unwrap())
+                .unwrap();
+        assert_eq!(doc["meta"]["branch_coverage"], true);
     }
 }
 
@@ -981,7 +1003,7 @@ fn cov_component_globs_source_over_run_include_and_spaces_in_source() {
     ]);
     assert_eq!(
         om_out.status.code(),
-        Some(2),
+        Some(1),
         "omit=pkg/*.py must not omit untested pkg/sub/mod.py: stdout={} stderr={}",
         String::from_utf8_lossy(&om_out.stdout),
         String::from_utf8_lossy(&om_out.stderr)
@@ -1012,7 +1034,7 @@ fn cov_component_globs_source_over_run_include_and_spaces_in_source() {
     ]);
     assert_eq!(
         inc_out.status.code(),
-        Some(2),
+        Some(1),
         "source=pkg must override [run] include=pkg/api.py: stdout={} stderr={}",
         String::from_utf8_lossy(&inc_out.stdout),
         String::from_utf8_lossy(&inc_out.stderr)
@@ -1038,7 +1060,7 @@ fn cov_component_globs_source_over_run_include_and_spaces_in_source() {
     ]);
     assert_eq!(
         sp_out.status.code(),
-        Some(2),
+        Some(1),
         "INI source with spaces must measure my package/code.py: stdout={} stderr={}",
         String::from_utf8_lossy(&sp_out.stdout),
         String::from_utf8_lossy(&sp_out.stderr)
@@ -1239,10 +1261,13 @@ fn discovery_audit_config_validation_plugins_norecursedirs_and_lf_edge_cases() {
         "--python",
         &igk.python,
     ]);
-    assert!(
-        igk_out.status.success(),
-        "addopts --ignore-glob must exclude tests/slow/test_bad.py even under -k bad"
+    assert_eq!(
+        igk_out.status.code(),
+        Some(5),
+        "addopts --ignore-glob must exclude tests/slow/test_bad.py even under -k bad: stdout={}",
+        String::from_utf8_lossy(&igk_out.stdout)
     );
+    assert_eq!(parse_summary(&igk_out.stdout)["failed"].as_u64(), Some(0));
 
     // 9. Dynamic affected edges are filtered by active `testpaths`.
     let dyn_tp = TempRepo::new("dyn_reach_testpaths");

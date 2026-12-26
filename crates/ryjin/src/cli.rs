@@ -1,10 +1,16 @@
 //! Drop-in CLI argv normalization, pytest-compatible flag parsing, sharding, and passthrough detection.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::path::PathBuf;
 
+#[path = "cli_addopts.rs"]
+pub mod cli_addopts;
+
+use cli_addopts::usage_err;
+
 pub const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "collect", "affected", "daemon", "doctor", "plan", "watch", "dev", "attach", "run", "help",
+    "collect", "affected", "daemon", "doctor", "plan", "watch", "dev", "attach", "init", "run",
+    "help",
 ];
 
 /// Route `ryjin [pytest_args...]` directly to `Commands::Run` when the first non-`--root`
@@ -85,6 +91,15 @@ pub struct RunConfig {
     pub durations: Option<usize>,
     pub durations_min: f64,
     pub cold: bool,
+    pub warm: bool,
+    pub daemon_ttl_sec: Option<f64>,
+    pub require_tests: bool,
+    pub no_fast_asgi: bool,
+    pub disable_plugin_autoload: bool,
+    pub log_cli_level: Option<String>,
+    pub rootdir: Option<PathBuf>,
+    pub extra_cli_args: Vec<String>,
+    pub requires_process_isolation: bool,
     pub affected: Vec<PathBuf>,
     pub affected_from_git: bool,
     pub inline_snapshot: Option<String>,
@@ -158,6 +173,15 @@ impl Default for RunConfig {
             durations: None,
             durations_min: 0.005,
             cold: false,
+            warm: false,
+            daemon_ttl_sec: None,
+            require_tests: false,
+            no_fast_asgi: false,
+            disable_plugin_autoload: false,
+            log_cli_level: None,
+            rootdir: None,
+            extra_cli_args: Vec::new(),
+            requires_process_isolation: false,
             affected: Vec::new(),
             affected_from_git: false,
             inline_snapshot: None,
@@ -213,6 +237,11 @@ pub enum RunMode {
         python: Option<PathBuf>,
         pytest_args: Vec<String>,
         jb_runner_script: Option<PathBuf>,
+        reason: String,
+        llm: bool,
+        llm_full_tb: bool,
+        timeout_sec: Option<f64>,
+        require_tests: bool,
     },
     Help,
 }
@@ -226,7 +255,7 @@ pub fn resolve_worker_count(raw: &str) -> Result<usize> {
         other => {
             let n: usize = other
                 .parse()
-                .map_err(|_| anyhow::anyhow!("invalid worker count `{other}` for -n"))?;
+                .map_err(|_| usage_err(format!("invalid worker count `{other}` for -n")))?;
             Ok(n.max(1))
         }
     }
@@ -234,18 +263,22 @@ pub fn resolve_worker_count(raw: &str) -> Result<usize> {
 
 pub fn parse_shard(raw: &str) -> Result<(usize, usize)> {
     let Some((m_s, n_s)) = raw.split_once('/') else {
-        bail!("invalid --shard `{raw}`: expected M/N (1-indexed)");
+        return Err(usage_err(format!(
+            "invalid --shard `{raw}`: expected M/N (1-indexed)"
+        )));
     };
     let m: usize = m_s
         .trim()
         .parse()
-        .map_err(|_| anyhow::anyhow!("invalid shard index `{m_s}` in `{raw}`"))?;
+        .map_err(|_| usage_err(format!("invalid shard index `{m_s}` in `{raw}`")))?;
     let n: usize = n_s
         .trim()
         .parse()
-        .map_err(|_| anyhow::anyhow!("invalid shard count `{n_s}` in `{raw}`"))?;
+        .map_err(|_| usage_err(format!("invalid shard count `{n_s}` in `{raw}`")))?;
     if n == 0 || m == 0 || m > n {
-        bail!("invalid --shard `{raw}`: require 1 <= M <= N and N >= 1");
+        return Err(usage_err(format!(
+            "invalid --shard `{raw}`: require 1 <= M <= N and N >= 1"
+        )));
     }
     Ok((m, n))
 }
@@ -257,7 +290,7 @@ fn parse_randomly_seed(raw: &str) -> Result<RandomlySeed> {
         other => {
             let seed: u64 = other
                 .parse()
-                .map_err(|_| anyhow::anyhow!("invalid --randomly-seed `{other}`"))?;
+                .map_err(|_| usage_err(format!("invalid --randomly-seed `{other}`")))?;
             Ok(RandomlySeed::Seed(seed))
         }
     }
@@ -266,7 +299,7 @@ fn parse_randomly_seed(raw: &str) -> Result<RandomlySeed> {
 fn parse_maxfail(raw: &str) -> Result<usize> {
     raw.trim()
         .parse()
-        .map_err(|_| anyhow::anyhow!("invalid --maxfail integer `{raw}`"))
+        .map_err(|_| usage_err(format!("invalid --maxfail integer `{raw}`")))
 }
 
 fn parse_lfnf(raw: &str) -> Result<String> {
@@ -274,7 +307,9 @@ fn parse_lfnf(raw: &str) -> Result<String> {
     if matches!(v, "all" | "none") {
         Ok(v.to_string())
     } else {
-        bail!("invalid --last-failed-no-failures `{v}`: expected all or none");
+        Err(usage_err(format!(
+            "invalid --last-failed-no-failures `{v}`: expected all or none"
+        )))
     }
 }
 
@@ -322,6 +357,7 @@ fn is_ryjin_only_flag_with_value(arg: &str) -> bool {
             | "--ctrf"
             | "--progress"
             | "--diff-cov-fail-under"
+            | "--daemon-ttl"
     )
 }
 
@@ -329,6 +365,7 @@ fn is_ryjin_only_bool_flag(arg: &str) -> bool {
     matches!(
         arg,
         "--cold"
+            | "--warm"
             | "--subinterp"
             | "--llm"
             | "--llm-full-tb"
@@ -336,6 +373,8 @@ fn is_ryjin_only_bool_flag(arg: &str) -> bool {
             | "--locals"
             | "--snapshot-update"
             | "--no-progress"
+            | "--require-tests"
+            | "--no-fast-asgi"
     )
 }
 
@@ -431,6 +470,7 @@ pub fn strip_ryjin_flags_for_passthrough(
             || arg.starts_with("--progress=")
             || arg.starts_with("--diff-cov=")
             || arg.starts_with("--diff-cov-fail-under=")
+            || arg.starts_with("--daemon-ttl=")
         {
             i += 1;
             continue;
@@ -459,7 +499,7 @@ pub fn strip_ryjin_flags_for_passthrough(
 
 fn next_value<'a>(raw: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
     if *i + 1 >= raw.len() {
-        bail!("flag `{flag}` requires a value");
+        return Err(usage_err(format!("flag `{flag}` requires a value")));
     }
     *i += 1;
     Ok(raw[*i].as_str())
@@ -483,48 +523,109 @@ fn is_benign_pytest_flag(arg: &str) -> bool {
         || (arg.starts_with("-r") && arg.len() >= 2 && arg.len() <= 8)
 }
 
-fn build_passthrough_mode(raw: &[String]) -> Result<RunMode> {
-    let pre_dd: Vec<&str> = raw
+fn parse_positive_timeout(raw: &str) -> Result<f64> {
+    let v: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| usage_err(format!("invalid --timeout `{raw}`")))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(usage_err(
+            "--timeout must be a positive finite number of seconds",
+        ));
+    }
+    Ok(v)
+}
+
+fn build_passthrough_mode(
+    merged_raw: &[String],
+    original_cli: Option<&[String]>,
+    reason: String,
+) -> Result<RunMode> {
+    let pre_dd: Vec<&str> = merged_raw
         .iter()
         .take_while(|a| a.as_str() != "--")
         .map(String::as_str)
         .collect();
     if pre_dd.contains(&"--expect-red") {
-        bail!(
-            "--expect-red is not supported with pytest passthrough flags (such as --pdb, -s, or --inline-snapshot=review)"
-        );
+        return Err(usage_err(format!(
+            "--expect-red is not supported with pytest passthrough ({reason})"
+        )));
     }
-    let has_cov_branch = pre_dd.contains(&"--cov-branch");
-    let has_diff_cov = pre_dd.iter().any(|a| {
-        *a == "--diff-cov"
-            || a.starts_with("--diff-cov=")
-            || *a == "--diff-cov-fail-under"
-            || a.starts_with("--diff-cov-fail-under=")
-    });
-    if has_cov_branch && has_diff_cov {
-        bail!(
-            "--diff-cov and --diff-cov-fail-under cannot be combined with --cov-branch passthrough"
-        );
+    if pre_dd.iter().any(|a| {
+        matches!(*a, "--shard" | "--splits" | "--group")
+            || a.starts_with("--shard=")
+            || a.starts_with("--splits=")
+            || a.starts_with("--group=")
+    }) {
+        return Err(usage_err(format!(
+            "--shard/--splits/--group cannot be combined with pytest passthrough ({reason})"
+        )));
     }
-    let (root_override, python, jb_runner_script, pytest_args) =
-        strip_ryjin_flags_for_passthrough(raw);
+
+    let mut llm = false;
+    let mut llm_full_tb = false;
+    let mut require_tests = false;
+    let mut timeout_sec = None;
+    let mut i = 0usize;
+    while i < pre_dd.len() {
+        match pre_dd[i] {
+            "--llm" => llm = true,
+            "--llm-full-tb" => {
+                llm = true;
+                llm_full_tb = true;
+            }
+            "--require-tests" => require_tests = true,
+            "--timeout" => {
+                if i + 1 >= pre_dd.len() {
+                    return Err(usage_err("flag `--timeout` requires a value"));
+                }
+                timeout_sec = Some(parse_positive_timeout(pre_dd[i + 1])?);
+                i += 1;
+            }
+            a => {
+                if let Some(v) = a.strip_prefix("--timeout=") {
+                    timeout_sec = Some(parse_positive_timeout(v)?);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let (merged_root, merged_py, merged_jb, _) = strip_ryjin_flags_for_passthrough(merged_raw);
+    let (cli_root, cli_py, cli_jb, pytest_args) =
+        strip_ryjin_flags_for_passthrough(original_cli.unwrap_or(merged_raw));
     Ok(RunMode::Passthrough {
-        root_override,
-        python,
+        root_override: cli_root.or(merged_root),
+        python: cli_py.or(merged_py),
         pytest_args,
-        jb_runner_script,
+        jb_runner_script: cli_jb.or(merged_jb),
+        reason,
+        llm,
+        llm_full_tb,
+        timeout_sec,
+        require_tests,
     })
 }
 
+pub fn cli_requests_native_help(raw: &[String]) -> bool {
+    if !raw.iter().any(|a| a == "--help" || a == "-h") {
+        return false;
+    }
+    !raw.iter()
+        .any(|a| is_passthrough_exact_flag(a) || a.ends_with("_jb_pytest_runner.py") || a == "-p")
+}
+
 pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
-    if raw.iter().any(|a| a == "--help" || a == "-h") {
-        // Forward `--help` to pytest only if another passthrough flag is also present.
-        let has_pt = raw.iter().any(|a| {
-            is_passthrough_exact_flag(a) || a.ends_with("_jb_pytest_runner.py") || a == "-p"
-        });
-        if !has_pt {
-            return Ok(RunMode::Help);
-        }
+    parse_run_args_merged(raw, 0, None)
+}
+
+pub fn parse_run_args_merged(
+    raw: &[String],
+    addopts_prefix_len: usize,
+    original_cli: Option<&[String]>,
+) -> Result<RunMode> {
+    if original_cli.is_none() && cli_requests_native_help(raw) {
+        return Ok(RunMode::Help);
     }
 
     let mut cfg = RunConfig::default();
@@ -546,16 +647,32 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             i += 1;
             continue;
         }
-        if arg.ends_with("_jb_pytest_runner.py") || is_passthrough_exact_flag(arg) {
-            return build_passthrough_mode(raw);
+        if arg.ends_with("_jb_pytest_runner.py") {
+            return build_passthrough_mode(
+                raw,
+                original_cli,
+                "JetBrains runner script".to_string(),
+            );
+        }
+        // Configured `addopts` doctest flags are executed natively by pytest inside the host.
+        if i < addopts_prefix_len && arg.starts_with("--doctest-") {
+            if matches!(arg, "--doctest-glob" | "--doctest-report") && i + 1 < addopts_prefix_len {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if is_passthrough_exact_flag(arg) {
+            return build_passthrough_mode(raw, original_cli, format!("flag {arg}"));
         }
         match crate::cli_flags::try_parse_extended_flag(arg, raw, &mut i, &mut cfg)? {
             crate::cli_flags::ExtendedFlagResult::Matched => {
                 i += 1;
                 continue;
             }
-            crate::cli_flags::ExtendedFlagResult::Passthrough => {
-                return build_passthrough_mode(raw);
+            crate::cli_flags::ExtendedFlagResult::Passthrough(reason) => {
+                return build_passthrough_mode(raw, original_cli, reason);
             }
             crate::cli_flags::ExtendedFlagResult::NotMatched => {}
         }
@@ -570,14 +687,20 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             "--backend" => {
                 let v = next_value(raw, &mut i, arg)?;
                 if !matches!(v, "auto" | "subinterp" | "fork" | "spawn") {
-                    bail!("invalid --backend `{v}`: expected auto, subinterp, fork, or spawn");
+                    return Err(usage_err(format!(
+                        "invalid --backend `{v}`: expected auto, subinterp, fork, or spawn"
+                    )));
                 }
                 cfg.backend = v.to_string();
             }
             "--inline-snapshot" => {
                 let v = next_value(raw, &mut i, arg)?;
                 if v.split(',').any(|m| m.trim() == "review") {
-                    return build_passthrough_mode(raw);
+                    return build_passthrough_mode(
+                        raw,
+                        original_cli,
+                        "flag --inline-snapshot=review".to_string(),
+                    );
                 }
                 cfg.inline_snapshot = Some(v.to_string());
             }
@@ -594,15 +717,17 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 let raw_val = next_value(raw, &mut i, arg)?;
                 cfg.reruns = raw_val
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --reruns integer `{raw_val}`"))?;
+                    .map_err(|_| usage_err(format!("invalid --reruns integer `{raw_val}`")))?;
             }
             "--reruns-delay" => {
                 let raw_val = next_value(raw, &mut i, arg)?;
                 let v: f64 = raw_val
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --reruns-delay `{raw_val}`"))?;
+                    .map_err(|_| usage_err(format!("invalid --reruns-delay `{raw_val}`")))?;
                 if !v.is_finite() || v < 0.0 {
-                    bail!("--reruns-delay must be a non-negative finite number of seconds");
+                    return Err(usage_err(
+                        "--reruns-delay must be a non-negative finite number of seconds",
+                    ));
                 }
                 cfg.reruns_delay = v;
             }
@@ -611,13 +736,19 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     .push(next_value(raw, &mut i, arg)?.to_string());
             }
             "--subinterp" => cfg.subinterp = true,
-            "--cold" => cfg.cold = true,
+            "--cold" => {
+                cfg.cold = true;
+                cfg.warm = false;
+            }
             "--cov" => cfg.cov = true,
             "--no-cov" => {
                 cfg.cov = false;
+                cfg.cov_sources.clear();
                 cfg.cov_branch = false;
                 cfg.cov_reports.clear();
                 cfg.cov_fail_under = None;
+                cfg.diff_cov = None;
+                cfg.diff_cov_fail_under = None;
             }
             "--cov-report" => {
                 cfg.cov = true;
@@ -628,7 +759,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 cfg.cov = true;
                 let v: f64 = next_value(raw, &mut i, arg)?
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --cov-fail-under percentage"))?;
+                    .map_err(|_| usage_err("invalid --cov-fail-under percentage"))?;
                 cfg.cov_fail_under = Some(v);
             }
             "--diff-cov" => {
@@ -648,38 +779,35 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 }
                 let v: f64 = next_value(raw, &mut i, arg)?
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --diff-cov-fail-under percentage"))?;
+                    .map_err(|_| usage_err("invalid --diff-cov-fail-under percentage"))?;
                 if !v.is_finite() || !(0.0..=100.0).contains(&v) {
-                    bail!("--diff-cov-fail-under must be a finite percentage in [0, 100]");
+                    return Err(usage_err(
+                        "--diff-cov-fail-under must be a finite percentage in [0, 100]",
+                    ));
                 }
                 cfg.diff_cov_fail_under = Some(v);
             }
             "--durations" => {
                 let raw_val = next_value(raw, &mut i, arg)?;
-                cfg.durations = Some(
-                    raw_val
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --durations integer `{raw_val}`"))?,
-                );
+                cfg.durations =
+                    Some(raw_val.parse().map_err(|_| {
+                        usage_err(format!("invalid --durations integer `{raw_val}`"))
+                    })?);
             }
             "--durations-min" => {
                 let raw_val = next_value(raw, &mut i, arg)?;
                 let v: f64 = raw_val
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --durations-min `{raw_val}`"))?;
+                    .map_err(|_| usage_err(format!("invalid --durations-min `{raw_val}`")))?;
                 if !v.is_finite() || v < 0.0 {
-                    bail!("--durations-min must be a non-negative finite number of seconds");
+                    return Err(usage_err(
+                        "--durations-min must be a non-negative finite number of seconds",
+                    ));
                 }
                 cfg.durations_min = v;
             }
             "--timeout" => {
-                let v: f64 = next_value(raw, &mut i, arg)?
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --timeout seconds"))?;
-                if v <= 0.0 || !v.is_finite() {
-                    bail!("--timeout must be a positive finite number of seconds");
-                }
-                cfg.timeout_sec = Some(v);
+                cfg.timeout_sec = Some(parse_positive_timeout(next_value(raw, &mut i, arg)?)?);
             }
             "-x" | "--exitfirst" => cfg.maxfail = Some(1),
             "--maxfail" => cfg.maxfail = Some(parse_maxfail(next_value(raw, &mut i, arg)?)?),
@@ -693,18 +821,18 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             "--splits" => {
                 let n: usize = next_value(raw, &mut i, arg)?
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --splits integer"))?;
+                    .map_err(|_| usage_err("invalid --splits integer"))?;
                 if n == 0 {
-                    bail!("--splits must be >= 1");
+                    return Err(usage_err("--splits must be >= 1"));
                 }
                 splits = Some(n);
             }
             "--group" => {
                 let m: usize = next_value(raw, &mut i, arg)?
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --group integer"))?;
+                    .map_err(|_| usage_err("invalid --group integer"))?;
                 if m == 0 {
-                    bail!("--group must be >= 1");
+                    return Err(usage_err("--group must be >= 1"));
                 }
                 group = Some(m);
             }
@@ -720,7 +848,8 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             "-q" | "--quiet" => cfg.quiet = true,
             "--no-progress" => cfg.progress = crate::progress::ProgressMode::Never,
             "--progress" => {
-                cfg.progress = crate::progress::ProgressMode::parse(next_value(raw, &mut i, arg)?)?;
+                cfg.progress = crate::progress::ProgressMode::parse(next_value(raw, &mut i, arg)?)
+                    .map_err(|e| usage_err(e.to_string()))?;
             }
             "--locals" => cfg.locals = true,
             "--probe" => cfg.probes.push(next_value(raw, &mut i, arg)?.to_string()),
@@ -735,9 +864,9 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             "--max-hits" => {
                 let n: usize = next_value(raw, &mut i, arg)?
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --max-hits integer"))?;
+                    .map_err(|_| usage_err("invalid --max-hits integer"))?;
                 if n == 0 {
-                    bail!("--max-hits must be >= 1");
+                    return Err(usage_err("--max-hits must be >= 1"));
                 }
                 cfg.max_hits = n;
             }
@@ -787,12 +916,18 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     cfg.workers = resolve_worker_count(v)?;
                 } else if let Some(v) = arg.strip_prefix("--backend=") {
                     if !matches!(v, "auto" | "subinterp" | "fork" | "spawn") {
-                        bail!("invalid --backend `{v}`: expected auto, subinterp, fork, or spawn");
+                        return Err(usage_err(format!(
+                            "invalid --backend `{v}`: expected auto, subinterp, fork, or spawn"
+                        )));
                     }
                     cfg.backend = v.to_string();
                 } else if let Some(v) = arg.strip_prefix("--inline-snapshot=") {
                     if v.split(',').any(|m| m.trim() == "review") {
-                        return build_passthrough_mode(raw);
+                        return build_passthrough_mode(
+                            raw,
+                            original_cli,
+                            "flag --inline-snapshot=review".to_string(),
+                        );
                     }
                     cfg.inline_snapshot = Some(v.to_string());
                 } else if let Some(v) = arg
@@ -805,13 +940,15 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 } else if let Some(v) = arg.strip_prefix("--reruns=") {
                     cfg.reruns = v
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --reruns `{v}`"))?;
+                        .map_err(|_| usage_err(format!("invalid --reruns `{v}`")))?;
                 } else if let Some(v) = arg.strip_prefix("--reruns-delay=") {
                     let secs: f64 = v
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --reruns-delay `{v}`"))?;
+                        .map_err(|_| usage_err(format!("invalid --reruns-delay `{v}`")))?;
                     if !secs.is_finite() || secs < 0.0 {
-                        bail!("--reruns-delay must be a non-negative finite number of seconds");
+                        return Err(usage_err(
+                            "--reruns-delay must be a non-negative finite number of seconds",
+                        ));
                     }
                     cfg.reruns_delay = secs;
                 } else if let Some(v) = arg.strip_prefix("--only-rerun=") {
@@ -828,7 +965,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     cfg.cov = true;
                     let pct: f64 = v
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --cov-fail-under `{v}`"))?;
+                        .map_err(|_| usage_err(format!("invalid --cov-fail-under `{v}`")))?;
                     cfg.cov_fail_under = Some(pct);
                 } else if let Some(v) = arg.strip_prefix("--diff-cov=") {
                     cfg.cov = true;
@@ -840,32 +977,30 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                     }
                     let pct: f64 = v
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --diff-cov-fail-under `{v}`"))?;
+                        .map_err(|_| usage_err(format!("invalid --diff-cov-fail-under `{v}`")))?;
                     if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-                        bail!("--diff-cov-fail-under must be a finite percentage in [0, 100]");
+                        return Err(usage_err(
+                            "--diff-cov-fail-under must be a finite percentage in [0, 100]",
+                        ));
                     }
                     cfg.diff_cov_fail_under = Some(pct);
                 } else if let Some(v) = arg.strip_prefix("--durations=") {
                     cfg.durations = Some(
                         v.parse()
-                            .map_err(|_| anyhow::anyhow!("invalid --durations `{v}`"))?,
+                            .map_err(|_| usage_err(format!("invalid --durations `{v}`")))?,
                     );
                 } else if let Some(v) = arg.strip_prefix("--durations-min=") {
                     let secs: f64 = v
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --durations-min `{v}`"))?;
+                        .map_err(|_| usage_err(format!("invalid --durations-min `{v}`")))?;
                     if !secs.is_finite() || secs < 0.0 {
-                        bail!("--durations-min must be a non-negative finite number of seconds");
+                        return Err(usage_err(
+                            "--durations-min must be a non-negative finite number of seconds",
+                        ));
                     }
                     cfg.durations_min = secs;
                 } else if let Some(v) = arg.strip_prefix("--timeout=") {
-                    let secs: f64 = v
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --timeout `{v}`"))?;
-                    if secs <= 0.0 || !secs.is_finite() {
-                        bail!("--timeout must be a positive finite number of seconds");
-                    }
-                    cfg.timeout_sec = Some(secs);
+                    cfg.timeout_sec = Some(parse_positive_timeout(v)?);
                 } else if let Some(v) = arg.strip_prefix("--maxfail=") {
                     cfg.maxfail = Some(parse_maxfail(v)?);
                 } else if let Some(v) = arg
@@ -878,17 +1013,17 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 } else if let Some(v) = arg.strip_prefix("--splits=") {
                     let n: usize = v
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --splits `{v}`"))?;
+                        .map_err(|_| usage_err(format!("invalid --splits `{v}`")))?;
                     if n == 0 {
-                        bail!("--splits must be >= 1");
+                        return Err(usage_err("--splits must be >= 1"));
                     }
                     splits = Some(n);
                 } else if let Some(v) = arg.strip_prefix("--group=") {
                     let m: usize = v
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --group `{v}`"))?;
+                        .map_err(|_| usage_err(format!("invalid --group `{v}`")))?;
                     if m == 0 {
-                        bail!("--group must be >= 1");
+                        return Err(usage_err("--group must be >= 1"));
                     }
                     group = Some(m);
                 } else if let Some(v) = arg.strip_prefix("--randomly-seed=") {
@@ -905,9 +1040,9 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                 } else if let Some(v) = arg.strip_prefix("--max-hits=") {
                     let n: usize = v
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --max-hits `{v}`"))?;
+                        .map_err(|_| usage_err(format!("invalid --max-hits `{v}`")))?;
                     if n == 0 {
-                        bail!("--max-hits must be >= 1");
+                        return Err(usage_err("--max-hits must be >= 1"));
                     }
                     cfg.max_hits = n;
                 } else if let Some(v) = arg.strip_prefix("--ignore=") {
@@ -925,14 +1060,19 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
                         cfg.affected.push(PathBuf::from(v));
                     }
                 } else if let Some(v) = arg.strip_prefix("--progress=") {
-                    cfg.progress = crate::progress::ProgressMode::parse(v)?;
+                    cfg.progress = crate::progress::ProgressMode::parse(v)
+                        .map_err(|e| usage_err(e.to_string()))?;
                 } else if let Some(v) = arg.strip_prefix("--python=") {
                     cfg.python = Some(PathBuf::from(v));
                 } else if is_benign_pytest_flag(arg) {
                     // Accepted natively without triggering passthrough.
                 } else if arg.starts_with('-') {
                     // Unknown third-party pytest flag: forward transparently to single-process pytest.
-                    return build_passthrough_mode(raw);
+                    return build_passthrough_mode(
+                        raw,
+                        original_cli,
+                        format!("unsupported flag {arg}"),
+                    );
                 } else if affected_awaiting_files {
                     cfg.affected.push(PathBuf::from(arg));
                     cfg.affected_from_git = false;
@@ -948,12 +1088,14 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
         match (splits, group) {
             (Some(n), Some(m)) => {
                 if m > n {
-                    bail!("invalid --splits/--group: --group {m} exceeds --splits {n}");
+                    return Err(usage_err(format!(
+                        "invalid --splits/--group: --group {m} exceeds --splits {n}"
+                    )));
                 }
                 cfg.shard = Some((m, n));
             }
             (Some(_), None) | (None, Some(_)) => {
-                bail!("--splits and --group must be provided together");
+                return Err(usage_err("--splits and --group must be provided together"));
             }
             (None, None) => {}
         }
@@ -976,6 +1118,10 @@ pub fn print_run_help() {
                --backend <MODE>         auto | subinterp | fork | spawn\n\
                --subinterp              Shortcut for --backend subinterp\n\
                --cold                   Run without starting the warm daemon\n\
+               --warm                   Enable warm daemon even in CI environments\n\
+               --daemon-ttl <SEC>       Override daemon idle timeout in seconds\n\
+               --require-tests          Exit 5 if zero tests execute (even with --affected)\n\
+               --no-fast-asgi           Disable fast ASGI transport optimization\n\
                --affected [REF|PATH...] Run tests affected by Git diff or changed files\n\
                --snapshot-update        Update built-in ryjin.snapshot() expectations\n\
                --snapshot-warn-unused   Warn about unused snapshots\n\

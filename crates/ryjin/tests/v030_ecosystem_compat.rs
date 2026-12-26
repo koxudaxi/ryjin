@@ -839,7 +839,7 @@ fn coverage_config_errors_multiline_source_and_testpaths_scope() {
         "--python",
         &repo.python,
     ]);
-    assert_eq!(fail_cfg.status.code(), Some(2));
+    assert_eq!(fail_cfg.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&fail_cfg.stderr).contains("95.0%"),
         "expected effective fail_under threshold in stderr: {}",
@@ -1570,7 +1570,7 @@ fn cov_config_normalizes_sources_honors_branch_and_keeps_doctest_modules() {
     ]);
     assert_eq!(
         rel_out.status.code(),
-        Some(2),
+        Some(1),
         "normalized ./pkg source must catch partial coverage: stdout={} stderr={}",
         String::from_utf8_lossy(&rel_out.stdout),
         String::from_utf8_lossy(&rel_out.stderr)

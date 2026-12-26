@@ -5,8 +5,9 @@
 </p>
 
 ⚡️ **ryjin** (**R**ust + P**y**thon + **Raijin**) is a fast drop-in `pytest` and `unittest`
-execution engine built on [heki](https://github.com/koxudaxi/heki). It consolidates `pytest` and
-common plugins into a single wheel with zero required Python dependencies.
+execution engine built on [heki](https://github.com/koxudaxi/heki). It ships as a standalone native
+wheel with zero extra plugin dependencies and uses `pytest` installed in your project environment
+(or install both together with `pip install "ryjin[pytest]"` / `uvx --with pytest ryjin`).
 
 📚 [Documentation](https://ryjin.koxudaxi.dev/) · 🚀 [Getting started](https://ryjin.koxudaxi.dev/getting-started/) · ⚖️ [Comparison](https://ryjin.koxudaxi.dev/comparison/) · ⚡️ [Debugging](https://ryjin.koxudaxi.dev/debugging/) · 🤖 [Coding agents](https://ryjin.koxudaxi.dev/coding-agents/) · ⌨️ [CLI reference](https://ryjin.koxudaxi.dev/cli-reference/)
 
@@ -18,13 +19,13 @@ common plugins into a single wheel with zero required Python dependencies.
     <img alt="Benchmarks comparing ryjin and pytest -n auto --cov across pypa/packaging, pallets/click, and fastapi/fastapi" src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-light.svg" width="720">
   </picture>
 </p>
-<p align="center"><i>Best of 3 wall-clock runs on Apple M6 (12 cores, <code>-n auto</code>, Python 3.14.10) with line coverage enabled (<code>--cov-config=/dev/null</code>) and <code>DIFFS = 0</code> verified by <code>diff_oracle.py</code>. Warm <code>ryjin</code> runs <b>9.3x</b> faster than default <code>pytest -n auto --cov</code> on <code>pypa/packaging</code> (1.89s vs 17.61s; 6.2x vs <code>COVERAGE_CORE=sysmon</code>, coverage.py's <code>sys.monitoring</code> engine), <b>14.9x</b> on <code>pallets/click</code> (0.25s vs 3.69s; 10.6x vs <code>sysmon</code>), and <b>2.2x</b> on <code>fastapi/fastapi</code> (6.20s vs 13.49s; 1.8x vs <code>sysmon</code>). See <a href="https://ryjin.koxudaxi.dev/comparison/">Comparison &amp; benchmarks</a>.</i></p>
+<p align="center"><i>Best of 3 wall-clock runs on Apple M6 (12 cores, <code>-n auto</code>, Python 3.14.10) with line coverage enabled (<code>--cov-config=/dev/null</code>) and <code>DIFFS = 0</code> verified by <code>diff_oracle.py</code>. On Python 3.14+, <code>coverage.py</code> defaults to <code>COVERAGE_CORE=sysmon</code>. <b>Cold CI vs <code>COVERAGE_CORE=sysmon</code></b>: <b>3.3x</b> faster on <code>pypa/packaging</code> (3.50s vs 11.67s; 5.0x vs <code>COVERAGE_CORE=ctrace</code> at 17.61s), <b>5.4x</b> on <code>pallets/click</code> (0.49s vs 2.64s; 7.5x vs <code>ctrace</code> at 3.69s), and <b>1.3x</b> on <code>fastapi/fastapi</code> (8.47s vs 11.24s; 1.6x vs <code>ctrace</code> at 13.49s). <b>Warm local iteration</b>: <b>1.89s</b> (6.2x vs <code>sysmon</code>, 9.3x vs <code>ctrace</code>) on <code>packaging</code>, <b>0.25s</b> (10.6x vs <code>sysmon</code>, 14.9x vs <code>ctrace</code>) on <code>click</code>, and <b>6.20s</b> (1.8x vs <code>sysmon</code>, 2.2x vs <code>ctrace</code>) on <code>fastapi</code>. See <a href="https://ryjin.koxudaxi.dev/comparison/">Comparison &amp; benchmarks</a>.</i></p>
 
 - ⚡️ **Fast parallel execution** with fixture-scope grouping, direct sync and function-scoped `asyncio` calls, and a warm daemon with clean background prewarming
-- 🐍 **Drop-in `pytest` & `unittest` compatibility** — unknown flags, `--pdb`, `-s`, and IDE runners pass straight through
+- 🐍 **Drop-in `pytest` & `unittest` compatibility** — unknown flags, `--pdb`, `-s`, and custom plugins pass straight through, with isolated daemons across parallel `git worktree` checkouts
 - 🧩 **One binary instead of a plugin stack** — `xdist`, `cov`, `diff-cov`, `testmon`, `split`, `timeout`, `randomly`, `rerunfailures`, `env`/`dotenv`, `junitxml`, `ctrf`, and `[tool.uv.workspace]` built in
 - 📸 **Parallel-safe snapshots** via zero-dependency `ryjin.snapshot`, atomic AST patching, and `syrupy` / [inline-snapshot](https://15r10nk.github.io/inline-snapshot/) coexistence
-- 🤖 **Built for coding agents** with compact `--llm --locals` JSONL, `--expect-red` TDD validation, secret redaction, and `RyjinCapability`
+- 🤖 **Built for coding agents & parallel `git worktree` workflows** with compact `--llm --locals` JSONL, `--expect-red` TDD validation, `--require-tests`, `ryjin init`, `ryjin daemon list` / `stop --all`, and `RyjinCapability`
 - 🔬 **No-edit live probing & DAP** via `sys.monitoring` (`--probe`, `ryjin watch --dap`, `ryjin dev`, `ryjin attach`)
 
 ## 🚀 Quick start
@@ -32,9 +33,10 @@ common plugins into a single wheel with zero required Python dependencies.
 Prebuilt wheels ship for Linux, macOS, and Windows with no Rust toolchain required:
 
 ```console
-$ uvx ryjin
+$ uvx ryjin                   # uses pytest in your project environment
+$ uvx --with pytest ryjin     # or bundle pytest on demand
 $ uv tool install ryjin
-$ pip install ryjin
+$ pip install "ryjin[pytest]" # or `pip install ryjin` when pytest is already installed
 ```
 
 Omitted subcommands run your suite directly (`ryjin` equals `ryjin run`). On Python 3.14+ it

@@ -32,6 +32,12 @@ both with line coverage (`--cov`) and without coverage. Parity is verified first
 
 ## Three-suite results (`-n auto --cov`)
 
+On Python 3.14+, `coverage.py` defaults to `COVERAGE_CORE=sysmon` (`sys.monitoring`). The
+`COVERAGE_CORE=ctrace` column is shown explicitly for comparison against the legacy C tracer.
+Cold `ryjin` runs provide the apples-to-apples comparison against fresh `pytest` runs, while warm
+`ryjin` runs reflect repeated local development and coding-agent iterations with a pre-warmed
+daemon.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-dark.svg">
@@ -39,11 +45,11 @@ both with line coverage (`--cov`) and without coverage. Parity is verified first
   </picture>
 </p>
 
-| Suite | `ryjin --cov` (warm) | `ryjin --cov` (cold) | `pytest -n auto --cov` (`sysmon`) | `pytest -n auto --cov` (`default`) | Warm speedup (vs `default` / `sysmon`) | Cold speedup (vs `default` / `sysmon`) |
+| Suite | `ryjin --cov` (cold) | `pytest -n auto --cov` (`COVERAGE_CORE=sysmon`) | `pytest -n auto --cov` (`COVERAGE_CORE=ctrace`) | Cold speedup (vs `sysmon` / `ctrace`) | `ryjin --cov` (warm) | Warm speedup (vs `sysmon` / `ctrace`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pypa/packaging` | **1.89s** | 3.50s | 11.67s | 17.61s | **9.3×** / **6.2×** | 5.0× / 3.3× |
-| `pallets/click` | **0.25s** | 0.49s | 2.64s | 3.69s | **14.9×** / **10.6×** | 7.5× / 5.4× |
-| `fastapi/fastapi` | **6.20s** | 8.47s | 11.24s | 13.49s | **2.2×** / **1.8×** | 1.6× / 1.3× |
+| `pypa/packaging` | 3.50s | 11.67s | 17.61s | **3.3×** / 5.0× | **1.89s** | **6.2×** / 9.3× |
+| `pallets/click` | 0.49s | 2.64s | 3.69s | **5.4×** / 7.5× | **0.25s** | **10.6×** / 14.9× |
+| `fastapi/fastapi` | 8.47s | 11.24s | 13.49s | **1.3×** / 1.6× | **6.20s** | **1.8×** / 2.2× |
 
 ## Three-suite results without coverage (`-n auto`)
 
@@ -51,11 +57,11 @@ Best of 3 wall-clock runs measured on the same Apple M6 machine (`-n auto` = 12 
 CPython `3.14.10`, `-o addopts=`, no `--cov` flag). On `pallets/click`, `pytest` prints
 `2,698 passed, 25 skipped, 2 xfailed`; `ryjin` combines `skipped` and `xfailed` as `27 skipped`.
 
-| Suite | `ryjin` (warm) | `ryjin` (cold) | `pytest -n auto` | Warm speedup | Cold speedup |
+| Suite | `ryjin` (cold) | `pytest -n auto` | Cold speedup | `ryjin` (warm) | Warm speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `pypa/packaging` | **1.87s** | 4.03s | 11.45s | **6.1×** | 2.8× |
-| `pallets/click` | **0.25s** | 0.51s | 2.43s | **9.6×** | 4.7× |
-| `fastapi/fastapi` | **6.11s** | 8.22s | 11.15s | **1.8×** | 1.4× |
+| `pypa/packaging` | 4.03s | 11.45s | **2.8×** | **1.87s** | **6.1×** |
+| `pallets/click` | 0.51s | 2.43s | **4.7×** | **0.25s** | **9.6×** |
+| `fastapi/fastapi` | 8.22s | 11.15s | **1.4×** | **6.11s** | **1.8×** |
 
 ## Runner feature & compatibility matrix
 
@@ -74,29 +80,49 @@ Python test runner, distinct from the Rust `rstest` crate.
 
 ## Reproduce the parity check & timings
 
+For warm timings, run one untimed priming command first to start and populate the persistent
+daemon, then time three consecutive runs and take the best wall-clock time.
+
 ```bash
-# pypa/packaging
-python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/packaging -n 12 --ignore=tests/property tests
+# pypa/packaging (with coverage)
+python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/packaging -n 12 --ignore=tests/property --cov tests
 ryjin --cold -n auto --cov=packaging --ignore=tests/property -o addopts= --no-progress tests
+ryjin -n auto --cov=packaging --ignore=tests/property -o addopts= --no-progress tests  # priming run (untimed)
+ryjin -n auto --cov=packaging --ignore=tests/property -o addopts= --no-progress tests  # warm timed run
 COVERAGE_CORE=sysmon pytest -n auto --cov=packaging --cov-config=/dev/null --ignore=tests/property -o addopts= -q tests
 COVERAGE_CORE=ctrace pytest -n auto --cov=packaging --cov-config=/dev/null --ignore=tests/property -o addopts= -q tests
 
-# pallets/click
-python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/click -n 12 -m "not stress" tests
+# pallets/click (with coverage)
+python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/click -n 12 -m "not stress" --cov tests
 ryjin --cold -n auto --cov=click -m "not stress" -o addopts= --no-progress tests
+ryjin -n auto --cov=click -m "not stress" -o addopts= --no-progress tests  # priming run (untimed)
+ryjin -n auto --cov=click -m "not stress" -o addopts= --no-progress tests  # warm timed run
 COVERAGE_CORE=sysmon pytest -n auto --cov=click --cov-config=/dev/null -m "not stress" -o addopts= -q tests
 COVERAGE_CORE=ctrace pytest -n auto --cov=click --cov-config=/dev/null -m "not stress" -o addopts= -q tests
 
-# fastapi/fastapi
+# fastapi/fastapi (with coverage)
 ryjin --cold -n auto --cov=fastapi -o addopts= --no-progress tests
+ryjin -n auto --cov=fastapi -o addopts= --no-progress tests  # priming run (untimed)
+ryjin -n auto --cov=fastapi -o addopts= --no-progress tests  # warm timed run
 COVERAGE_CORE=sysmon pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests
 COVERAGE_CORE=ctrace pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests
 
 # Without coverage (-n auto)
+# pypa/packaging
 ryjin --cold -n auto --ignore=tests/property -o addopts= --no-progress tests
+ryjin -n auto --ignore=tests/property -o addopts= --no-progress tests  # priming run (untimed)
+ryjin -n auto --ignore=tests/property -o addopts= --no-progress tests  # warm timed run
 pytest -n auto --ignore=tests/property -o addopts= -q tests
+
+# pallets/click
 ryjin --cold -n auto -m "not stress" -o addopts= --no-progress tests
+ryjin -n auto -m "not stress" -o addopts= --no-progress tests  # priming run (untimed)
+ryjin -n auto -m "not stress" -o addopts= --no-progress tests  # warm timed run
 pytest -n auto -m "not stress" -o addopts= -q tests
+
+# fastapi/fastapi
 ryjin --cold -n auto -o addopts= --no-progress tests
+ryjin -n auto -o addopts= --no-progress tests  # priming run (untimed)
+ryjin -n auto -o addopts= --no-progress tests  # warm timed run
 pytest -n auto --dist loadgroup -o addopts= -q tests
 ```

@@ -1,18 +1,19 @@
 //! Extended pytest-compatible CLI flag parsers and passthrough plugin classification.
 
 use crate::cli::RunConfig;
+use crate::cli::cli_addopts::usage_err;
 use anyhow::{Result, bail};
 use std::path::{Component, Path, PathBuf};
 
 pub enum ExtendedFlagResult {
     Matched,
-    Passthrough,
+    Passthrough(String),
     NotMatched,
 }
 
 fn next_val<'a>(raw: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
     if *i + 1 >= raw.len() {
-        bail!("flag `{flag}` requires a value");
+        return Err(usage_err(format!("flag `{flag}` requires a value")));
     }
     *i += 1;
     Ok(raw[*i].as_str())
@@ -23,7 +24,9 @@ pub fn parse_import_mode(raw: &str) -> Result<String> {
     if matches!(v, "prepend" | "append" | "importlib") {
         Ok(v.to_string())
     } else {
-        bail!("invalid --import-mode `{v}`: expected prepend, append, or importlib");
+        Err(usage_err(format!(
+            "invalid --import-mode `{v}`: expected prepend, append, or importlib"
+        )))
     }
 }
 
@@ -35,9 +38,9 @@ pub fn parse_dist_mode(raw: &str) -> Result<String> {
     ) {
         Ok(v.to_string())
     } else {
-        bail!(
+        Err(usage_err(format!(
             "invalid --dist `{v}`: expected load, loadscope, loadfile, loadgroup, worksteal, or no"
-        );
+        )))
     }
 }
 
@@ -46,8 +49,23 @@ pub fn parse_cov_context(raw: &str) -> Result<String> {
     if v == "test" {
         Ok(v.to_string())
     } else {
-        bail!("invalid --cov-context `{v}`: only `test` is supported");
+        Err(usage_err(format!(
+            "invalid --cov-context `{v}`: only `test` is supported"
+        )))
     }
+}
+
+fn parse_daemon_ttl(raw: &str) -> Result<f64> {
+    let v: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| usage_err(format!("invalid --daemon-ttl seconds `{raw}`")))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(usage_err(
+            "--daemon-ttl must be a positive finite number of seconds",
+        ));
+    }
+    Ok(v)
 }
 
 /// Return true for plugin arguments that require single-process pytest passthrough
@@ -209,7 +227,9 @@ pub fn try_parse_extended_flag(
 ) -> Result<ExtendedFlagResult> {
     match arg {
         "--cov-branch" => {
-            return Ok(ExtendedFlagResult::Passthrough);
+            cfg.cov = true;
+            cfg.cov_branch = true;
+            return Ok(ExtendedFlagResult::Matched);
         }
         "--cov-config" => {
             cfg.cov_config = Some(PathBuf::from(next_val(raw, i, arg)?));
@@ -224,8 +244,63 @@ pub fn try_parse_extended_flag(
             return Ok(ExtendedFlagResult::Matched);
         }
         "--cov-context" => {
-            let _ = next_val(raw, i, arg)?;
-            return Ok(ExtendedFlagResult::Passthrough);
+            cfg.cov_context = Some(parse_cov_context(next_val(raw, i, arg)?)?);
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "-l" | "--showlocals" => {
+            cfg.locals = true;
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--log-cli-level" => {
+            let v = next_val(raw, i, arg)?;
+            cfg.log_cli_level = Some(v.to_string());
+            cfg.extra_cli_args.push(format!("--log-cli-level={v}"));
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--rootdir" => {
+            cfg.rootdir = Some(PathBuf::from(next_val(raw, i, arg)?));
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--reuse-db"
+        | "--create-db"
+        | "--nomigrations"
+        | "--migrations"
+        | "--fail-on-template-vars" => {
+            cfg.extra_cli_args.push(arg.to_string());
+            cfg.requires_process_isolation = true;
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--ds" | "--dc" => {
+            let v = next_val(raw, i, arg)?;
+            cfg.extra_cli_args.push(format!("{arg}={v}"));
+            cfg.requires_process_isolation = true;
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--asyncio-mode" => {
+            let v = next_val(raw, i, arg)?;
+            cfg.extra_cli_args.push(format!("--asyncio-mode={v}"));
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--disable-plugin-autoload" => {
+            cfg.disable_plugin_autoload = true;
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--no-fast-asgi" => {
+            cfg.no_fast_asgi = true;
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--warm" => {
+            cfg.warm = true;
+            cfg.cold = false;
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--daemon-ttl" => {
+            cfg.daemon_ttl_sec = Some(parse_daemon_ttl(next_val(raw, i, arg)?)?);
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--require-tests" => {
+            cfg.require_tests = true;
+            return Ok(ExtendedFlagResult::Matched);
         }
         "--disable-warnings" | "--disable-pytest-warnings" => {
             cfg.disable_warnings = true;
@@ -254,7 +329,9 @@ pub fn try_parse_extended_flag(
         "--dist" => {
             let val = next_val(raw, i, arg)?;
             if val.trim() == "each" {
-                return Ok(ExtendedFlagResult::Passthrough);
+                return Ok(ExtendedFlagResult::Passthrough(
+                    "flag --dist=each".to_string(),
+                ));
             }
             cfg.dist = Some(parse_dist_mode(val)?);
             return Ok(ExtendedFlagResult::Matched);
@@ -262,7 +339,7 @@ pub fn try_parse_extended_flag(
         "-p" => {
             let val = next_val(raw, i, arg)?;
             if is_passthrough_plugin_arg(val) {
-                return Ok(ExtendedFlagResult::Passthrough);
+                return Ok(ExtendedFlagResult::Passthrough(format!("plugin -p {val}")));
             }
             cfg.plugins.push(val.to_string());
             return Ok(ExtendedFlagResult::Matched);
@@ -272,8 +349,20 @@ pub fn try_parse_extended_flag(
 
     if let Some(v) = arg.strip_prefix("--cov-config=") {
         cfg.cov_config = Some(PathBuf::from(v));
-    } else if arg.starts_with("--cov-context=") {
-        return Ok(ExtendedFlagResult::Passthrough);
+    } else if let Some(v) = arg.strip_prefix("--cov-context=") {
+        cfg.cov_context = Some(parse_cov_context(v)?);
+    } else if let Some(v) = arg.strip_prefix("--log-cli-level=") {
+        cfg.log_cli_level = Some(v.to_string());
+        cfg.extra_cli_args.push(arg.to_string());
+    } else if let Some(v) = arg.strip_prefix("--rootdir=") {
+        cfg.rootdir = Some(PathBuf::from(v));
+    } else if arg.starts_with("--ds=") || arg.starts_with("--dc=") {
+        cfg.extra_cli_args.push(arg.to_string());
+        cfg.requires_process_isolation = true;
+    } else if arg.starts_with("--asyncio-mode=") {
+        cfg.extra_cli_args.push(arg.to_string());
+    } else if let Some(v) = arg.strip_prefix("--daemon-ttl=") {
+        cfg.daemon_ttl_sec = Some(parse_daemon_ttl(v)?);
     } else if let Some(v) = arg.strip_prefix("--import-mode=") {
         cfg.import_mode = Some(parse_import_mode(v)?);
     } else if let Some(v) = arg.strip_prefix("--ignore-glob=") {
@@ -293,19 +382,21 @@ pub fn try_parse_extended_flag(
         cfg.config_file = Some(PathBuf::from(v));
     } else if let Some(v) = arg.strip_prefix("--dist=") {
         if v.trim() == "each" {
-            return Ok(ExtendedFlagResult::Passthrough);
+            return Ok(ExtendedFlagResult::Passthrough(
+                "flag --dist=each".to_string(),
+            ));
         }
         cfg.dist = Some(parse_dist_mode(v)?);
     } else if let Some(v) = arg.strip_prefix("-p=") {
         if is_passthrough_plugin_arg(v) {
-            return Ok(ExtendedFlagResult::Passthrough);
+            return Ok(ExtendedFlagResult::Passthrough(format!("plugin -p {v}")));
         }
         cfg.plugins.push(v.to_string());
     } else if let Some(v) = arg.strip_prefix("-p")
         && !v.is_empty()
     {
         if is_passthrough_plugin_arg(v) {
-            return Ok(ExtendedFlagResult::Passthrough);
+            return Ok(ExtendedFlagResult::Passthrough(format!("plugin -p {v}")));
         }
         cfg.plugins.push(v.to_string());
     } else {

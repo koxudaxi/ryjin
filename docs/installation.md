@@ -1,9 +1,10 @@
 # Installation
 
-ryjin ships as a single wheel containing the native `ryjin` executable and the zero-dependency
-`ryjin.pydantic_ai` companion module. It declares no required Python dependencies, so installing it
-does not alter your project's dependency graph. Prebuilt wheels are published on PyPI for the
-platforms below, so `uvx ryjin` and `pip install ryjin` require no Rust toolchain.
+ryjin ships as a standalone native wheel containing the `ryjin` executable and the zero-dependency
+`ryjin.pydantic_ai` companion module. It declares zero extra plugin dependencies and uses `pytest`
+installed in your project environment (or install both together with `pip install "ryjin[pytest]"` /
+`uvx --with pytest ryjin`). Prebuilt wheels are published on PyPI for the platforms below, so
+`uvx ryjin` and `pip install ryjin` require no Rust toolchain.
 
 ## With uv, pipx, or pip
 

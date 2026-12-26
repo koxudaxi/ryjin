@@ -3,9 +3,9 @@ use clap::{Parser, Subcommand};
 use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, cli_flags, collector, cov_passthrough, coverage, daemon, dev, diff_cov, doctor,
-    durations, lastfailed, pure_opt, pytest_config, red_green, reports, runner, snapshot,
-    uv_workspace, watch,
+    affected, cli_flags, collector, cov_config, cov_passthrough, coverage, daemon, dev, diff_cov,
+    doctor, durations, init_cmd, lastfailed, pure_opt, pytest_config, red_green, reports, runner,
+    snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -47,15 +47,30 @@ enum Commands {
     },
     /// Manage the persistent pre-warmed execution daemon
     Daemon {
-        #[arg(value_parser = ["start", "stop", "status"])]
+        #[arg(value_parser = ["start", "stop", "status", "list"])]
         action: String,
         #[arg(long)]
         python: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Run static AST diagnostics for global mutations, C-extensions, and zero-assert tests
     Doctor {
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        compat: bool,
+    },
+    /// Generate agent instructions and starter configuration for ryjin
+    Init {
+        #[arg(long)]
+        agents: bool,
+        #[arg(long)]
+        claude: bool,
+        #[arg(long)]
+        codex: bool,
     },
     /// Preview backend selection, static pruning, and shard assignments without running tests
     Plan {
@@ -140,6 +155,8 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cfg_eff.diff_cov = Some(Some(cand));
         }
     }
+    let resolved_py =
+        daemon::daemon_mgmt::ensure_pytest_importable(root, cfg_eff.python.as_deref())?;
     let settings = pytest_config::resolve_active_settings(
         root,
         cfg_eff.config_file.as_deref(),
@@ -159,17 +176,33 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         .is_some_and(|mode| mode.split(',').any(|m| m.trim() == "review"))
     {
         if cfg_eff.expect_red {
-            anyhow::bail!(
-                "--expect-red cannot be combined with configured --inline-snapshot=review passthrough"
-            );
+            return Err(cli::cli_addopts::usage_err(
+                "--expect-red cannot be combined with configured --inline-snapshot=review passthrough",
+            ));
+        }
+        if cfg_eff.shard.is_some() {
+            return Err(cli::cli_addopts::usage_err(
+                "--shard/--splits/--group cannot be combined with configured --inline-snapshot=review passthrough",
+            ));
         }
         let (_root_override, python, jb_runner_script, pytest_args) =
             cli::strip_ryjin_flags_for_passthrough(raw_args);
         let py = cfg_eff.python.as_deref().or(python.as_deref());
-        let status =
-            daemon::run_passthrough_pytest(root, py, &pytest_args, jb_runner_script.as_deref())?;
-        if !status.success() {
-            std::process::exit(status.code().unwrap_or(1));
+        let code = daemon::daemon_mgmt::run_passthrough_strict(
+            &daemon::daemon_mgmt::PassthroughExecOptions {
+                root,
+                python: py,
+                pytest_args: &pytest_args,
+                jb_runner_script: jb_runner_script.as_deref(),
+                reason: "configured --inline-snapshot=review",
+                llm: cfg_eff.llm,
+                llm_full_tb: cfg_eff.llm_full_tb,
+                timeout_sec: cfg_eff.timeout_sec,
+                require_tests: cfg_eff.require_tests,
+            },
+        )?;
+        if code != 0 {
+            std::process::exit(code);
         }
         return Ok(());
     }
@@ -183,13 +216,18 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cfg_eff.cov_fail_under,
         )?;
         if cov_resolved.branch_enabled {
-            return cov_passthrough::run_branch_coverage_passthrough(
-                root,
-                &cfg_eff,
-                raw_args,
-                &cov_resolved,
-                t_wall,
-            );
+            if !cfg_eff.cov_branch
+                && cov_config::python_has_pytest_cov(root, cfg_eff.python.as_deref())
+            {
+                return cov_passthrough::run_branch_coverage_passthrough(
+                    root,
+                    &cfg_eff,
+                    raw_args,
+                    &cov_resolved,
+                    t_wall,
+                );
+            }
+            cfg_eff.cov_branch = true;
         }
     }
     let eff_cov_sources_cfg = cov_resolved.sources.clone();
@@ -259,26 +297,49 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     let mut changed_files: Vec<PathBuf> = Vec::new();
     let mut force_full_suite = false;
     let affected_active = cfg.affected_from_git || !cfg.affected.is_empty();
-    let emit_zero_tests = |msg: &str, extra_kv: Option<(&str, u64)>| -> Result<()> {
+    let emit_zero_tests = |status: &str,
+                           msg: &str,
+                           extra_kv: Option<(&str, serde_json::Value)>,
+                           force_no_tests_exit: bool|
+     -> Result<()> {
         let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
         emit_reports(&[], wall_ms)?;
         if cfg.expect_red {
-            red_green::exit_no_tests_expect_red(cfg.llm, wall_ms, extra_kv);
+            let red = red_green::no_tests_red_outcome();
+            if cfg.llm {
+                let mut s = daemon::daemon_mgmt::build_native_zero_llm_summary(
+                    red.status,
+                    effective_backend,
+                    &resolved_py,
+                    wall_ms,
+                    extra_kv,
+                );
+                s["red_status"] = json!(red.status);
+                s["red_hint"] = json!(red.hint);
+                println!("{s}");
+            } else {
+                eprintln!(
+                    "ryjin --expect-red: {} ({})",
+                    red.status,
+                    red.hint.unwrap_or("")
+                );
+            }
+            std::process::exit(red.exit_code);
         }
         if cfg.llm {
-            let mut s = json!({
-                "t": "summary",
-                "passed": 0,
-                "failed": 0,
-                "skipped": 0,
-                "wall_ms": (wall_ms * 100.0).round() / 100.0
-            });
-            if let Some((k, v)) = extra_kv {
-                s[k] = json!(v);
-            }
+            let s = daemon::daemon_mgmt::build_native_zero_llm_summary(
+                status,
+                effective_backend,
+                &resolved_py,
+                wall_ms,
+                extra_kv,
+            );
             println!("{s}");
         } else {
             println!("{msg}");
+        }
+        if force_no_tests_exit || cfg.require_tests {
+            std::process::exit(5);
         }
         Ok(())
     };
@@ -291,8 +352,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             );
             if gd.git_available && !gd.force_full_suite && gd.changed_files.is_empty() {
                 return emit_zero_tests(
+                    "no_affected_tests",
                     "ryjin: 0 tests affected (no changed Python or config files)",
-                    Some(("affected_files", 0)),
+                    Some(("affected_files", json!(0))),
+                    false,
                 );
             }
             changed_files = gd.changed_files;
@@ -308,8 +371,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             );
             if gd.git_available && !gd.force_full_suite && gd.changed_files.is_empty() {
                 return emit_zero_tests(
+                    "no_affected_tests",
                     &format!("ryjin: 0 tests affected relative to {rev}"),
-                    Some(("affected_files", 0)),
+                    Some(("affected_files", json!(0))),
+                    false,
                 );
             }
             changed_files = gd.changed_files;
@@ -368,33 +433,35 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 wall_ms,
                 message,
             } => {
-                emit_reports(&[], wall_ms)?;
-                if cfg.expect_red {
-                    red_green::exit_no_tests_expect_red(
-                        cfg.llm,
-                        wall_ms,
-                        Some(("affected_files", affected_files as u64)),
-                    );
-                }
-                if cfg.llm {
-                    let mut s = json!({
-                        "t": "summary",
-                        "passed": 0,
-                        "failed": 0,
-                        "skipped": 0,
-                        "wall_ms": (wall_ms * 100.0).round() / 100.0
-                    });
-                    if early_cutoff {
-                        s["early_cutoff"] = json!(true);
-                        s["checked_files"] = json!(checked_files);
-                    } else {
-                        s["affected_files"] = json!(affected_files);
-                    }
-                    println!("{s}");
+                let st = if early_cutoff {
+                    "semantic_early_cutoff"
+                } else if affected_active {
+                    "no_affected_tests"
                 } else {
-                    println!("{message}");
+                    "no_matching_tests"
+                };
+                let extra = if early_cutoff {
+                    Some(("checked_files", json!(checked_files)))
+                } else {
+                    Some(("affected_files", json!(affected_files)))
+                };
+                if cfg.llm && early_cutoff {
+                    emit_reports(&[], wall_ms)?;
+                    let mut s = daemon::daemon_mgmt::build_native_zero_llm_summary(
+                        st,
+                        effective_backend,
+                        &resolved_py,
+                        wall_ms,
+                        extra,
+                    );
+                    s["early_cutoff"] = json!(true);
+                    println!("{s}");
+                    if cfg.require_tests {
+                        std::process::exit(5);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                return emit_zero_tests(st, &message, extra, !affected_active && !early_cutoff);
             }
             uv_workspace::WorkspaceOutcome::Executed {
                 resp,
@@ -431,23 +498,23 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                     let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
                     emit_reports(&[], wall_ms)?;
                     if cfg.llm {
-                        println!(
-                            "{}",
-                            json!({
-                                "t": "summary",
-                                "early_cutoff": true,
-                                "checked_files": checked_files,
-                                "passed": 0,
-                                "failed": 0,
-                                "skipped": 0,
-                                "sem_hash_ms": (elapsed_ms * 100.0).round() / 100.0,
-                                "wall_ms": (wall_ms * 100.0).round() / 100.0
-                            })
+                        let mut s = daemon::daemon_mgmt::build_native_zero_llm_summary(
+                            "semantic_early_cutoff",
+                            effective_backend,
+                            &resolved_py,
+                            wall_ms,
+                            Some(("checked_files", json!(checked_files))),
                         );
+                        s["early_cutoff"] = json!(true);
+                        s["sem_hash_ms"] = json!((elapsed_ms * 100.0).round() / 100.0);
+                        println!("{s}");
                     } else {
                         println!(
                             "ryjin: Semantic-AST Early Cutoff (0 runtime changes across {checked_files} edited file(s); verified in {wall_ms:.2} ms)"
                         );
+                    }
+                    if cfg.require_tests {
+                        std::process::exit(5);
                     }
                     return Ok(());
                 }
@@ -482,12 +549,14 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                             );
                         }
                         return emit_zero_tests(
+                            "no_affected_tests",
                             &format!(
                                 "ryjin: 0 tests affected by {:?} (analyzed in {:.2} ms)",
                                 semantically_changed,
                                 t_wall.elapsed().as_secs_f64() * 1000.0
                             ),
-                            Some(("affected_files", 0)),
+                            Some(("affected_files", json!(0))),
+                            false,
                         );
                     }
                     targets = aff.affected_test_files;
@@ -527,8 +596,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         })? {
             runner::SuiteRunOutcome::DeselectedByLastFailed => {
                 return emit_zero_tests(
+                    "no_matching_tests",
                     "ryjin: 0 tests ran (no previously failed tests; --lfnf=none)",
                     None,
+                    false,
                 );
             }
             runner::SuiteRunOutcome::PrunedAll {
@@ -536,12 +607,14 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 pruned_by_kleene,
             } => {
                 return emit_zero_tests(
+                    "no_matching_tests",
                     &format!(
                         "ryjin: 0 tests matched filter (pruned all {} files in {:.2} ms)",
                         total_test_files,
                         t_wall.elapsed().as_secs_f64() * 1000.0
                     ),
-                    Some(("kleene_pruned_files", pruned_by_kleene as u64)),
+                    Some(("kleene_pruned_files", json!(pruned_by_kleene as u64))),
+                    true,
                 );
             }
             runner::SuiteRunOutcome::Executed {
@@ -607,19 +680,35 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         }
         coverage::save_cov_cache(root, &raw_cov);
         let collected_tests = runner::extract_collected_test_files(&resp);
-        let summary = coverage::build_coverage_summary_scoped(
+        let raw_branches = if cfg.cov_branch {
+            coverage::extract_branch_arcs_from_response(&resp)
+        } else {
+            Default::default()
+        };
+        let mut eff_cov_cfg = cov_resolved.clone();
+        eff_cov_cfg.branch_enabled = cfg.cov_branch;
+        let branch_rep = coverage::analyze_coverage_with_branches(
             root,
             &raw_cov,
-            &eff_cov_sources_cfg,
-            &cov_resolved.omit,
-            cov_resolved.effective_run_include(),
-            &cov_resolved.report_include,
+            &raw_branches,
+            &eff_cov_cfg,
             &collected_tests,
         );
-        cov_pct_opt = Some(summary.percent);
-        cov_term = coverage::emit_coverage_reports(root, &summary, &cfg.cov_reports, cfg.llm)?;
+        let summary = branch_rep.summary.clone();
+        let eff_pct = if branch_rep.branch_enabled {
+            branch_rep.combined_percent
+        } else {
+            summary.percent
+        };
+        cov_pct_opt = Some(eff_pct);
+        cov_term = coverage::emit_coverage_reports_with_branches(
+            root,
+            &branch_rep,
+            &cfg.cov_reports,
+            cfg.llm,
+        )?;
         if let Some(threshold) = eff_cov_fail_under
-            && summary.percent + f64::EPSILON < threshold
+            && eff_pct + f64::EPSILON < threshold
         {
             cov_fail_under_failed = true;
         }
@@ -649,199 +738,114 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             snap_outcome.conflicts.len(),
         )
     });
-    let probes = resp["probes"].as_array();
-    if cfg.llm {
-        if let Some(parr) = probes {
-            for p in parr {
-                println!("{p}");
-            }
+    let total_failed = failed + snap_outcome.conflicts.len() as u64;
+    let timed_out = resp["timed_out"].as_bool().unwrap_or(false);
+    let collection_error = resp["collection_error"].as_bool().unwrap_or(false);
+    let executed = resp["executed"]
+        .as_u64()
+        .unwrap_or(passed + failed + skipped);
+    let selected = resp["selected"].as_u64().unwrap_or(executed);
+    let collected = resp["collected"].as_u64().unwrap_or(selected);
+    let no_tests_executed = executed == 0
+        && passed == 0
+        && total_failed == 0
+        && skipped == 0
+        && !maxfail_reached
+        && !timed_out
+        && !collection_error;
+    let llm_status = if let Some(ref red) = red_outcome {
+        red.status
+    } else if total_failed > 0
+        || cov_fail_under_failed
+        || diff_cov_fail_under_failed
+        || maxfail_reached
+        || timed_out
+        || collection_error
+    {
+        "failed"
+    } else if no_tests_executed {
+        if affected_active {
+            "no_affected_tests"
+        } else {
+            "no_matching_tests"
         }
-        if let Some(arr) = resp["failures"].as_array() {
-            for fail in arr {
-                println!("{}", red_green::build_llm_fail_event(fail));
-            }
-        }
-        for conflict in &snap_outcome.conflicts {
-            println!(
-                "{}",
-                json!({
-                    "t": "fail",
-                    "id": "<snapshot-conflict>",
-                    "stage": "teardown",
-                    "exc_type": "SnapshotConflictError",
-                    "hit_project_code": false,
-                    "msg": conflict,
-                })
-            );
-        }
-        let mut summary = json!({
-            "t": "summary",
-            "backend": backend_used,
-            "passed": passed,
-            "failed": failed + snap_outcome.conflicts.len() as u64,
-            "skipped": skipped,
-            "cov_lines_hit": resp["cov_lines_hit"],
-            "wall_ms": (wall_ms * 100.0).round() / 100.0,
-        });
-        if cfg.snapshot_update {
-            summary["snapshots_updated"] = json!(snap_outcome.snapshots_updated);
-        }
-        if let Some(pct) = cov_pct_opt {
-            summary["cov_pct"] = json!((pct * 100.0).round() / 100.0);
-        }
-        if cov_fail_under_failed {
-            summary["cov_fail_under_failed"] = json!(true);
-        }
-        if resp["timed_out"].as_bool().unwrap_or(false) {
-            summary["timed_out"] = json!(true);
-        }
-        if maxfail_reached {
-            summary["maxfail_reached"] = json!(true);
-        }
-        if reruns_total > 0 {
-            summary["reruns"] = json!(reruns_total);
-            if flaky_total > 0 {
-                summary["flaky"] = json!(flaky_total);
-            }
-        }
-        if let Some(ref red) = red_outcome {
-            summary["red_status"] = json!(red.status);
-            if let Some(hint) = red.hint {
-                summary["red_hint"] = json!(hint);
-            }
-        }
-        if let Some(ref dc) = diff_cov_summary {
-            diff_cov::attach_llm_fields(&mut summary, dc, diff_cov_fail_under_failed);
-        }
-        if let Some(ref dr) = durations_report {
-            durations::attach_llm_durations(&mut summary, dr);
-        }
-        if workspace_mode && let Some(ws_mems) = resp.get("workspace_members") {
-            summary["workspace_members"] = ws_mems.clone();
-        }
-        println!("{summary}");
     } else {
-        if let Some(parr) = probes {
-            for p in parr {
-                println!("PROBE {p}");
-            }
-        }
-        if let Some(arr) = resp["failures"].as_array() {
-            for fail in arr {
-                println!(
-                    "FAIL {}\n{}",
-                    fail["node_id"].as_str().unwrap_or(""),
-                    fail["longrepr"].as_str().unwrap_or("")
-                );
-                if cfg.locals
-                    && let Some(loc) = fail.get("locals")
-                    && !loc.is_null()
-                {
-                    println!("  locals: {loc}");
-                }
-            }
-        }
-        for conflict in &snap_outcome.conflicts {
-            println!("FAIL <snapshot-conflict>\n{conflict}");
-        }
-        if !cov_term.is_empty() {
-            print!("{cov_term}");
-        }
-        if let Some(ref dc) = diff_cov_summary {
-            print!("{}", diff_cov::format_diff_cov_term(dc));
-        }
-        if let Some(limit) = cfg.durations
-            && let Some(ref dr) = durations_report
-        {
-            print!(
-                "{}",
-                durations::format_durations_term(dr, limit, cfg.durations_min)
-            );
-        }
-        let cov_note = if let Some(pct) = cov_pct_opt {
-            format!(
-                " | cov: {pct:.1}% ({} lines, {} files)",
-                resp["cov_lines_hit"].as_u64().unwrap_or(0),
-                resp["cov_files_hit"].as_u64().unwrap_or(0)
-            )
-        } else {
-            String::new()
-        };
-        let opt_note = format!(
-            " [mode={}, backend={}, workers={}{}]",
-            if cfg.cold {
-                "cold"
-            } else if plan_hit {
-                "warm-plan"
-            } else {
-                "warm"
-            },
-            backend_used,
-            workers_used,
-            if graph_ms > 0.0 {
-                format!(", graph={graph_ms:.1}ms")
-            } else {
-                String::new()
-            }
-        );
-        let reruns_note = if reruns_total > 0 {
-            format!(", {reruns_total} rerun(s)")
-        } else {
-            String::new()
-        };
-        let maxfail_note = if maxfail_reached {
-            " (stopped after maxfail)"
-        } else {
-            ""
-        };
-        println!(
-            "ryjin: {passed} passed, {failed} failed, {skipped} skipped{reruns_note} in {wall_ms:.1} ms{maxfail_note}{opt_note}{cov_note}"
-        );
-        if let Some(ref red) = red_outcome {
-            if let Some(hint) = red.hint {
-                println!("ryjin --expect-red: {} ({hint})", red.status);
-            } else {
-                println!("ryjin --expect-red: {}", red.status);
-            }
-        }
-        if cfg.snapshot_update {
-            println!(
-                "ryjin: updated {} snapshot(s) across {} file(s)",
-                snap_outcome.snapshots_updated,
-                snap_outcome.files_updated.len()
-            );
-        }
-        if cov_fail_under_failed && let Some(th) = eff_cov_fail_under {
-            eprintln!(
-                "FAIL Required test coverage of {th:.1}% not reached. Total coverage: {:.1}%",
-                cov_pct_opt.unwrap_or(0.0)
-            );
-        }
-        if diff_cov_fail_under_failed && let Some(th) = cfg.diff_cov_fail_under {
-            eprintln!(
-                "FAIL Required diff coverage of {th:.1}% not reached. Diff coverage: {:.1}%",
-                diff_cov_summary.as_ref().map(|d| d.percent).unwrap_or(0.0)
-            );
-        }
+        "passed"
+    };
+    let fallback_reason = resp
+        .get("fallback_reason")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+
+    if total_failed == 0 && passed > 0 && !maxfail_reached && !timed_out {
+        daemon::daemon_mgmt::record_green_marker(root);
     }
+
+    daemon::daemon_mgmt::emit_native_run_output(&daemon::daemon_mgmt::NativeRunOutputCtx {
+        root,
+        cfg,
+        resp: &resp,
+        resolved_py: &resolved_py,
+        llm_status,
+        backend_used,
+        workers_used,
+        collected,
+        selected,
+        executed,
+        passed,
+        failed,
+        total_failed,
+        skipped,
+        reruns_total,
+        flaky_total,
+        maxfail_reached,
+        plan_hit,
+        graph_ms,
+        wall_ms,
+        workspace_mode,
+        fallback_reason: &fallback_reason,
+        snap_outcome: &snap_outcome,
+        cov_pct_opt,
+        cov_term: &cov_term,
+        eff_cov_fail_under,
+        cov_fail_under_failed,
+        diff_cov_summary: diff_cov_summary.as_ref(),
+        diff_cov_fail_under_failed,
+        durations_report: durations_report.as_ref(),
+        red_outcome: red_outcome.as_ref(),
+    });
 
     if let Some(red) = red_outcome {
         if red.exit_code != 0 {
             std::process::exit(red.exit_code);
         }
-    } else if failed > 0 || !snap_outcome.conflicts.is_empty() {
+    } else if total_failed > 0 || maxfail_reached || timed_out || collection_error {
         std::process::exit(1);
     }
     if cov_fail_under_failed || diff_cov_fail_under_failed {
-        std::process::exit(2);
+        std::process::exit(1);
+    }
+    if no_tests_executed && (!affected_active || cfg.require_tests) {
+        std::process::exit(5);
     }
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let raw_argv: Vec<String> = std::env::args().collect();
-    let normalized = cli::normalize_argv(raw_argv);
-    let cli = Cli::parse_from(normalized);
+fn run_doctor_compat_cmd(root: &Path, json_out: bool) -> Result<()> {
+    let rep = doctor::run_doctor_compat(root, None)?;
+    doctor::print_doctor_compat(&rep, json_out);
+    Ok(())
+}
+
+fn run_init_cmd(root: &Path, agents: bool, claude: bool, codex: bool) -> Result<()> {
+    let written = init_cmd::run_init(root, agents, claude, codex)?;
+    for path in written {
+        println!("ryjin init: updated {}", path.display());
+    }
+    Ok(())
+}
+
+fn run_main(cli: Cli) -> Result<()> {
     let default_root = match cli.root {
         Some(r) => r.canonicalize()?,
         None => std::env::current_dir()?.canonicalize()?,
@@ -905,66 +909,41 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Daemon { action, python } => match action.as_str() {
-            "start" => {
-                let t0 = Instant::now();
-                let (ep, started, status) =
-                    daemon::ensure_daemon(&default_root, python.as_deref())?;
-                println!(
-                    "Daemon {} at {} ({:.1} ms): {}",
-                    if started { "started" } else { "already warm" },
-                    ep.display_path().display(),
-                    t0.elapsed().as_secs_f64() * 1000.0,
-                    status.unwrap_or(json!({}))
-                );
-            }
-            "stop" => {
-                let stopped = daemon::stop_daemon(&default_root, python.as_deref())?;
-                let ws_stopped =
-                    uv_workspace::stop_workspace_daemons(&default_root, python.as_deref());
-                println!("Daemon stopped: {}", stopped || ws_stopped > 0);
-            }
-            "status" => {
-                let ep = daemon::endpoint_for(&default_root, python.as_deref());
-                if ep.exists()
-                    && let Ok(st) = daemon::send_rpc_endpoint(&ep, &json!({"cmd": "status"}), None)
-                {
-                    println!("{}", serde_json::to_string_pretty(&st)?);
-                } else {
-                    println!("Daemon is not running for {}", default_root.display());
-                }
-            }
-            _ => unreachable!(),
-        },
-        Commands::Doctor { json } => {
-            let rep = doctor::run_doctor(&default_root)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
+        Commands::Daemon {
+            action,
+            python,
+            all,
+            json: json_out,
+        } => {
+            daemon::daemon_mgmt::handle_daemon_command(
+                &default_root,
+                &action,
+                python.as_deref(),
+                all,
+                json_out,
+            )?;
+        }
+        Commands::Doctor { json, compat } => {
+            if compat {
+                run_doctor_compat_cmd(&default_root, json)?;
             } else {
-                doctor::print_doctor_report(&rep);
+                let rep = doctor::run_doctor(&default_root)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    doctor::print_doctor_report(&rep);
+                }
             }
         }
+        Commands::Init {
+            agents,
+            claude,
+            codex,
+        } => {
+            run_init_cmd(&default_root, agents, claude, codex)?;
+        }
         Commands::Plan { json, args } => {
-            let json_flag = json || args.iter().any(|a| a == "--json");
-            let filtered_args: Vec<String> = args.into_iter().filter(|a| a != "--json").collect();
-            let cfg = match cli::parse_run_args(&filtered_args)? {
-                RunMode::Native(c) => *c,
-                RunMode::Help => {
-                    cli::print_run_help();
-                    return Ok(());
-                }
-                RunMode::Passthrough { .. } => RunConfig::default(),
-            };
-            let root = match &cfg.root_override {
-                Some(r) => r.canonicalize()?,
-                None => default_root,
-            };
-            let rep = doctor::build_plan_report(&root, &cfg)?;
-            if json_flag {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
-            } else {
-                doctor::print_plan_report(&rep);
-            }
+            daemon::daemon_mgmt::handle_plan_command(&default_root, json, args)?;
         }
         Commands::Watch {
             paths,
@@ -1035,41 +1014,83 @@ fn main() -> Result<()> {
                 std::process::exit(code);
             }
         }
-        Commands::Run { args } => match cli::parse_run_args(&args)? {
-            RunMode::Help => {
-                cli::print_run_help();
-            }
-            RunMode::Passthrough {
-                root_override,
-                python,
-                pytest_args,
-                jb_runner_script,
-            } => {
-                let root = match root_override {
-                    Some(r) => r.canonicalize()?,
-                    None => default_root,
-                };
-                let status = daemon::run_passthrough_pytest(
-                    &root,
-                    python.as_deref(),
-                    &pytest_args,
-                    jb_runner_script.as_deref(),
-                )?;
-                if !status.success() {
-                    std::process::exit(status.code().unwrap_or(1));
+        Commands::Run { args } => {
+            match cli::cli_addopts::parse_run_args_with_addopts(&default_root, &args)? {
+                RunMode::Help => {
+                    cli::print_run_help();
+                }
+                RunMode::Passthrough {
+                    root_override,
+                    python,
+                    pytest_args,
+                    jb_runner_script,
+                    reason,
+                    llm,
+                    llm_full_tb,
+                    timeout_sec,
+                    require_tests,
+                } => {
+                    let root = match root_override {
+                        Some(r) => r.canonicalize()?,
+                        None => default_root,
+                    };
+                    let code = daemon::daemon_mgmt::run_passthrough_strict(
+                        &daemon::daemon_mgmt::PassthroughExecOptions {
+                            root: &root,
+                            python: python.as_deref(),
+                            pytest_args: &pytest_args,
+                            jb_runner_script: jb_runner_script.as_deref(),
+                            reason: &reason,
+                            llm,
+                            llm_full_tb,
+                            timeout_sec,
+                            require_tests,
+                        },
+                    )?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                RunMode::Native(cfg) => {
+                    let root = match &cfg.root_override {
+                        Some(r) => r.canonicalize()?,
+                        None => default_root,
+                    };
+                    execute_run(&root, &cfg, &args)?;
                 }
             }
-            RunMode::Native(cfg) => {
-                let root = match &cfg.root_override {
-                    Some(r) => r.canonicalize()?,
-                    None => default_root,
-                };
-                execute_run(&root, &cfg, &args)?;
-            }
-        },
+        }
     }
 
     Ok(())
+}
+
+fn main() {
+    let raw_argv: Vec<String> = std::env::args().collect();
+    let normalized = cli::normalize_argv(raw_argv);
+    let cli = match Cli::try_parse_from(normalized) {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                e.exit();
+            }
+            let _ = e.print();
+            std::process::exit(4);
+        }
+    };
+    if let Err(err) = run_main(cli) {
+        eprintln!("Error: {err:#}");
+        if err
+            .downcast_ref::<cli::cli_addopts::CliUsageError>()
+            .is_some()
+        {
+            std::process::exit(4);
+        }
+        std::process::exit(3);
+    }
 }
 
 #[cfg(test)]

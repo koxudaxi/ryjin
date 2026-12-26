@@ -14,10 +14,15 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[path = "daemon_mgmt.rs"]
+pub mod daemon_mgmt;
+
 pub const ZYGOTE_HOST_PY: &str = include_str!("zygote_host.py");
 pub const RYJIN_INIT_PY: &str = include_str!("../../../python/ryjin/__init__.py");
 pub const RYJIN_SNAPSHOT_PY: &str = include_str!("../../../python/ryjin/snapshot.py");
 pub const RYJIN_PYDANTIC_AI_PY: &str = include_str!("../../../python/ryjin/pydantic_ai.py");
+pub const RYJIN_PASSTHROUGH_LLM_PY: &str =
+    include_str!("../../../python/ryjin/_passthrough_llm.py");
 const MAX_RPC_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,20 +186,22 @@ fn has_uv_workspace_table(pyproject_toml: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
+pub fn resolve_python_with_source(root: &Path, explicit: Option<&Path>) -> (PathBuf, &'static str) {
     // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
     // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
     // leaving bare executable names untouched for PATH lookup (checked before child env scrubbing
     // in `configure_python_child_env`).
     if let Some(p) = explicit {
-        if has_path_component(p) {
-            return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        }
-        return p.to_path_buf();
+        let resolved = if has_path_component(p) {
+            std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+        } else {
+            p.to_path_buf()
+        };
+        return (resolved, "--python");
     }
     for cand in venv_candidates(root) {
         if is_executable_file(&cand) {
-            return std::path::absolute(&cand).unwrap_or(cand);
+            return (std::path::absolute(&cand).unwrap_or(cand), ".venv");
         }
     }
 
@@ -208,7 +215,7 @@ pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
         #[cfg(not(windows))]
         let cand = venv.join("bin").join("python");
         if is_executable_file(&cand) {
-            return std::path::absolute(&cand).unwrap_or(cand);
+            return (std::path::absolute(&cand).unwrap_or(cand), "VIRTUAL_ENV");
         }
     }
 
@@ -220,7 +227,7 @@ pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
         {
             for cand in venv_candidates(ancestor) {
                 if is_executable_file(&cand) {
-                    return std::path::absolute(&cand).unwrap_or(cand);
+                    return (std::path::absolute(&cand).unwrap_or(cand), "workspace");
                 }
             }
             break;
@@ -236,12 +243,19 @@ pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
         let names = ["python3", "python"];
         for name in names {
             if let Some(found) = find_exe_in_path(Path::new(name), true) {
-                return found;
+                return (found, "PATH");
             }
         }
     }
 
-    PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
+    (
+        PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
+        "PATH",
+    )
+}
+
+pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
+    resolve_python_with_source(root, explicit).0
 }
 
 fn daemon_hash(root: &Path, python: Option<&Path>) -> String {
@@ -322,6 +336,7 @@ pub fn script_path() -> Result<PathBuf> {
         RYJIN_INIT_PY,
         RYJIN_SNAPSHOT_PY,
         RYJIN_PYDANTIC_AI_PY,
+        RYJIN_PASSTHROUGH_LLM_PY,
     ] {
         hasher.update(part.as_bytes());
         hasher.update(b"\0");
@@ -342,6 +357,11 @@ pub fn script_path() -> Result<PathBuf> {
         &pkg_dir,
         &pkg_dir.join("pydantic_ai.py"),
         RYJIN_PYDANTIC_AI_PY,
+    )?;
+    write_file_if_changed(
+        &pkg_dir,
+        &pkg_dir.join("_passthrough_llm.py"),
+        RYJIN_PASSTHROUGH_LLM_PY,
     )?;
     Ok(p)
 }
@@ -506,6 +526,31 @@ pub fn send_rpc_endpoint_streaming<F: FnMut(&Value)>(
     }
 }
 
+pub fn collect_caller_env() -> serde_json::Map<String, Value> {
+    let mut env_map = serde_json::Map::new();
+    for (k, v) in std::env::vars() {
+        if matches!(k.as_str(), "SHLVL" | "_" | "OLDPWD") {
+            continue;
+        }
+        env_map.insert(k, Value::String(v));
+    }
+    env_map
+}
+
+fn attach_caller_env(payload: &Value) -> Value {
+    let mut out = payload.clone();
+    if out["cmd"].as_str() == Some("run")
+        && let Some(obj) = out.as_object_mut()
+        && !obj.contains_key("caller_env")
+    {
+        obj.insert(
+            "caller_env".to_string(),
+            Value::Object(collect_caller_env()),
+        );
+    }
+    out
+}
+
 pub fn send_rpc_with_restart<F: FnMut(&Value)>(
     root: &Path,
     python: Option<&Path>,
@@ -514,32 +559,44 @@ pub fn send_rpc_with_restart<F: FnMut(&Value)>(
     on_progress: &mut F,
 ) -> Result<Value> {
     let deadline = timeout_sec.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
-    let (ep, _, _) = ensure_daemon(root, python)?;
-    let first = send_rpc_endpoint_streaming(&ep, payload, timeout_sec, on_progress);
+    let rem_budget = |dl: Option<Instant>| -> Option<Duration> {
+        dl.map(|d| d.saturating_duration_since(Instant::now()))
+    };
+    let startup_budget_1 = rem_budget(deadline);
+    if startup_budget_1.is_some_and(|d| d.is_zero()) {
+        return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
+    }
+    let (ep, _, _) = ensure_daemon_with_timeout(root, python, startup_budget_1)?;
+    let mut req1 = attach_caller_env(payload);
+    let rem_rpc_1 = if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+        if rem <= 0.0 {
+            return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
+        }
+        req1["timeout_sec"] = json!(rem);
+        Some(rem)
+    } else {
+        None
+    };
+    let first = send_rpc_endpoint_streaming(&ep, &req1, rem_rpc_1, on_progress);
     if let Ok(ref v) = first
         && v["restart_daemon"].as_bool() == Some(true)
     {
-        let rem_before = if let Some(dl) = deadline {
-            let rem = dl.saturating_duration_since(Instant::now()).as_secs_f64();
-            if rem <= 0.0 {
-                return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
-            }
-            Some(rem)
-        } else {
-            None
-        };
-        let (ep2, _, _) = ensure_daemon(root, python)?;
+        let startup_budget_2 = rem_budget(deadline);
+        if startup_budget_2.is_some_and(|d| d.is_zero()) {
+            return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
+        }
+        let (ep2, _, _) = ensure_daemon_with_timeout(root, python, startup_budget_2)?;
         let (rem_timeout, retry_payload) = if let Some(dl) = deadline {
             let rem = dl.saturating_duration_since(Instant::now()).as_secs_f64();
             if rem <= 0.0 {
                 return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
             }
-            let mut p = payload.clone();
+            let mut p = req1;
             p["timeout_sec"] = json!(rem);
             (Some(rem), p)
         } else {
-            let _ = rem_before;
-            (None, payload.clone())
+            (None, req1)
         };
         return send_rpc_endpoint_streaming(&ep2, &retry_payload, rem_timeout, on_progress);
     }
@@ -759,6 +816,14 @@ pub fn ensure_daemon(
     root: &Path,
     python: Option<&Path>,
 ) -> Result<(DaemonEndpoint, bool, Option<Value>)> {
+    ensure_daemon_with_timeout(root, python, None)
+}
+
+pub fn ensure_daemon_with_timeout(
+    root: &Path,
+    python: Option<&Path>,
+    startup_budget: Option<Duration>,
+) -> Result<(DaemonEndpoint, bool, Option<Value>)> {
     let ep = endpoint_for(root, python);
     if ep.exists()
         && let Ok(status) = send_rpc_endpoint(&ep, &json!({"cmd": "status"}), None)
@@ -809,7 +874,10 @@ pub fn ensure_daemon(
         .spawn()
         .with_context(|| format!("failed to spawn worker host with {}", py.display()))?;
 
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let wait_budget = startup_budget
+        .map(|b| b.min(Duration::from_secs(25)))
+        .unwrap_or(Duration::from_secs(25));
+    let deadline = Instant::now() + wait_budget;
     while Instant::now() < deadline {
         if let Some(exit) = child.try_wait()?
             && (!launcher_exits_early || !exit.success())

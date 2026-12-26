@@ -257,7 +257,8 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     };
 
     let force_proc_isolation = audit.requires_process_isolation
-        || crate::cli_flags::plugin_requires_process_isolation(&cfg.plugins);
+        || crate::cli_flags::plugin_requires_process_isolation(&cfg.plugins)
+        || cfg.requires_process_isolation;
     let dispatched_backend = if input.effective_backend == "auto" && force_proc_isolation {
         "fork-heki"
     } else {
@@ -290,6 +291,22 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             .to_string_lossy()
             .into_owned()
     });
+    let resolved_rootdir = input
+        .force_rootdir
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| {
+            cfg.rootdir.as_ref().map(|p| {
+                let full = if p.is_absolute() {
+                    p.clone()
+                } else {
+                    input.root.join(p)
+                };
+                std::path::absolute(&full)
+                    .unwrap_or(full)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        });
     let seed_val = cfg.randomly_seed.as_ref().map(|s| match s {
         RandomlySeed::Seed(v) => json!(v),
         RandomlySeed::Last => json!("last"),
@@ -298,8 +315,15 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     let shard_val = cfg.shard.map(|(m, n)| json!([m, n]));
     let progress_enabled = cfg.progress.is_enabled(cfg.llm);
 
-    let caller_disable_autoload =
-        std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty());
+    let caller_disable_autoload = cfg.disable_plugin_autoload
+        || std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty());
+    let no_fast_asgi = cfg.no_fast_asgi
+        || std::env::var("RYJIN_NO_FAST_ASGI").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
     let mut req_payload = json!({
         "cmd": "run",
         "targets": effective_targets,
@@ -316,7 +340,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         "deselect": cfg.deselect,
         "basetemp": resolved_basetemp,
         "config_file": resolved_config_file,
-        "rootdir": input.force_rootdir.map(|p| p.to_string_lossy().into_owned()),
+        "rootdir": resolved_rootdir,
         "disable_warnings": cfg.disable_warnings,
         "import_mode": cfg.import_mode,
         "dist": cfg.dist,
@@ -361,15 +385,21 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["capture_durations"] = json!(cfg.durations.is_some());
     req_payload["durations_n"] = json!(cfg.durations);
     req_payload["durations_min"] = json!(cfg.durations_min);
+    req_payload["cov_branch"] = json!(cfg.cov_branch);
+    req_payload["cli_args"] = json!(cfg.extra_cli_args);
+    req_payload["log_cli_level"] = json!(cfg.log_cli_level);
+    req_payload["no_fast_asgi"] = json!(no_fast_asgi);
+    req_payload["idle_ttl_sec"] = json!(cfg.daemon_ttl_sec);
 
     let py_override = cfg.python.as_deref();
-    let starting_daemon = !cfg.cold && !daemon::endpoint_for(input.root, py_override).exists();
-    let _prefetch = (cfg.cold || starting_daemon).then(|| {
+    let run_cold = daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
+    let starting_daemon = !run_cold && !daemon::endpoint_for(input.root, py_override).exists();
+    let _prefetch = (run_cold || starting_daemon).then(|| {
         prefetch::spawn_cold_page_cache_prefetch(input.root, py_override, &effective_targets)
     });
     let mut progress = ProgressRenderer::new(cfg.progress, cfg.llm, cfg.quiet);
     progress.begin_startup(starting_daemon);
-    let resp_res = if cfg.cold {
+    let resp_res = if run_cold {
         daemon::run_cold_once_streaming(
             input.root,
             py_override,

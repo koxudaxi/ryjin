@@ -3032,6 +3032,12 @@ class _RyjinBuiltinFlagsPlugin:
             ("timeout", "per-test execution timeout in seconds (consolidated pytest-timeout)", "string", None),
             ("timeout_method", "timeout mechanism: signal or thread (consolidated pytest-timeout)", "string", None),
             ("timeout_func_only", "apply timeout only to test call phase (consolidated pytest-timeout)", "bool", False),
+            ("junit_family", "emit XML for schema: xunit1, xunit2, or legacy", "string", "xunit2"),
+            ("junit_suite_name", "test suite name for JUnit XML output", "string", "pytest"),
+            ("junit_logging", "write captured log messages to JUnit report", "string", "no"),
+            ("junit_log_passing_tests", "write captured output for passing tests in JUnit report", "bool", True),
+            ("junit_duration_report", "duration reporting mode for JUnit report", "string", "total"),
+            ("junit_xunit1", "deprecated JUnit XML compatibility option", "bool", False),
         ):
             try:
                 parser.addini(ini_name, ini_help, type=ini_type, default=ini_default)
@@ -6074,6 +6080,7 @@ def _build_session_and_plan(
     cov_branch: bool = False,
     cov_sources: list[str] | None = None,
     no_fast_asgi: bool = False,
+    extra_cli_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Collect once in a fresh Session and build the fixture-scope execution plan."""
     t_col0 = time.perf_counter()
@@ -6167,6 +6174,8 @@ def _build_session_and_plan(
         cli_args.extend(["-k", keyword])
     if markexpr:
         cli_args.extend(["-m", markexpr])
+    if extra_cli_args:
+        cli_args.extend(extra_cli_args)
     if targets:
         cli_args.extend(targets)
 
@@ -8599,6 +8608,7 @@ else:
             cov_branch=bool(_ryjin_cov_branch) and int(_ryjin_wid) == 0,
             cov_sources=list(_ryjin_cov_sources),
             no_fast_asgi=bool(_ryjin_no_fast_asgi),
+            extra_cli_args=list(_ryjin_extra_cli_args),
         )
         _has_tm = ("time_machine" in sys.modules or "_time_machine" in sys.modules)
         _has_django = ("pytest_django" in sys.modules)
@@ -8847,6 +8857,7 @@ class SubInterpreterPlanPool:
         cov_branch: bool = False,
         cov_sources: list[str] | None = None,
         no_fast_asgi: bool = False,
+        extra_cli_args: list[str] | None = None,
     ) -> tuple[SubInterpreterPlanPool | None, dict[str, Any] | None, str | None]:
         """Creates and boots `PEP 734` sub-interpreters with serialized `i0` initialization.
         Returns `(pool, collection_error_response, fallback_reason)`."""
@@ -8940,6 +8951,7 @@ class SubInterpreterPlanPool:
             "_ryjin_cov_branch": bool(cov_branch),
             "_ryjin_cov_sources": tuple(cov_sources or ()),
             "_ryjin_no_fast_asgi": bool(no_fast_asgi),
+            "_ryjin_extra_cli_args": tuple(extra_cli_args or ()),
             "_ryjin_boot_q": boot_q,
         }
 
@@ -9738,6 +9750,7 @@ def _execute_plan_spawned(
         "enable_cov": enable_cov,
         "cov_branch": cov_branch,
         "no_fast_asgi": no_fast_asgi,
+        "extra_cli_args": list(opts.get("extra_cli_args") or ()),
         "cov_sources": list(opts.get("cov_sources") or ()),
         "stream_progress": emit_progress is not None,
         "track_dyn_reach": track_dyn_reach,
@@ -10051,6 +10064,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         cov_branch=bool(spec.get("cov_branch", False)),
         cov_sources=list(spec.get("cov_sources") or ()),
         no_fast_asgi=bool(spec.get("no_fast_asgi", False)),
+        extra_cli_args=list(spec.get("extra_cli_args") or ()),
     )
     if plan["collection_failed"]:
         raise RuntimeError("collection failed inside spawn worker")
@@ -11716,6 +11730,12 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
     raw_dur_n = req.get("durations_n")
     durations_n = int(raw_dur_n) if raw_dur_n is not None else None
     durations_min = max(0.0, float(req.get("durations_min", 0.005)))
+    extra_cli_args = [str(a) for a in (req.get("cli_args") or ()) if str(a).strip()]
+    raw_log_lvl = req.get("log_cli_level")
+    if raw_log_lvl and not any(
+        a == "--log-cli-level" or a.startswith("--log-cli-level=") for a in extra_cli_args
+    ):
+        extra_cli_args.append(f"--log-cli-level={raw_log_lvl}")
     mutating_snap = _is_mutating_inline_snapshot_mode(inline_snapshot_mode)
     return {
         "targets": list(req.get("targets") or []),
@@ -11725,6 +11745,7 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "enable_cov": bool(req.get("cov", False)),
         "cov_branch": bool(req.get("cov_branch", False)),
         "no_fast_asgi": bool(req.get("no_fast_asgi", False)),
+        "extra_cli_args": extra_cli_args,
         "cov_sources": list(req.get("cov_sources") or []),
         "stream_progress": bool(req.get("stream_progress", False)),
         "track_dyn_reach": bool(req.get("track_dyn_reach", False)),
@@ -11991,6 +12012,7 @@ def _serve_loop(
                 cov_branch=spec_opts["cov_branch"],
                 cov_sources=spec_opts["cov_sources"],
                 no_fast_asgi=spec_opts["no_fast_asgi"],
+                extra_cli_args=spec_opts["extra_cli_args"],
             )
             if col_err_resp is not None or pool is None:
                 if pool is not None:
@@ -12297,6 +12319,7 @@ def _serve_loop(
                         opts["uses_hypothesis"],
                         opts["capture_durations"],
                         opts["requested_backend"],
+                        tuple(opts["extra_cli_args"]),
                     )
                     # Check whether any non-`.py` data files read during prior collection changed.
                     cached_fork_plan = plan_cache.get(cache_key)
@@ -12389,6 +12412,7 @@ def _serve_loop(
                                 cov_branch=opts["cov_branch"],
                                 cov_sources=opts["cov_sources"],
                                 no_fast_asgi=opts["no_fast_asgi"],
+                                extra_cli_args=opts["extra_cli_args"],
                             )
                             if col_err_resp is not None:
                                 if opts["llm"] and not opts["llm_full_tb"]:
@@ -12511,6 +12535,7 @@ def _serve_loop(
                                 cov_branch=opts["cov_branch"],
                                 cov_sources=opts["cov_sources"],
                                 no_fast_asgi=opts["no_fast_asgi"],
+                                extra_cli_args=opts["extra_cli_args"],
                             )
                             res = _execute_plan_spawned(
                                 root,
@@ -12591,6 +12616,7 @@ def _serve_loop(
                                     cov_branch=opts["cov_branch"],
                                     cov_sources=opts["cov_sources"],
                                     no_fast_asgi=opts["no_fast_asgi"],
+                                    extra_cli_args=opts["extra_cli_args"],
                                 )
                                 if (
                                     not plan["collection_failed"]
@@ -12794,6 +12820,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 cov_branch=opts["cov_branch"],
                 cov_sources=opts["cov_sources"],
                 no_fast_asgi=opts["no_fast_asgi"],
+                extra_cli_args=opts["extra_cli_args"],
             )
             if col_err_resp is not None:
                 if opts["llm"] and not opts["llm_full_tb"]:
@@ -12898,6 +12925,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 cov_branch=opts["cov_branch"],
                 cov_sources=opts["cov_sources"],
                 no_fast_asgi=opts["no_fast_asgi"],
+                extra_cli_args=opts["extra_cli_args"],
             )
             if use_spawn or _torch_cuda_initialized():
                 res = _execute_plan_spawned(
@@ -13288,6 +13316,7 @@ class DapDebugServer:
                 plugins=opts["plugins"],
                 disable_plugin_autoload=opts["disable_plugin_autoload"],
                 uses_hypothesis=opts["uses_hypothesis"],
+                extra_cli_args=opts["extra_cli_args"],
             )
             self.scan_loaded_modules()
             if plan["collection_failed"]:

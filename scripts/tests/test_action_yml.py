@@ -299,6 +299,35 @@ def test_action_cache_partitions_by_python_identity_and_runner_supports_py39(
     monkeypatch.setenv("VIRTUAL_ENV", str(member / ".venv"))
     assert py_id._candidate_python("") != str(local_py.resolve())
 
+    # Lexical containment rejects a symlink inside the checkout pointing outside.
+    external_bin = tmp_path / "external_python"
+    external_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    external_bin.chmod(0o755)
+    symlink_venv = member / "symvenv" / "bin" / "python"
+    symlink_venv.parent.mkdir(parents=True)
+    symlink_venv.symlink_to(external_bin)
+    assert py_id._is_inside_dir(symlink_venv, member) is True
+
+    # --root selects the target repository's interpreter before cwd.
+    other_repo = tmp_path / "other_repo"
+    other_py = other_repo / ".venv" / "bin" / "python"
+    other_py.parent.mkdir(parents=True)
+    other_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    other_py.chmod(0o755)
+    assert py_id._extract_root_override(f'--root "{other_repo}" tests/') == str(other_repo)
+    assert py_id._candidate_python(f'--root "{other_repo}" tests/') == os.path.abspath(str(other_py))
+    assert py_id._candidate_python(f"--root={other_repo} tests/") == os.path.abspath(str(other_py))
+
+    # Install-only exclusion uses GITHUB_WORKSPACE (checkout root) even from another subdir.
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(ws_root))
+    ws_venv_py = ws_root / ".venv" / "bin" / "python"
+    ws_venv_py.parent.mkdir(parents=True)
+    ws_venv_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    ws_venv_py.chmod(0o755)
+    monkeypatch.setenv("VIRTUAL_ENV", str(ws_root / ".venv"))
+    monkeypatch.chdir(other_repo)
+    assert py_id._candidate_python("") != os.path.abspath(str(ws_venv_py))
+
 
 def test_installer_detects_musl_loader_bytes(tmp_path: Path) -> None:
     installer = _load_python_heredoc(0)
