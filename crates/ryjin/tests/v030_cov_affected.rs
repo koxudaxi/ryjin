@@ -624,7 +624,11 @@ branch = true
     );
     assert_eq!(find_status("django").as_deref(), Some("tier_b_isolated"));
     assert_eq!(find_status("my_helper").as_deref(), Some("loaded"));
-    assert_eq!(rep.single_phase_c_extensions, vec!["pkg/app.py"]);
+    assert!(
+        rep.single_phase_c_extensions.is_empty(),
+        "bare import without a confirmed single-phase binary must not be flagged: {:?}",
+        rep.single_phase_c_extensions
+    );
     assert_eq!(rep.active_addopts, vec!["-q"]);
     assert!(rep.coverage_config.branch_enabled);
     assert_eq!(rep.recommended_backend, "fork");

@@ -33,76 +33,9 @@ pub struct MergedRunArgs {
     pub effective_root: PathBuf,
 }
 
-/// Tokenize a shell-like option string following POSIX `shlex` rules
-/// (single quotes, double quotes with POSIX backslash escapes, and unquoted escapes).
+/// Tokenize a shell-like option string using `heki_env::pytest_settings::shell_words`.
 pub fn shlex_split(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut has_token = false;
-    let mut chars = raw.chars().peekable();
-    let mut quote: Option<char> = None;
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Some('"') => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    match chars.peek().copied() {
-                        Some(nxt @ ('"' | '\\' | '$' | '`')) => {
-                            chars.next();
-                            cur.push(nxt);
-                        }
-                        Some('\n') => {
-                            chars.next();
-                        }
-                        _ => cur.push('\\'),
-                    }
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Some(_) => unreachable!(),
-            None => match ch {
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    has_token = true;
-                }
-                '\\' => {
-                    if let Some(nxt) = chars.next() {
-                        if nxt != '\n' {
-                            cur.push(nxt);
-                            has_token = true;
-                        }
-                    } else {
-                        cur.push('\\');
-                        has_token = true;
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if has_token {
-                        out.push(std::mem::take(&mut cur));
-                        has_token = false;
-                    }
-                }
-                c => {
-                    cur.push(c);
-                    has_token = true;
-                }
-            },
-        }
-    }
-    if has_token {
-        out.push(cur);
-    }
-    out
+    heki_env::pytest_settings::shell_words(raw)
 }
 
 /// Extract the last `-c` / `--config-file` option value from tokenized arguments (before `--`).
@@ -221,31 +154,30 @@ pub fn extract_override_addopts(tokens: &[String]) -> Option<Vec<String>> {
     found.map(|v| shlex_split(&v))
 }
 
-/// Read tokenized `addopts` from the active pytest config file (matching pytest 8/9 precedence).
+/// Read tokenized `addopts` from the active pytest config file via `heki_env::pytest_settings`.
 pub fn find_config_addopts(
     root: &Path,
     explicit_cfg: Option<&Path>,
     allow_pytest9: bool,
 ) -> Vec<String> {
-    let table = if let Some(cf) = explicit_cfg {
-        lastfailed::read_explicit_cfg_table_mode(root, cf, allow_pytest9)
-    } else {
-        lastfailed::read_active_cfg_path_and_table_mode(root, allow_pytest9).1
-    };
-    let Some(tbl) = table else {
-        return Vec::new();
-    };
-    let Some(val) = tbl.get("addopts") else {
-        return Vec::new();
-    };
-    match val {
-        toml::Value::Array(arr) => arr
-            .iter()
-            .filter_map(|x| x.as_str().map(str::to_string))
-            .collect(),
-        toml::Value::String(s) => shlex_split(s),
-        _ => Vec::new(),
+    let settings = heki_env::pytest_settings::resolve_pytest_settings(root, explicit_cfg);
+    if !allow_pytest9 && settings.format == Some(heki_env::pytest_settings::PytestFormat::Toml) {
+        let Some(tbl) = lastfailed::read_active_cfg_path_and_table_mode(root, false).1 else {
+            return Vec::new();
+        };
+        let Some(val) = tbl.get("addopts") else {
+            return Vec::new();
+        };
+        return match val {
+            toml::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect(),
+            toml::Value::String(s) => shlex_split(s),
+            _ => Vec::new(),
+        };
     }
+    settings.addopts()
 }
 
 /// Merge `[config_addopts..., PYTEST_ADDOPTS..., cli_args...]` unless `-o addopts=...`

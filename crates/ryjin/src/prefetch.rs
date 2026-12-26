@@ -1,16 +1,22 @@
 //! Best-effort background OS page-cache prefetch for cold runs and daemon startups.
 
 use heki_ast::{parse_module, read_source};
+use heki_env::environment::{
+    Choices, LibraryTypesConfig, ModuleInit, NativeExtension, Process, Root, Selection,
+    dist_info_fingerprint, native_extensions, select,
+};
+use heki_env::pytest_plugins::{loaded_pytest_plugins, pytest_entry_points};
 use heki_env::{PythonVersion, RuntimeProfile};
 use heki_semantic::analyze_module_as;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_FILES: usize = 4_096;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -501,20 +507,128 @@ fn venv_includes_system_site_packages(venv_root: &Path) -> bool {
     })
 }
 
-/// Discover `[pytest11]` entry points across active `site-packages`, `PYTHONPATH`, and `pyproject.toml`.
-/// Returns `(plugins, site_packages_resolved)`.
+/// Resolve site-packages and `.pth` roots via `heki_env::environment::select` without
+/// dereferencing `.venv/bin/python` symlinks. Returns `(roots, isolated_venv)`.
+pub fn resolve_python_env_roots(root: &Path, python: Option<&Path>) -> (Vec<Root>, bool) {
+    let py = crate::daemon::resolve_python(root, python);
+    let has_dir = py.parent().is_some_and(|p| !p.as_os_str().is_empty());
+    let selection = select(
+        root,
+        &LibraryTypesConfig::default(),
+        Choices {
+            python: has_dir.then_some(py.as_path()),
+            discover: Some(true),
+        },
+        &Process::current(),
+    );
+    if let Ok(Selection::Found(env)) = selection {
+        let isolated = !env.roots.is_empty() && !venv_includes_system_site_packages(&env.dir);
+        return (env.roots, isolated);
+    }
+    if let Some(sp) = discover_site_packages(root, python) {
+        let venv_root = py.parent().and_then(Path::parent);
+        let isolated = !venv_root.is_some_and(venv_includes_system_site_packages);
+        return (
+            vec![Root {
+                path: sp,
+                pth: None,
+            }],
+            isolated,
+        );
+    }
+    (Vec::new(), false)
+}
+
+/// Compute a cheap BLAKE3 fingerprint over `*.dist-info` names and mtimes for daemon freshness.
+pub fn compute_dist_info_fingerprint(root: &Path, python: Option<&Path>) -> Option<String> {
+    let (roots, _) = resolve_python_env_roots(root, python);
+    if roots.is_empty() {
+        return None;
+    }
+    Some(dist_info_fingerprint(&roots).to_hex().to_string())
+}
+
+/// Return confirmed `ModuleInit::SinglePhase` native extensions in the resolved environment.
+/// Note: `ModuleInit::MultiPhase` is NOT proof of sub-interpreter safety; only use `SinglePhase`
+/// as an early negative filter alongside runtime fallbacks and denylists.
+pub fn find_single_phase_extensions(root: &Path, python: Option<&Path>) -> Vec<NativeExtension> {
+    let (roots, _) = resolve_python_env_roots(root, python);
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let fp = dist_info_fingerprint(&roots).to_hex().to_string();
+    let root_key: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
+    let cache_key = (fp, root_key);
+    type ExtCache = Mutex<Option<((String, Vec<PathBuf>), Vec<NativeExtension>)>>;
+    static CACHE: OnceLock<ExtCache> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((ref k, ref cached)) = *guard
+        && *k == cache_key
+    {
+        return cached.clone();
+    }
+    let single_phase: Vec<NativeExtension> = native_extensions(&roots)
+        .into_iter()
+        .filter(|ext| ext.init == ModuleInit::SinglePhase)
+        .collect();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((cache_key, single_phase.clone()));
+    }
+    single_phase
+}
+
+/// Return true if any confirmed single-phase C-extension matches a module name in `imports`.
+pub fn matches_single_phase_import(
+    imports: &[String],
+    single_phase_exts: &[NativeExtension],
+) -> Vec<String> {
+    let mut hits = Vec::new();
+    for ext in single_phase_exts {
+        let top = ext.module.split('.').next().unwrap_or(ext.module.as_str());
+        if imports
+            .iter()
+            .any(|imp| imp == &ext.module || imp == top || imp.starts_with(&format!("{top}.")))
+        {
+            hits.push(ext.module.clone());
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+/// Discover `[pytest11]` entry points across active `site-packages` (via `heki_env::pytest_plugins`),
+/// `.egg-info`, `PYTHONPATH`, and `pyproject.toml`. Returns `(plugins, site_packages_resolved)`.
 pub fn discover_pytest11_plugins(
     root: &Path,
     python: Option<&Path>,
 ) -> (Vec<DiscoveredPytestPlugin>, bool) {
     let mut plugins = Vec::new();
-    let py = crate::daemon::resolve_python(root, python);
-    let venv_root = py.parent().and_then(Path::parent);
-    let sp_opt = discover_site_packages(root, python);
-    let site_packages_resolved =
-        sp_opt.is_some() && !venv_root.is_some_and(venv_includes_system_site_packages);
-    if let Some(sp) = sp_opt {
-        scan_metadata_dir_for_pytest11(&sp, "site-packages", &mut plugins);
+    let (roots, site_packages_resolved) = resolve_python_env_roots(root, python);
+    for ep in pytest_entry_points(&roots) {
+        let target = match ep.object {
+            Some(obj) => format!("{}:{obj}", ep.module),
+            None => ep.module,
+        };
+        plugins.push(DiscoveredPytestPlugin {
+            name: ep.name,
+            entry_point: target,
+            source: "site-packages".to_string(),
+        });
+    }
+    for r in &roots {
+        if let Ok(rd) = std::fs::read_dir(&r.path) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().ends_with(".egg-info") {
+                    let ep = entry.path().join("entry_points.txt");
+                    if ep.is_file() {
+                        parse_entry_points_pytest11(&ep, "site-packages", &mut plugins);
+                    }
+                }
+            }
+        }
     }
     if let Some(py_path) = std::env::var_os("PYTHONPATH") {
         for dir in std::env::split_paths(&py_path) {
@@ -542,18 +656,58 @@ pub fn has_collection_altering_autoload_plugins(
     python: Option<&Path>,
     disabled_keys: &BTreeSet<String>,
 ) -> bool {
-    if std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty()) {
+    let disable_env = std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD");
+    if disable_env.as_deref().is_some_and(|v| !v.is_empty()) {
         return false;
+    }
+    let (roots, site_packages_resolved) = resolve_python_env_roots(root, python);
+    if !site_packages_resolved {
+        return true;
+    }
+    let mut opts = Vec::new();
+    for dk in disabled_keys {
+        opts.push("-p".to_string());
+        opts.push(format!("no:{dk}"));
+    }
+    let installed_eps = pytest_entry_points(&roots);
+    for ep in loaded_pytest_plugins(
+        &installed_eps,
+        &opts,
+        disable_env.as_deref().or(Some(OsStr::new(""))),
+    ) {
+        let target = match &ep.object {
+            Some(obj) => format!("{}:{obj}", ep.module),
+            None => ep.module.clone(),
+        };
+        if is_denylisted_pytest11(&ep.name, &target)
+            || is_collection_neutral_pytest11(&ep.name, &target)
+        {
+            continue;
+        }
+        return true;
     }
     let norm_disabled: BTreeSet<String> = disabled_keys
         .iter()
         .flat_map(|k| plugin_key_variants(k, ""))
         .collect();
-    let (plugins, sp_resolved) = discover_pytest11_plugins(root, python);
-    if !sp_resolved {
-        return true;
-    }
+    let (plugins, _) = discover_pytest11_plugins(root, python);
     for p in plugins {
+        if p.source == "site-packages" {
+            let variants = plugin_key_variants(&p.name, &p.entry_point);
+            if variants.iter().any(|v| norm_disabled.contains(v)) {
+                continue;
+            }
+            if is_denylisted_pytest11(&p.name, &p.entry_point)
+                || is_collection_neutral_pytest11(&p.name, &p.entry_point)
+            {
+                continue;
+            }
+            // Also catch `.egg-info` entries not covered by `pytest_entry_points`.
+            if installed_eps.iter().any(|ep| ep.name == p.name) {
+                continue;
+            }
+            return true;
+        }
         let variants = plugin_key_variants(&p.name, &p.entry_point);
         if variants.iter().any(|v| norm_disabled.contains(v)) {
             continue;

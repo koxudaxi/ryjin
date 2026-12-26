@@ -26,26 +26,12 @@ pub struct DoctorReport {
     pub recommended_backend: String,
 }
 
-const SINGLE_PHASE_CEXT_MODS: &[&str] = &[
-    "faulthandler",
-    "tracemalloc",
-    "ctypes",
-    "cffi",
-    "numpy",
-    "scipy",
-    "torch",
-    "tensorflow",
-    "grpc",
-    "uvloop",
-    "setproctitle",
-    "resource",
-];
-
 fn extract_imports(stmts: &[Stmt], out: &mut Vec<String>) {
     for s in stmts {
         match s {
             Stmt::Import(im) => {
                 for a in &im.names {
+                    out.push(a.name.to_string());
                     if let Some(top) = a.name.split('.').next() {
                         out.push(top.to_string());
                     }
@@ -54,9 +40,11 @@ fn extract_imports(stmts: &[Stmt], out: &mut Vec<String>) {
             Stmt::ImportFrom(im) => {
                 if im.level == 0
                     && let Some(m) = &im.module
-                    && let Some(top) = m.split('.').next()
                 {
-                    out.push(top.to_string());
+                    out.push(m.to_string());
+                    if let Some(top) = m.split('.').next() {
+                        out.push(top.to_string());
+                    }
                 }
             }
             Stmt::FunctionDef(f) => extract_imports(&f.body, out),
@@ -152,7 +140,6 @@ fn stmt_slice_has_fixed_port(src: &str, f: &heki_ast::raw_ast::StmtFunctionDef) 
     {
         return false;
     }
-    // Match explicit non-zero port literals (e.g. `port=8000`, `("127.0.0.1", 8080)`).
     let bytes = body.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -174,14 +161,19 @@ fn stmt_slice_has_fixed_port(src: &str, f: &heki_ast::raw_ast::StmtFunctionDef) 
 }
 
 pub fn run_doctor(root: &Path) -> Result<DoctorReport> {
+    run_doctor_with_python(root, None)
+}
+
+pub fn run_doctor_with_python(root: &Path, python: Option<&Path>) -> Result<DoctorReport> {
     let files = discover_all_project_python_files(root);
+    let single_phase_exts = crate::prefetch::find_single_phase_extensions(root, python);
     struct FileFinding {
         rel: String,
         is_test: bool,
         zero_assert: bool,
         mod_global: bool,
         os_global: bool,
-        cext: bool,
+        cext_mods: Vec<String>,
         fixed_port: bool,
     }
 
@@ -201,9 +193,7 @@ pub fn run_doctor(root: &Path) -> Result<DoctorReport> {
 
             let mut imps = Vec::new();
             extract_imports(parsed.suite(), &mut imps);
-            let cext = imps
-                .iter()
-                .any(|m| SINGLE_PHASE_CEXT_MODS.contains(&m.as_str()));
+            let cext_mods = crate::prefetch::matches_single_phase_import(&imps, &single_phase_exts);
 
             let mod_global = has_global_mutation(parsed.suite())
                 || src.contains("sys.modules[")
@@ -227,7 +217,7 @@ pub fn run_doctor(root: &Path) -> Result<DoctorReport> {
                 zero_assert,
                 mod_global,
                 os_global,
-                cext,
+                cext_mods,
                 fixed_port,
             })
         })
@@ -253,8 +243,8 @@ pub fn run_doctor(root: &Path) -> Result<DoctorReport> {
         if f.os_global {
             os_process_mutations.push(f.rel.clone());
         }
-        if f.cext {
-            single_phase_c_extensions.push(f.rel.clone());
+        if !f.cext_mods.is_empty() {
+            single_phase_c_extensions.push(format!("{} ({})", f.rel, f.cext_mods.join(", ")));
         }
         if f.fixed_port {
             fixed_port_session_fixtures.push(f.rel);
@@ -449,7 +439,7 @@ pub fn run_doctor_compat(root: &Path, python: Option<&Path>) -> Result<DoctorCom
         })
         .collect();
 
-    let ast_rep = run_doctor(root)?;
+    let ast_rep = run_doctor_with_python(root, python)?;
     let settings = crate::pytest_config::resolve_active_settings(root, None, &[], python, &[]);
     let mut warnings = Vec::new();
     let cov_cfg = match crate::cov_config::resolve_cov_config(root, None, &[], None) {

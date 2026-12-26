@@ -26,7 +26,8 @@ from typing import NoReturn
 import set_release_versions
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_HEKI_VERSION = "0.39.0"
+EXPECTED_HEKI_GIT = "https://github.com/koxudaxi/heki"
+EXPECTED_HEKI_TAG = "v0.40.0"
 RUFF_CRATES = ("ruff_python_parser", "ruff_python_ast", "ruff_text_size")
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
 TEXT_SKIP_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2", ".pdf"})
@@ -135,18 +136,27 @@ def check_metadata(root: Path, expected: str | None) -> None:
 
     ws_cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     ws_version = ws_cargo.get("workspace", {}).get("package", {}).get("version")
-    if ws_version != EXPECTED_HEKI_VERSION:
+    if declared and ws_version != next(iter(declared.values())):
         errors.append(
-            f"workspace.package.version must stay {EXPECTED_HEKI_VERSION} for vendored heki_* crates, found {ws_version!r}"
+            f"workspace.package.version must match ryjin version, found {ws_version!r}"
+        )
+    elif expected is not None and ws_version != expected:
+        errors.append(
+            f"workspace.package.version expected {expected}, found {ws_version!r}"
         )
 
+    ws_deps = ws_cargo.get("workspace", {}).get("dependencies", {})
     for crate_name in ("heki_ast", "heki_env", "heki_semantic"):
-        crate_toml = tomllib.loads(
-            (root / "crates" / crate_name / "Cargo.toml").read_text(encoding="utf-8")
-        )
-        ver = crate_toml.get("package", {}).get("version")
-        if ver != {"workspace": True} and ver != EXPECTED_HEKI_VERSION:
-            errors.append(f"crates/{crate_name}/Cargo.toml must keep version {EXPECTED_HEKI_VERSION}, found {ver!r}")
+        if (root / "crates" / crate_name).exists():
+            errors.append(f"crates/{crate_name} must not be vendored; consume from git tag")
+        dep = ws_deps.get(crate_name, {})
+        if not isinstance(dep, dict) or dep.get("git") != EXPECTED_HEKI_GIT or dep.get("tag") != EXPECTED_HEKI_TAG:
+            errors.append(
+                f"workspace.dependencies.{crate_name} must pin git={EXPECTED_HEKI_GIT!r} tag={EXPECTED_HEKI_TAG!r}, found {dep!r}"
+            )
+    heki_env_dep = ws_deps.get("heki_env", {})
+    if isinstance(heki_env_dep, dict) and heki_env_dep.get("default-features") is not False:
+        errors.append("workspace.dependencies.heki_env must set default-features = false")
 
     # 2. unsafe_code = "forbid" invariant.
     unsafe_lint = ws_cargo.get("workspace", {}).get("lints", {}).get("rust", {}).get("unsafe_code")

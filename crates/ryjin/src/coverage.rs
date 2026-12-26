@@ -2,7 +2,9 @@
 //! plus dynamic subprocess reachability persistence (`.ryjin_cache/dyn_reach_v1.json`).
 
 use crate::affected::discover_all_project_python_files;
-use crate::cov_exclude::{ExcludeMatcher, evaluate_file_branches, range_is_excluded};
+use crate::cov_exclude::{
+    ExcludeMatcher, evaluate_file_branches_with_dead_lines, range_is_excluded,
+};
 use anyhow::Result;
 use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt};
 use heki_ast::{LineIndex, Ranged, parse_module, read_source};
@@ -170,22 +172,33 @@ fn any_line_hit(covered: &FxHashSet<u32>, start: u32, end: u32) -> bool {
     (start..=end).any(|ln| covered.contains(&ln))
 }
 
-fn compound_header_end(
-    first_body: Option<&Stmt>,
+fn dead_type_checking_lines(
+    parsed: &heki_ast::ParsedModule,
+    source: &str,
     line_idx: &LineIndex,
-    start: u32,
-    end: u32,
-) -> u32 {
-    first_body
-        .map(|b| line_idx.line(b.range().start().to_u32()).saturating_sub(1))
-        .unwrap_or(end)
-        .max(start)
+) -> FxHashSet<u32> {
+    let profile = heki_env::RuntimeProfile::from(heki_env::PythonVersion::PY315);
+    let model = heki_semantic::analyze_module(parsed, source, profile);
+    let mut lines = FxHashSet::default();
+    for clause in model.dead_clauses(parsed) {
+        if clause.kind != heki_semantic::GuardKind::TypeChecking {
+            continue;
+        }
+        let s = line_idx.line(clause.span.start);
+        let e = line_idx.line(clause.span.end.saturating_sub(1).max(clause.span.start));
+        for ln in s..=e {
+            lines.insert(ln);
+        }
+    }
+    lines
 }
 
 struct StmtCollectCtx<'a> {
+    parsed: &'a heki_ast::ParsedModule,
     line_idx: &'a LineIndex,
     source: &'a str,
     matcher: &'a ExcludeMatcher,
+    dead_tc_lines: &'a FxHashSet<u32>,
     covered_hit_lines: &'a FxHashSet<u32>,
     out_stmts: Vec<u32>,
     out_hits: FxHashSet<u32>,
@@ -193,7 +206,8 @@ struct StmtCollectCtx<'a> {
 
 impl StmtCollectCtx<'_> {
     fn excluded(&self, start: u32, end: u32) -> bool {
-        range_is_excluded(self.line_idx, self.source, start, end, self.matcher)
+        (start..=end).all(|ln| self.dead_tc_lines.contains(&ln))
+            || range_is_excluded(self.line_idx, self.source, start, end, self.matcher)
     }
 
     fn record(&mut self, stmt_line: u32, hit_start: u32, hit_end: u32) {
@@ -217,45 +231,34 @@ impl StmtCollectCtx<'_> {
 
             match stmt {
                 Stmt::FunctionDef(f) => {
-                    let dec_start = f
-                        .decorator_list
-                        .first()
-                        .map(|d| {
-                            self.line_idx
-                                .line(d.range().start().to_u32())
-                                .min(start_line)
-                        })
-                        .unwrap_or(start_line);
-                    let hdr_end =
-                        compound_header_end(f.body.first(), self.line_idx, start_line, end_line);
-                    if !self.excluded(dec_start, hdr_end) {
-                        self.record(start_line, dec_start, hdr_end);
+                    let (h_start, h_end) = self
+                        .parsed
+                        .clause_header_lines(stmt, self.line_idx)
+                        .unwrap_or((start_line, start_line));
+                    if !self.excluded(h_start, h_end) {
+                        self.record(start_line, h_start, h_end);
                         self.collect(&f.body, true);
                     }
                 }
                 Stmt::ClassDef(c) => {
-                    let dec_start = c
-                        .decorator_list
-                        .first()
-                        .map(|d| {
-                            self.line_idx
-                                .line(d.range().start().to_u32())
-                                .min(start_line)
-                        })
-                        .unwrap_or(start_line);
-                    let hdr_end =
-                        compound_header_end(c.body.first(), self.line_idx, start_line, end_line);
-                    if !self.excluded(dec_start, hdr_end) {
-                        self.record(start_line, dec_start, hdr_end);
+                    let (h_start, h_end) = self
+                        .parsed
+                        .clause_header_lines(stmt, self.line_idx)
+                        .unwrap_or((start_line, start_line));
+                    if !self.excluded(h_start, h_end) {
+                        self.record(start_line, h_start, h_end);
                         self.collect(&c.body, true);
                     }
                 }
                 Stmt::If(i) => {
-                    let hdr_end =
-                        compound_header_end(i.body.first(), self.line_idx, start_line, end_line);
+                    let (h_start, h_end) = self
+                        .parsed
+                        .clause_header_lines(stmt, self.line_idx)
+                        .unwrap_or((start_line, start_line));
                     let is_tc = matches!(&*i.test, Expr::Name(n) if n.id.as_str() == "TYPE_CHECKING")
-                        || matches!(&*i.test, Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING");
-                    if self.excluded(start_line, hdr_end) {
+                        || matches!(&*i.test, Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING")
+                        || self.dead_tc_lines.contains(&h_start);
+                    if self.excluded(h_start, h_end) {
                         if is_tc {
                             for clause in &i.elif_else_clauses {
                                 self.collect(&clause.body, false);
@@ -263,20 +266,20 @@ impl StmtCollectCtx<'_> {
                         }
                         continue;
                     }
-                    self.record(start_line, start_line, hdr_end);
+                    self.record(start_line, h_start, h_end);
                     self.collect(&i.body, false);
                     for clause in &i.elif_else_clauses {
-                        let cl_start = self.line_idx.line(clause.range().start().to_u32());
-                        let cl_end = self.line_idx.line(clause.range().end().to_u32());
-                        let cl_hdr_end = compound_header_end(
-                            clause.body.first(),
-                            self.line_idx,
-                            cl_start,
-                            cl_end,
-                        );
+                        let (cl_start, cl_hdr_end) = self
+                            .parsed
+                            .clause_header_lines(clause, self.line_idx)
+                            .unwrap_or_else(|| {
+                                let cs = self.line_idx.line(clause.range().start().to_u32());
+                                (cs, cs)
+                            });
                         if self.excluded(cl_start, cl_hdr_end) {
                             continue;
                         }
+                        // Only `elif` introduces an executable header statement; bare `else:` does not.
                         if clause.test.is_some() {
                             self.record(cl_start, cl_start, cl_hdr_end);
                         }
@@ -284,45 +287,56 @@ impl StmtCollectCtx<'_> {
                     }
                 }
                 Stmt::For(f) => {
-                    let hdr_end =
-                        compound_header_end(f.body.first(), self.line_idx, start_line, end_line);
-                    if !self.excluded(start_line, hdr_end) {
-                        self.record(start_line, start_line, hdr_end);
+                    let (h_start, h_end) = self
+                        .parsed
+                        .clause_header_lines(stmt, self.line_idx)
+                        .unwrap_or((start_line, start_line));
+                    if !self.excluded(h_start, h_end) {
+                        self.record(start_line, h_start, h_end);
                         self.collect(&f.body, false);
                         self.collect(&f.orelse, false);
                     }
                 }
                 Stmt::While(w) => {
-                    let hdr_end =
-                        compound_header_end(w.body.first(), self.line_idx, start_line, end_line);
-                    if !self.excluded(start_line, hdr_end) {
-                        self.record(start_line, start_line, hdr_end);
+                    let (h_start, h_end) = self
+                        .parsed
+                        .clause_header_lines(stmt, self.line_idx)
+                        .unwrap_or((start_line, start_line));
+                    if !self.excluded(h_start, h_end) {
+                        self.record(start_line, h_start, h_end);
                         self.collect(&w.body, false);
                         self.collect(&w.orelse, false);
                     }
                 }
                 Stmt::With(w) => {
-                    let hdr_end =
-                        compound_header_end(w.body.first(), self.line_idx, start_line, end_line);
-                    if !self.excluded(start_line, hdr_end) {
-                        self.record(start_line, start_line, hdr_end);
+                    let (h_start, h_end) = self
+                        .parsed
+                        .clause_header_lines(stmt, self.line_idx)
+                        .unwrap_or((start_line, start_line));
+                    if !self.excluded(h_start, h_end) {
+                        self.record(start_line, h_start, h_end);
                         self.collect(&w.body, false);
                     }
                 }
                 Stmt::Try(t) => {
-                    let hdr_end =
-                        compound_header_end(t.body.first(), self.line_idx, start_line, end_line);
-                    if self.excluded(start_line, hdr_end) {
+                    let (h_start, h_end) = self
+                        .parsed
+                        .clause_header_lines(stmt, self.line_idx)
+                        .unwrap_or((start_line, start_line));
+                    if self.excluded(h_start, h_end) {
                         continue;
                     }
-                    self.record(start_line, start_line, hdr_end);
+                    self.record(start_line, h_start, h_end);
                     self.collect(&t.body, false);
                     for h in &t.handlers {
+                        let (eh_start, eh_hdr_end) = self
+                            .parsed
+                            .clause_header_lines(h, self.line_idx)
+                            .unwrap_or_else(|| {
+                                let hs = self.line_idx.line(h.range().start().to_u32());
+                                (hs, hs)
+                            });
                         let ExceptHandler::ExceptHandler(eh) = h;
-                        let eh_start = self.line_idx.line(eh.range().start().to_u32());
-                        let eh_end = self.line_idx.line(eh.range().end().to_u32());
-                        let eh_hdr_end =
-                            compound_header_end(eh.body.first(), self.line_idx, eh_start, eh_end);
                         if !self.excluded(eh_start, eh_hdr_end) {
                             self.record(eh_start, eh_start, eh_hdr_end);
                             self.collect(&eh.body, false);
@@ -332,24 +346,22 @@ impl StmtCollectCtx<'_> {
                     self.collect(&t.finalbody, false);
                 }
                 Stmt::Match(m) => {
-                    let hdr_end = m
-                        .cases
-                        .first()
-                        .map(|c| {
-                            self.line_idx
-                                .line(c.range().start().to_u32())
-                                .saturating_sub(1)
-                        })
-                        .unwrap_or(end_line)
-                        .max(start_line);
-                    if self.excluded(start_line, hdr_end) {
+                    let (h_start, h_end) = self
+                        .parsed
+                        .clause_header_lines(stmt, self.line_idx)
+                        .unwrap_or((start_line, start_line));
+                    if self.excluded(h_start, h_end) {
                         continue;
                     }
-                    self.record(start_line, start_line, hdr_end);
+                    self.record(start_line, h_start, h_end);
                     for case in &m.cases {
-                        let cs = self.line_idx.line(case.range().start().to_u32());
-                        let ce = self.line_idx.line(case.range().end().to_u32());
-                        let ch = compound_header_end(case.body.first(), self.line_idx, cs, ce);
+                        let (cs, ch) = self
+                            .parsed
+                            .clause_header_lines(case, self.line_idx)
+                            .unwrap_or_else(|| {
+                                let s = self.line_idx.line(case.range().start().to_u32());
+                                (s, s)
+                            });
                         if !self.excluded(cs, ch) {
                             self.collect(&case.body, false);
                         }
@@ -582,10 +594,13 @@ pub fn analyze_coverage_with_branches(
                 .map(|v| v.iter().copied().collect())
                 .unwrap_or_default();
 
+            let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx);
             let mut ctx = StmtCollectCtx {
+                parsed: &parsed,
                 line_idx: &line_idx,
                 source: &src,
                 matcher: &matcher,
+                dead_tc_lines: &dead_tc_lines,
                 covered_hit_lines: &hit_set,
                 out_stmts: Vec::new(),
                 out_hits: FxHashSet::default(),
@@ -615,7 +630,15 @@ pub fn analyze_coverage_with_branches(
 
             let branch_cov = cfg.branch_enabled.then(|| {
                 let arcs = raw_branch_arcs.get(&rel).map(Vec::as_slice).unwrap_or(&[]);
-                evaluate_file_branches(rel.clone(), parsed.suite(), &line_idx, &src, &matcher, arcs)
+                evaluate_file_branches_with_dead_lines(
+                    rel.clone(),
+                    parsed.suite(),
+                    &line_idx,
+                    &src,
+                    &matcher,
+                    &dead_tc_lines,
+                    arcs,
+                )
             });
 
             Some((

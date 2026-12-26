@@ -1,13 +1,14 @@
 """Write a release version into ryjin manifests, lockfiles, package metadata, and CHANGELOG.md.
 
 Updated files:
+- `Cargo.toml` (`[workspace.package] version`)
 - `crates/ryjin/Cargo.toml`
 - `pyproject.toml`
 - `Cargo.lock`
 - `python/ryjin/__init__.py`
 - `CHANGELOG.md` (when `--changelog YYYY-MM-DD` is provided)
 
-Vendored `heki_*` crates keep their workspace version (`0.39.0`).
+External `heki_*` crates are pinned by git tag in root `Cargo.toml`.
 
 Usage:
     python3 scripts/set_release_versions.py 0.1.0
@@ -79,12 +80,19 @@ def version_order(version: str, where: str) -> tuple[int, ...]:
 
 def manifest_versions(root: Path = ROOT) -> dict[str, str]:
     """Return the ryjin version declared by each release manifest."""
+    ws_cargo_p = root / "Cargo.toml"
     cargo_p = root / "crates" / "ryjin" / "Cargo.toml"
     pyproj_p = root / "pyproject.toml"
     lock_p = root / "Cargo.lock"
     init_p = root / "python" / "ryjin" / "__init__.py"
 
     versions: dict[str, str] = {}
+    if ws_cargo_p.is_file():
+        ws_ver = tomllib.loads(ws_cargo_p.read_text(encoding="utf-8")).get("workspace", {}).get(
+            "package", {}
+        ).get("version")
+        if isinstance(ws_ver, str):
+            versions["Cargo.toml"] = ws_ver
     versions["crates/ryjin/Cargo.toml"] = tomllib.loads(cargo_p.read_text(encoding="utf-8"))[
         "package"
     ]["version"]
@@ -124,6 +132,11 @@ def replace_value(
         fail(f"{where}: expected one match for `{pattern.pattern}`, found {len(matches)}")
     match = matches[0]
     return text[: match.start("value")] + value + text[match.end("value") :]
+
+
+def update_workspace_cargo_toml(text: str, version: str) -> str:
+    span = table_span(text, "workspace.package", "Cargo.toml")
+    return replace_value(text, VERSION_LINE, version, "Cargo.toml `[workspace.package]`", span)
 
 
 def update_ryjin_crate_toml(text: str, version: str) -> str:
@@ -207,6 +220,7 @@ def dated_changelog(text: str, version: str, date: str, repository: str) -> str:
 
 
 def check_written(
+    ws_cargo_text: str,
     cargo_text: str,
     pyproject_text: str,
     lock_text: str,
@@ -214,6 +228,7 @@ def check_written(
     version: str,
 ) -> None:
     declared: dict[str, str] = {
+        "Cargo.toml": tomllib.loads(ws_cargo_text)["workspace"]["package"]["version"],
         "crates/ryjin/Cargo.toml": tomllib.loads(cargo_text)["package"]["version"],
         "pyproject.toml": tomllib.loads(pyproject_text)["project"]["version"],
     }
@@ -232,19 +247,22 @@ def check_written(
 
 
 def release_files(root: Path, version: str, changelog_date: str | None) -> dict[Path, str]:
+    ws_cargo_p = root / "Cargo.toml"
     cargo_p = root / "crates" / "ryjin" / "Cargo.toml"
     pyproj_p = root / "pyproject.toml"
     lock_p = root / "Cargo.lock"
     init_p = root / "python" / "ryjin" / "__init__.py"
     chg_p = root / "CHANGELOG.md"
 
+    new_ws_cargo = update_workspace_cargo_toml(ws_cargo_p.read_text(encoding="utf-8"), version)
     new_cargo = update_ryjin_crate_toml(cargo_p.read_text(encoding="utf-8"), version)
     new_pyproj = update_pyproject_toml(pyproj_p.read_text(encoding="utf-8"), version)
     new_lock = update_cargo_lock(lock_p.read_text(encoding="utf-8"), version)
     new_init = update_python_init(init_p.read_text(encoding="utf-8"), version)
-    check_written(new_cargo, new_pyproj, new_lock, new_init, version)
+    check_written(new_ws_cargo, new_cargo, new_pyproj, new_lock, new_init, version)
 
     written: dict[Path, str] = {
+        ws_cargo_p: new_ws_cargo,
         cargo_p: new_cargo,
         pyproj_p: new_pyproj,
         lock_p: new_lock,

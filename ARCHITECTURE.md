@@ -58,8 +58,9 @@ execution engine written in Rust and Python. It ships via `maturin` with `bindin
   - `pydantic_ai.py`: Optional-dependency Pydantic AI V2 `RyjinCapability` providing
     `ryjin_test`, `ryjin_probe`, post-edit `after_tool_execute` hook, and no-`print` debugging
     instructions.
-- `crates/{heki_ast,heki_env,heki_semantic}`: Vendored lightweight static analysis crates from
-  `koxudaxi/heki` (`unsafe_code = "forbid"`, version `0.39.0`). Never link `heki_effect`.
+- `heki_ast`, `heki_env` (`default-features = false`), `heki_semantic`: External static analysis
+  crates consumed from `https://github.com/koxudaxi/heki` at tag `v0.40.0`. Never link
+  `heki_effect`.
 - `scripts/`:
   - `diff_oracle.py`: Differential parity gate verifying `DIFFS = 0` against upstream `pytest`.
   - `build_docs.py` & `build_llms_txt.py`: Documentation consistency checks and `llms.txt`

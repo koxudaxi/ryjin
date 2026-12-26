@@ -12044,6 +12044,7 @@ def _serve_loop(
     last_pep734_key: tuple[Any, ...] | None = None
     conftest_hooks_cache: list[tuple[int, bool] | None] = [None]
     deps_stamp = _compute_env_deps_stamp(root)
+    last_dist_info_fp: str | None = None
     daemon_base_env = {
         k: v for k, v in os.environ.items() if k not in _DAEMON_INTERNAL_ENV_KEYS
     }
@@ -12406,6 +12407,13 @@ def _serve_loop(
                 bg_prewarm_after_send: tuple[int, tuple[Any, ...], dict[str, Any]] | None = None
                 try:
                     t0 = time.perf_counter()
+                    incoming_fp = req.get("dist_info_fingerprint")
+                    if isinstance(incoming_fp, str) and incoming_fp:
+                        if last_dist_info_fp is not None and incoming_fp != last_dist_info_fp:
+                            _harvest_bg_prewarm(install_if_match=False)
+                            _close_all_subinterp_pools()
+                            _abort_wedged_daemon(conn)
+                        last_dist_info_fp = incoming_fp
                     if _compute_env_deps_stamp(root) != deps_stamp:
                         _harvest_bg_prewarm(install_if_match=False)
                         _close_all_subinterp_pools()

@@ -241,6 +241,22 @@ pub fn discover_candidate_files_with_config(
             })
             .build();
 
+        let heki_test_files = {
+            let mut s = heki_env::pytest_settings::resolve_pytest_settings(root, None);
+            let tp_override = if targets.is_empty() {
+                testpaths.unwrap_or(&[]).join(" ")
+            } else {
+                String::new()
+            };
+            let ov = vec![
+                format!("python_files={}", py_pats.join(" ")),
+                format!("testpaths={tp_override}"),
+            ];
+            if let Ok(next) = s.clone().with_overrides(&ov) {
+                s = next;
+            }
+            heki_env::pytest_settings::TestFiles::of(&s)
+        };
         for entry in walker.flatten() {
             let path = entry.path();
             if !path.is_file() {
@@ -254,9 +270,7 @@ pub fn discover_candidate_files_with_config(
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && (name == "conftest.py"
                     || crate::affected::is_explicit_testpath_file(&rel_posix, testpaths)
-                    || crate::lastfailed::matches_pytest_python_files_path(
-                        path, &rel_posix, name, &py_pats,
-                    ))
+                    || heki_test_files.contains(&rel_posix))
             {
                 out.push(path.to_path_buf());
             }
