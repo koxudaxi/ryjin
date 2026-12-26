@@ -13,8 +13,14 @@ pub struct ResolvedCovConfig {
     pub run_include: Vec<String>,
     pub report_include: Vec<String>,
     pub exclude_patterns: Vec<String>,
+    pub partial_branch_patterns: Vec<String>,
+    pub paths: Vec<Vec<String>>,
+    pub data_file: Option<String>,
     pub fail_under: Option<f64>,
     pub branch_enabled: bool,
+    pub covdefaults_enabled: bool,
+    pub explicit_branch_config: bool,
+    pub unknown_plugins: Vec<String>,
 }
 
 impl Default for ResolvedCovConfig {
@@ -25,8 +31,14 @@ impl Default for ResolvedCovConfig {
             run_include: Vec::new(),
             report_include: Vec::new(),
             exclude_patterns: crate::cov_exclude::default_exclude_patterns(),
+            partial_branch_patterns: crate::cov_exclude::default_partial_branch_patterns(),
+            paths: Vec::new(),
+            data_file: None,
             fail_under: None,
             branch_enabled: false,
+            covdefaults_enabled: false,
+            explicit_branch_config: false,
+            unknown_plugins: Vec::new(),
         }
     }
 }
@@ -39,6 +51,10 @@ impl ResolvedCovConfig {
         } else {
             &[]
         }
+    }
+
+    pub fn has_unknown_plugins(&self) -> bool {
+        !self.unknown_plugins.is_empty()
     }
 }
 
@@ -279,6 +295,28 @@ fn file_has_coverage_section(txt: &str) -> bool {
     })
 }
 
+fn split_whitespace_pattern_list(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn read_toml_subtract_omit(val: &toml::Value) -> Vec<String> {
+    if let Some(arr) = val.as_array() {
+        arr.iter()
+            .filter_map(toml::Value::as_str)
+            .flat_map(split_whitespace_pattern_list)
+            .collect()
+    } else if let Some(s) = val.as_str() {
+        split_whitespace_pattern_list(s)
+    } else {
+        Vec::new()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_toml_cov_doc(
     root: &Path,
     full: &Path,
@@ -286,17 +324,32 @@ fn parse_toml_cov_doc(
     resolved: &mut ResolvedCovConfig,
     fill_sources: bool,
     fill_fail_under: bool,
+    python: Option<&Path>,
 ) -> Result<()> {
     let Some(cov_tbl) = doc.get("tool").and_then(|t| t.get("coverage")) else {
         return Ok(());
     };
+    let mut plugins = Vec::new();
+    let mut subtract_omit = Vec::new();
+    let mut explicit_branch = None;
+    let mut has_explicit_exclude_lines = false;
+    let mut exclude_also_extra = Vec::new();
+    let mut has_explicit_fail_under = false;
+
     if let Some(run_tbl) = cov_tbl.get("run") {
-        if run_tbl
-            .get("branch")
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(false)
+        if let Some(p) = run_tbl.get("plugins") {
+            plugins.extend(read_toml_string_list(p));
+        }
+        if let Some(b) = run_tbl.get("branch").and_then(toml::Value::as_bool) {
+            explicit_branch = Some(b);
+        }
+        if let Some(df) = run_tbl
+            .get("data_file")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            resolved.branch_enabled = true;
+            resolved.data_file = Some(df.to_string());
         }
         if fill_sources && let Some(src) = run_tbl.get("source") {
             for item in read_toml_string_list(src) {
@@ -310,6 +363,19 @@ fn parse_toml_cov_doc(
             resolved.run_include.extend(read_toml_string_list(inc));
         }
     }
+    if let Some(cd_tbl) = cov_tbl.get("covdefaults")
+        && let Some(sub) = cd_tbl.get("subtract_omit")
+    {
+        subtract_omit.extend(read_toml_subtract_omit(sub));
+    }
+    if let Some(paths_tbl) = cov_tbl.get("paths").and_then(toml::Value::as_table) {
+        for val in paths_tbl.values() {
+            let group = read_toml_string_list(val);
+            if group.len() >= 2 {
+                resolved.paths.push(group);
+            }
+        }
+    }
     if let Some(rep_tbl) = cov_tbl.get("report") {
         if let Some(omit) = rep_tbl.get("omit") {
             resolved.omit.extend(read_toml_string_list(omit));
@@ -318,12 +384,24 @@ fn parse_toml_cov_doc(
             resolved.report_include.extend(read_toml_string_list(inc));
         }
         if let Some(excl) = rep_tbl.get("exclude_lines") {
+            has_explicit_exclude_lines = true;
             resolved.exclude_patterns = read_toml_line_list(excl);
         }
         if let Some(also) = rep_tbl.get("exclude_also") {
-            resolved.exclude_patterns.extend(read_toml_line_list(also));
+            let extra = read_toml_line_list(also);
+            resolved.exclude_patterns.extend(extra.iter().cloned());
+            exclude_also_extra.extend(extra);
+        }
+        if let Some(pb) = rep_tbl.get("partial_branches") {
+            resolved.partial_branch_patterns = read_toml_line_list(pb);
+        }
+        if let Some(pa) = rep_tbl.get("partial_also") {
+            resolved
+                .partial_branch_patterns
+                .extend(read_toml_line_list(pa));
         }
         if fill_fail_under && let Some(val) = rep_tbl.get("fail_under") {
+            has_explicit_fail_under = true;
             let parsed = val
                 .as_float()
                 .or_else(|| val.as_integer().map(|i| i as f64))
@@ -337,6 +415,20 @@ fn parse_toml_cov_doc(
             }
         }
     }
+    crate::cov_defaults::apply_covdefaults_plugins(
+        resolved,
+        &crate::cov_defaults::CovdefaultsApplyArgs {
+            plugins: &plugins,
+            subtract_omit: &subtract_omit,
+            explicit_branch,
+            has_explicit_exclude_lines,
+            exclude_also_extra: &exclude_also_extra,
+            fill_fail_under,
+            has_explicit_fail_under,
+            root,
+            python,
+        },
+    );
     Ok(())
 }
 
@@ -347,13 +439,22 @@ fn parse_ini_cov_text(
     txt: &str,
     run_sections: &[&str],
     report_sections: &[&str],
+    covdefaults_sections: &[&str],
+    paths_sections: &[&str],
     resolved: &mut ResolvedCovConfig,
     fill_sources: bool,
     fill_fail_under: bool,
     strict: bool,
+    python: Option<&Path>,
 ) -> Result<()> {
+    let mut plugins: Vec<String> = Vec::new();
+    let mut subtract_omit: Vec<String> = Vec::new();
+    let mut explicit_branch: Option<bool> = None;
+    let mut has_explicit_fail_under = false;
     let mut exclude_lines_override: Option<Vec<String>> = None;
     let mut exclude_also_extra: Vec<String> = Vec::new();
+    let mut partial_override: Option<Vec<String>> = None;
+    let mut partial_also_extra: Vec<String> = Vec::new();
     let mut section = String::new();
     let mut in_section = false;
     let mut lines = txt.lines().peekable();
@@ -418,8 +519,22 @@ fn parse_ini_cov_text(
         }
         let in_run = run_sections.contains(&section.as_str());
         let in_rep = report_sections.contains(&section.as_str());
-        if in_run && key == "branch" {
-            resolved.branch_enabled = parse_cov_ini_bool(&val);
+        let in_cd = covdefaults_sections.contains(&section.as_str());
+        let in_paths = paths_sections.contains(&section.as_str());
+        if in_paths {
+            let group = split_line_patterns(&val);
+            if group.len() >= 2 {
+                resolved.paths.push(group);
+            }
+        } else if in_run && key == "plugins" {
+            plugins.extend(split_pattern_list(&val));
+        } else if in_run && key == "branch" {
+            explicit_branch = Some(parse_cov_ini_bool(&val));
+        } else if in_run && key == "data_file" {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                resolved.data_file = Some(trimmed.to_string());
+            }
         } else if in_run && key == "source" && fill_sources {
             resolved.sources.extend(
                 split_pattern_list(&val)
@@ -432,11 +547,18 @@ fn parse_ini_cov_text(
             resolved.run_include.extend(split_pattern_list(&val));
         } else if in_rep && key == "include" {
             resolved.report_include.extend(split_pattern_list(&val));
+        } else if in_cd && key == "subtract_omit" {
+            subtract_omit.extend(split_whitespace_pattern_list(&val));
         } else if in_rep && key == "exclude_lines" {
             exclude_lines_override = Some(split_line_patterns(&val));
         } else if in_rep && key == "exclude_also" {
             exclude_also_extra.extend(split_line_patterns(&val));
+        } else if in_rep && key == "partial_branches" {
+            partial_override = Some(split_line_patterns(&val));
+        } else if in_rep && key == "partial_also" {
+            partial_also_extra.extend(split_line_patterns(&val));
         } else if in_rep && key == "fail_under" && fill_fail_under {
+            has_explicit_fail_under = true;
             match val.parse::<f64>() {
                 Ok(pct) => resolved.fail_under = Some(pct),
                 Err(e) if strict => bail!(
@@ -447,12 +569,33 @@ fn parse_ini_cov_text(
             }
         }
     }
+    let has_explicit_exclude_lines = exclude_lines_override.is_some();
     if let Some(override_pats) = exclude_lines_override {
         resolved.exclude_patterns = override_pats;
     }
     if !exclude_also_extra.is_empty() {
-        resolved.exclude_patterns.extend(exclude_also_extra);
+        resolved.exclude_patterns.extend(exclude_also_extra.clone());
     }
+    if let Some(override_pb) = partial_override {
+        resolved.partial_branch_patterns = override_pb;
+    }
+    if !partial_also_extra.is_empty() {
+        resolved.partial_branch_patterns.extend(partial_also_extra);
+    }
+    crate::cov_defaults::apply_covdefaults_plugins(
+        resolved,
+        &crate::cov_defaults::CovdefaultsApplyArgs {
+            plugins: &plugins,
+            subtract_omit: &subtract_omit,
+            explicit_branch,
+            has_explicit_exclude_lines,
+            exclude_also_extra: &exclude_also_extra,
+            fill_fail_under,
+            has_explicit_fail_under,
+            root,
+            python,
+        },
+    );
     Ok(())
 }
 
@@ -463,17 +606,24 @@ pub fn resolve_cov_config(
     cli_sources: &[String],
     cli_fail_under: Option<f64>,
 ) -> Result<ResolvedCovConfig> {
+    resolve_cov_config_with_python(root, cov_config, cli_sources, cli_fail_under, None)
+}
+
+/// Resolve the active coverage configuration using an explicit Python interpreter for version pragmas.
+pub fn resolve_cov_config_with_python(
+    root: &Path,
+    cov_config: Option<&Path>,
+    cli_sources: &[String],
+    cli_fail_under: Option<f64>,
+    python: Option<&Path>,
+) -> Result<ResolvedCovConfig> {
     let mut resolved = ResolvedCovConfig {
         sources: cli_sources
             .iter()
             .map(|s| normalize_cov_source(root, s))
             .collect(),
-        omit: Vec::new(),
-        run_include: Vec::new(),
-        report_include: Vec::new(),
-        exclude_patterns: crate::cov_exclude::default_exclude_patterns(),
         fail_under: cli_fail_under,
-        branch_enabled: false,
+        ..ResolvedCovConfig::default()
     };
     let fill_sources = resolved.sources.is_empty();
     let fill_fail_under = resolved.fail_under.is_none();
@@ -502,6 +652,7 @@ pub fn resolve_cov_config(
                 &mut resolved,
                 fill_sources,
                 fill_fail_under,
+                python,
             )?;
         } else {
             parse_ini_cov_text(
@@ -510,10 +661,13 @@ pub fn resolve_cov_config(
                 &txt,
                 &["run", "coverage:run"],
                 &["report", "coverage:report"],
+                &["covdefaults", "coverage:covdefaults"],
+                &["paths", "coverage:paths"],
                 &mut resolved,
                 fill_sources,
                 fill_fail_under,
                 true,
+                python,
             )?;
         }
         return Ok(resolved);
@@ -529,10 +683,13 @@ pub fn resolve_cov_config(
                 &txt,
                 &["run", "coverage:run"],
                 &["report", "coverage:report"],
+                &["covdefaults", "coverage:covdefaults"],
+                &["paths", "coverage:paths"],
                 &mut resolved,
                 fill_sources,
                 fill_fail_under,
                 false,
+                python,
             )?;
         }
         return Ok(resolved);
@@ -549,10 +706,13 @@ pub fn resolve_cov_config(
                 &txt,
                 &["coverage:run"],
                 &["coverage:report"],
+                &["coverage:covdefaults"],
+                &["coverage:paths"],
                 &mut resolved,
                 fill_sources,
                 fill_fail_under,
                 false,
+                python,
             )?;
             return Ok(resolved);
         }
@@ -570,6 +730,7 @@ pub fn resolve_cov_config(
             &mut resolved,
             fill_sources,
             fill_fail_under,
+            python,
         )?;
     }
     Ok(resolved)

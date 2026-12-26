@@ -3,9 +3,9 @@ use clap::{Parser, Subcommand};
 use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, cli_flags, collector, cov_config, cov_passthrough, coverage, daemon, dev, diff_cov,
-    doctor, durations, init_cmd, lastfailed, pure_opt, pytest_config, red_green, reports, runner,
-    snapshot, uv_workspace, watch,
+    affected, cli_flags, collector, cov_config, cov_datafile, cov_passthrough, coverage, daemon,
+    dev, diff_cov, doctor, durations, init_cmd, lastfailed, pure_opt, pytest_config, red_green,
+    reports, runner, snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -209,14 +209,17 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
 
     let mut cov_resolved = coverage::ResolvedCovConfig::default();
     if cfg_eff.cov {
-        cov_resolved = coverage::resolve_cov_config(
+        cov_resolved = cov_config::resolve_cov_config_with_python(
             root,
             cfg_eff.cov_config.as_deref(),
             &cfg_eff.cov_sources,
             cfg_eff.cov_fail_under,
+            Some(&resolved_py),
         )?;
         if cov_resolved.branch_enabled {
-            if !cfg_eff.cov_branch
+            if cov_resolved.explicit_branch_config
+                && !cfg_eff.cov_branch
+                && !cov_resolved.covdefaults_enabled
                 && cov_config::python_has_pytest_cov(root, cfg_eff.python.as_deref())
             {
                 return cov_passthrough::run_branch_coverage_passthrough(
@@ -228,6 +231,11 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 );
             }
             cfg_eff.cov_branch = true;
+        }
+        for plugin in &cov_resolved.unknown_plugins {
+            eprintln!(
+                "ryjin: warning: unsupported coverage.py plugin '{plugin}' ignored in native mode"
+            );
         }
     }
     let eff_cov_sources_cfg = cov_resolved.sources.clone();
@@ -572,6 +580,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             targets_are_explicit: !affected_active && !cfg.paths.is_empty(),
             extra_ignores: &[],
             cov_sources: &eff_cov_sources_cfg,
+            cov_paths: &cov_resolved.paths,
             effective_backend,
             effective_inline_snapshot: effective_inline_snapshot.as_deref(),
             eff_maxfail,
@@ -706,6 +715,15 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             &branch_rep,
             &cfg.cov_reports,
             cfg.llm,
+        )?;
+        cov_datafile::write_coverage_datafile(
+            root,
+            Some(&resolved_py),
+            eff_cov_cfg.data_file.as_deref(),
+            cfg.cov_append,
+            &branch_rep,
+            &raw_cov,
+            &raw_branches,
         )?;
         if let Some(threshold) = eff_cov_fail_under
             && eff_pct + f64::EPSILON < threshold

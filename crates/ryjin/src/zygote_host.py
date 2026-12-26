@@ -58,7 +58,7 @@ from typing import Any
 # Disjoint `sys.monitoring` tool slots (never overlap across features).
 DEBUGGER_TOOL_ID = 0
 PROBE_TOOL_ID = 3
-COVERAGE_TOOL_ID = 4
+COVERAGE_TOOL_ID = getattr(getattr(sys, "monitoring", None), "COVERAGE_ID", 1)
 
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
@@ -604,15 +604,115 @@ def _collect_preloaded_cext_modules() -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def _is_rel_in_cov_scope(rel: str, cov_sources: list[str] | None) -> bool:
-    if _is_test_rel_path(rel):
-        return False
-    if not cov_sources:
+def _is_explicit_test_cov_source(norm: str) -> bool:
+    if norm in _COLLECTED_TEST_RELS:
         return True
+    parts = [p for p in norm.split("/") if p]
+    if any(p in ("tests", "testing") for p in parts):
+        return True
+    last = parts[-1] if parts else ""
+    if (
+        last in ("conftest", "conftest.py")
+        or last.startswith("test_")
+        or last.endswith(("_test", "_test.py"))
+    ):
+        return True
+    if not norm.endswith(".py") and "." in norm:
+        mod_parts = [p for p in norm.split(".") if p]
+        if any(
+            p in ("tests", "testing", "conftest") or p.startswith("test_") or p.endswith("_test")
+            for p in mod_parts
+        ):
+            return True
+    return False
+
+
+def _compile_cov_path_aliases(
+    root_real: str, cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None
+) -> list[tuple[str, list[re.Pattern[str]]]]:
+    if not cov_paths:
+        return []
+    root_posix = root_real.replace("\\", "/").rstrip("/")
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    compiled: list[tuple[str, list[re.Pattern[str]]]] = []
+    for group in cov_paths:
+        if not group or len(group) < 2:
+            continue
+        canon_raw = str(group[0]).strip().replace("\\", "/").rstrip("/")
+        while canon_raw.startswith("./"):
+            canon_raw = canon_raw[2:]
+        if os.path.isabs(canon_raw):
+            canon_real = os.path.realpath(canon_raw).replace("\\", "/").rstrip("/")
+            if canon_real == root_posix:
+                canon_rel = ""
+            elif canon_real.startswith(root_posix + "/"):
+                canon_rel = canon_real[len(root_posix) + 1 :]
+            else:
+                continue
+        else:
+            canon_rel = "" if canon_raw in ("", ".") else canon_raw
+        patterns: list[re.Pattern[str]] = []
+        for raw_alias in group[1:]:
+            alias = str(raw_alias).strip().replace("\\", "/").rstrip("/")
+            while alias.startswith("./"):
+                alias = alias[2:]
+            if not alias:
+                continue
+            parts: list[str] = []
+            for ch in alias:
+                if ch == "*":
+                    parts.append(".*")
+                elif ch == "?":
+                    parts.append(".")
+                else:
+                    parts.append(re.escape(ch))
+            body = "".join(parts)
+            prefix_re = "^" if (alias.startswith("/") or alias.startswith("*")) else "(?:^|/)"
+            try:
+                patterns.append(re.compile(f"{prefix_re}{body}(?:/(?P<suffix>.+)|$)", flags))
+            except re.error:
+                continue
+        if patterns:
+            compiled.append((canon_rel, patterns))
+    return compiled
+
+
+def _remap_cov_path_to_rel(
+    real_path: str,
+    root_real: str,
+    compiled_paths: list[tuple[str, list[re.Pattern[str]]]],
+) -> str | None:
+    if not compiled_paths:
+        return None
+    norm_real = real_path.replace("\\", "/")
+    for canon_rel, patterns in compiled_paths:
+        for pat in patterns:
+            m = pat.search(norm_real)
+            if not m:
+                continue
+            suffix = (m.group("suffix") or "").lstrip("/")
+            cand_rel = f"{canon_rel}/{suffix}" if (canon_rel and suffix) else (canon_rel or suffix)
+            cand_rel = cand_rel.strip("/")
+            if not cand_rel:
+                continue
+            cand_abs = os.path.join(root_real, *cand_rel.split("/"))
+            if os.path.isfile(cand_abs):
+                return cand_rel
+    return None
+
+
+def _is_rel_in_cov_scope(rel: str, cov_sources: list[str] | None) -> bool:
+    is_test = _is_test_rel_path(rel)
+    if not cov_sources:
+        return not is_test
     for src in cov_sources:
         norm = src.rstrip("/").replace("\\", "/")
         if norm in ("", "."):
-            return True
+            if not is_test:
+                return True
+            continue
+        if is_test and not _is_explicit_test_cov_source(norm):
+            continue
         mod_path = norm.replace(".", "/")
         if (
             rel == norm
@@ -715,7 +815,7 @@ def _code_offset_to_line_map(code: types.CodeType, cache: dict[types.CodeType, d
 
 
 class _ScopedCoverageController:
-    """Target-scoped local `LINE`/branch coverage, dynamic reachability, and project-hit tracker on `COVERAGE_TOOL_ID = 4`, with Python 3.11 `sys.settrace` fallback."""
+    """Target-scoped local `LINE`/branch coverage, dynamic reachability, and project-hit tracker on `COVERAGE_TOOL_ID = 1`, with Python 3.11 `sys.settrace` fallback."""
 
     def __init__(
         self,
@@ -730,11 +830,13 @@ class _ScopedCoverageController:
         item_hit_project: list[bool] | None = None,
         cov_branch: bool = False,
         branch_arcs: dict[str, set[tuple[int, int]]] | None = None,
+        cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
     ) -> None:
         self.root_real = root_real
         self.root_key = _canonical_fs_key(root_real)
         self.prefix = self.root_key if self.root_key.endswith(os.sep) else self.root_key + os.sep
         self.cov_sources = list(cov_sources or ())
+        self._compiled_cov_paths = _compile_cov_path_aliases(root_real, cov_paths)
         self.enable_cov = bool(enable_cov)
         self.cov_branch = bool(enable_cov and cov_branch)
         self.track_dyn_reach = bool(track_dyn_reach)
@@ -763,12 +865,31 @@ class _ScopedCoverageController:
         if cached is not None:
             return cached
         real = _canonical_fs_key(fn)
-        if real == _HOST_FILE_REAL or not real.startswith(self.prefix):
+        if real == _HOST_FILE_REAL:
             res = (False, False, "")
             self._cls_cache[fn] = res
             return res
-        rel = real[len(self.prefix) :].replace("\\", "/")
-        if _is_excluded_rel_parts(rel):
+        remapped = False
+        if real.startswith(self.prefix):
+            rel = real[len(self.prefix) :].replace("\\", "/")
+            if (_is_excluded_rel_parts(rel) or not _is_rel_in_cov_scope(rel, self.cov_sources)) and self._compiled_cov_paths:
+                alt = _remap_cov_path_to_rel(real, self.root_real, self._compiled_cov_paths)
+                if alt:
+                    rel = alt
+                    remapped = True
+        elif self._compiled_cov_paths:
+            alt = _remap_cov_path_to_rel(real, self.root_real, self._compiled_cov_paths)
+            if not alt:
+                res = (False, False, "")
+                self._cls_cache[fn] = res
+                return res
+            rel = alt
+            remapped = True
+        else:
+            res = (False, False, "")
+            self._cls_cache[fn] = res
+            return res
+        if not remapped and _is_excluded_rel_parts(rel):
             res = (False, False, "")
             self._cls_cache[fn] = res
             return res
@@ -1868,23 +1989,80 @@ _spool_dir = os.environ.get("RYJIN_COV_SPOOL_DIR", "")
 _src_root = os.environ.get("RYJIN_COV_SRC_ROOT", "")
 _subproc_cov = os.environ.get("RYJIN_SUBPROC_COV", "0") == "1"
 _subproc_branch = os.environ.get("RYJIN_SUBPROC_COV_BRANCH", "0") == "1"
+_cov_paths_raw = os.environ.get("RYJIN_COV_PATHS_JSON", "")
 _force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE", "0") == "1"
 _active_test = os.environ.get("RYJIN_ACTIVE_TEST_FILE", "")
 _excl_parts = {".venv", "venv", "site-packages", "_pytest", "pluggy"}
 _is_ryjin_spawn_worker = len(sys.argv) >= 2 and sys.argv[1] == "--spawn-worker"
 
 if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
+    import json as _json
+    import re as _re
     _root_real = os.path.realpath(_src_root)
+    _root_posix = _root_real.replace("\\", "/").rstrip("/")
     _prefix = _root_real if _root_real.endswith(os.sep) else _root_real + os.sep
+    _cov_path_rules = []
+    if _cov_paths_raw:
+        try:
+            _re_flags = _re.IGNORECASE if os.name == "nt" else 0
+            for _grp in _json.loads(_cov_paths_raw):
+                if not isinstance(_grp, list) or len(_grp) < 2:
+                    continue
+                _cr = str(_grp[0]).strip().replace("\\", "/").rstrip("/")
+                while _cr.startswith("./"):
+                    _cr = _cr[2:]
+                if os.path.isabs(_cr):
+                    _creal = os.path.realpath(_cr).replace("\\", "/").rstrip("/")
+                    if _creal == _root_posix:
+                        _crel = ""
+                    elif _creal.startswith(_root_posix + "/"):
+                        _crel = _creal[len(_root_posix) + 1:]
+                    else:
+                        continue
+                else:
+                    _crel = "" if _cr in ("", ".") else _cr
+                _pats = []
+                for _ra in _grp[1:]:
+                    _al = str(_ra).strip().replace("\\", "/").rstrip("/")
+                    while _al.startswith("./"):
+                        _al = _al[2:]
+                    if not _al:
+                        continue
+                    _body = "".join(".*" if _c == "*" else ("." if _c == "?" else _re.escape(_c)) for _c in _al)
+                    _pre = "^" if (_al.startswith("/") or _al.startswith("*")) else "(?:^|/)"
+                    try:
+                        _pats.append(_re.compile(f"{_pre}{_body}(?:/(?P<suffix>.+)|$)", _re_flags))
+                    except _re.error:
+                        pass
+                if _pats:
+                    _cov_path_rules.append((_crel, _pats))
+        except Exception:
+            _cov_path_rules = []
     _lines = {}
     _branches = {}
     _reached = set()
     _rel_cache = {}
     _off_cache = {}
     _mon = None if _force_settrace else getattr(sys, "monitoring", None)
-    _tool_id = 4
+    _tool_id = getattr(_mon, "COVERAGE_ID", 1) if _mon is not None else 1
     _mon_ok = False
     _used_settrace = False
+
+    def _remap_path(real):
+        if not _cov_path_rules:
+            return ""
+        _np = real.replace("\\", "/")
+        for _crel, _pats in _cov_path_rules:
+            for _pat in _pats:
+                _m = _pat.search(_np)
+                if not _m:
+                    continue
+                _suf = (_m.group("suffix") or "").lstrip("/")
+                _cand = f"{_crel}/{_suf}" if (_crel and _suf) else (_crel or _suf)
+                _cand = _cand.strip("/")
+                if _cand and os.path.isfile(os.path.join(_root_real, *_cand.split("/"))):
+                    return _cand
+        return ""
 
     def _to_rel(fn):
         cached = _rel_cache.get(fn)
@@ -1894,14 +2072,16 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
             _rel_cache[fn] = ""
             return ""
         real = os.path.realpath(fn)
-        if real == _self_file or not real.startswith(_prefix):
+        if real == _self_file:
             _rel_cache[fn] = ""
             return ""
-        rel = real[len(_prefix):].replace("\\", "/")
-        parts = rel.split("/")
-        if parts[-1] == "zygote_host.py" or any(p in _excl_parts for p in parts):
-            _rel_cache[fn] = ""
-            return ""
+        if real.startswith(_prefix):
+            rel = real[len(_prefix):].replace("\\", "/")
+            parts = rel.split("/")
+            if parts[-1] == "zygote_host.py" or any(p in _excl_parts for p in parts):
+                rel = _remap_path(real)
+        else:
+            rel = _remap_path(real)
         _rel_cache[fn] = rel
         return rel
 
@@ -2046,13 +2226,22 @@ class _SubprocessSpoolEnv:
         "RYJIN_COV_SRC_ROOT",
         "RYJIN_SUBPROC_COV",
         "RYJIN_SUBPROC_COV_BRANCH",
+        "RYJIN_COV_PATHS_JSON",
         "RYJIN_ACTIVE_TEST_FILE",
     )
 
-    def __init__(self, root_real: str, enable_cov: bool, active: bool, cov_branch: bool = False) -> None:
+    def __init__(
+        self,
+        root_real: str,
+        enable_cov: bool,
+        active: bool,
+        cov_branch: bool = False,
+        cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
+    ) -> None:
         self.root_real = root_real
         self.enable_cov = enable_cov
         self.cov_branch = bool(enable_cov and cov_branch)
+        self.cov_paths = [list(g) for g in (cov_paths or ())]
         self.active = active
         self.spool_root: str | None = None
         self.spools_dir: str | None = None
@@ -2076,6 +2265,10 @@ class _SubprocessSpoolEnv:
         os.environ["RYJIN_COV_SRC_ROOT"] = self.root_real
         os.environ["RYJIN_SUBPROC_COV"] = "1" if self.enable_cov else "0"
         os.environ["RYJIN_SUBPROC_COV_BRANCH"] = "1" if self.cov_branch else "0"
+        if self.cov_paths:
+            os.environ["RYJIN_COV_PATHS_JSON"] = json.dumps(self.cov_paths)
+        else:
+            os.environ.pop("RYJIN_COV_PATHS_JSON", None)
         return self
 
     def merge_into(
@@ -6342,6 +6535,7 @@ def _build_session_and_plan(
     enable_cov: bool = False,
     cov_branch: bool = False,
     cov_sources: list[str] | None = None,
+    cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
     no_fast_asgi: bool = False,
     extra_cli_args: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -6556,6 +6750,7 @@ def _build_session_and_plan(
             track_project_hit=False,
             cov_branch=cov_branch,
             branch_arcs=import_branches,
+            cov_paths=cov_paths,
         )
         import_cov_ctrl.install()
 
@@ -8366,6 +8561,7 @@ def _execute_shard_in_current_subinterp(
     snapshot_update: bool = False,
     emit_test_cases: bool = False,
     cov_sources: list[str] | None = None,
+    cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
     emit_progress: Any = None,
     prog_q: Any = None,
     maxfail_limit: int | None = None,
@@ -8386,7 +8582,7 @@ def _execute_shard_in_current_subinterp(
     no_fast_asgi: bool = False,
 ) -> dict[str, Any]:
     """Runs inside a `PEP 734` sub-interpreter (or `inproc-serial` / `--dap`) with isolated
-    `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=4`)."""
+    `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=1`)."""
     from _pytest.outcomes import Skipped, XFailed
     from _pytest.python import Class
 
@@ -8476,6 +8672,7 @@ def _execute_shard_in_current_subinterp(
         item_hit_project=item_hit_project,
         cov_branch=cov_branch,
         branch_arcs=branch_arcs,
+        cov_paths=cov_paths,
     )
     cov_ctrl.install()
     fast_asgi_enabled = (not no_fast_asgi) and os.environ.get("RYJIN_NO_FAST_ASGI") != "1"
@@ -9057,6 +9254,7 @@ else:
             enable_cov=bool(_ryjin_enable_cov) and int(_ryjin_wid) == 0,
             cov_branch=bool(_ryjin_cov_branch) and int(_ryjin_wid) == 0,
             cov_sources=list(_ryjin_cov_sources),
+            cov_paths=[list(g) for g in _ryjin_cov_paths],
             no_fast_asgi=bool(_ryjin_no_fast_asgi),
             extra_cli_args=list(_ryjin_extra_cli_args),
         )
@@ -9168,6 +9366,7 @@ try:
         snapshot_update=bool(_ryjin_snapshot_update),
         emit_test_cases=bool(_ryjin_emit_test_cases),
         cov_sources=list(_ryjin_cov_sources),
+        cov_paths=[list(g) for g in _ryjin_cov_paths],
         prog_q=_ryjin_prog_q,
         maxfail_limit=int(_ryjin_maxfail),
         abort_mv=_ryjin_abort_mv,
@@ -9309,6 +9508,7 @@ class SubInterpreterPlanPool:
         enable_cov: bool = False,
         cov_branch: bool = False,
         cov_sources: list[str] | None = None,
+        cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
         no_fast_asgi: bool = False,
         extra_cli_args: list[str] | None = None,
     ) -> tuple[SubInterpreterPlanPool | None, dict[str, Any] | None, str | None]:
@@ -9403,6 +9603,7 @@ class SubInterpreterPlanPool:
             "_ryjin_enable_cov": bool(enable_cov),
             "_ryjin_cov_branch": bool(cov_branch),
             "_ryjin_cov_sources": tuple(cov_sources or ()),
+            "_ryjin_cov_paths": tuple(tuple(g) for g in (cov_paths or ())),
             "_ryjin_no_fast_asgi": bool(no_fast_asgi),
             "_ryjin_extra_cli_args": tuple(extra_cli_args or ()),
             "_ryjin_boot_q": boot_q,
@@ -9558,6 +9759,7 @@ class SubInterpreterPlanPool:
         snapshot_warn_unused: bool = False,
         snapshot_details: bool = False,
         cov_sources: list[str] | None = None,
+        cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
         emit_progress: Any = None,
         plan_hit: bool = False,
         prev_lastfailed: list[str] | None = None,
@@ -9691,6 +9893,7 @@ class SubInterpreterPlanPool:
         any_maxfail = False
         merged_cleared_lf: set[str] = set()
         cov_sources_tup = tuple(cov_sources or ())
+        cov_paths_tup = tuple(tuple(g) for g in (cov_paths or ()))
 
         orig_cap_env = {k: os.environ.get(k) for k in _WORKER_THREAD_CAP_KEYS} if self.requested_workers > 1 else None
         if self.requested_workers > 1:
@@ -9701,6 +9904,7 @@ class SubInterpreterPlanPool:
             enable_cov=enable_cov,
             active=(enable_cov or track_dyn_reach),
             cov_branch=cov_branch,
+            cov_paths=cov_paths_tup,
         )
         run_uid = uuid.uuid4().hex
         timed_out_flag = False
@@ -9727,6 +9931,7 @@ class SubInterpreterPlanPool:
                             _ryjin_snapshot_update=bool(snapshot_update),
                             _ryjin_emit_test_cases=bool(emit_test_cases),
                             _ryjin_cov_sources=cov_sources_tup,
+                            _ryjin_cov_paths=cov_paths_tup,
                             _ryjin_prog_q=prog_q,
                             _ryjin_maxfail=eff_maxfail,
                             _ryjin_abort_mv=abort_mv,
@@ -10206,6 +10411,7 @@ def _execute_plan_spawned(
         "no_fast_asgi": no_fast_asgi,
         "extra_cli_args": list(opts.get("extra_cli_args") or ()),
         "cov_sources": list(opts.get("cov_sources") or ()),
+        "cov_paths": [list(g) for g in (opts.get("cov_paths") or ())],
         "stream_progress": emit_progress is not None,
         "track_dyn_reach": track_dyn_reach,
         "llm": opts["llm"],
@@ -10240,6 +10446,7 @@ def _execute_plan_spawned(
         enable_cov=enable_cov,
         active=(enable_cov or track_dyn_reach),
         cov_branch=cov_branch,
+        cov_paths=opts.get("cov_paths"),
     )
     procs: list[subprocess.Popen[bytes]] = []
     w_files: list[str] = []
@@ -10517,6 +10724,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         enable_cov=bool(spec["enable_cov"]),
         cov_branch=bool(spec.get("cov_branch", False)),
         cov_sources=list(spec.get("cov_sources") or ()),
+        cov_paths=list(spec.get("cov_paths") or ()),
         no_fast_asgi=bool(spec.get("no_fast_asgi", False)),
         extra_cli_args=list(spec.get("extra_cli_args") or ()),
     )
@@ -10630,6 +10838,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             snapshot_update=False,
             emit_test_cases=bool(spec.get("emit_test_cases", False)),
             cov_sources=list(spec.get("cov_sources") or ()),
+            cov_paths=list(spec.get("cov_paths") or ()),
             emit_progress=emit_spawn_prog,
             maxfail_limit=eff_maxfail,
             shared_check_abort=_spawn_check_abort if eff_maxfail > 0 else None,
@@ -10706,6 +10915,7 @@ def _execute_plan_forked(
     snapshot_update: bool = False,
     emit_test_cases: bool = False,
     cov_sources: list[str] | None = None,
+    cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
     emit_progress: Any = None,
     plan_hit: bool = False,
     prev_lastfailed: list[str] | None = None,
@@ -10835,6 +11045,7 @@ def _execute_plan_forked(
             enable_cov=enable_cov,
             active=(enable_cov or track_dyn_reach),
             cov_branch=cov_branch,
+            cov_paths=cov_paths,
         )
         with spool_env:
             if timeout_sec is not None:
@@ -10861,6 +11072,7 @@ def _execute_plan_forked(
                                 snapshot_update=snapshot_update,
                                 emit_test_cases=emit_test_cases,
                                 cov_sources=cov_sources,
+                                cov_paths=cov_paths,
                                 emit_progress=emit_progress,
                                 maxfail_limit=eff_maxfail,
                                 prev_lastfailed=prev_lf_set,
@@ -10914,6 +11126,7 @@ def _execute_plan_forked(
                     snapshot_update=snapshot_update,
                     emit_test_cases=emit_test_cases,
                     cov_sources=cov_sources,
+                    cov_paths=cov_paths,
                     emit_progress=emit_progress,
                     maxfail_limit=eff_maxfail,
                     prev_lastfailed=prev_lf_set,
@@ -11029,6 +11242,7 @@ def _execute_plan_forked(
         enable_cov=enable_cov,
         active=(enable_cov or track_dyn_reach),
         cov_branch=cov_branch,
+        cov_paths=cov_paths,
     )
 
     pids: list[int] = []
@@ -11157,6 +11371,7 @@ def _execute_plan_forked(
                             item_hit_project=item_hit_project,
                             cov_branch=cov_branch,
                             branch_arcs=branch_arcs,
+                            cov_paths=cov_paths,
                         )
                         cov_ctrl.install()
                         fast_asgi_enabled = (not no_fast_asgi) and os.environ.get("RYJIN_NO_FAST_ASGI") != "1"
@@ -12248,6 +12463,7 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "no_fast_asgi": bool(req.get("no_fast_asgi", False)),
         "extra_cli_args": extra_cli_args,
         "cov_sources": list(req.get("cov_sources") or []),
+        "cov_paths": [list(g) for g in (req.get("cov_paths") or []) if isinstance(g, list)],
         "stream_progress": bool(req.get("stream_progress", False)),
         "track_dyn_reach": bool(req.get("track_dyn_reach", False)),
         "zero_assert": list(req.get("zero_assert_files") or []),
@@ -12512,6 +12728,7 @@ def _serve_loop(
                 enable_cov=spec_opts["enable_cov"],
                 cov_branch=spec_opts["cov_branch"],
                 cov_sources=spec_opts["cov_sources"],
+                cov_paths=spec_opts["cov_paths"],
                 no_fast_asgi=spec_opts["no_fast_asgi"],
                 extra_cli_args=spec_opts["extra_cli_args"],
             )
@@ -12783,6 +13000,7 @@ def _serve_loop(
                         opts["enable_cov"],
                         opts["cov_branch"],
                         tuple(opts["cov_sources"]) if opts["enable_cov"] else (),
+                        tuple(tuple(g) for g in opts["cov_paths"]) if opts["enable_cov"] else (),
                         opts["no_fast_asgi"],
                         tuple(opts["ignores"]),
                         tuple(opts["ignore_globs"]),
@@ -12919,6 +13137,7 @@ def _serve_loop(
                                 enable_cov=opts["enable_cov"],
                                 cov_branch=opts["cov_branch"],
                                 cov_sources=opts["cov_sources"],
+                                cov_paths=opts["cov_paths"],
                                 no_fast_asgi=opts["no_fast_asgi"],
                                 extra_cli_args=opts["extra_cli_args"],
                             )
@@ -12961,6 +13180,7 @@ def _serve_loop(
                                 snapshot_warn_unused=opts["snapshot_warn_unused"],
                                 snapshot_details=opts["snapshot_details"],
                                 cov_sources=opts["cov_sources"],
+                                cov_paths=opts["cov_paths"],
                                 emit_progress=emit_progress,
                                 plan_hit=plan_hit,
                                 prev_lastfailed=opts["prev_lastfailed"],
@@ -13042,6 +13262,7 @@ def _serve_loop(
                                 enable_cov=opts["enable_cov"],
                                 cov_branch=opts["cov_branch"],
                                 cov_sources=opts["cov_sources"],
+                                cov_paths=opts["cov_paths"],
                                 no_fast_asgi=opts["no_fast_asgi"],
                                 extra_cli_args=opts["extra_cli_args"],
                             )
@@ -13123,6 +13344,7 @@ def _serve_loop(
                                     enable_cov=opts["enable_cov"],
                                     cov_branch=opts["cov_branch"],
                                     cov_sources=opts["cov_sources"],
+                                    cov_paths=opts["cov_paths"],
                                     no_fast_asgi=opts["no_fast_asgi"],
                                     extra_cli_args=opts["extra_cli_args"],
                                 )
@@ -13163,6 +13385,7 @@ def _serve_loop(
                                     snapshot_update=opts["snapshot_update"],
                                     emit_test_cases=opts["emit_test_cases"],
                                     cov_sources=opts["cov_sources"],
+                                    cov_paths=opts["cov_paths"],
                                     emit_progress=emit_progress,
                                     plan_hit=plan_hit,
                                     prev_lastfailed=opts["prev_lastfailed"],
@@ -13327,6 +13550,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 enable_cov=opts["enable_cov"],
                 cov_branch=opts["cov_branch"],
                 cov_sources=opts["cov_sources"],
+                cov_paths=opts["cov_paths"],
                 no_fast_asgi=opts["no_fast_asgi"],
                 extra_cli_args=opts["extra_cli_args"],
             )
@@ -13357,6 +13581,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     snapshot_warn_unused=opts["snapshot_warn_unused"],
                     snapshot_details=opts["snapshot_details"],
                     cov_sources=opts["cov_sources"],
+                    cov_paths=opts["cov_paths"],
                     emit_progress=emit_progress,
                     plan_hit=False,
                     prev_lastfailed=opts["prev_lastfailed"],
@@ -13432,6 +13657,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 enable_cov=opts["enable_cov"],
                 cov_branch=opts["cov_branch"],
                 cov_sources=opts["cov_sources"],
+                cov_paths=opts["cov_paths"],
                 no_fast_asgi=opts["no_fast_asgi"],
                 extra_cli_args=opts["extra_cli_args"],
             )
@@ -13462,6 +13688,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     snapshot_update=opts["snapshot_update"],
                     emit_test_cases=opts["emit_test_cases"],
                     cov_sources=opts["cov_sources"],
+                    cov_paths=opts["cov_paths"],
                     emit_progress=emit_progress,
                     plan_hit=False,
                     prev_lastfailed=opts["prev_lastfailed"],
@@ -13867,6 +14094,7 @@ class DapDebugServer:
                 max_hits=opts["max_hits"],
                 on_exception=self.on_exception_interact,
                 cov_sources=opts["cov_sources"],
+                cov_paths=opts["cov_paths"],
                 prev_lastfailed=opts["prev_lastfailed"],
             )
             self._exit_code = 1 if part["failures"] else 0

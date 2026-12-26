@@ -13,7 +13,7 @@ interfere with one another:
 | --- | --- |
 | `--dap` (interactive debugger) | `DEBUGGER_ID = 0` |
 | `--probe` and `ryjin attach` | `PROBE_TOOL_ID = 3` |
-| `--cov` (line coverage) | `COVERAGE_TOOL_ID = 4` |
+| `--cov` (line coverage) | `COVERAGE_TOOL_ID = 1` |
 
 For `--probe` and `--dap`, ryjin registers `set_local_events` only on the target `CodeType` objects
 and returns `sys.monitoring.DISABLE` once a probe reaches `--max-hits`, keeping non-target code at

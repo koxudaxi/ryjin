@@ -61,7 +61,7 @@ change in this repository keeps the rules and invariants below.
      markers in `_RyjinBuiltinFlagsPlugin`; and only split dominant classes/modules across workers
      when free of class/module-scoped fixtures and lifecycle hooks.
    - Keep `sys.monitoring` tool slots strictly disjoint: `DEBUGGER_ID = 0` for `--dap`,
-     `PROBE_TOOL_ID = 3` for `--probe` and `ryjin attach`, and `COVERAGE_TOOL_ID = 4` for `--cov`.
+     `PROBE_TOOL_ID = 3` for `--probe` and `ryjin attach`, and `COVERAGE_TOOL_ID = 1` for `--cov`.
      For `--probe` and `--dap`, register `set_local_events` only on target `CodeType` objects and
      return `sys.monitoring.DISABLE` once inactive so non-target code executes at native speed.
 8. **Language, naming, and comments**:
