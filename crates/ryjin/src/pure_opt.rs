@@ -324,8 +324,7 @@ impl EnvModMutationScanner {
             Expr::Attribute(attr) => match &*attr.value {
                 Expr::Name(base) => {
                     let is_env = attr.attr.as_str() == "environ"
-                        && (base.id.as_str() == "os"
-                            || self.os_aliases.contains(base.id.as_str()));
+                        && (base.id.as_str() == "os" || self.os_aliases.contains(base.id.as_str()));
                     let is_mod = attr.attr.as_str() == "modules"
                         && (base.id.as_str() == "sys"
                             || self.sys_aliases.contains(base.id.as_str()));
@@ -1806,9 +1805,7 @@ def calc(x: int) -> float:
         );
         // Subprocess-decorated functions stay isolated from the worker process.
         assert_eq!(
-            check(
-                "import os\n@run_in_subprocess\ndef test_sub():\n    os.environ['K'] = '1'\n"
-            ),
+            check("import os\n@run_in_subprocess\ndef test_sub():\n    os.environ['K'] = '1'\n"),
             (false, false)
         );
         // Direct os.environ subscript and method mutations set both flags.
