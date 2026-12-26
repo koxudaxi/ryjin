@@ -1,9 +1,9 @@
 # Comparison & Benchmarks
 
 Every benchmark below compares `ryjin` and upstream `pytest` with the same worker count
-(`-n auto`), the same Python interpreter, and line coverage enabled (`--cov`) — no single-core
-comparisons and no omitted coverage. Parity is verified first with `scripts/diff_oracle.py`
-(`DIFFS = 0`).
+(`-n auto`) and the same Python interpreter — no single-core comparisons. Results are reported
+both with line coverage (`--cov`) and without coverage. Parity is verified first with
+`scripts/diff_oracle.py` (`DIFFS = 0`).
 
 ## Environment & methodology
 
@@ -45,6 +45,18 @@ comparisons and no omitted coverage. Parity is verified first with `scripts/diff
 | `pallets/click` | **0.25s** | 0.49s | 2.64s | 3.69s | **14.9×** / **10.6×** | 7.5× / 5.4× |
 | `fastapi/fastapi` | **6.20s** | 8.47s | 11.24s | 13.49s | **2.2×** / **1.8×** | 1.6× / 1.3× |
 
+## Three-suite results without coverage (`-n auto`)
+
+Best of 3 wall-clock runs measured on the same Apple M6 machine (`-n auto` = 12 workers,
+CPython `3.14.10`, `-o addopts=`, no `--cov` flag). On `pallets/click`, `pytest` prints
+`2,698 passed, 25 skipped, 2 xfailed`; `ryjin` combines `skipped` and `xfailed` as `27 skipped`.
+
+| Suite | `ryjin` (warm) | `ryjin` (cold) | `pytest -n auto` | Warm speedup | Cold speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pypa/packaging` | **1.87s** | 4.03s | 11.45s | **6.1×** | 2.8× |
+| `pallets/click` | **0.25s** | 0.51s | 2.43s | **9.6×** | 4.7× |
+| `fastapi/fastapi` | **6.11s** | 8.22s | 11.15s | **1.8×** | 1.4× |
+
 ## Runner feature & compatibility matrix
 
 Observed versions tested on the same machine against `pallets/click` (`-m "not stress"`,
@@ -79,4 +91,12 @@ COVERAGE_CORE=ctrace pytest -n auto --cov=click --cov-config=/dev/null -m "not s
 ryjin --cold -n auto --cov=fastapi -o addopts= --no-progress tests
 COVERAGE_CORE=sysmon pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests
 COVERAGE_CORE=ctrace pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests
+
+# Without coverage (-n auto)
+ryjin --cold -n auto --ignore=tests/property -o addopts= --no-progress tests
+pytest -n auto --ignore=tests/property -o addopts= -q tests
+ryjin --cold -n auto -m "not stress" -o addopts= --no-progress tests
+pytest -n auto -m "not stress" -o addopts= -q tests
+ryjin --cold -n auto -o addopts= --no-progress tests
+pytest -n auto --dist loadgroup -o addopts= -q tests
 ```

@@ -43,4 +43,4 @@
 ## Background
 
 - [Architecture](https://ryjin.koxudaxi.dev/architecture/): ryjin splits static planning from Python test execution: Rust handles file discovery, AST pruning, dependency graphs, coverage aggregation, scheduling, and daemon supervision; Python hosts only the runtime test protocol inside isolated workers
-- [Comparison](https://ryjin.koxudaxi.dev/comparison/): Every benchmark below compares ryjin and upstream pytest with the same worker count (-n auto), the same Python interpreter, and line coverage enabled (--cov) — no single-core comparisons and no omitted coverage
+- [Comparison](https://ryjin.koxudaxi.dev/comparison/): Every benchmark below compares ryjin and upstream pytest with the same worker count (-n auto) and the same Python interpreter — no single-core comparisons
