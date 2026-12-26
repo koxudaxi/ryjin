@@ -161,7 +161,8 @@ pub fn run_watch_cycle(root: &Path, opts: &WatchOptions, changed: &[PathBuf]) ->
         "warnings": [],
         "zero_assert_files": [],
     });
-    let resp = daemon::send_rpc_with_restart(root, opts.python.as_deref(), &req, None, &mut |_| {})?;
+    let resp =
+        daemon::send_rpc_with_restart(root, opts.python.as_deref(), &req, None, &mut |_| {})?;
     if !resp["ok"].as_bool().unwrap_or(false) {
         anyhow::bail!("ryjin watch worker error: {resp}");
     }

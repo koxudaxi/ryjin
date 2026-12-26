@@ -207,6 +207,12 @@ pub fn discover_uv_workspace(root: &Path) -> Result<Option<Vec<WorkspaceMember>>
     discover_uv_workspace_for_run(root, &[], &[], None)
 }
 
+struct DiscoveredWorkspace {
+    members: Vec<WorkspaceMember>,
+    exc_set: GlobSet,
+    py_file_pats: Vec<String>,
+}
+
 pub fn discover_uv_workspace_for_run(
     root: &Path,
     explicit_paths: &[String],
@@ -215,7 +221,7 @@ pub fn discover_uv_workspace_for_run(
 ) -> Result<Option<Vec<WorkspaceMember>>> {
     Ok(
         discover_uv_workspace_internal(root, explicit_paths, override_ini, python)?
-            .map(|(members, _, _)| members),
+            .map(|dw| dw.members),
     )
 }
 
@@ -224,7 +230,7 @@ fn discover_uv_workspace_internal(
     explicit_paths: &[String],
     override_ini: &[String],
     python: Option<&Path>,
-) -> Result<Option<(Vec<WorkspaceMember>, GlobSet, Vec<String>)>> {
+) -> Result<Option<DiscoveredWorkspace>> {
     let pyproject_path = root.join("pyproject.toml");
     if !pyproject_path.is_file() {
         return Ok(None);
@@ -333,7 +339,11 @@ fn discover_uv_workspace_internal(
             },
         );
     }
-    Ok(Some((members, exc_set, py_file_pats)))
+    Ok(Some(DiscoveredWorkspace {
+        members,
+        exc_set,
+        py_file_pats,
+    }))
 }
 
 fn root_has_own_tests(
@@ -806,12 +816,12 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         t_wall,
     } = *params;
 
-    let Some((members, exc_set, py_file_pats)) = discover_uv_workspace_internal(
-        root,
-        &cfg.paths,
-        &cfg.override_ini,
-        cfg.python.as_deref(),
-    )?
+    let Some(DiscoveredWorkspace {
+        members,
+        exc_set,
+        py_file_pats,
+    }) =
+        discover_uv_workspace_internal(root, &cfg.paths, &cfg.override_ini, cfg.python.as_deref())?
     else {
         return Ok(None);
     };
@@ -961,13 +971,9 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             }
         }
     } else {
-        for (idx, targets) in route_paths_to_members_with_opts(
-            root,
-            &members,
-            &cfg.paths,
-            &exc_set,
-            &py_file_pats,
-        ) {
+        for (idx, targets) in
+            route_paths_to_members_with_opts(root, &members, &cfg.paths, &exc_set, &py_file_pats)
+        {
             plan_items.push(WorkspacePlanItem {
                 member: members[idx].clone(),
                 targets,
@@ -1033,13 +1039,45 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             break;
         }
         let m = &item.member;
-        let Some(rebased_ignores) =
-            rebase_ignores_for_member(root, m, &cfg.ignores, &item.targets)
+        let Some(rebased_ignores) = rebase_ignores_for_member(root, m, &cfg.ignores, &item.targets)
         else {
             continue;
         };
         let mut member_cfg = cfg.clone();
         member_cfg.ignores = rebased_ignores;
+        member_cfg.ignore_globs = cfg
+            .ignore_globs
+            .iter()
+            .map(|g| {
+                let p = Path::new(g);
+                if p.is_absolute() {
+                    g.clone()
+                } else {
+                    std::path::absolute(root.join(p))
+                        .unwrap_or_else(|_| root.join(p))
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            })
+            .collect();
+        if let Some(ref cf) = cfg.config_file
+            && !cf.is_absolute()
+        {
+            member_cfg.config_file = Some(root.join(cf));
+        }
+        if let Some(ref bt) = cfg.basetemp {
+            let base = if bt.is_absolute() {
+                bt.clone()
+            } else {
+                root.join(bt)
+            };
+            let slug = if m.rel_path == "." {
+                "_root".to_string()
+            } else {
+                m.rel_path.replace('/', "__")
+            };
+            member_cfg.basetemp = Some(base.join(slug));
+        }
         member_cfg.deselect = cfg
             .deselect
             .iter()
@@ -1050,13 +1088,12 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 let norm = normalize_target_against_root(root, p);
                 if m.rel_path == "." {
                     Some(raw.clone())
-                } else if let Some(rest) = norm.strip_prefix(&format!("{}/", m.rel_path)) {
-                    Some(match suf {
-                        Some(s) => format!("{rest}::{s}"),
-                        None => rest.to_string(),
-                    })
                 } else {
-                    None
+                    norm.strip_prefix(&format!("{}/", m.rel_path))
+                        .map(|rest| match suf {
+                            Some(s) => format!("{rest}::{s}"),
+                            None => rest.to_string(),
+                        })
                 }
             })
             .collect();
@@ -1070,13 +1107,15 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             lastfailed::clear_caches(&m.root, &lf_opts.cache_dir);
         }
         let prev_lf = lastfailed::load_lastfailed(&m.root, &lf_opts.cache_dir);
-        let member_eff_lfnf = member_cfg.last_failed_no_failures.as_deref().unwrap_or(
-            if lf_opts.lfnf_explicit {
-                lf_opts.last_failed_no_failures.as_str()
-            } else {
-                eff_lfnf
-            },
-        );
+        let member_eff_lfnf =
+            member_cfg
+                .last_failed_no_failures
+                .as_deref()
+                .unwrap_or(if lf_opts.lfnf_explicit {
+                    lf_opts.last_failed_no_failures.as_str()
+                } else {
+                    eff_lfnf
+                });
         let rem_maxfail = eff_maxfail.map(|l| {
             if l == 0 {
                 0

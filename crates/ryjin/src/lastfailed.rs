@@ -159,17 +159,20 @@ pub fn python_supports_pytest_toml(root: &Path, python: Option<&Path>) -> bool {
     let py = crate::daemon::resolve_python(root, python);
     let mut cmd = std::process::Command::new(&py);
     crate::daemon::configure_python_child_env(&mut cmd, &py);
-    cmd.args(["-c", "import pytest; print(pytest.__version__.split('.')[0])"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u32>()
-                .ok()
-        })
-        .is_some_and(|major| major >= 9)
+    cmd.args([
+        "-c",
+        "import pytest; print(pytest.__version__.split('.')[0])",
+    ])
+    .output()
+    .ok()
+    .filter(|o| o.status.success())
+    .and_then(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+    .is_some_and(|major| major >= 9)
 }
 
 pub fn matches_pytest_python_files(rel_posix: &str, name: &str, patterns: &[String]) -> bool {
@@ -661,7 +664,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d_nat);
 
         let d_p8 = tmp("pytest8_toml");
-        std::fs::write(d_p8.join("pytest.toml"), "[pytest]\naddopts = \"--lf --lfnf=none\"\n").unwrap();
+        std::fs::write(
+            d_p8.join("pytest.toml"),
+            "[pytest]\naddopts = \"--lf --lfnf=none\"\n",
+        )
+        .unwrap();
         std::fs::write(d_p8.join("pytest.ini"), "[pytest]\ncache_dir = .ini_c\n").unwrap();
         let c_p8 = read_config_full(&d_p8, &[], None, false);
         assert!(!c_p8.last_failed);
@@ -669,10 +676,26 @@ mod tests {
         assert_eq!(c_p8.cache_dir, ".ini_c");
         let _ = std::fs::remove_dir_all(&d_p8);
 
-        assert!(matches_pytest_python_files("tests/test_a.py", "test_a.py", &["test_*.py".into()]));
-        assert!(!matches_pytest_python_files("test_resources/helper.py", "helper.py", &["test_*.py".into()]));
-        assert!(matches_pytest_python_files("checks/check_env.py", "check_env.py", &["check_*.py".into()]));
-        assert!(matches_pytest_python_files("checks/foo.py", "foo.py", &["checks/*.py".into()]));
+        assert!(matches_pytest_python_files(
+            "tests/test_a.py",
+            "test_a.py",
+            &["test_*.py".into()]
+        ));
+        assert!(!matches_pytest_python_files(
+            "test_resources/helper.py",
+            "helper.py",
+            &["test_*.py".into()]
+        ));
+        assert!(matches_pytest_python_files(
+            "checks/check_env.py",
+            "check_env.py",
+            &["check_*.py".into()]
+        ));
+        assert!(matches_pytest_python_files(
+            "checks/foo.py",
+            "foo.py",
+            &["checks/*.py".into()]
+        ));
     }
 
     #[test]

@@ -35,7 +35,9 @@ pub fn parse_dist_mode(raw: &str) -> Result<String> {
     ) {
         Ok(v.to_string())
     } else {
-        bail!("invalid --dist `{v}`: expected load, loadscope, loadfile, loadgroup, worksteal, or no");
+        bail!(
+            "invalid --dist `{v}`: expected load, loadscope, loadfile, loadgroup, worksteal, or no"
+        );
     }
 }
 
@@ -83,12 +85,10 @@ pub fn try_parse_extended_flag(
 ) -> Result<ExtendedFlagResult> {
     match arg {
         "--cov-branch" => {
-            cfg.cov = true;
             cfg.cov_branch = true;
             return Ok(ExtendedFlagResult::Matched);
         }
         "--cov-config" => {
-            cfg.cov = true;
             cfg.cov_config = Some(PathBuf::from(next_val(raw, i, arg)?));
             return Ok(ExtendedFlagResult::Matched);
         }
@@ -97,12 +97,10 @@ pub fn try_parse_extended_flag(
             return Ok(ExtendedFlagResult::Matched);
         }
         "--cov-append" => {
-            cfg.cov = true;
             cfg.cov_append = true;
             return Ok(ExtendedFlagResult::Matched);
         }
         "--cov-context" => {
-            cfg.cov = true;
             cfg.cov_context = Some(parse_cov_context(next_val(raw, i, arg)?)?);
             return Ok(ExtendedFlagResult::Matched);
         }
@@ -146,10 +144,8 @@ pub fn try_parse_extended_flag(
     }
 
     if let Some(v) = arg.strip_prefix("--cov-config=") {
-        cfg.cov = true;
         cfg.cov_config = Some(PathBuf::from(v));
     } else if let Some(v) = arg.strip_prefix("--cov-context=") {
-        cfg.cov = true;
         cfg.cov_context = Some(parse_cov_context(v)?);
     } else if let Some(v) = arg.strip_prefix("--import-mode=") {
         cfg.import_mode = Some(parse_import_mode(v)?);
@@ -205,7 +201,13 @@ pub fn plugin_requires_process_isolation(plugins: &[String]) -> bool {
             enabled.insert(top);
         }
     }
-    const ISOLATED: &[&str] = &["time_machine", "_time_machine", "django", "pytest_django", "pytester"];
+    const ISOLATED: &[&str] = &[
+        "time_machine",
+        "_time_machine",
+        "django",
+        "pytest_django",
+        "pytester",
+    ];
     ISOLATED
         .iter()
         .any(|p| enabled.contains(*p) && !disabled.contains(*p))

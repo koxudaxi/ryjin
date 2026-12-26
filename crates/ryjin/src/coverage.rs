@@ -112,7 +112,12 @@ pub fn apply_cov_config_defaults(
                         .filter(|s| !s.trim().is_empty()),
                 );
             } else if let Some(s) = src.as_str() {
-                cov_sources.extend(s.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+                cov_sources.extend(
+                    s.split([',', '\n'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
             }
         }
         if cov_fail_under.is_none()
@@ -120,7 +125,9 @@ pub fn apply_cov_config_defaults(
                 .and_then(|c| c.get("report"))
                 .and_then(|r| r.get("fail_under"))
         {
-            *cov_fail_under = val.as_float().or_else(|| val.as_integer().map(|i| i as f64));
+            *cov_fail_under = val
+                .as_float()
+                .or_else(|| val.as_integer().map(|i| i as f64));
         }
         return;
     }
@@ -137,8 +144,16 @@ pub fn apply_cov_config_defaults(
         if let Some((k, v)) = t.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if (section == "run" || section == "coverage:run") && key == "source" && cov_sources.is_empty() {
-                cov_sources.extend(val.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+            if (section == "run" || section == "coverage:run")
+                && key == "source"
+                && cov_sources.is_empty()
+            {
+                cov_sources.extend(
+                    val.split([',', ' '])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
             } else if (section == "report" || section == "coverage:report")
                 && key == "fail_under"
                 && cov_fail_under.is_none()

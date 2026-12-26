@@ -170,7 +170,12 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
 
     // Ignores rebase into member coordinates and skip members excluded completely when no explicit targets exist.
     assert_eq!(
-        rebase_ignores_for_member(&dir, &ws[1], &["packages/alpha/tests/test_bad.py".into()], &[]),
+        rebase_ignores_for_member(
+            &dir,
+            &ws[1],
+            &["packages/alpha/tests/test_bad.py".into()],
+            &[]
+        ),
         Some(vec!["tests/test_bad.py".into()])
     );
     assert_eq!(
@@ -211,11 +216,14 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
     assert_eq!(ws_res.len(), 1);
     assert_eq!(ws_res[0].rel_path, "packages/alpha");
     // Explicit root target outside `python_files` still retains the root member.
-    std::fs::write(res_dir.join("explicit_case.py"), "def test_x(): assert True\n").unwrap();
-    let ws_exp =
-        discover_uv_workspace_for_run(&res_dir, &["explicit_case.py".into()], &[], None)
-            .unwrap()
-            .unwrap();
+    std::fs::write(
+        res_dir.join("explicit_case.py"),
+        "def test_x(): assert True\n",
+    )
+    .unwrap();
+    let ws_exp = discover_uv_workspace_for_run(&res_dir, &["explicit_case.py".into()], &[], None)
+        .unwrap()
+        .unwrap();
     assert_eq!(ws_exp[0].rel_path, ".");
     let _ = std::fs::remove_dir_all(&res_dir);
 
@@ -245,13 +253,26 @@ fn discovers_custom_python_files_routes_ancestor_root_tests_and_rebases_args() {
         "def test_r(): assert True\n",
     )
     .unwrap();
-    let (ws_exc, exc_set, py_pats) =
-        discover_uv_workspace_internal(&exc_dir, &[], &[], None)
-            .unwrap()
-            .unwrap();
-    assert!(ws_exc[0].extra_ignores.contains(&"packages/skipme".to_string()));
+    let DiscoveredWorkspace {
+        members: ws_exc,
+        exc_set,
+        py_file_pats: py_pats,
+    } = discover_uv_workspace_internal(&exc_dir, &[], &[], None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        ws_exc[0]
+            .extra_ignores
+            .contains(&"packages/skipme".to_string())
+    );
     assert_eq!(
-        route_paths_to_members_with_opts(&exc_dir, &ws_exc, &["packages".into()], &exc_set, &py_pats),
+        route_paths_to_members_with_opts(
+            &exc_dir,
+            &ws_exc,
+            &["packages".into()],
+            &exc_set,
+            &py_pats
+        ),
         vec![(1, Vec::new())]
     );
     let _ = std::fs::remove_dir_all(&exc_dir);

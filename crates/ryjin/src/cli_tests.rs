@@ -426,6 +426,7 @@ fn parse_run_args_handles_diff_cov_and_durations() {
 fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() {
     let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
     let RunMode::Native(cfg) = parse_run_args(&s(&[
+        "--cov",
         "--cov-branch",
         "--cov-config",
         "cov.ini",
@@ -470,6 +471,7 @@ fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() 
     assert_eq!(cfg.plugins, vec!["my_plugin", "no:warnings"]);
 
     let RunMode::Native(cfg2) = parse_run_args(&s(&[
+        "--cov-branch",
         "--disable-pytest-warnings",
         "--config-file=alt.toml",
         "--dist",
@@ -483,6 +485,7 @@ fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() 
     .unwrap() else {
         panic!("expected native mode");
     };
+    assert!(!cfg2.cov && cfg2.cov_branch);
     assert!(cfg2.disable_warnings);
     assert_eq!(cfg2.config_file, Some(PathBuf::from("custom2.ini")));
     assert_eq!(cfg2.dist.as_deref(), Some("no"));
@@ -507,7 +510,10 @@ fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() 
         vec!["-pteamcity", "tests/"],
     ] {
         assert!(
-            matches!(parse_run_args(&s(&pt)).unwrap(), RunMode::Passthrough { .. }),
+            matches!(
+                parse_run_args(&s(&pt)).unwrap(),
+                RunMode::Passthrough { .. }
+            ),
             "expected passthrough for {pt:?}"
         );
     }

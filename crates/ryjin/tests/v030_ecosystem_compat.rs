@@ -130,7 +130,15 @@ def test_b():
     assert True
 "#,
     );
-    let sim_out1 = sim.run(&["-p", "no:time_machine", "-n", "2", "--llm", "--python", &sim.python]);
+    let sim_out1 = sim.run(&[
+        "-p",
+        "no:time_machine",
+        "-n",
+        "2",
+        "--llm",
+        "--python",
+        &sim.python,
+    ]);
     assert!(
         sim_out1.status.success(),
         "stdout={} stderr={}",
@@ -145,7 +153,15 @@ def test_b():
         "dynamic _time_machine import must never execute on pep734-subinterp: {sum1}"
     );
 
-    let sim_out2 = sim.run(&["-p", "no:time_machine", "-n", "2", "--llm", "--python", &sim.python]);
+    let sim_out2 = sim.run(&[
+        "-p",
+        "no:time_machine",
+        "-n",
+        "2",
+        "--llm",
+        "--python",
+        &sim.python,
+    ]);
     assert!(
         sim_out2.status.success(),
         "daemon must stay alive after retaining unclosed sub-interpreter: stderr={}",
@@ -375,7 +391,16 @@ def test_worker_info_2(worker_id, testrun_uid):
     );
 
     // `-n 1` yields `master` with zero warnings under `-W error`.
-    let out1 = repo.run(&["--cold", "-n", "1", "-W", "error", "--llm", "--python", &repo.python]);
+    let out1 = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "-W",
+        "error",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
     assert!(
         out1.status.success(),
         "stdout={} stderr={}",
@@ -417,13 +442,21 @@ def test_worker_info_2(worker_id, testrun_uid):
         .iter()
         .map(|r| r["uid"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(uids2.len(), 1, "expected shared testrun_uid across workers: {rows2:?}");
+    assert_eq!(
+        uids2.len(),
+        1,
+        "expected shared testrun_uid across workers: {rows2:?}"
+    );
     let wids2: BTreeSet<String> = rows2
         .iter()
         .map(|r| r["wid"].as_str().unwrap().to_string())
         .collect();
     assert!(wids2.is_subset(&BTreeSet::from(["gw0".to_string(), "gw1".to_string()])));
-    assert!(rows2.iter().all(|r| r["env_wid"] == r["wid"] && r["env_cnt"] == "2"));
+    assert!(
+        rows2
+            .iter()
+            .all(|r| r["env_wid"] == r["wid"] && r["env_cnt"] == "2")
+    );
 
     // Second run generates a fresh `testrun_uid`.
     let _ = fs::remove_file(repo.path.join("seen_workers.jsonl"));
@@ -449,7 +482,10 @@ def test_worker_info_2(worker_id, testrun_uid):
         .map(|r| r["uid"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(uids3.len(), 1);
-    assert_ne!(uids2, uids3, "subsequent run must produce a fresh testrun_uid");
+    assert_ne!(
+        uids2, uids3,
+        "subsequent run must produce a fresh testrun_uid"
+    );
 
     // Simulated `pytest_django` entry point forces process-isolated workers.
     let dj_site = repo.path.join("dj_site");
@@ -462,7 +498,16 @@ def test_worker_info_2(worker_id, testrun_uid):
     .unwrap();
     let _ = fs::remove_file(repo.path.join("seen_workers.jsonl"));
     let dj_out = repo.run_with_env(
-        &["--cold", "-n", "2", "-W", "error", "--llm", "--python", &repo.python],
+        &[
+            "--cold",
+            "-n",
+            "2",
+            "-W",
+            "error",
+            "--llm",
+            "--python",
+            &repo.python,
+        ],
         &[("PYTHONPATH", dj_site.to_str().unwrap())],
     );
     assert!(

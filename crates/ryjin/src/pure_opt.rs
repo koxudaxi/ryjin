@@ -693,8 +693,19 @@ pub fn audit_and_prune_test_files_with_opts(
     let ignore_glob_set = {
         let mut b = globset::GlobSetBuilder::new();
         for g in ignore_globs {
-            if let Ok(gl) = globset::GlobBuilder::new(g.trim())
-                .literal_separator(true)
+            let trimmed = g.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let abs_pat = if Path::new(trimmed).is_absolute() {
+                PathBuf::from(trimmed)
+            } else {
+                std::path::absolute(root.join(trimmed)).unwrap_or_else(|_| root.join(trimmed))
+            }
+            .to_string_lossy()
+            .replace('\\', "/");
+            if let Ok(gl) = globset::GlobBuilder::new(&abs_pat)
+                .literal_separator(false)
                 .build()
             {
                 b.add(gl);
@@ -702,9 +713,11 @@ pub fn audit_and_prune_test_files_with_opts(
         }
         b.build().ok()
     };
+    let mut explicit_files = FxHashSet::default();
     let mut all_py = Vec::new();
     for sroot in search_roots {
         if sroot.is_file() {
+            explicit_files.insert(sroot.clone());
             all_py.push(sroot);
             continue;
         }
@@ -720,6 +733,7 @@ pub fn audit_and_prune_test_files_with_opts(
                     return true;
                 }
                 let p = entry.path();
+                let p_posix = p.to_string_lossy().replace('\\', "/");
                 let rel = p
                     .strip_prefix(&root_c)
                     .unwrap_or(p)
@@ -734,9 +748,7 @@ pub fn audit_and_prune_test_files_with_opts(
                     && (norm_ignores_c
                         .iter()
                         .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
-                        || ig_glob_c
-                            .as_ref()
-                            .is_some_and(|gs| gs.is_match(name.as_ref()) || gs.is_match(&rel)))
+                        || ig_glob_c.as_ref().is_some_and(|gs| gs.is_match(&p_posix)))
                 {
                     return false;
                 }
@@ -800,14 +812,16 @@ pub fn audit_and_prune_test_files_with_opts(
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let p_posix = path.to_string_lossy().replace('\\', "/");
             let fname = path.file_name()?.to_str()?;
             if !has_explicit_node_ids
+                && !explicit_files.contains(path)
                 && (norm_ignores
                     .iter()
                     .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
                     || ignore_glob_set
                         .as_ref()
-                        .is_some_and(|gs| gs.is_match(fname) || gs.is_match(&rel)))
+                        .is_some_and(|gs| gs.is_match(&p_posix)))
             {
                 return None;
             }
