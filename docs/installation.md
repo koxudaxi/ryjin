@@ -47,6 +47,19 @@ Wheels are published for these platforms:
 | macOS | Apple silicon, Intel |
 | Windows | x86-64 |
 
+## In GitHub Actions
+
+Use the composite GitHub Action (`./action.yml`) to install the prebuilt wheel for the runner
+platform, cache `.ryjin_cache`, and optionally run your test suite:
+
+```yaml
+- uses: koxudaxi/ryjin@v0.3.0
+  with:
+    args: --cold -n auto --cov
+```
+
+Omit `args` to only install `ryjin` onto `PATH`.
+
 ## Check the installation
 
 ```console

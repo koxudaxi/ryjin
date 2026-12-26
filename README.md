@@ -44,6 +44,9 @@ isolated `spawn` subprocess workers on Windows and multi-threaded processes:
 ```console
 $ ryjin -n auto --cov --cov-report=term-missing
 $ ryjin --affected
+$ ryjin -x
+$ ryjin --lf
+$ ryjin --ff
 $ ryjin --cold -n 2 --shard 1/4 --cov
 $ ryjin --llm --locals
 $ ryjin --probe pkg.orders:compute_total --vars amount,discount --llm
@@ -87,16 +90,33 @@ agent = Agent("anthropic:claude-sonnet-4-5", capabilities=[RyjinCapability()])
 
 ## ⚡️ In CI
 
-Run in cold mode inside CI to skip daemon persistence while keeping parallel workers, sharding,
-coverage, and hard timeouts:
+Use the official composite GitHub Action to install the prebuilt wheel, cache `.ryjin_cache`, and
+run your suite in cold mode with parallel workers, coverage, and CI reports:
 
 ```yaml
-- name: Run tests
-  run: uvx ryjin --cold -n auto --cov --cov-report=xml:coverage.xml --junitxml=junit.xml --ctrf=ctrf.json --reruns 1 --timeout 300
+- uses: koxudaxi/ryjin@v0.3.0
+  with:
+    args: --cold -n auto --cov --cov-report=xml:coverage.xml --junitxml=junit.xml --ctrf=ctrf.json --reruns 1 --timeout 300
 ```
 
 Verify exact pass/fail/skip parity against upstream `pytest` with
 `python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/repo`.
+
+## ✅ Ecosystem conformance
+
+Weekly CI in [`.github/workflows/conformance.yml`](https://github.com/koxudaxi/ryjin/blob/main/.github/workflows/conformance.yml)
+runs `scripts/diff_oracle.py` (`DIFFS = 0` gate) against upstream `pytest` across these pinned
+suites:
+
+| Suite | Target | Status gate |
+| --- | --- | --- |
+| `iniconfig` | `testing` | `diff_oracle.py` (`DIFFS = 0`) |
+| `tomli` | `tests` | `diff_oracle.py` (`DIFFS = 0`) |
+| `pluggy` | `testing` | `diff_oracle.py` (`DIFFS = 0`) |
+| `packaging` | `tests` | `diff_oracle.py` (`DIFFS = 0`) |
+| `click` | `tests` | `diff_oracle.py` (`DIFFS = 0`) |
+| `dirty-equals` | `tests` | `diff_oracle.py` (`DIFFS = 0`) |
+| `httpx` | `tests` | `diff_oracle.py` (`DIFFS = 0`) |
 
 ## 📚 Documentation
 

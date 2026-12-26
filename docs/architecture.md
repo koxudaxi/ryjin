@@ -9,7 +9,9 @@ runtime test protocol inside isolated workers.
 | Path | Responsibility |
 | --- | --- |
 | `crates/ryjin/src/main.rs` | Top-level CLI dispatching subcommands and omitted-`run` pytest invocations |
-| `crates/ryjin/src/cli.rs` | Argv normalization, pytest-compatible flag parser, sharding, and passthrough detection |
+| `crates/ryjin/src/cli.rs` | Argv normalization, pytest-compatible flag parser (`-x`/`--maxfail`, `--lf`/`--ff`/`--lfnf`/`--cache-clear`), sharding, and passthrough detection |
+| `crates/ryjin/src/lastfailed.rs` | `.pytest_cache/v/cache/lastfailed` read/write interop for `--lf`, `--ff`, `--lfnf`, and `--cache-clear` |
+| `crates/ryjin/src/prefetch.rs` | Concurrent cold `.pyc` page-cache prefetching ahead of worker imports |
 | `crates/ryjin/src/pure_opt.rs` | 3-valued static `-k`/`-m` filter, zero-`assert` audit, OS-global routing, chunk sizing, and semantic early cutoff |
 | `crates/ryjin/src/collector.rs` | Zero-import parallel static AST test, fixture, and Cartesian `parametrize` collector |
 | `crates/ryjin/src/affected.rs` | Transitive reverse-import closure (`src`-layout, flat-layout, `conftest.py`) unioned with dynamic edges |
@@ -81,10 +83,11 @@ and module-resolution facts.
 - **3-valued static `-k` / `-m` filtering (`True` / `False` / `Unknown`)**: Whenever `conftest.py`
   hooks, dynamic markers, or parametrized IDs could alter selection, the file evaluates to `Unknown`
   and is imported and filtered by `pytest`. Only files proven `False` are skipped.
-- **Runtime hook inspection before direct calls**: The direct call fast path activates only after
-  post-collection runtime hook inspection confirms no custom hook or wrapper is registered and all
-  item parameters are direct identity projections. Any custom plugin or fixture runs through the
-  standard `pytest_runtest_protocol`.
+- **Runtime hook inspection before direct calls**: The direct call fast path (including pure
+  `scope="function"` fixtures and `tmp_path`) activates only after post-collection runtime hook
+  inspection confirms no non-builtin hook or wrapper (including `pytest_runtest_logreport` and
+  other report hooks) is registered and all item parameters resolve to direct identity projections.
+  Any custom plugin or fixture runs through the standard `pytest_runtest_protocol`.
 
 Three edge cases remain inherent to incremental selection and shared OS processes, each guarded by
 explicit defenses:
@@ -116,12 +119,21 @@ Each optimization activates only when its runtime or static safety condition hol
 
 | Optimization | Guarantee |
 | --- | --- |
-| Direct call fast path | When no custom hook is registered and all parameters are direct identity projections, the fast path matches the standard pytest protocol identically |
+| Direct call fast path | When no non-builtin hook is registered and all parameters (including pure `scope="function"` fixtures and `tmp_path`) resolve to direct identity projections, the fast path matches the standard pytest protocol identically |
 | Lazy Cartesian parameter slicing | Outer-axis chunked lazy expansion equals eager Cartesian expansion |
 | 3-valued static `-k`/`-m` filter | A static false evaluation implies runtime false, guaranteeing zero missed tests |
 | Zero-`assert` AST bypass | Assertion rewriting is the exact identity function on modules without `assert` |
 | Chunked work queue & fixture-scope grouping | Partitions flatten exactly with zero dropped or duplicated items, and grouped scopes never collide across workers |
 | Semantic early cutoff | Equal semantic AST hashes preserve class-field and signature annotations, guarded docstrings, and source-line introspection APIs |
+
+## Continuous verification and distribution
+
+- `./action.yml` installs prebuilt `ryjin` wheels from GitHub Releases or PyPI with `sha256`
+  verification (falling back to `uv`/`pip`), caches `.ryjin_cache`, and executes configured
+  arguments cleanly across Linux, macOS, and Windows.
+- `.github/workflows/conformance.yml` runs `scripts/diff_oracle.py` (`DIFFS = 0` gate) weekly
+  against pinned commits of `iniconfig`, `tomli`, `pluggy`, `packaging`, `click`, `dirty-equals`,
+  and `httpx`.
 
 ## Verification commands
 
