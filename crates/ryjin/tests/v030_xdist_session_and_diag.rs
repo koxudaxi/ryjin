@@ -295,6 +295,109 @@ def test_independent_b():
 }
 
 #[test]
+fn session_server_fixture_with_module_constant_port_pins_to_gw0() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let const_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let repo = TempRepo::new("sess_const_port", false);
+    repo.write(
+        "conftest.py",
+        &format!(
+            r#"
+import pathlib
+import socket
+import pytest
+
+PORT = {const_port}
+
+@pytest.fixture(scope="session")
+def const_port_server(worker_id):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", PORT))
+    sock.listen()
+    with pathlib.Path("const_workers.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"{{worker_id}}\n")
+    try:
+        yield PORT
+    finally:
+        sock.close()
+"#
+        ),
+    );
+    repo.write(
+        "tests/test_const_port.py",
+        r#"
+import time
+import pytest
+
+@pytest.mark.parametrize("i", range(8))
+def test_uses_const_port(const_port_server, i):
+    time.sleep(0.02)
+    assert const_port_server > 0
+
+def test_independent_one():
+    assert True
+
+def test_independent_two():
+    assert True
+"#,
+    );
+
+    let out = repo.run(&["--cold", "-n", "4", "--llm", "--python", &repo.python]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(parse_summary(&out.stdout)["passed"].as_u64(), Some(10));
+    let workers: BTreeSet<String> = fs::read_to_string(repo.path.join("const_workers.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        workers,
+        BTreeSet::from(["gw0".to_string()]),
+        "expected module-constant fixed-port session fixture pinned to gw0, got {workers:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(repo.path.join("const_workers.log"));
+        let fork_out = repo.run(&[
+            "--cold",
+            "--backend",
+            "fork",
+            "-n",
+            "4",
+            "--llm",
+            "--python",
+            &repo.python,
+        ]);
+        assert!(
+            fork_out.status.success(),
+            "fork stdout={} stderr={}",
+            String::from_utf8_lossy(&fork_out.stdout),
+            String::from_utf8_lossy(&fork_out.stderr),
+        );
+        assert_eq!(parse_summary(&fork_out.stdout)["passed"].as_u64(), Some(10));
+        let fork_workers: BTreeSet<String> =
+            fs::read_to_string(repo.path.join("const_workers.log"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+        assert_eq!(
+            fork_workers,
+            BTreeSet::from(["gw0".to_string()]),
+            "expected module-constant fixed-port session fixture pinned to gw0 on fork, got {fork_workers:?}"
+        );
+    }
+}
+
+#[test]
 fn cold_unmeasured_parametrized_suite_parallelizes_without_duration_cache() {
     let repo = TempRepo::new("cold_sched", false);
     repo.write(

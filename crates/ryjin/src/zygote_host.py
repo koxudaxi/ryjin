@@ -2399,45 +2399,115 @@ def _durations_file_mtime_ns(root: Path) -> int:
 
 _FIXED_PORT_SERVER_NAMES = frozenset({
     "bind",
+    "create_server",
+    "make_server",
     "HTTPServer",
     "ThreadingHTTPServer",
     "TCPServer",
+    "UDPServer",
+    "ThreadingTCPServer",
+    "ThreadingUDPServer",
+    "WSGIServer",
+    "DualStackServer",
     "socketserver",
 })
 
 
-def _code_has_fixed_port_server(code: Any) -> bool:
+def _fn_has_fixed_port_server(fn: Any) -> bool:
+    root_code = getattr(fn, "__code__", None)
+    if not isinstance(root_code, types.CodeType):
+        return False
+    root_globals = getattr(fn, "__globals__", None)
+    fn_module = getattr(fn, "__module__", None)
     seen_codes: set[int] = set()
-    stack: list[Any] = [code]
+    seen_funcs: set[int] = {id(fn)}
+    stack: list[tuple[types.CodeType, dict[str, Any]]] = [
+        (root_code, root_globals if isinstance(root_globals, dict) else {})
+    ]
     has_server_name = False
-    has_literal_port = False
+    has_fixed_port = False
+    has_ephemeral_zero = False
 
-    def _scan_const(val: Any) -> None:
-        nonlocal has_literal_port
+    def _scan_val(val: Any, g_dict: dict[str, Any], depth: int, from_const: bool) -> None:
+        nonlocal has_fixed_port, has_ephemeral_zero
+        if depth > 3:
+            return
         if isinstance(val, types.CodeType):
-            if id(val) not in seen_codes:
-                stack.append(val)
+            if id(val) not in seen_codes and len(seen_codes) + len(stack) < 16:
+                stack.append((val, g_dict))
             return
-        if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 65535:
-            has_literal_port = True
+        if isinstance(val, types.FunctionType):
+            if (
+                fn_module is not None
+                and getattr(val, "__module__", None) == fn_module
+                and id(val) not in seen_funcs
+                and len(seen_codes) + len(stack) < 16
+            ):
+                seen_funcs.add(id(val))
+                f_code = getattr(val, "__code__", None)
+                f_glob = getattr(val, "__globals__", None)
+                if isinstance(f_code, types.CodeType):
+                    stack.append((f_code, f_glob if isinstance(f_glob, dict) else g_dict))
+                for d in getattr(val, "__defaults__", None) or ():
+                    _scan_val(d, g_dict, depth + 1, False)
+                for d in (getattr(val, "__kwdefaults__", None) or {}).values():
+                    _scan_val(d, g_dict, depth + 1, False)
+                for cell in getattr(val, "__closure__", None) or ():
+                    try:
+                        _scan_val(cell.cell_contents, g_dict, depth + 1, False)
+                    except ValueError:
+                        pass
             return
-        if isinstance(val, (tuple, frozenset)):
+        if (
+            isinstance(val, tuple)
+            and len(val) == 2
+            and isinstance(val[0], (str, bytes))
+            and isinstance(val[1], int)
+            and not isinstance(val[1], bool)
+        ):
+            if val[1] == 0:
+                has_ephemeral_zero = True
+            elif 1 <= val[1] <= 65535:
+                has_fixed_port = True
+            return
+        if isinstance(val, int) and not isinstance(val, bool):
+            if not from_const and val == 0:
+                has_ephemeral_zero = True
+            elif 2 <= val <= 65535 or (val == 1 and not from_const):
+                has_fixed_port = True
+            return
+        if isinstance(val, (tuple, list, frozenset, set)):
             for elem in val:
-                _scan_const(elem)
+                _scan_val(elem, g_dict, depth + 1, from_const)
+
+    base_glob = root_globals if isinstance(root_globals, dict) else {}
+    for d in getattr(fn, "__defaults__", None) or ():
+        _scan_val(d, base_glob, 0, False)
+    for d in (getattr(fn, "__kwdefaults__", None) or {}).values():
+        _scan_val(d, base_glob, 0, False)
+    for cell in getattr(fn, "__closure__", None) or ():
+        try:
+            _scan_val(cell.cell_contents, base_glob, 0, False)
+        except ValueError:
+            pass
 
     while stack:
-        co = stack.pop()
-        if not isinstance(co, types.CodeType) or id(co) in seen_codes:
+        co, g_dict = stack.pop()
+        if id(co) in seen_codes or len(seen_codes) >= 16:
             continue
         seen_codes.add(id(co))
         names = getattr(co, "co_names", ()) or ()
         if any(n in _FIXED_PORT_SERVER_NAMES for n in names):
             has_server_name = True
+        for n in names:
+            if n in g_dict:
+                _scan_val(g_dict[n], g_dict, 0, False)
         for c in getattr(co, "co_consts", ()) or ():
-            _scan_const(c)
-        if has_server_name and has_literal_port:
+            _scan_val(c, g_dict, 0, True)
+        if has_server_name and has_fixed_port:
             return True
-    return has_server_name and has_literal_port
+
+    return bool(has_server_name and (has_fixed_port or not has_ephemeral_zero))
 
 
 def _is_fixed_port_session_fixture(fd: Any) -> bool:
@@ -2445,8 +2515,7 @@ def _is_fixed_port_session_fixture(fd: Any) -> bool:
     visited: set[int] = set()
     while fn is not None and id(fn) not in visited:
         visited.add(id(fn))
-        code = getattr(fn, "__code__", None)
-        if code is not None and _code_has_fixed_port_server(code):
+        if _fn_has_fixed_port_server(fn):
             return True
         fn = getattr(fn, "__wrapped__", None)
     return False
