@@ -945,6 +945,10 @@ class _ScopedCoverageController:
                         if pl is not None:
                             arc_set.add((pl, cur))
                         prev_line[0] = cur
+                    elif ev == "return":
+                        pl = prev_line[0]
+                        if pl is not None:
+                            arc_set.add((pl, -(fr.f_code.co_firstlineno or 1)))
                     return _trace_lines_and_arcs
 
                 return _trace_lines_and_arcs
@@ -2178,6 +2182,9 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                         if prev_ln[0] is not None:
                             bs.add((prev_ln[0], cur))
                         prev_ln[0] = cur
+                    elif ev == "return":
+                        if prev_ln[0] is not None:
+                            bs.add((prev_ln[0], -(fr.f_code.co_firstlineno or 1)))
                     return _loc
                 return _loc
             def _loc_l(fr, ev, _a):

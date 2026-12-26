@@ -719,3 +719,142 @@ def test_executes_copied_runtime_in_tmp_path(tmp_path):
     );
     assert_eq!(client["summary"]["percent_covered"].as_f64(), Some(100.0));
 }
+
+#[test]
+fn cov_append_preserves_incompatible_or_corrupt_db_and_settrace_records_implicit_return_arcs() {
+    let repo = TempRepo::new("cov_append_guard_settrace");
+    repo.write("pkg/__init__.py", "");
+    repo.write(
+        "pkg/mod.py",
+        "\
+def maybe_one(flag):
+    if flag:
+        return 1
+",
+    );
+    repo.write(
+        "tests/test_mod.py",
+        "\
+from pkg.mod import maybe_one
+
+def test_both_exits():
+    assert maybe_one(True) == 1
+    assert maybe_one(False) is None
+",
+    );
+
+    // 1. Incompatible mode (`--cov-branch --cov-append` onto line-only `.coverage`) fails and preserves original DB bytes.
+    let mode_db = ".coverage.mode_guard";
+    let line_run = repo.run_with_env(
+        &["--cold", "-n", "1", "--cov=pkg", "--python", &repo.python],
+        &[("COVERAGE_FILE", mode_db)],
+    );
+    assert!(
+        line_run.status.success(),
+        "initial line-only run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&line_run.stdout),
+        String::from_utf8_lossy(&line_run.stderr),
+    );
+    let orig_bytes = fs::read(repo.path.join(mode_db)).unwrap();
+    let bad_append = repo.run_with_env(
+        &[
+            "--cold",
+            "-n",
+            "1",
+            "--cov=pkg",
+            "--cov-branch",
+            "--cov-append",
+            "--python",
+            &repo.python,
+        ],
+        &[("COVERAGE_FILE", mode_db)],
+    );
+    assert!(
+        !bad_append.status.success(),
+        "expected mode-mismatched --cov-append to fail"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_append.stderr);
+    assert!(
+        bad_stderr.contains("Can't combine arc data with line data"),
+        "unexpected stderr for mode mismatch: {bad_stderr}"
+    );
+    assert_eq!(
+        fs::read(repo.path.join(mode_db)).unwrap(),
+        orig_bytes,
+        "incompatible --cov-append must leave existing .coverage untouched"
+    );
+
+    // 2. Corrupt/unreadable `.coverage` file is preserved untouched on `--cov-append`.
+    let corrupt_db = ".coverage.corrupt";
+    fs::write(repo.path.join(corrupt_db), b"not-a-sqlite-db").unwrap();
+    let corrupt_append = repo.run_with_env(
+        &[
+            "--cold",
+            "-n",
+            "1",
+            "--cov=pkg",
+            "--cov-append",
+            "--python",
+            &repo.python,
+        ],
+        &[("COVERAGE_FILE", corrupt_db)],
+    );
+    assert!(
+        !corrupt_append.status.success(),
+        "expected corrupt --cov-append to fail"
+    );
+    assert_eq!(
+        fs::read(repo.path.join(corrupt_db)).unwrap(),
+        b"not-a-sqlite-db",
+        "corrupt --cov-append must leave existing file untouched"
+    );
+
+    // 3. Under `RYJIN_FORCE_SETTRACE=1`, implicit-return false branch arc `(2, -1)` is captured.
+    let st_db = ".coverage.settrace_arc";
+    let st_out = repo.run_with_env(
+        &[
+            "--cold",
+            "-n",
+            "1",
+            "--cov=pkg",
+            "--cov-branch",
+            "--cov-report=json:st.json",
+            "--python",
+            &repo.python,
+        ],
+        &[("COVERAGE_FILE", st_db), ("RYJIN_FORCE_SETTRACE", "1")],
+    );
+    assert!(
+        st_out.status.success(),
+        "settrace branch run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&st_out.stdout),
+        String::from_utf8_lossy(&st_out.stderr),
+    );
+    let st_doc: Value =
+        serde_json::from_str(&fs::read_to_string(repo.path.join("st.json")).unwrap()).unwrap();
+    let mod_summary = &st_doc["files"]["pkg/mod.py"]["summary"];
+    assert_eq!(
+        mod_summary["covered_branches"].as_u64(),
+        Some(2),
+        "expected both true and implicit-return false branches covered: {mod_summary}"
+    );
+    assert_eq!(
+        mod_summary["missing_branches"].as_u64(),
+        Some(0),
+        "expected 0 missing branches under settrace: {mod_summary}"
+    );
+    if has_module(&repo.python, "coverage") {
+        let rep = Command::new(&repo.python)
+            .current_dir(&repo.path)
+            .env("COVERAGE_FILE", st_db)
+            .args(["-m", "coverage", "report", "--fail-under=100"])
+            .output()
+            .unwrap();
+        assert!(
+            rep.status.success(),
+            "coverage report --fail-under=100 on settrace DB failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&rep.stdout),
+            String::from_utf8_lossy(&rep.stderr),
+        );
+    }
+}

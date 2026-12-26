@@ -165,20 +165,36 @@ def compute_file_records(path, hit_lines, raw_lines, raw_arcs, branch):
     return hit_stmts, arcs_out
 
 
-def can_append_existing(db_path, branch):
+def validate_append_existing(db_path, branch):
     if not os.path.isfile(db_path):
-        return False
+        sys.stderr.write(f"Cannot append to non-file coverage path: {db_path}\n")
+        sys.exit(1)
     want_arcs = "1" if branch else "0"
     try:
         conn = sqlite3.connect(db_path)
+    except Exception:
+        sys.stderr.write(f"Cannot append to incompatible or unreadable coverage data file: {db_path}\n")
+        sys.exit(1)
+    try:
         try:
             ver = conn.execute("SELECT version FROM coverage_schema LIMIT 1").fetchone()
             has_arcs = conn.execute("SELECT value FROM meta WHERE key = 'has_arcs'").fetchone()
-            return bool(ver and ver[0] == 7 and has_arcs and str(has_arcs[0]) == want_arcs)
-        finally:
-            conn.close()
-    except Exception:
-        return False
+        except Exception:
+            sys.stderr.write(f"Cannot append to incompatible or unreadable coverage data file: {db_path}\n")
+            sys.exit(1)
+        if not ver or ver[0] != 7 or not has_arcs:
+            sys.stderr.write(f"Cannot append to incompatible or unreadable coverage data file: {db_path}\n")
+            sys.exit(1)
+        if str(has_arcs[0]) != want_arcs:
+            msg = (
+                "Can't combine arc data with line data\n"
+                if branch
+                else "Can't combine line data with arc data\n"
+            )
+            sys.stderr.write(msg)
+            sys.exit(1)
+    finally:
+        conn.close()
 
 
 def populate(conn, files, branch):
@@ -234,7 +250,8 @@ def main():
     if parent:
         os.makedirs(parent, exist_ok=True)
 
-    if append and can_append_existing(db_path, branch):
+    if append and os.path.lexists(db_path):
+        validate_append_existing(db_path, branch)
         conn = sqlite3.connect(db_path)
         try:
             populate(conn, files, branch)
