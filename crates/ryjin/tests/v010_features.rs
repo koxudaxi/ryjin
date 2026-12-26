@@ -384,7 +384,7 @@ fn coverage_reports_fail_under_and_subprocess_spool_merge() {
     // Must exit non-zero because `unused` is uncovered (< 99%)
     assert_eq!(
         out.status.code(),
-        Some(2),
+        Some(1),
         "stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

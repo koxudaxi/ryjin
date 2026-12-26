@@ -213,27 +213,22 @@ fn discover_uv_workspace_internal(
         return Ok(None);
     };
 
-    let member_pats: Vec<String> = ws_tbl
-        .get("members")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let read_arr = |k: &str| -> Vec<String> {
+        ws_tbl
+            .get(k)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let member_pats = read_arr("members");
     if member_pats.is_empty() {
         return Ok(None);
     }
-    let exclude_pats: Vec<String> = ws_tbl
-        .get("exclude")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let exclude_pats = read_arr("exclude");
 
     let inc_set = compile_glob_set(&member_pats)?;
     let exc_set = compile_glob_set(&exclude_pats)?;
@@ -508,13 +503,30 @@ pub fn expand_reverse_dependents(
 }
 
 fn merge_member_response(member_rel: &str, part: &Value, agg: &mut Value) {
-    let passed = agg["passed"].as_u64().unwrap_or(0) + part["passed"].as_u64().unwrap_or(0);
-    let failed = agg["failed"].as_u64().unwrap_or(0) + part["failed"].as_u64().unwrap_or(0);
-    let skipped = agg["skipped"].as_u64().unwrap_or(0) + part["skipped"].as_u64().unwrap_or(0);
-    let reruns = agg["reruns"].as_u64().unwrap_or(0) + part["reruns"].as_u64().unwrap_or(0);
-    let flaky = agg["flaky"].as_u64().unwrap_or(0) + part["flaky"].as_u64().unwrap_or(0);
-    let hidden_durs = agg["hidden_durations"].as_u64().unwrap_or(0)
-        + part["hidden_durations"].as_u64().unwrap_or(0);
+    let add_u64 = |a: &mut Value, k: &str, v: u64| {
+        a[k] = json!(a[k].as_u64().unwrap_or(0) + v);
+    };
+    let (p_add, f_add, s_add) = (
+        part["passed"].as_u64().unwrap_or(0),
+        part["failed"].as_u64().unwrap_or(0),
+        part["skipped"].as_u64().unwrap_or(0),
+    );
+    let part_exec = part["executed"].as_u64().unwrap_or(p_add + f_add + s_add);
+    let part_sel = part["selected"].as_u64().unwrap_or(part_exec);
+    let part_col = part["collected"].as_u64().unwrap_or(part_sel);
+    add_u64(agg, "passed", p_add);
+    add_u64(agg, "failed", f_add);
+    add_u64(agg, "skipped", s_add);
+    add_u64(agg, "executed", part_exec);
+    add_u64(agg, "selected", part_sel);
+    add_u64(agg, "collected", part_col);
+    add_u64(agg, "reruns", part["reruns"].as_u64().unwrap_or(0));
+    add_u64(agg, "flaky", part["flaky"].as_u64().unwrap_or(0));
+    add_u64(
+        agg,
+        "hidden_durations",
+        part["hidden_durations"].as_u64().unwrap_or(0),
+    );
     let workers_used = agg["workers_used"]
         .as_u64()
         .unwrap_or(1)
@@ -528,12 +540,6 @@ fn merge_member_response(member_rel: &str, part: &Value, agg: &mut Value) {
     let col_err = agg["collection_error"].as_bool().unwrap_or(false)
         || part["collection_error"].as_bool().unwrap_or(false);
 
-    agg["passed"] = json!(passed);
-    agg["failed"] = json!(failed);
-    agg["skipped"] = json!(skipped);
-    agg["reruns"] = json!(reruns);
-    agg["flaky"] = json!(flaky);
-    agg["hidden_durations"] = json!(hidden_durs);
     agg["workers_used"] = json!(workers_used);
     agg["plan_cache_hit"] = json!(plan_hit);
     agg["timed_out"] = json!(timed_out);
@@ -721,12 +727,9 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             }
         })
         .or_else(|| {
-            // Honor explicit `-c` supplied through `PYTEST_ADDOPTS`.
             let env_ao = std::env::var("PYTEST_ADDOPTS").ok()?;
-            env_ao
-                .contains("-c")
-                .then(|| ws_settings.active_config_path.clone())
-                .flatten()
+            crate::cli::cli_addopts::extract_config_file_from_str(&env_ao)
+                .and_then(|_| ws_settings.active_config_path.clone())
         });
 
     let Some(DiscoveredWorkspace {
@@ -851,12 +854,20 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                             m_settings.doctest_modules,
                             Some(&m_settings.norecursedirs_patterns),
                         )?;
-                        let mut eff_ig = cfg.ignores.clone();
-                        eff_ig.extend(m_settings.configured_ignores.iter().cloned());
-                        let mut eff_igg = cfg.ignore_globs.clone();
-                        eff_igg.extend(m_settings.configured_ignore_globs.iter().cloned());
                         aff.affected_test_files.retain(|tf| {
-                            !lastfailed::is_rel_ignored(root, &m.root, tf, &eff_ig, &eff_igg)
+                            !lastfailed::is_rel_ignored(
+                                root,
+                                &m.root,
+                                tf,
+                                &cfg.ignores,
+                                &cfg.ignore_globs,
+                            ) && !lastfailed::is_rel_ignored(
+                                &m.root,
+                                &m.root,
+                                tf,
+                                &m_settings.configured_ignores,
+                                &m_settings.configured_ignore_globs,
+                            )
                         });
                         if !m.extra_ignores.is_empty() {
                             aff.affected_test_files.retain(|tf| {
@@ -1112,12 +1123,18 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             }
         });
         let err_ctx = format!("Worker error in workspace member `{}`", m.rel_path);
+        let explicit_dir_targets = [String::from(".")];
+        let (eff_targets, eff_explicit) = if item.explicit_member_dir && item.targets.is_empty() {
+            (&explicit_dir_targets[..], true)
+        } else {
+            (&item.targets[..], item.targets_are_explicit)
+        };
         let outcome = runner::execute_single_suite(&SuiteRunInput {
             root: &m.root,
             lf_root: &m.root,
             cfg: &member_cfg,
-            targets: &item.targets,
-            targets_are_explicit: item.targets_are_explicit,
+            targets: eff_targets,
+            targets_are_explicit: eff_explicit,
             extra_ignores: &m.extra_ignores,
             cov_sources: &[],
             effective_backend,

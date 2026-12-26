@@ -495,9 +495,6 @@ fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() 
     }
 
     for pt in [
-        vec!["--cov", "--cov-branch", "tests/"],
-        vec!["--cov", "--cov-context=test", "tests/"],
-        vec!["--cov", "--cov-context", "test", "tests/"],
         vec!["--dist=each", "tests/"],
         vec!["--dist", "each", "tests/"],
         vec!["-p", "pytest_cov", "--cov", "tests/"],
@@ -516,6 +513,39 @@ fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() 
             "expected passthrough for {pt:?}"
         );
     }
+
+    // `--cov-branch` and `--cov-context` stay native.
+    let RunMode::Native(cb) = parse_run_args(&s(&[
+        "--cov-branch",
+        "--cov-context=test",
+        "-l",
+        "--log-cli-level=INFO",
+        "--rootdir",
+        "sub",
+        "--reuse-db",
+        "--ds=myproj.settings",
+        "--no-fast-asgi",
+        "--warm",
+        "--daemon-ttl=120",
+        "--require-tests",
+        "tests/",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode for expanded v0.3.0 flags");
+    };
+    assert!(cb.cov && cb.cov_branch);
+    assert_eq!(cb.cov_context.as_deref(), Some("test"));
+    assert!(cb.locals);
+    assert_eq!(cb.log_cli_level.as_deref(), Some("INFO"));
+    assert_eq!(cb.rootdir, Some(PathBuf::from("sub")));
+    assert!(cb.requires_process_isolation);
+    assert!(cb.extra_cli_args.contains(&"--reuse-db".to_string()));
+    assert!(
+        cb.extra_cli_args
+            .contains(&"--ds=myproj.settings".to_string())
+    );
+    assert!(cb.no_fast_asgi && cb.warm && !cb.cold && cb.require_tests);
+    assert_eq!(cb.daemon_ttl_sec, Some(120.0));
 
     // `validate_and_prepare_basetemp` rejects root, ancestors, and symlinked root aliases.
     let tmp = std::env::temp_dir().join(format!("ryjin_bt_val_{}", std::process::id()));
@@ -538,5 +568,111 @@ fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() 
     let valid_bt = crate::cli_flags::validate_and_prepare_basetemp(&tmp, Path::new("nested/bt"))
         .expect("nested basetemp should be created");
     assert!(valid_bt.is_dir());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn addopts_shlex_merging_override_and_passthrough_conflicts() {
+    use crate::cli::cli_addopts::{
+        CliUsageError, extract_config_file_from_str, parse_run_args_with_addopts_and_env,
+        shlex_split,
+    };
+
+    assert_eq!(
+        normalize_argv(vec!["ryjin".into(), "init".into(), "--agents".into(),]),
+        vec!["ryjin", "init", "--agents"]
+    );
+
+    assert_eq!(
+        shlex_split(r#"-k "foo bar" --ignore='a b/c.py' --cov=my\ pkg"#),
+        vec!["-k", "foo bar", "--ignore=a b/c.py", "--cov=my pkg"]
+    );
+    assert_eq!(shlex_split(r#"-o addopts="""#), vec!["-o", "addopts="]);
+
+    // `-c` detection ignores substrings inside other flags.
+    assert_eq!(extract_config_file_from_str("--cov-config=cov.ini"), None);
+    assert_eq!(
+        extract_config_file_from_str("--cache-clear -k foo-cat"),
+        None
+    );
+    assert_eq!(
+        extract_config_file_from_str("-q -c custom.ini -k x"),
+        Some(PathBuf::from("custom.ini"))
+    );
+    assert_eq!(
+        extract_config_file_from_str("--config-file=alt.toml"),
+        Some(PathBuf::from("alt.toml"))
+    );
+
+    // Pre-merge `[config_addopts..., PYTEST_ADDOPTS..., cli_args...]` and `-o addopts=` override.
+    let tmp = std::env::temp_dir().join(format!("ryjin_addopts_unit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = \"--cov=pkg --cov-fail-under=100 -m 'not slow'\"\n",
+    )
+    .unwrap();
+
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let RunMode::Native(cfg) =
+        parse_run_args_with_addopts_and_env(&tmp, &s(&["tests/"]), Some("--maxfail=2 -W error"))
+            .unwrap()
+    else {
+        panic!("expected native mode");
+    };
+    assert!(cfg.cov);
+    assert_eq!(cfg.cov_sources, vec!["pkg"]);
+    assert_eq!(cfg.cov_fail_under, Some(100.0));
+    assert_eq!(cfg.markexpr.as_deref(), Some("not slow"));
+    assert_eq!(cfg.maxfail, Some(2));
+    assert_eq!(cfg.warnings, vec!["error"]);
+    assert_eq!(cfg.paths, vec!["tests/"]);
+
+    // `-o addopts=` clears configured `addopts` while preserving `PYTEST_ADDOPTS` and CLI args.
+    let RunMode::Native(cleared) =
+        parse_run_args_with_addopts_and_env(&tmp, &s(&["-o", "addopts=", "tests/"]), Some("-x"))
+            .unwrap()
+    else {
+        panic!("expected native mode");
+    };
+    assert!(!cleared.cov);
+    assert_eq!(cleared.cov_fail_under, None);
+    assert_eq!(cleared.maxfail, Some(1));
+
+    // Passthrough preserves only original CLI args (no double-merging of addopts/PYTEST_ADDOPTS).
+    let RunMode::Passthrough {
+        pytest_args,
+        reason,
+        llm,
+        timeout_sec,
+        ..
+    } = parse_run_args_with_addopts_and_env(
+        &tmp,
+        &s(&["--pdb", "--llm", "--timeout", "5", "tests/"]),
+        Some("-x"),
+    )
+    .unwrap()
+    else {
+        panic!("expected passthrough mode");
+    };
+    assert_eq!(pytest_args, s(&["--pdb", "tests/"]));
+    assert!(reason.contains("--pdb"));
+    assert!(llm);
+    assert_eq!(timeout_sec, Some(5.0));
+
+    // Semantic-altering flags fail with CliUsageError (exit code 4) on passthrough.
+    for conflict in [
+        vec!["--shard", "1/2", "--unknown-flag"],
+        vec!["--splits=2", "--group=1", "--pdb"],
+        vec!["--expect-red", "-s"],
+    ] {
+        let err = parse_run_args(&s(&conflict)).unwrap_err();
+        assert!(
+            err.downcast_ref::<CliUsageError>().is_some(),
+            "expected CliUsageError for {conflict:?}, got {err:?}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

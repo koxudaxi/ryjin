@@ -99,6 +99,7 @@ jobs:
       - name: Run Rust workspace tests
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: ${{ runner.os == 'Windows' && 'true' || 'false' }}
+          RYJIN_DAEMON: "1"
         run: uv run --only-group tests --isolated cargo test --workspace --locked
       - name: Run release script unit tests
         run: uv run --only-group tests --isolated pytest scripts/tests

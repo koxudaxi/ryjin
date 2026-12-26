@@ -894,7 +894,7 @@ fn diff_cov_reports_changed_lines_and_enforces_threshold() {
     ]);
     assert_eq!(
         fail_out.status.code(),
-        Some(2),
+        Some(1),
         "stdout={} stderr={}",
         String::from_utf8_lossy(&fail_out.stdout),
         String::from_utf8_lossy(&fail_out.stderr)

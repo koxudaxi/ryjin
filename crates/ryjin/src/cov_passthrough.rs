@@ -1,6 +1,7 @@
 //! Branch-coverage passthrough execution via `pytest-cov` with constraint validation,
 //! safe argument normalization, `--diff-cov` enforcement, and structured `--llm` output.
 
+use crate::cli::cli_addopts::usage_err;
 use crate::cli::{self, RunConfig};
 use crate::cov_config::{self, ResolvedCovConfig};
 use crate::coverage;
@@ -37,10 +38,22 @@ fn unescape_xml_attr(s: &str) -> String {
 
 fn extract_xml_attr(tag: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=\"");
-    let pos = tag.find(&needle)?;
-    let rest = &tag[pos + needle.len()..];
-    let end = rest.find('"')?;
-    Some(unescape_xml_attr(&rest[..end]))
+    let mut search_from = 0usize;
+    while let Some(rel) = tag[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let boundary_ok = pos > 0
+            && tag[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+        if boundary_ok {
+            let rest = &tag[pos + needle.len()..];
+            let end = rest.find('"')?;
+            return Some(unescape_xml_attr(&rest[..end]));
+        }
+        search_from = pos + 1;
+    }
+    None
 }
 
 fn parse_junit_xml_summary(xml: &str) -> Option<JUnitSummary> {
@@ -179,11 +192,15 @@ fn sanitize_branch_pytest_args(
                 continue;
             }
             if strip_xdist {
-                if matches!(arg, "-n" | "--numprocesses" | "--dist" | "--maxprocesses") {
-                    i += 2;
+                if matches!(
+                    arg,
+                    "-n" | "--workers" | "--numprocesses" | "--dist" | "--maxprocesses"
+                ) {
+                    i += if i + 1 < raw_pytest_args.len() { 2 } else { 1 };
                     continue;
                 }
                 if arg.starts_with("-n=")
+                    || arg.starts_with("--workers=")
                     || arg.starts_with("--numprocesses=")
                     || arg.starts_with("--dist=")
                     || arg.starts_with("--maxprocesses=")
@@ -195,6 +212,15 @@ fn sanitize_branch_pytest_args(
                     i += 1;
                     continue;
                 }
+            } else if arg == "--workers" && i + 1 < raw_pytest_args.len() {
+                out.push("-n".to_string());
+                out.push(raw_pytest_args[i + 1].clone());
+                i += 2;
+                continue;
+            } else if let Some(v) = arg.strip_prefix("--workers=") {
+                out.push(format!("-n={v}"));
+                i += 1;
+                continue;
             }
             if arg == "--cov-report" || arg.starts_with("--cov-report=") {
                 has_cov_report = true;
@@ -235,6 +261,11 @@ fn find_junitxml_arg(args: &[String]) -> Option<PathBuf> {
     None
 }
 
+fn insert_before_double_dash(args: &mut Vec<String>, extra: String) {
+    let pos = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.insert(pos, extra);
+}
+
 /// Run `pytest-cov` branch coverage passthrough while enforcing native constraints.
 pub fn run_branch_coverage_passthrough(
     root: &Path,
@@ -248,25 +279,37 @@ pub fn run_branch_coverage_passthrough(
     let py = cfg.python.as_deref().or(python.as_deref());
 
     if cfg.expect_red {
-        bail!("--expect-red cannot be combined with branch coverage passthrough");
+        return Err(usage_err(
+            "--expect-red cannot be combined with branch coverage passthrough",
+        ));
     }
     if cfg.shard.is_some() {
-        bail!("--shard/--splits/--group cannot be combined with branch coverage passthrough");
+        return Err(usage_err(
+            "--shard/--splits/--group cannot be combined with branch coverage passthrough",
+        ));
     }
     if cfg.affected_from_git || !cfg.affected.is_empty() {
-        bail!("--affected cannot be combined with branch coverage passthrough");
+        return Err(usage_err(
+            "--affected cannot be combined with branch coverage passthrough",
+        ));
     }
     if cfg.timeout_sec.is_some() {
-        bail!("--timeout cannot be combined with branch coverage passthrough");
+        return Err(usage_err(
+            "--timeout cannot be combined with branch coverage passthrough",
+        ));
     }
     if cfg.ctrf.is_some() {
-        bail!("--ctrf cannot be combined with branch coverage passthrough");
+        return Err(usage_err(
+            "--ctrf cannot be combined with branch coverage passthrough",
+        ));
     }
     if !cov_config::python_has_pytest_cov(root, py) {
         bail!(
             "branch coverage (`branch = true`) requires `pytest-cov` in the target Python environment; install `pytest-cov` or pass `--cov-config=/dev/null`"
         );
     }
+
+    eprintln!("ryjin: passthrough to pytest (reason: branch coverage config)");
 
     let has_xdist = cov_config::python_has_module(root, py, "xdist");
     let strip_xdist = !has_xdist || cfg.workers <= 1;
@@ -275,7 +318,12 @@ pub fn run_branch_coverage_passthrough(
 
     let mut pytest_args: Vec<String> = Vec::with_capacity(sanitized.len() + 10);
     if cov_resolved.sources.is_empty() {
-        pytest_args.push("--cov=.".to_string());
+        if cov_resolved.run_include.is_empty() {
+            pytest_args.push("--cov=.".to_string());
+        } else {
+            // Preserve `[run] include` when no explicit `source` is configured.
+            pytest_args.push("--cov".to_string());
+        }
     } else {
         for s in &cov_resolved.sources {
             pytest_args.push(format!("--cov={s}"));
@@ -305,12 +353,16 @@ pub fn run_branch_coverage_passthrough(
     });
     if let Some(ref jp) = tmp_cov_json {
         if !has_cov_report {
-            pytest_args.push("--cov-report=term".to_string());
+            insert_before_double_dash(&mut pytest_args, "--cov-report=term".to_string());
         }
-        pytest_args.push(format!("--cov-report=json:{}", jp.display()));
+        insert_before_double_dash(
+            &mut pytest_args,
+            format!("--cov-report=json:{}", jp.display()),
+        );
     }
 
-    let tmp_junit_xml = (cfg.llm && !has_junitxml).then(|| {
+    let configured_junit = find_junitxml_arg(&pytest_args).or_else(|| cfg.junitxml.clone());
+    let tmp_junit_xml = (cfg.llm && !has_junitxml && configured_junit.is_none()).then(|| {
         std::env::temp_dir().join(format!(
             "ryjin_branch_junit_{}_{}.xml",
             std::process::id(),
@@ -318,11 +370,11 @@ pub fn run_branch_coverage_passthrough(
         ))
     });
     if let Some(ref xp) = tmp_junit_xml {
-        pytest_args.push(format!("--junitxml={}", xp.display()));
+        insert_before_double_dash(&mut pytest_args, format!("--junitxml={}", xp.display()));
     }
-    let junit_read_path = tmp_junit_xml.clone().or_else(|| {
-        find_junitxml_arg(&pytest_args).map(|p| if p.is_absolute() { p } else { root.join(p) })
-    });
+    let junit_read_path = tmp_junit_xml
+        .clone()
+        .or_else(|| configured_junit.map(|p| if p.is_absolute() { p } else { root.join(p) }));
 
     let (exit_code, captured_out) = if cfg.llm {
         let resolved_py = daemon::resolve_python(root, py);
@@ -428,12 +480,28 @@ pub fn run_branch_coverage_passthrough(
                     (0, 0, 0)
                 }
             };
+            let executed = passed + failed + skipped;
+            let status = if exit_code == 5 || (executed == 0 && exit_code == 0) {
+                "no_matching_tests"
+            } else if failed > 0 || exit_code != 0 || dc_failed {
+                "failed"
+            } else {
+                "passed"
+            };
+            let resolved_py = daemon::resolve_python(root, py);
             let mut out = json!({
                 "t": "summary",
+                "status": status,
+                "execution_mode": "passthrough",
                 "backend": "pytest-passthrough",
+                "python": resolved_py.to_string_lossy(),
+                "collected": executed,
+                "selected": executed,
+                "executed": executed,
                 "passed": passed,
                 "failed": failed,
                 "skipped": skipped,
+                "fallback_reason": "branch coverage config",
                 "wall_ms": (wall_ms * 100.0).round() / 100.0,
             });
             if exit_code != 0 && failed == 0 {
@@ -452,7 +520,48 @@ pub fn run_branch_coverage_passthrough(
         std::process::exit(exit_code);
     }
     if dc_failed {
-        std::process::exit(2);
+        std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn junit_xml_parser_matches_whole_name_attribute() {
+        let xml = r#"<testsuites><testsuite tests="1" failures="1" errors="0" skipped="0">
+            <testcase classname="tests.test_app" name="test_real_case">
+                <failure type="AssertionError" message="boom">trace</failure>
+            </testcase>
+        </testsuite></testsuites>"#;
+        let parsed = parse_junit_xml_summary(xml).unwrap();
+        assert_eq!(parsed.failed, 1);
+        assert_eq!(parsed.failures.len(), 1);
+        assert_eq!(parsed.failures[0].node_id, "tests.test_app::test_real_case");
+    }
+
+    #[test]
+    fn sanitize_normalizes_workers_and_inserts_before_double_dash() {
+        let raw: Vec<String> = ["--workers", "2", "--", "tests/test_a.py"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let (mut kept, _, _, _) = sanitize_branch_pytest_args(&raw, false);
+        assert_eq!(kept, vec!["-n", "2", "--", "tests/test_a.py"]);
+        insert_before_double_dash(&mut kept, "--cov-report=json:out.json".to_string());
+        assert_eq!(
+            kept,
+            vec![
+                "-n",
+                "2",
+                "--cov-report=json:out.json",
+                "--",
+                "tests/test_a.py"
+            ]
+        );
+        let (stripped, _, _, _) = sanitize_branch_pytest_args(&raw, true);
+        assert_eq!(stripped, vec!["--", "tests/test_a.py"]);
+    }
 }

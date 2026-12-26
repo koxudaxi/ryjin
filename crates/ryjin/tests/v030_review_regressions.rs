@@ -169,7 +169,7 @@ fn active_config_inline_snapshot_and_branch_diff_cov_gate() {
         ]);
         assert_eq!(
             out.status.code(),
-            Some(2),
+            Some(1),
             "branch coverage passthrough must enforce --diff-cov-fail-under=100: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
@@ -981,7 +981,7 @@ fn cov_component_globs_source_over_run_include_and_spaces_in_source() {
     ]);
     assert_eq!(
         om_out.status.code(),
-        Some(2),
+        Some(1),
         "omit=pkg/*.py must not omit untested pkg/sub/mod.py: stdout={} stderr={}",
         String::from_utf8_lossy(&om_out.stdout),
         String::from_utf8_lossy(&om_out.stderr)
@@ -1012,7 +1012,7 @@ fn cov_component_globs_source_over_run_include_and_spaces_in_source() {
     ]);
     assert_eq!(
         inc_out.status.code(),
-        Some(2),
+        Some(1),
         "source=pkg must override [run] include=pkg/api.py: stdout={} stderr={}",
         String::from_utf8_lossy(&inc_out.stdout),
         String::from_utf8_lossy(&inc_out.stderr)
@@ -1038,7 +1038,7 @@ fn cov_component_globs_source_over_run_include_and_spaces_in_source() {
     ]);
     assert_eq!(
         sp_out.status.code(),
-        Some(2),
+        Some(1),
         "INI source with spaces must measure my package/code.py: stdout={} stderr={}",
         String::from_utf8_lossy(&sp_out.stdout),
         String::from_utf8_lossy(&sp_out.stderr)
@@ -1239,10 +1239,13 @@ fn discovery_audit_config_validation_plugins_norecursedirs_and_lf_edge_cases() {
         "--python",
         &igk.python,
     ]);
-    assert!(
-        igk_out.status.success(),
-        "addopts --ignore-glob must exclude tests/slow/test_bad.py even under -k bad"
+    assert_eq!(
+        igk_out.status.code(),
+        Some(5),
+        "addopts --ignore-glob must exclude tests/slow/test_bad.py even under -k bad: stdout={}",
+        String::from_utf8_lossy(&igk_out.stdout)
     );
+    assert_eq!(parse_summary(&igk_out.stdout)["failed"].as_u64(), Some(0));
 
     // 9. Dynamic affected edges are filtered by active `testpaths`.
     let dyn_tp = TempRepo::new("dyn_reach_testpaths");

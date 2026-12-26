@@ -271,7 +271,19 @@ pub fn run_watch(root: &Path, opts: &WatchOptions) -> Result<()> {
             let batch: Vec<PathBuf> = pending.iter().cloned().collect();
             pending.clear();
             last_event = None;
-            let _ = run_watch_cycle(root, opts, &batch);
+            if let Err(err) = run_watch_cycle(root, opts, &batch) {
+                if opts.llm {
+                    println!(
+                        "{}",
+                        json!({
+                            "t": "error",
+                            "msg": format!("{err:#}"),
+                        })
+                    );
+                } else {
+                    eprintln!("ryjin watch: {err:#}");
+                }
+            }
             cycles += 1;
             if opts.max_cycles.is_some_and(|max| cycles >= max) {
                 break;
