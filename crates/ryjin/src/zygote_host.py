@@ -2128,7 +2128,16 @@ _PROC_GLOBAL_HAZARD_MARKERS = (
     "pytester",
     "testdir",
 )
-_ENV_MUTATING_METHODS = frozenset({"update", "pop", "setdefault", "clear", "popitem"})
+_ENV_MUTATING_METHODS = frozenset({
+    "update",
+    "pop",
+    "setdefault",
+    "clear",
+    "popitem",
+    "__setitem__",
+    "__delitem__",
+    "__ior__",
+})
 
 
 def _repo_has_conftest_hooks(root: Path) -> bool:
@@ -2191,14 +2200,33 @@ def _file_has_proc_global_hazard(path: str) -> bool:
             return isinstance(expr.value, ast.Name) and expr.value.id in os_aliases
         return False
 
-    for node in ast.walk(tree):
+    def _is_run_in_subprocess(dec: ast.AST) -> bool:
+        if isinstance(dec, ast.Name):
+            return dec.id == "run_in_subprocess"
+        if isinstance(dec, ast.Attribute):
+            return dec.attr == "run_in_subprocess"
+        if isinstance(dec, ast.Call):
+            return _is_run_in_subprocess(dec.func)
+        return False
+
+    def _scan_node(node: ast.AST) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(_is_run_in_subprocess(d) for d in node.decorator_list):
+                return False
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
             if _is_env_expr(node.value):
                 return True
+        elif isinstance(node, ast.AugAssign) and _is_env_expr(node.target):
+            return True
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr in _ENV_MUTATING_METHODS and _is_env_expr(node.func.value):
                 return True
-    return False
+        for child in ast.iter_child_nodes(node):
+            if _scan_node(child):
+                return True
+        return False
+
+    return _scan_node(tree)
 
 
 def _make_sessionfinish_failure(exc: Any) -> dict[str, Any]:

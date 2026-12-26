@@ -438,6 +438,9 @@ impl<'a> heki_ast::raw_ast::visitor::Visitor<'a> for EnvModMutationScanner {
                 self.visit_expr(&a.value);
             }
             Stmt::AugAssign(a) => {
+                let (is_env, is_mod) = self.classify_target(&a.target);
+                self.mutates_env |= is_env;
+                self.mutates_sys_modules |= is_mod;
                 self.scan_mutation_target(&a.target);
                 self.visit_expr(&a.value);
             }
@@ -461,7 +464,14 @@ impl<'a> heki_ast::raw_ast::visitor::Visitor<'a> for EnvModMutationScanner {
             && let Expr::Attribute(attr) = &*call.func
             && matches!(
                 attr.attr.as_str(),
-                "update" | "pop" | "setdefault" | "clear" | "popitem"
+                "update"
+                    | "pop"
+                    | "setdefault"
+                    | "clear"
+                    | "popitem"
+                    | "__setitem__"
+                    | "__delitem__"
+                    | "__ior__"
             )
         {
             let (is_env, is_mod) = self.classify_target(&attr.value);
@@ -493,10 +503,6 @@ fn classify_hazard_flags(src: &str, parsed: Option<&heki_ast::ParsedModule>) -> 
         || src.contains("monkeypatch.delenv(")
         || src.contains("os.putenv(")
         || src.contains("os.unsetenv(")
-        || src.contains("os.environ.update(")
-        || src.contains("os.environ.pop(")
-        || src.contains("os.environ.setdefault(")
-        || src.contains("os.environ.clear(")
         || src.contains("tracemalloc")
         || src.contains("faulthandler")
         || src.contains("pytester")
@@ -1808,10 +1814,14 @@ def calc(x: int) -> float:
             check("import os\n@run_in_subprocess\ndef test_sub():\n    os.environ['K'] = '1'\n"),
             (false, false)
         );
-        // Direct os.environ subscript and method mutations set both flags.
+        // Direct os.environ subscript, augmented union, and method/dunder mutations set both flags.
         for src in [
             "import os\ndef test_w():\n    os.environ['K'] = '1'\n",
             "import os\ndef test_d():\n    del os.environ['K']\n",
+            "import os\ndef test_or():\n    os.environ |= {'K': '1'}\n",
+            "import os\ndef test_si():\n    os.environ.__setitem__('K', '1')\n",
+            "import os\ndef test_di():\n    os.environ.__delitem__('K')\n",
+            "import os\ndef test_ior():\n    os.environ.__ior__({'K': '1'})\n",
             "from os import environ as env\ndef test_a():\n    env['K'] = '1'\n",
             "import os as o\ndef test_m():\n    o.environ.pop('K', None)\n",
         ] {
@@ -1821,6 +1831,8 @@ def calc(x: int) -> float:
         for src in [
             "import sys\ndef test_w():\n    sys.modules['m'] = object()\n",
             "import sys\ndef test_d():\n    del sys.modules['m']\n",
+            "import sys\ndef test_or():\n    sys.modules |= {'m': object()}\n",
+            "import sys\ndef test_di():\n    sys.modules.__delitem__('m')\n",
             "import sys\ndef test_p():\n    sys.modules.pop('m', None)\n",
             "from sys import modules as mods\ndef test_a():\n    mods.setdefault('m', object())\n",
         ] {
