@@ -306,7 +306,13 @@ fn dist_info_fingerprint_restarts_warm_daemon_when_changed() {
     let py = std::env::var("RYJIN_TEST_PYTHON")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "python3".to_string());
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "python".to_string()
+            } else {
+                "python3".to_string()
+            }
+        });
     let repo = TempRepo::new("dist_fp_daemon");
     repo.write("test_ok.py", "def test_ok():\n    assert True\n");
 
