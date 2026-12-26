@@ -63,10 +63,10 @@ Each bar in the chart above splits total wall-clock time into two segments:
 
 This highlights Amdahl's law across different test workloads. On matrix and CLI suites
 (`packaging`, `click`), runner and coverage overhead accounts for **91–95%** of `pytest`'s total
-wall-clock time. On `fastapi/fastapi`, **94.7%** of `ryjin`'s warm runtime (`6.02s` of `6.36s`)
-is spent inside FastAPI, Pydantic V2, Starlette ASGI, and Trio test bodies themselves — yet
-`ryjin` cuts the runner and coverage overhead from `6.13s` (`sysmon`) / `8.36s` (`ctrace`) down to
-**`0.34s`** (**18.0×** / **24.6×** smaller).
+wall-clock time. On `fastapi/fastapi`, the `6.02s` no-coverage pure-execution floor accounts for
+**94.7%** of `ryjin`'s warm `--cov` runtime (`6.36s`) — FastAPI, Pydantic V2, Starlette ASGI, and
+Trio test work dominates, while `ryjin` cuts the remaining runner and coverage overhead from
+`6.13s` (`sysmon`) / `8.36s` (`ctrace`) down to **`0.34s`** (**18.0×** / **24.6×** smaller).
 
 | Suite | Pure test & fixture execution (12-worker floor) | `ryjin --cov` (warm) overhead | `ryjin --cov` (cold) overhead | `pytest --cov` (`sysmon`) overhead | `pytest --cov` (`ctrace`) overhead | Warm overhead reduction (vs `sysmon` / `ctrace`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

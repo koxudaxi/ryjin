@@ -997,9 +997,12 @@ def test_deadlock_thread(simple_val):
     );
     let elapsed = t0.elapsed();
     let exec_ms = resp["exec_ms"].as_f64().unwrap_or(f64::INFINITY);
+    let file_ms = resp["file_durations_ms"]["tests/test_to.py"]
+        .as_f64()
+        .unwrap_or(f64::INFINITY);
     assert!(
-        exec_ms < 1500.0 && elapsed < Duration::from_secs(10),
-        "thread timeout did not interrupt blocking calls quickly: exec_ms={exec_ms} elapsed={elapsed:?} resp={resp}"
+        file_ms < 1500.0 && exec_ms < 5000.0 && elapsed < Duration::from_secs(15),
+        "thread timeout did not interrupt blocking calls quickly: file_ms={file_ms} exec_ms={exec_ms} elapsed={elapsed:?} resp={resp}"
     );
     assert_eq!(resp["ok"].as_bool(), Some(true), "{resp}");
     assert_eq!(resp["passed"].as_u64(), Some(1), "{resp}");
