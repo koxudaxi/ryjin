@@ -377,4 +377,22 @@ fn parse_run_args_handles_diff_cov_and_durations() {
     assert!(pytest_args.contains(&"--durations=3".to_string()));
     assert!(pytest_args.contains(&"--durations-min=0".to_string()));
     assert!(!pytest_args.iter().any(|a| a.starts_with("--diff-cov")));
+
+    let RunMode::Passthrough {
+        pytest_args: ref_args,
+        ..
+    } = parse_run_args(&s(&["--pdb", "--diff-cov", "origin/main", "tests/"])).unwrap()
+    else {
+        panic!("expected passthrough");
+    };
+    assert_eq!(ref_args, s(&["--pdb", "tests/"]));
+
+    let RunMode::Passthrough {
+        pytest_args: file_args,
+        ..
+    } = parse_run_args(&s(&["--pdb", "--diff-cov", "tests/test_a.py"])).unwrap()
+    else {
+        panic!("expected passthrough");
+    };
+    assert_eq!(file_args, s(&["--pdb", "tests/test_a.py"]));
 }

@@ -310,7 +310,6 @@ fn is_ryjin_only_bool_flag(arg: &str) -> bool {
             | "--locals"
             | "--snapshot-update"
             | "--no-progress"
-            | "--diff-cov"
     )
 }
 
@@ -351,6 +350,23 @@ pub fn strip_ryjin_flags_for_passthrough(
         if let Some(v) = arg.strip_prefix("--python=") {
             python = Some(PathBuf::from(v));
             i += 1;
+            continue;
+        }
+        if arg == "--diff-cov" {
+            i += 1;
+            if i < raw.len() && !raw[i].starts_with('-') {
+                let cand = &raw[i];
+                let exists_at_root = root_override
+                    .as_ref()
+                    .is_some_and(|r| r.join(cand).exists());
+                let is_path_like = exists_at_root
+                    || std::path::Path::new(cand).exists()
+                    || cand.ends_with(".py")
+                    || cand.contains("::");
+                if !is_path_like {
+                    i += 1;
+                }
+            }
             continue;
         }
         if is_ryjin_only_bool_flag(arg) {
