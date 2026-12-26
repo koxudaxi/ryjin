@@ -302,6 +302,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             changed_files: &changed_files,
             affected_active,
             force_full_suite,
+            allow_green_hash_record: can_record_green,
             t_wall,
         })? {
         workspace_mode = true;
@@ -422,6 +423,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cfg,
             targets: &targets,
             extra_ignores: &[],
+            cov_sources: &cfg.cov_sources,
             effective_backend,
             effective_inline_snapshot: effective_inline_snapshot.as_deref(),
             eff_maxfail,

@@ -49,6 +49,7 @@ pub struct WorkspaceExecParams<'a> {
     pub changed_files: &'a [PathBuf],
     pub affected_active: bool,
     pub force_full_suite: bool,
+    pub allow_green_hash_record: bool,
     pub t_wall: Instant,
 }
 
@@ -188,7 +189,7 @@ fn collect_candidate_dirs(root: &Path, dir: &Path, max_depth: usize, out: &mut V
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -247,7 +248,7 @@ pub fn discover_uv_workspace(root: &Path) -> Result<Option<Vec<WorkspaceMember>>
     let inc_set = compile_glob_set(&member_pats)?;
     let exc_set = compile_glob_set(&exclude_pats)?;
     let mut dirs = Vec::new();
-    collect_candidate_dirs(root, root, 6, &mut dirs);
+    collect_candidate_dirs(root, root, 64, &mut dirs);
     dirs.sort();
     dirs.dedup();
 
@@ -274,7 +275,7 @@ pub fn discover_uv_workspace(root: &Path) -> Result<Option<Vec<WorkspaceMember>>
     }
     members.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let descendant_rels: Vec<String> = members.iter().map(|m| m.rel_path.clone()).collect();
-    if root_has_own_tests(root, root, 6, &descendant_rels, &exc_set) {
+    if root_has_own_tests(root, root, 64, &descendant_rels, &exc_set) {
         let (name, deps) = parse_member_metadata(root);
         members.insert(
             0,
@@ -306,7 +307,8 @@ fn root_has_own_tests(
     for entry in rd.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        let ft = entry.file_type();
+        if ft.as_ref().is_ok_and(|t| t.is_dir()) {
             if WORKSPACE_SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
@@ -373,7 +375,17 @@ pub fn route_paths_to_members(
         return (0..members.len()).map(|i| (i, Vec::new())).collect();
     }
     let root_idx = members.iter().position(|m| m.rel_path == ".");
-    let mut routed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut routed: BTreeMap<usize, Option<Vec<String>>> = BTreeMap::new();
+    let add_target =
+        |map: &mut BTreeMap<usize, Option<Vec<String>>>, idx: usize, target: String| match map
+            .get_mut(&idx)
+        {
+            Some(None) => {}
+            Some(Some(v)) => v.push(target),
+            None => {
+                map.insert(idx, Some(vec![target]));
+            }
+        };
     for raw in paths {
         let (path_part, node_suffix) = match raw.split_once("::") {
             Some((a, b)) => (a, Some(b)),
@@ -382,7 +394,7 @@ pub fn route_paths_to_members(
         let norm = normalize_target_against_root(ws_root, path_part);
         if norm.is_empty() || norm == "." {
             for idx in 0..members.len() {
-                routed.entry(idx).or_default();
+                routed.insert(idx, None);
             }
             continue;
         }
@@ -392,17 +404,17 @@ pub fn route_paths_to_members(
                 continue;
             }
             if norm == m.rel_path {
-                routed.entry(idx).or_default();
+                routed.insert(idx, None);
                 matched_descendant = true;
             } else if let Some(rest) = norm.strip_prefix(&format!("{}/", m.rel_path)) {
                 let target = match node_suffix {
                     Some(suf) => format!("{rest}::{suf}"),
                     None => rest.to_string(),
                 };
-                routed.entry(idx).or_default().push(target);
+                add_target(&mut routed, idx, target);
                 matched_descendant = true;
             } else if m.rel_path.starts_with(&format!("{norm}/")) {
-                routed.entry(idx).or_default();
+                routed.insert(idx, None);
                 matched_descendant = true;
             }
         }
@@ -414,10 +426,13 @@ pub fn route_paths_to_members(
                 Some(suf) => format!("{norm}::{suf}"),
                 None => norm,
             };
-            routed.entry(ridx).or_default().push(target);
+            add_target(&mut routed, ridx, target);
         }
     }
-    routed.into_iter().collect()
+    routed
+        .into_iter()
+        .map(|(idx, targets)| (idx, targets.unwrap_or_default()))
+        .collect()
 }
 
 pub fn expand_reverse_dependents(
@@ -643,6 +658,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         changed_files,
         affected_active,
         force_full_suite,
+        allow_green_hash_record,
         t_wall,
     } = *params;
 
@@ -774,9 +790,8 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                     Vec::new()
                 };
                 if is_seed && targets.is_empty() {
-                    if seed_record.get(&idx).copied().unwrap_or(false)
-                        && !cfg.expect_red
-                        && eff_maxfail.is_none()
+                    if allow_green_hash_record
+                        && seed_record.get(&idx).copied().unwrap_or(false)
                         && let Some(hs) = seed_hashes.remove(&idx)
                         && !hs.is_empty()
                     {
@@ -789,10 +804,9 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                     targets,
                     pending_green: seed_hashes.remove(&idx).unwrap_or_default(),
                     graph_ms: total_graph_ms,
-                    can_record_member_green: is_seed
-                        && seed_record.get(&idx).copied().unwrap_or(false)
-                        && !cfg.expect_red
-                        && eff_maxfail.is_none(),
+                    can_record_member_green: allow_green_hash_record
+                        && is_seed
+                        && seed_record.get(&idx).copied().unwrap_or(false),
                 });
             }
         }
@@ -878,6 +892,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             cfg,
             targets: &item.targets,
             extra_ignores: &m.extra_ignores,
+            cov_sources: &[],
             effective_backend,
             effective_inline_snapshot,
             eff_maxfail: rem_maxfail,
@@ -893,6 +908,8 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         let SuiteRunOutcome::Executed { resp: part, .. } = outcome else {
             continue;
         };
+        let m_dyn = runner::extract_dyn_reach(&part);
+        crate::coverage::merge_and_save_dyn_reach(&m.root, &m_dyn);
         if let Some(b) = part["backend_used"].as_str() {
             backends_seen.insert(b.to_string());
         }
@@ -983,6 +1000,22 @@ mod tests {
                 (1, vec!["tests/test_a.py".to_string()]),
             ]
         );
+        for mixed in [
+            vec![
+                "packages/alpha".to_string(),
+                "packages/alpha/tests/test_a.py".to_string(),
+            ],
+            vec![
+                "packages/alpha/tests/test_a.py".to_string(),
+                "packages/alpha".to_string(),
+            ],
+        ] {
+            assert_eq!(
+                route_paths_to_members(ws_root, &members, &mixed),
+                vec![(1, Vec::new())],
+                "full-member selection must override narrower target: {mixed:?}"
+            );
+        }
         let seeds: BTreeSet<usize> = [1].into_iter().collect();
         let all = expand_reverse_dependents(&members, &seeds);
         assert_eq!(all, [1, 2].into_iter().collect());
