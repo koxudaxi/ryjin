@@ -227,6 +227,7 @@ import contextvars
 import pytest
 
 VAR = contextvars.ContextVar("ryjin_test_var", default="clean")
+FIX_VAR = contextvars.ContextVar("ryjin_fix_var", default="unset")
 LEAKED_CANCELLED = []
 
 @pytest.fixture(scope="session", autouse=True)
@@ -235,7 +236,10 @@ def pure_sess():
 
 @pytest.fixture(scope="function")
 def helper(tmp_path):
-    return str(tmp_path.name)
+    FIX_VAR.set("from_fixture")
+    p = tmp_path / "f.txt"
+    p.write_text("ok")
+    return str(p.name)
 
 async def _bg_task():
     try:
@@ -251,6 +255,7 @@ async def _bg_task():
 @pytest.mark.anyio
 async def test_anyio_first(helper, anyio_backend):
     assert VAR.get() == "clean"
+    assert FIX_VAR.get() == "from_fixture"
     VAR.set("dirty")
     if anyio_backend == "asyncio":
         loop = asyncio.get_running_loop()
@@ -263,6 +268,7 @@ async def test_anyio_first(helper, anyio_backend):
 @pytest.mark.anyio
 async def test_anyio_second(helper, anyio_backend):
     assert VAR.get() == "clean"
+    assert FIX_VAR.get() == "from_fixture"
     if anyio_backend == "asyncio":
         loop = asyncio.get_running_loop()
         assert loop.get_debug() is False

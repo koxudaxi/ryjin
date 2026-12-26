@@ -3185,8 +3185,17 @@ def _run_direct_item(
         if uses_tmp_path:
             created_tmp = cfg._tmp_path_factory.mktemp(sanitized_prefix, numbered=True)
             env_vals["tmp_path"] = created_tmp
+        item_ctx = None
+        _ctxvars = None
+        if is_async_fn:
+            import contextvars as _ctxvars_mod
+            _ctxvars = _ctxvars_mod
+            item_ctx = _ctxvars.Context()
         for fx_name, fx_fn, fx_deps in topo_steps:
-            env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
+            if item_ctx is not None:
+                env_vals[fx_name] = item_ctx.run(fx_fn, *(env_vals[d] for d in fx_deps))
+            else:
+                env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
         in_setup = False
         t_call0 = time.perf_counter()
         if record_phase_fn is not None:
@@ -3194,11 +3203,11 @@ def _run_direct_item(
         call_kwargs = {a: env_vals[a] for a in item_argnames}
         target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
         if is_async_fn:
-            import contextvars as _ctxvars
+            assert _ctxvars is not None and item_ctx is not None
             if is_pytest_asyncio_coro:
                 with asyncio.Runner() as local_runner:
                     try:
-                        local_runner.run(target_fn(**call_kwargs), context=_ctxvars.Context())
+                        local_runner.run(target_fn(**call_kwargs), context=item_ctx)
                     finally:
                         _drain_runner_pending_tasks(local_runner, _ctxvars)
             else:
@@ -3217,7 +3226,7 @@ def _run_direct_item(
                     runner.__enter__()
                     async_runner_box[0] = runner
                 try:
-                    runner.run(target_fn(**call_kwargs), context=_ctxvars.Context())
+                    runner.run(target_fn(**call_kwargs), context=item_ctx)
                 finally:
                     _drain_runner_pending_tasks(runner, _ctxvars)
                     loop = runner.get_loop()
@@ -3453,6 +3462,7 @@ def _build_session_and_plan(
             outer_lo: int = 0,
             outer_hi: int = 0,
             slice_cases: int = 0,
+            axes_names: tuple[tuple[str, ...], ...] = (),
             **kw: Any,
         ) -> None:
             super().__init__(name, parent=parent, **kw)
@@ -3464,6 +3474,7 @@ def _build_session_and_plan(
             self.outer_lo = outer_lo
             self.outer_hi = outer_hi
             self.slice_cases = slice_cases
+            self.axes_names = axes_names
 
         def runtest(self) -> None:
             pass
@@ -3674,7 +3685,7 @@ def _build_session_and_plan(
                 or hasattr(funcobj, "is_hypothesis_test")
             ):
                 return orig_genfunctions(self, name, funcobj)
-            if fn_marks & {"skip", "skipif", "xfail", "timeout", "usefixtures", "filterwarnings", "flaky"}:
+            if fn_marks & {"skip", "skipif", "xfail", "timeout", "usefixtures", "filterwarnings", "flaky", "xdist_group"}:
                 return orig_genfunctions(self, name, funcobj)
 
             cls_obj = None
@@ -3701,7 +3712,13 @@ def _build_session_and_plan(
             seen_args: set[str] = set()
             bail_out = False
             for pm in p_marks:
-                if pm.kwargs.get("indirect") or pm.kwargs.get("scope") or len(pm.args) < 2:
+                if (
+                    pm.kwargs.get("indirect")
+                    or pm.kwargs.get("scope")
+                    or pm.kwargs.get("ids") is not None
+                    or len(pm.args) < 2
+                    or len(pm.args) >= 3
+                ):
                     bail_out = True
                     break
                 raw_an, raw_av = pm.args[0], pm.args[1]
@@ -3727,9 +3744,13 @@ def _build_session_and_plan(
                     clean_vals = []
                     for v in av_list:
                         if isinstance(v, ParameterSet):
-                            if v.marks:
+                            if v.marks or v.id is not None:
                                 pm_names = {mk.name for mk in v.marks if hasattr(mk, "name")}
-                                if m_ast is not None and _eval_kleene_mark(m_ast, fn_marks | pm_names, allow_unknown=False) is False:
+                                if (
+                                    v.id is None
+                                    and m_ast is not None
+                                    and _eval_kleene_mark(m_ast, fn_marks | pm_names, allow_unknown=False) is False
+                                ):
                                     continue
                                 bail_out = True
                                 break
@@ -3791,6 +3812,7 @@ def _build_session_and_plan(
                         outer_lo=o_lo,
                         outer_hi=o_hi,
                         slice_cases=(o_hi - o_lo) * inner_prod,
+                        axes_names=tuple(axes_names),
                     )
                 )
             return iter(groups)
@@ -4432,9 +4454,40 @@ def _run_symbolic_group(
         if eff_rel and eff_rel in prev_lastfailed_set:
             cleared_out.add(eff_rel)
 
-    def _clear_label(label: str) -> None:
+    def _format_label(axis_vals: tuple[Any, ...]) -> str:
+        from _pytest.python import IdMaker
+        an_groups = getattr(vc, "axes_names", ()) or ()
+        vc_cfg = getattr(vc, "config", None)
+        vc_nodeid = getattr(vc, "nodeid", None)
+        im_params = inspect.signature(IdMaker).parameters
+        parts: list[str] = []
+        for idx_a, raw_val in enumerate(axis_vals):
+            sub_names = an_groups[idx_a] if idx_a < len(an_groups) else ()
+            axis_list = axes[idx_a] if idx_a < len(axes) else ()
+            val_idx = next((i for i, item in enumerate(axis_list) if item is raw_val), 0)
+            im_kwargs: dict[str, Any] = {
+                "argnames": sub_names or ("arg",),
+                "parametersets": [],
+                "idfn": None,
+                "ids": None,
+                "config": vc_cfg,
+                "nodeid": vc_nodeid,
+            }
+            if "func_name" in im_params:
+                im_kwargs["func_name"] = fn.__name__
+            im = IdMaker(**im_kwargs)
+            if am[idx_a]:
+                for idx_s, sv in enumerate(raw_val):
+                    an = sub_names[idx_s] if idx_s < len(sub_names) else f"arg{idx_s}"
+                    parts.append(str(im._idval(sv, an, val_idx)))
+            else:
+                an = sub_names[0] if sub_names else "arg"
+                parts.append(str(im._idval(raw_val, an, val_idx)))
+        return "-".join(parts)
+
+    def _clear_label(axis_vals: tuple[Any, ...]) -> None:
         if prev_lastfailed_set is not None and cleared_out is not None:
-            nid = f"{vc.parent.nodeid}::{fn.__name__}[{label}]"
+            nid = f"{vc.parent.nodeid}::{fn.__name__}[{_format_label(axis_vals)}]"
             if nid in prev_lastfailed_set:
                 cleared_out.add(nid)
 
@@ -4442,7 +4495,7 @@ def _run_symbolic_group(
         if item_hit_project is not None:
             item_hit_project[0] = False
 
-    def rec_fail(label: str, exc: BaseException, stage: str = "call") -> None:
+    def rec_fail(axis_vals: tuple[Any, ...], exc: BaseException, stage: str = "call") -> None:
         nonlocal aborted
         tb = exc.__traceback__
         if llm and not llm_full_tb and root_real:
@@ -4451,7 +4504,7 @@ def _run_symbolic_group(
             longrepr = "".join(traceback.format_exception(type(exc), exc, tb))
         hit_proj = bool((item_hit_project and item_hit_project[0]) or (root_real and _tb_hits_project_code(tb, root_real)))
         entry: dict[str, Any] = {
-            "node_id": f"{vc.parent.nodeid}::{fn.__name__}[{label}]",
+            "node_id": f"{vc.parent.nodeid}::{fn.__name__}[{_format_label(axis_vals)}]",
             "duration_ms": 0.0,
             "stage": stage,
             "exc_type": type(exc).__name__,
@@ -4477,17 +4530,17 @@ def _run_symbolic_group(
                     fn(v0)
                     passed += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except Skipped:
                     skipped += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except XFailed:
                     xfailed += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except BaseException as exc:
-                    rec_fail(repr(v0), exc)
+                    rec_fail((v0,), exc)
                 finally:
                     if t_call is not None:
                         t_call()
@@ -4504,17 +4557,17 @@ def _run_symbolic_group(
                     fn(*v0)
                     passed += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except Skipped:
                     skipped += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except XFailed:
                     xfailed += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except BaseException as exc:
-                    rec_fail(repr(v0), exc)
+                    rec_fail((v0,), exc)
                 finally:
                     if t_call is not None:
                         t_call()
@@ -4531,17 +4584,17 @@ def _run_symbolic_group(
                     fn(c_cls(), v0)
                     passed += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except Skipped:
                     skipped += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except XFailed:
                     xfailed += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except BaseException as exc:
-                    rec_fail(repr(v0), exc)
+                    rec_fail((v0,), exc)
                 finally:
                     if t_call is not None:
                         t_call()
@@ -4558,17 +4611,17 @@ def _run_symbolic_group(
                     fn(c_cls(), *v0)
                     passed += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except Skipped:
                     skipped += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except XFailed:
                     xfailed += 1
                     if track_cleared:
-                        _clear_label(repr(v0))
+                        _clear_label((v0,))
                 except BaseException as exc:
-                    rec_fail(repr(v0), exc)
+                    rec_fail((v0,), exc)
                 finally:
                     if t_call is not None:
                         t_call()
@@ -4592,17 +4645,17 @@ def _run_symbolic_group(
                         fn(v0, v1)
                         passed += 1
                         if track_cleared:
-                            _clear_label(f"{v0!r}-{v1!r}")
+                            _clear_label((v0, v1))
                     except Skipped:
                         skipped += 1
                         if track_cleared:
-                            _clear_label(f"{v0!r}-{v1!r}")
+                            _clear_label((v0, v1))
                     except XFailed:
                         xfailed += 1
                         if track_cleared:
-                            _clear_label(f"{v0!r}-{v1!r}")
+                            _clear_label((v0, v1))
                     except BaseException as exc:
-                        rec_fail(f"{v0!r}-{v1!r}", exc)
+                        rec_fail((v0, v1), exc)
                     finally:
                         if t_call is not None:
                             t_call()
@@ -4623,17 +4676,17 @@ def _run_symbolic_group(
                         fn(c_cls(), v0, v1)
                         passed += 1
                         if track_cleared:
-                            _clear_label(f"{v0!r}-{v1!r}")
+                            _clear_label((v0, v1))
                     except Skipped:
                         skipped += 1
                         if track_cleared:
-                            _clear_label(f"{v0!r}-{v1!r}")
+                            _clear_label((v0, v1))
                     except XFailed:
                         xfailed += 1
                         if track_cleared:
-                            _clear_label(f"{v0!r}-{v1!r}")
+                            _clear_label((v0, v1))
                     except BaseException as exc:
-                        rec_fail(f"{v0!r}-{v1!r}", exc)
+                        rec_fail((v0, v1), exc)
                     finally:
                         if t_call is not None:
                             t_call()
@@ -4659,17 +4712,17 @@ def _run_symbolic_group(
                             fn(*args)
                         passed += 1
                         if track_cleared:
-                            _clear_label(repr(args))
+                            _clear_label((v0, v1))
                     except Skipped:
                         skipped += 1
                         if track_cleared:
-                            _clear_label(repr(args))
+                            _clear_label((v0, v1))
                     except XFailed:
                         xfailed += 1
                         if track_cleared:
-                            _clear_label(repr(args))
+                            _clear_label((v0, v1))
                     except BaseException as exc:
-                        rec_fail(repr(args), exc)
+                        rec_fail((v0, v1), exc)
                     finally:
                         if t_call is not None:
                             t_call()
@@ -4703,17 +4756,17 @@ def _run_symbolic_group(
                         fn(**kw)
                 passed += 1
                 if track_cleared:
-                    _clear_label(repr(flat))
+                    _clear_label(prod)
             except Skipped:
                 skipped += 1
                 if track_cleared:
-                    _clear_label(repr(flat))
+                    _clear_label(prod)
             except XFailed:
                 xfailed += 1
                 if track_cleared:
-                    _clear_label(repr(flat))
+                    _clear_label(prod)
             except BaseException as exc:
-                rec_fail(repr(flat), exc)
+                rec_fail(prod, exc)
             finally:
                 if t_call is not None:
                     t_call()
@@ -4782,6 +4835,7 @@ def _execute_shard_in_current_subinterp(
     direct_plans = plan.get("direct_plans") or [None] * len(all_items)
     eff_maxfail = max(0, int(maxfail_limit if maxfail_limit is not None else plan.get("eff_maxfail", 0)))
     maxfail_reached = False
+    local_reported_failures = 0
     prev_lf_set: set[str] = set(prev_lastfailed) if prev_lastfailed else set()
     cleared_lastfailed: set[str] = set()
     last_item_box: list[Any] = [None]
@@ -4901,13 +4955,13 @@ def _execute_shard_in_current_subinterp(
                 maxfail_reached = True
                 return True
             return False
-        if len(failures) >= eff_maxfail:
+        if len(failures) >= eff_maxfail or local_reported_failures >= eff_maxfail:
             maxfail_reached = True
             return True
         return False
 
     def _record_final_failure(delta: int) -> bool:
-        nonlocal maxfail_reached
+        nonlocal maxfail_reached, local_reported_failures
         if delta <= 0 or eff_maxfail <= 0:
             return False
         if abort_mv is not None and fail_q is not None:
@@ -4925,7 +4979,8 @@ def _execute_shard_in_current_subinterp(
             if shared_report_fail(int(delta)):
                 maxfail_reached = True
             return maxfail_reached
-        if len(failures) >= eff_maxfail:
+        local_reported_failures += int(delta)
+        if len(failures) >= eff_maxfail or local_reported_failures >= eff_maxfail:
             maxfail_reached = True
         return maxfail_reached
 
