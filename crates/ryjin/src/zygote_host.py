@@ -971,7 +971,7 @@ class _ScopedCoverageController:
         self.root_key = _canonical_fs_key(self.root_real)
         self.prefix = self.root_key if self.root_key.endswith(os.sep) else self.root_key + os.sep
         self.cov_sources = list(cov_sources or ())
-        self._compiled_cov_paths = _compile_cov_path_aliases(root_real, cov_paths)
+        self._compiled_cov_paths = _compile_cov_path_aliases(self.root_real, cov_paths)
         self.enable_cov = bool(enable_cov)
         self.cov_branch = bool(enable_cov and cov_branch)
         self.track_dyn_reach = bool(track_dyn_reach)
@@ -11450,7 +11450,7 @@ gc.freeze = lambda: None
 sys.path[:] = list(_ryjin_sys_path)
 import zygote_host as _zh
 
-_RYJIN_ROOT = pathlib.Path(_zh._strip_win_verbatim_path(str(pathlib.Path(_ryjin_root_str).resolve())))
+_RYJIN_ROOT = pathlib.Path(_ryjin_root_str).resolve()
 _cext_err = None
 if int(_ryjin_wid) == 0:
     for _m in _ryjin_preloaded_cexts:
@@ -13094,7 +13094,7 @@ def _execute_plan_spawned(
 def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> None:
     wid = int(wid_str)
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    root = Path(_strip_win_verbatim_path(str(Path(spec["root"]).resolve())))
+    root = Path(spec["root"]).resolve()
     if "env_baseline" in spec:
         _ENV_OVERLAY_MGR.seed_baseline(spec["env_baseline"], spec.get("env_last_overlay"))
     _, _env_overlay = _ENV_OVERLAY_MGR.apply_for_root(
@@ -16332,7 +16332,7 @@ def _serve_loop(
 
 def serve_daemon(sock_path: str, root_dir: str) -> None:
     t_boot0 = time.perf_counter()
-    root = Path(_strip_win_verbatim_path(str(Path(root_dir).resolve())))
+    root = Path(root_dir).resolve()
     if os.path.exists(sock_path):
         os.unlink(sock_path)
 
@@ -16347,7 +16347,7 @@ def serve_daemon(sock_path: str, root_dir: str) -> None:
 
 def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
     t_boot0 = time.perf_counter()
-    root = Path(_strip_win_verbatim_path(str(Path(root_dir).resolve())))
+    root = Path(root_dir).resolve()
     token = os.environ.pop("RYJIN_RPC_TOKEN")
 
     manifest = _prewarm_deps_only(root)
@@ -16373,7 +16373,7 @@ def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
 def run_cold_cli(root_dir: str, resp_path: str) -> None:
     t0 = time.perf_counter()
     orig_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
-    root = Path(_strip_win_verbatim_path(str(Path(root_dir).resolve())))
+    root = Path(root_dir).resolve()
     req = json.loads(sys.stdin.read())
     cold_sz_mgr: Any = None
     try:
@@ -17213,7 +17213,7 @@ class DapDebugServer:
 
 
 def run_dap_cli(addr: str, root_dir: str) -> None:
-    root = Path(_strip_win_verbatim_path(str(Path(root_dir).resolve())))
+    root = Path(root_dir).resolve()
     req_cfg = json.loads(os.environ.get("RYJIN_DAP_REQUEST", "{}"))
     if ":" in addr:
         host, port_s = addr.rsplit(":", 1)

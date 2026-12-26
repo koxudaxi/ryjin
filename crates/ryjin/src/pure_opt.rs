@@ -1074,15 +1074,11 @@ pub fn audit_and_prune_test_files_scoped(
         }
     }
 
-    let io_lanes = if has_explicit_node_ids {
-        crate::io_lanes::classify_surviving_test_files(root, targets, &existing_file_flags)
-    } else {
-        crate::io_lanes::classify_surviving_test_files(
-            root,
-            &surviving_test_files,
-            &existing_file_flags,
-        )
-    };
+    let io_lanes = crate::io_lanes::classify_surviving_test_files(
+        root,
+        &surviving_test_files,
+        &existing_file_flags,
+    );
 
     if has_explicit_node_ids {
         return PruneAuditSummary {

@@ -771,21 +771,6 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                 req.get("dont_write_bytecode", False) or os.environ.get("PYTHONDONTWRITEBYTECODE")
             )
 
-        warnings.filters[:] = list(_STARTUP_WARNING_FILTERS)
-        warnings._filters_mutated()
-        wopts: list[str] = []
-        if not ignore_env:
-            pw_env = os.environ.get("PYTHONWARNINGS", "")
-            if pw_env:
-                wopts.extend(p for p in pw_env.split(",") if p)
-        for wopt in req.get("warnopts") or ():
-            ws = str(wopt)
-            if ws:
-                wopts.append(ws)
-        sys.warnoptions[:] = wopts
-        if wopts:
-            warnings._processoptions(wopts)
-
         clean_sys_path: list[str] = []
         drop_paths = {_SELF_DIR_REAL, *_SERVER_INJECTED_SYS_PATH}
         for entry in sys.path:
@@ -812,6 +797,21 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                         continue
                     if abs_e not in sys.path:
                         sys.path.insert(0, abs_e)
+
+        warnings.filters[:] = list(_STARTUP_WARNING_FILTERS)
+        warnings._filters_mutated()
+        wopts: list[str] = []
+        if not ignore_env:
+            pw_env = os.environ.get("PYTHONWARNINGS", "")
+            if pw_env:
+                wopts.extend(p for p in pw_env.split(",") if p)
+        for wopt in req.get("warnopts") or ():
+            ws = str(wopt)
+            if ws:
+                wopts.append(ws)
+        sys.warnoptions[:] = wopts
+        if wopts:
+            warnings._processoptions(wopts)
 
         # Rebind stdio to fresh wrappers preserving interpreter defaults unless PYTHONIOENCODING overrides.
         unbuf = bool(req.get("unbuffered", False))
@@ -859,10 +859,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
         else:
             sys.argv = [target, *extra_args]
 
-        if not isolated and not ignore_env and (
-            _split_layer(str(req.get("layer") or ""))[0] in ("deps", "deps_hs0")
-            or req.get("has_external_pythonpath")
-        ):
+        if not isolated and not ignore_env:
             import importlib.machinery as _machinery
             import site as _site
 
@@ -1572,7 +1569,7 @@ def _parse_python_command(
     unbuffered = False
     dont_write_bytecode = False
     warnopts: list[str] = []
-    eff_cwd = os.fspath(cwd) if cwd is not None else os.getcwd()
+    eff_cwd = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
@@ -1721,7 +1718,7 @@ class _ZygotePopen(_ORIG_POPEN):
                 if parsed is not None and not isolated and not ignore_env:
                     pp = eff_env.get("PYTHONPATH", "")
                     if pp:
-                        eff_cwd = os.fspath(cwd) if cwd is not None else os.getcwd()
+                        eff_cwd = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
                         root_r = os.path.realpath(str(cfg.get("root") or ""))
                         boot_dir = (
                             os.path.realpath(eff_env.get("RYJIN_COV_BOOT_DIR", ""))
@@ -1824,7 +1821,7 @@ class _ZygotePopen(_ORIG_POPEN):
                 "mode": mode,
                 "target": target,
                 "args": extra_args,
-                "cwd": os.fspath(cwd) if cwd is not None else os.getcwd(),
+                "cwd": os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd(),
                 "root_dir": str(cfg.get("root") or ""),
                 "env": eff_env,
                 "layer": layer,

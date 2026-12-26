@@ -558,7 +558,7 @@ impl<'a> Analyzer<'a> {
             (uf0.to_vec(), Vec::new(), Slots::default(), Vec::new());
         let mut sc = ScopeScanner(ctx.0, ctx.1, al.clone(), None, 0);
         for stmt in stmts {
-            if !is_cls
+            if !is_cf
                 && let Stmt::Assign(a) = stmt
                 && a.targets.iter().any(|t| sym_of(t) == Some("pytestmark"))
             {

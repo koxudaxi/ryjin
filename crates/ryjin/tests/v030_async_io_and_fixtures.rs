@@ -1132,14 +1132,19 @@ import os, subprocess, sys
 from pathlib import Path
 
 def test_hashseed_zero_matches_cpython_on_fork_server():
+    from ryjin._subproc_zygote import _ORIG_POPEN
+
     env = {**os.environ, "PYTHONHASHSEED": "0"}
-    ref = subprocess.run(
+    ref_p = _ORIG_POPEN(
         [sys.executable, "-c", "print(hash('ryjin_det_check'))"],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         env=env,
-        check=True,
     )
+    ref_out, ref_err = ref_p.communicate()
+    assert ref_p.returncode == 0, ref_err
+    assert getattr(ref_p, "_zygote_mode", False) is False
     p = subprocess.Popen(
         [sys.executable, "-c", "print(hash('ryjin_det_check'))"],
         stdout=subprocess.PIPE,
@@ -1150,7 +1155,7 @@ def test_hashseed_zero_matches_cpython_on_fork_server():
     out, err = p.communicate()
     assert p.returncode == 0, err
     assert getattr(p, "_zygote_mode", False) is True, "expected deps_hs0 fork-server hit"
-    assert out == ref.stdout
+    assert out == ref_out
 
     p2 = subprocess.Popen(
         [sys.executable, "-c", "print(hash('ryjin_det_check'))"],
@@ -1162,7 +1167,7 @@ def test_hashseed_zero_matches_cpython_on_fork_server():
     out2, err2 = p2.communicate()
     assert p2.returncode == 0, err2
     assert getattr(p2, "_zygote_mode", False) is True
-    assert out2 == ref.stdout
+    assert out2 == ref_out
 
 def test_pythonwarnings_and_dash_w_on_fork_server():
     code = "import warnings; warnings.warn('boom', UserWarning)"
@@ -1619,6 +1624,20 @@ def test_unhandled_sigint_preserves_negative_signal_returncode():
     p.communicate()
     assert getattr(p, "_zygote_mode", False) is True
     assert p.returncode == -signal.SIGINT
+
+def test_bytes_cwd_on_fork_server(tmp_path):
+    (tmp_path / "child_cwd.py").write_text("import os; print(os.getcwd())\n", encoding="utf-8")
+    p = subprocess.Popen(
+        [sys.executable, "child_cwd.py"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=os.fsencode(str(tmp_path)),
+    )
+    out, err = p.communicate()
+    assert p.returncode == 0, err
+    assert getattr(p, "_zygote_mode", False) is True
+    assert os.path.realpath(out.strip()) == os.path.realpath(str(tmp_path))
 "#,
     );
     let out = repo.run_ryjin(&[
@@ -1637,6 +1656,6 @@ def test_unhandled_sigint_preserves_negative_signal_returncode():
         String::from_utf8_lossy(&out.stderr)
     );
     let sum = parse_llm_summary(&String::from_utf8_lossy(&out.stdout));
-    assert_eq!(sum["passed"], 5);
+    assert_eq!(sum["passed"], 6);
     assert_eq!(sum["failed"], 0);
 }
