@@ -1040,6 +1040,26 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         };
         let mut member_cfg = cfg.clone();
         member_cfg.ignores = rebased_ignores;
+        member_cfg.deselect = cfg
+            .deselect
+            .iter()
+            .filter_map(|raw| {
+                let (p, suf) = raw
+                    .split_once("::")
+                    .map_or((raw.as_str(), None), |(a, b)| (a, Some(b)));
+                let norm = normalize_target_against_root(root, p);
+                if m.rel_path == "." {
+                    Some(raw.clone())
+                } else if let Some(rest) = norm.strip_prefix(&format!("{}/", m.rel_path)) {
+                    Some(match suf {
+                        Some(s) => format!("{rest}::{s}"),
+                        None => rest.to_string(),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
         member_cfg.probes = rebase_probes_for_member(root, &cfg.probes);
         let lf_opts = lastfailed::read_config_for_runner(
             &m.root,

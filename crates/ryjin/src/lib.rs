@@ -1,5 +1,6 @@
 pub mod affected;
 pub mod cli;
+pub mod cli_flags;
 pub mod collector;
 pub mod coverage;
 pub mod daemon;

@@ -555,6 +555,8 @@ fn scoped_coverage_and_fast_subinterp_cext_abort() {
             "2",
             "--backend",
             "subinterp",
+            "-p",
+            "no:time_machine",
             "--llm",
             "--python",
             &fb_repo.python,

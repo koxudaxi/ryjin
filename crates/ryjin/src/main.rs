@@ -202,7 +202,11 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     }
     let cfg = &cfg_eff;
 
-    let lf_opts = lastfailed::read_config_for_runner(root, &cfg.override_ini, cfg.python.as_deref());
+    let lf_opts = if let Some(ref cf) = cfg.config_file {
+        lastfailed::read_config_from_explicit_file(root, cf, &cfg.override_ini)
+    } else {
+        lastfailed::read_config_for_runner(root, &cfg.override_ini, cfg.python.as_deref())
+    };
     let eff_maxfail = cfg.maxfail.or(lf_opts.maxfail);
     let eff_lf = cfg.last_failed || lf_opts.last_failed;
     let eff_ff = cfg.failed_first || lf_opts.failed_first;
@@ -283,6 +287,8 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         && cfg.keyword.is_none()
         && cfg.markexpr.is_none()
         && cfg.ignores.is_empty()
+        && cfg.ignore_globs.is_empty()
+        && cfg.deselect.is_empty()
         && cfg.shard.is_none()
         && !cfg.snapshot_update
         && !cfg.expect_red
@@ -510,12 +516,26 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     let mut cov_fail_under_failed = false;
     let mut diff_cov_summary: Option<diff_cov::DiffCoverageSummary> = None;
     let mut diff_cov_fail_under_failed = false;
-    if cfg.cov {
-        let raw_cov = runner::extract_cov_file_lines(&resp);
-        let summary = coverage::build_coverage_summary(root, &raw_cov, &cfg.cov_sources);
+    let skip_cov_on_fail =
+        cfg.no_cov_on_fail && (failed > 0 || !snap_outcome.conflicts.is_empty() || maxfail_reached);
+    if cfg.cov && !skip_cov_on_fail {
+        let mut raw_cov = runner::extract_cov_file_lines(&resp);
+        if cfg.cov_append {
+            coverage::load_and_merge_cov_cache(root, &mut raw_cov);
+        }
+        coverage::save_cov_cache(root, &raw_cov);
+        let mut eff_cov_sources = cfg.cov_sources.clone();
+        let mut eff_cov_fail_under = cfg.cov_fail_under;
+        coverage::apply_cov_config_defaults(
+            root,
+            cfg.cov_config.as_deref(),
+            &mut eff_cov_sources,
+            &mut eff_cov_fail_under,
+        );
+        let summary = coverage::build_coverage_summary(root, &raw_cov, &eff_cov_sources);
         cov_pct_opt = Some(summary.percent);
         cov_term = coverage::emit_coverage_reports(root, &summary, &cfg.cov_reports, cfg.llm)?;
-        if let Some(threshold) = cfg.cov_fail_under
+        if let Some(threshold) = eff_cov_fail_under
             && summary.percent + f64::EPSILON < threshold
         {
             cov_fail_under_failed = true;

@@ -191,10 +191,11 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         }
     }
 
-    let audit = pure_opt::audit_and_prune_test_files_with_ignores(
+    let audit = pure_opt::audit_and_prune_test_files_with_opts(
         input.root,
         &targets,
         &all_ignores,
+        &cfg.ignore_globs,
         cfg.keyword.as_deref(),
         cfg.markexpr.as_deref(),
     );
@@ -211,12 +212,40 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         targets
     };
 
-    let dispatched_backend =
-        if input.effective_backend == "auto" && audit.requires_process_isolation {
-            "fork-heki"
+    let force_proc_isolation = audit.requires_process_isolation
+        || crate::cli_flags::plugin_requires_process_isolation(&cfg.plugins);
+    let dispatched_backend = if input.effective_backend == "auto" && force_proc_isolation {
+        "fork-heki"
+    } else {
+        input.effective_backend
+    };
+    let effective_workers = if cfg.dist.as_deref() == Some("no") {
+        1
+    } else {
+        cfg.workers
+    };
+    let resolved_basetemp = cfg.basetemp.as_ref().map(|p| {
+        let full = if p.is_absolute() {
+            p.clone()
         } else {
-            input.effective_backend
+            input.root.join(p)
         };
+        std::path::absolute(&full)
+            .unwrap_or(full)
+            .to_string_lossy()
+            .into_owned()
+    });
+    let resolved_config_file = cfg.config_file.as_ref().map(|p| {
+        let full = if p.is_absolute() {
+            p.clone()
+        } else {
+            input.root.join(p)
+        };
+        std::path::absolute(&full)
+            .unwrap_or(full)
+            .to_string_lossy()
+            .into_owned()
+    });
     let seed_val = cfg.randomly_seed.as_ref().map(|s| match s {
         RandomlySeed::Seed(v) => json!(v),
         RandomlySeed::Last => json!("last"),
@@ -230,13 +259,21 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         "targets": effective_targets,
         "keyword": cfg.keyword,
         "markexpr": cfg.markexpr,
-        "workers": cfg.workers,
+        "workers": effective_workers,
         "backend": dispatched_backend,
         "cov": cfg.cov,
         "cov_sources": input.cov_sources,
         "stream_progress": progress_enabled,
         "track_dyn_reach": input.track_dyn_reach,
         "ignores": all_ignores,
+        "ignore_globs": cfg.ignore_globs,
+        "deselect": cfg.deselect,
+        "basetemp": resolved_basetemp,
+        "config_file": resolved_config_file,
+        "disable_warnings": cfg.disable_warnings,
+        "import_mode": cfg.import_mode,
+        "dist": cfg.dist,
+        "plugins": cfg.plugins,
         "override_ini": cfg.override_ini,
         "warnings": cfg.warnings,
         "zero_assert_files": audit.zero_assert_files,

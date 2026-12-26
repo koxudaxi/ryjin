@@ -421,3 +421,94 @@ fn parse_run_args_handles_diff_cov_and_durations() {
     assert_eq!(stripped, s(&["--pdb", "tests"]));
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn parse_run_args_handles_ecosystem_flags_natively_and_rejects_invalid_values() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let RunMode::Native(cfg) = parse_run_args(&s(&[
+        "--cov-branch",
+        "--cov-config",
+        "cov.ini",
+        "--no-cov-on-fail",
+        "--cov-append",
+        "--cov-context=test",
+        "--disable-warnings",
+        "--import-mode=importlib",
+        "--ignore-glob",
+        "*_slow.py",
+        "--ignore-glob=tests/skip_*.py",
+        "--deselect",
+        "tests/test_a.py::test_skip",
+        "--deselect=tests/test_b.py::test_p[1]",
+        "--basetemp",
+        "tmp_base",
+        "-c",
+        "custom.ini",
+        "--dist=loadgroup",
+        "-p",
+        "my_plugin",
+        "-p",
+        "no:warnings",
+        "tests/",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode");
+    };
+    assert!(cfg.cov && cfg.cov_branch && cfg.no_cov_on_fail && cfg.cov_append);
+    assert_eq!(cfg.cov_config, Some(PathBuf::from("cov.ini")));
+    assert_eq!(cfg.cov_context.as_deref(), Some("test"));
+    assert!(cfg.disable_warnings);
+    assert_eq!(cfg.import_mode.as_deref(), Some("importlib"));
+    assert_eq!(cfg.ignore_globs, vec!["*_slow.py", "tests/skip_*.py"]);
+    assert_eq!(
+        cfg.deselect,
+        vec!["tests/test_a.py::test_skip", "tests/test_b.py::test_p[1]"]
+    );
+    assert_eq!(cfg.basetemp, Some(PathBuf::from("tmp_base")));
+    assert_eq!(cfg.config_file, Some(PathBuf::from("custom.ini")));
+    assert_eq!(cfg.dist.as_deref(), Some("loadgroup"));
+    assert_eq!(cfg.plugins, vec!["my_plugin", "no:warnings"]);
+
+    let RunMode::Native(cfg2) = parse_run_args(&s(&[
+        "--disable-pytest-warnings",
+        "--config-file=alt.toml",
+        "--dist",
+        "no",
+        "-pno:cacheprovider",
+        "-ccustom2.ini",
+        "--cov-config=other.ini",
+        "--cov-context",
+        "test",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode");
+    };
+    assert!(cfg2.disable_warnings);
+    assert_eq!(cfg2.config_file, Some(PathBuf::from("custom2.ini")));
+    assert_eq!(cfg2.dist.as_deref(), Some("no"));
+    assert_eq!(cfg2.plugins, vec!["no:cacheprovider"]);
+    assert_eq!(cfg2.cov_config, Some(PathBuf::from("other.ini")));
+
+    for bad in [
+        vec!["--import-mode=bogus"],
+        vec!["--dist=unknown"],
+        vec!["--cov-context=dynamic"],
+    ] {
+        assert!(
+            parse_run_args(&s(&bad)).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+
+    for pt in [
+        vec!["-p", "vscode_pytest", "tests/"],
+        vec!["-p", "sugar", "tests/"],
+        vec!["-p=pytest-clarity", "tests/"],
+        vec!["-pteamcity", "tests/"],
+    ] {
+        assert!(
+            matches!(parse_run_args(&s(&pt)).unwrap(), RunMode::Passthrough { .. }),
+            "expected passthrough for {pt:?}"
+        );
+    }
+}

@@ -36,6 +36,120 @@ struct DynReachCache {
     edges: BTreeMap<String, Vec<String>>,
 }
 
+pub fn cov_lines_cache_path(root: &Path) -> PathBuf {
+    root.join(".ryjin_cache").join("cov_lines_v1.json")
+}
+
+pub fn load_and_merge_cov_cache(root: &Path, current: &mut FxHashMap<String, Vec<u32>>) {
+    let Ok(bytes) = std::fs::read(cov_lines_cache_path(root)) else {
+        return;
+    };
+    let Ok(prev) = serde_json::from_slice::<BTreeMap<String, Vec<u32>>>(&bytes) else {
+        return;
+    };
+    for (file, lines) in prev {
+        let entry = current.entry(file).or_default();
+        let mut set: FxHashSet<u32> = entry.iter().copied().collect();
+        set.extend(lines);
+        let mut merged: Vec<u32> = set.into_iter().collect();
+        merged.sort_unstable();
+        *entry = merged;
+    }
+}
+
+pub fn save_cov_cache(root: &Path, current: &FxHashMap<String, Vec<u32>>) {
+    let mut sorted = BTreeMap::new();
+    for (k, v) in current {
+        let mut lines = v.clone();
+        lines.sort_unstable();
+        lines.dedup();
+        sorted.insert(k.clone(), lines);
+    }
+    let path = cov_lines_cache_path(root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&sorted) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+pub fn apply_cov_config_defaults(
+    root: &Path,
+    cov_config: Option<&Path>,
+    cov_sources: &mut Vec<String>,
+    cov_fail_under: &mut Option<f64>,
+) {
+    let Some(cfg_path) = cov_config else {
+        return;
+    };
+    let raw = cfg_path.to_string_lossy();
+    if raw == "/dev/null" || raw.eq_ignore_ascii_case("NUL") {
+        return;
+    }
+    let full = if cfg_path.is_absolute() {
+        cfg_path.to_path_buf()
+    } else {
+        root.join(cfg_path)
+    };
+    let Ok(txt) = std::fs::read_to_string(&full) else {
+        return;
+    };
+    if full.extension().and_then(|e| e.to_str()) == Some("toml") {
+        let Ok(doc) = toml::from_str::<toml::Value>(&txt) else {
+            return;
+        };
+        let cov_tbl = doc.get("tool").and_then(|t| t.get("coverage"));
+        if cov_sources.is_empty()
+            && let Some(src) = cov_tbl
+                .and_then(|c| c.get("run"))
+                .and_then(|r| r.get("source"))
+        {
+            if let Some(arr) = src.as_array() {
+                cov_sources.extend(
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .filter(|s| !s.trim().is_empty()),
+                );
+            } else if let Some(s) = src.as_str() {
+                cov_sources.extend(s.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+            }
+        }
+        if cov_fail_under.is_none()
+            && let Some(val) = cov_tbl
+                .and_then(|c| c.get("report"))
+                .and_then(|r| r.get("fail_under"))
+        {
+            *cov_fail_under = val.as_float().or_else(|| val.as_integer().map(|i| i as f64));
+        }
+        return;
+    }
+    let mut section = String::new();
+    for line in txt.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(h) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = h.trim().to_ascii_lowercase();
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if (section == "run" || section == "coverage:run") && key == "source" && cov_sources.is_empty() {
+                cov_sources.extend(val.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+            } else if (section == "report" || section == "coverage:report")
+                && key == "fail_under"
+                && cov_fail_under.is_none()
+                && let Ok(pct) = val.parse::<f64>()
+            {
+                *cov_fail_under = Some(pct);
+            }
+        }
+    }
+}
+
 pub fn dyn_reach_cache_path(root: &Path) -> std::path::PathBuf {
     root.join(".ryjin_cache").join("dyn_reach_v1.json")
 }

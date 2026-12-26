@@ -337,6 +337,87 @@ pub fn read_config_with_env(
     read_config_full(root, override_ini, pytest_addopts, true)
 }
 
+pub fn read_config_from_explicit_file(
+    root: &Path,
+    config_file: &Path,
+    override_ini: &[String],
+) -> LastFailedConfig {
+    let full = if config_file.is_absolute() {
+        config_file.to_path_buf()
+    } else {
+        root.join(config_file)
+    };
+    let mut cfg = LastFailedConfig::default();
+    let active = if full.file_name().and_then(|n| n.to_str()) == Some("pyproject.toml") {
+        std::fs::read_to_string(&full)
+            .ok()
+            .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
+            .and_then(|t| {
+                let pt = t.get("tool")?.get("pytest")?.as_table()?;
+                if let Some(ini) = pt.get("ini_options").and_then(toml::Value::as_table) {
+                    Some(ini.clone())
+                } else {
+                    (!pt.is_empty()).then(|| pt.clone())
+                }
+            })
+    } else if full.extension().and_then(|e| e.to_str()) == Some("toml") {
+        std::fs::read_to_string(&full)
+            .ok()
+            .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
+            .and_then(|t| t.get("pytest").and_then(toml::Value::as_table).cloned())
+    } else {
+        read_ini_section(&full, &["pytest", "tool:pytest"])
+    };
+    let cfg_str = |k| {
+        active
+            .as_ref()
+            .and_then(|t| t.get(k))
+            .and_then(|v| Some(v.as_str()?.trim().to_string()))
+    };
+    if let Some(s) = cfg_str("cache_dir").filter(|s| !s.is_empty()) {
+        cfg.cache_dir = s;
+    }
+    if let Some(s) = cfg_str("last_failed_no_failures") {
+        set_lfnf(&mut cfg, &s);
+    }
+    let env_val = std::env::var("PYTEST_ADDOPTS").ok();
+    let mut env_overrides = Vec::new();
+    let mut env_toks = Vec::new();
+    if let Some(ref env_raw) = env_val {
+        env_toks = split_addopts(env_raw);
+        let mut tmp_cfg = LastFailedConfig::default();
+        apply_addopts(&mut tmp_cfg, &env_toks, &mut env_overrides);
+    }
+    let mut ov_addopts = None;
+    for (k, v) in env_overrides
+        .iter()
+        .chain(override_ini.iter())
+        .filter_map(|o| o.split_once('='))
+    {
+        match k.trim() {
+            "cache_dir" if !v.trim().is_empty() => cfg.cache_dir = v.trim().into(),
+            "last_failed_no_failures" => set_lfnf(&mut cfg, v),
+            "addopts" => ov_addopts = Some(split_addopts(v)),
+            _ => {}
+        }
+    }
+    let file_toks = ov_addopts.or_else(|| {
+        let v = active.as_ref()?.get("addopts")?;
+        Some(match v.as_array() {
+            Some(a) => a.iter().filter_map(|x| Some(x.as_str()?.into())).collect(),
+            None => v.as_str().map(split_addopts).unwrap_or_default(),
+        })
+    });
+    let mut ignored_ov = Vec::new();
+    if let Some(t) = file_toks {
+        apply_addopts(&mut cfg, &t, &mut ignored_ov);
+    }
+    if !env_toks.is_empty() {
+        apply_addopts(&mut cfg, &env_toks, &mut ignored_ov);
+    }
+    cfg
+}
+
 pub fn read_config_for_runner(
     root: &Path,
     override_ini: &[String],

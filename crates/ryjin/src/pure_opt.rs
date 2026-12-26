@@ -505,6 +505,8 @@ fn classify_hazard_flags(src: &str, parsed: Option<&heki_ast::ParsedModule>) -> 
         || src.contains("os.unsetenv(")
         || src.contains("tracemalloc")
         || src.contains("faulthandler")
+        || src.contains("time_machine")
+        || src.contains("_time_machine")
         || src.contains("pytester")
         || src.contains("testdir");
 
@@ -634,6 +636,17 @@ pub fn audit_and_prune_test_files_with_ignores(
     keyword: Option<&str>,
     markexpr: Option<&str>,
 ) -> PruneAuditSummary {
+    audit_and_prune_test_files_with_opts(root, targets, ignores, &[], keyword, markexpr)
+}
+
+pub fn audit_and_prune_test_files_with_opts(
+    root: &Path,
+    targets: &[String],
+    ignores: &[String],
+    ignore_globs: &[String],
+    keyword: Option<&str>,
+    markexpr: Option<&str>,
+) -> PruneAuditSummary {
     let t0 = Instant::now();
     let norecurse = read_norecursedirs(root);
     let effective_mark = markexpr
@@ -677,6 +690,18 @@ pub fn audit_and_prune_test_files_with_ignores(
         .map(|ig| ig.trim_end_matches('/').replace('\\', "/"))
         .filter(|ig| !ig.is_empty())
         .collect();
+    let ignore_glob_set = {
+        let mut b = globset::GlobSetBuilder::new();
+        for g in ignore_globs {
+            if let Ok(gl) = globset::GlobBuilder::new(g.trim())
+                .literal_separator(true)
+                .build()
+            {
+                b.add(gl);
+            }
+        }
+        b.build().ok()
+    };
     let mut all_py = Vec::new();
     for sroot in search_roots {
         if sroot.is_file() {
@@ -686,6 +711,7 @@ pub fn audit_and_prune_test_files_with_ignores(
         let root_c = root.to_path_buf();
         let norec_c = norecurse.clone();
         let norm_ignores_c = norm_ignores.clone();
+        let ig_glob_c = ignore_glob_set.clone();
         let walker = WalkBuilder::new(&sroot)
             .hidden(false)
             .git_ignore(true)
@@ -705,9 +731,12 @@ pub fn audit_and_prune_test_files_with_ignores(
                     return false;
                 }
                 if !has_explicit_node_ids
-                    && norm_ignores_c
+                    && (norm_ignores_c
                         .iter()
                         .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
+                        || ig_glob_c
+                            .as_ref()
+                            .is_some_and(|gs| gs.is_match(name.as_ref()) || gs.is_match(&rel)))
                 {
                     return false;
                 }
@@ -771,14 +800,17 @@ pub fn audit_and_prune_test_files_with_ignores(
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let fname = path.file_name()?.to_str()?;
             if !has_explicit_node_ids
-                && norm_ignores
+                && (norm_ignores
                     .iter()
                     .any(|ig| rel == *ig || rel.starts_with(&format!("{ig}/")))
+                    || ignore_glob_set
+                        .as_ref()
+                        .is_some_and(|gs| gs.is_match(fname) || gs.is_match(&rel)))
             {
                 return None;
             }
-            let fname = path.file_name()?.to_str()?;
             let is_conftest = fname == "conftest.py";
             let is_test = !is_conftest
                 && crate::lastfailed::matches_pytest_python_files(&rel, fname, &py_pats);

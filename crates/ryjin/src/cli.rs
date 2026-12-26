@@ -74,6 +74,11 @@ pub struct RunConfig {
     pub cov_sources: Vec<String>,
     pub cov_reports: Vec<String>,
     pub cov_fail_under: Option<f64>,
+    pub cov_branch: bool,
+    pub cov_config: Option<PathBuf>,
+    pub no_cov_on_fail: bool,
+    pub cov_append: bool,
+    pub cov_context: Option<String>,
     pub diff_cov: Option<Option<String>>,
     pub diff_cov_positional_candidate: Option<String>,
     pub diff_cov_fail_under: Option<f64>,
@@ -109,6 +114,14 @@ pub struct RunConfig {
     pub probe_vars: Vec<String>,
     pub max_hits: usize,
     pub ignores: Vec<String>,
+    pub ignore_globs: Vec<String>,
+    pub deselect: Vec<String>,
+    pub basetemp: Option<PathBuf>,
+    pub config_file: Option<PathBuf>,
+    pub disable_warnings: bool,
+    pub import_mode: Option<String>,
+    pub dist: Option<String>,
+    pub plugins: Vec<String>,
     pub override_ini: Vec<String>,
     pub warnings: Vec<String>,
     pub benchmark_disable: bool,
@@ -134,6 +147,11 @@ impl Default for RunConfig {
             cov_sources: Vec::new(),
             cov_reports: Vec::new(),
             cov_fail_under: None,
+            cov_branch: false,
+            cov_config: None,
+            no_cov_on_fail: false,
+            cov_append: false,
+            cov_context: None,
             diff_cov: None,
             diff_cov_positional_candidate: None,
             diff_cov_fail_under: None,
@@ -169,6 +187,14 @@ impl Default for RunConfig {
             probe_vars: Vec::new(),
             max_hits: 1,
             ignores: Vec::new(),
+            ignore_globs: Vec::new(),
+            deselect: Vec::new(),
+            basetemp: None,
+            config_file: None,
+            disable_warnings: false,
+            import_mode: None,
+            dist: None,
+            plugins: Vec::new(),
             override_ini: Vec::new(),
             warnings: Vec::new(),
             benchmark_disable: false,
@@ -510,8 +536,15 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
         if arg.ends_with("_jb_pytest_runner.py") || is_passthrough_exact_flag(arg) {
             return build_passthrough_mode(raw);
         }
-        if arg == "-p" || arg.starts_with("-p=") {
-            return build_passthrough_mode(raw);
+        match crate::cli_flags::try_parse_extended_flag(arg, raw, &mut i, &mut cfg)? {
+            crate::cli_flags::ExtendedFlagResult::Matched => {
+                i += 1;
+                continue;
+            }
+            crate::cli_flags::ExtendedFlagResult::Passthrough => {
+                return build_passthrough_mode(raw);
+            }
+            crate::cli_flags::ExtendedFlagResult::NotMatched => {}
         }
 
         match arg {
@@ -569,6 +602,7 @@ pub fn parse_run_args(raw: &[String]) -> Result<RunMode> {
             "--cov" => cfg.cov = true,
             "--no-cov" => {
                 cfg.cov = false;
+                cfg.cov_branch = false;
                 cfg.cov_reports.clear();
                 cfg.cov_fail_under = None;
             }
@@ -940,6 +974,11 @@ pub fn print_run_help() {
                --reruns-delay <SEC>     Delay between test retries in seconds\n\
                --only-rerun <EXPR>      Only retry failures matching EXPR (repeatable)\n\
                --cov[=SRC]              Enable sys.monitoring coverage\n\
+               --cov-branch             Accept pytest-cov branch flag\n\
+               --cov-config <PATH>      Read coverage source/fail_under defaults from file\n\
+               --cov-append             Merge line hits with previous .ryjin_cache coverage\n\
+               --no-cov-on-fail         Skip coverage report and threshold gates on failure\n\
+               --cov-context <test>     Accept pytest-cov context mode\n\
                --cov-report <SPEC>      term | term-missing | xml[:PATH] | lcov[:PATH] | json[:PATH]\n\
                --cov-fail-under <PCT>   Fail when total coverage is below PCT\n\
                --diff-cov [REF]         Report coverage of changed executable lines (git diff)\n\
@@ -956,6 +995,7 @@ pub fn print_run_help() {
                --shard <M/N>            Run 1-indexed shard M of N (duration-weighted)\n\
                --splits <N> --group <M> pytest-split compatible alias for --shard M/N\n\
                --randomly-seed <SEED>   Deterministic shuffle preserving stateful module order\n\
+               --dist <MODE>            Scheduler hint: load | loadscope | loadfile | loadgroup | worksteal | no\n\
                --llm                    Compact JSONL with 1st-party frame elision and redaction\n\
                --llm-full-tb            Include full tracebacks in --llm mode\n\
                --expect-red             Validate failing TDD test (exit 0 only on valid_red)\n\
@@ -964,6 +1004,13 @@ pub fn print_run_help() {
                --vars <CSV>             Limit --probe locals to listed variable names\n\
                --max-hits <N>           Maximum --probe hits per target (default: 1)\n\
                --ignore <PATH>          Ignore path during collection\n\
+               --ignore-glob <GLOB>     Ignore path glob during collection (repeatable)\n\
+               --deselect <NODEID>      Deselect nodeid prefix during collection (repeatable)\n\
+               --basetemp <DIR>         Root temporary directory for pytest tmp_path\n\
+           -c, --config-file <PATH>     Load pytest configuration from PATH\n\
+               --import-mode <MODE>     prepend | append | importlib\n\
+               --disable-warnings       Disable warning summaries and reporting\n\
+           -p <PLUGIN>                  Enable or disable (no:<PLUGIN>) pytest plugins\n\
            -o, --override-ini <K=V>     Override pytest ini option\n\
            -W, --pythonwarnings <FILT>  Warning filter\n\
                --benchmark-disable      Use built-in zero-overhead benchmark fixture\n\

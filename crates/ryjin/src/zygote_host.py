@@ -9,6 +9,7 @@ subprocess coverage/reachability spooling, compact failure/locals reporting, one
 
 from __future__ import annotations
 
+import argparse
 import ast
 import asyncio
 import configparser
@@ -45,6 +46,7 @@ import threading
 import time
 import traceback
 import types
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -271,6 +273,8 @@ def _collect_preloaded_cext_modules() -> tuple[str, ...]:
             real_k = _canonical_fs_key(mfile)
             if any(real_k.startswith(sp) for sp in stdlib_prefixes):
                 continue
+        if name in ("time_machine", "_time_machine") or name.startswith("time_machine."):
+            continue
         if name not in eligible_set:
             eligible_set.add(name)
             eligible.append(name)
@@ -1575,20 +1579,35 @@ def _pytest_major_version() -> int:
         return 9
 
 
-def _parse_env_config(root: Path, override_ini: list[str] | None = None) -> tuple[list[str], list[str], bool]:
+def _parse_env_config(
+    root: Path,
+    override_ini: list[str] | None = None,
+    config_file: str | None = None,
+) -> tuple[list[str], list[str], bool]:
     """Parse `env_files`, `env`, and `env_override_existing_values` from pytest config and `-o` overrides."""
     env_files: list[str] = []
     env_lines: list[str] = []
     override_existing = False
     allow_pytest_toml = _pytest_major_version() >= 9
 
-    for cfg_name in _CONFIG_FILES:
-        if not allow_pytest_toml and cfg_name in ("pytest.toml", ".pytest.toml"):
-            continue
-        cp_path = root / cfg_name
+    candidates: list[tuple[str, Path]] = []
+    if config_file:
+        cfp = Path(config_file)
+        if not cfp.is_absolute():
+            cfp = root / cfp
+        candidates.append((cfp.name, cfp))
+    else:
+        for cfg_name in _CONFIG_FILES:
+            if not allow_pytest_toml and cfg_name in ("pytest.toml", ".pytest.toml"):
+                continue
+            candidates.append((cfg_name, root / cfg_name))
+
+    for cfg_name, cp_path in candidates:
         if not cp_path.is_file():
             continue
-        if cfg_name in ("pytest.toml", ".pytest.toml"):
+        if cfg_name in ("pytest.toml", ".pytest.toml") or (
+            config_file and cfg_name != "pyproject.toml" and cp_path.suffix == ".toml"
+        ):
             try:
                 import tomllib
                 data = tomllib.loads(cp_path.read_text(encoding="utf-8", errors="ignore"))
@@ -1799,8 +1818,15 @@ class _EnvOverlayManager:
         if last_overlay is not None:
             self.last_overlay = dict(last_overlay)
 
-    def apply_for_root(self, root: Path, override_ini: list[str] | None = None) -> tuple[bool, dict[str, str]]:
-        env_files, env_lines, override_existing = _parse_env_config(root, override_ini)
+    def apply_for_root(
+        self,
+        root: Path,
+        override_ini: list[str] | None = None,
+        config_file: str | None = None,
+    ) -> tuple[bool, dict[str, str]]:
+        env_files, env_lines, override_existing = _parse_env_config(
+            root, override_ini, config_file=config_file
+        )
         base_env = dict(os.environ)
         for key, orig_val in self.baseline.items():
             if orig_val is None:
@@ -2048,12 +2074,18 @@ class _RyjinBuiltinFlagsPlugin:
         benchmark_only: bool = False,
         syrupy_loaded: bool = False,
         inline_snapshot_loaded: bool = False,
+        benchmark_loaded: bool = False,
+        split_loaded: bool = False,
+        randomly_loaded: bool = False,
     ) -> None:
         self.ryjin_benchmark_disable = benchmark_disable
         self.ryjin_benchmark_skip = benchmark_skip
         self.ryjin_benchmark_only = benchmark_only
         self.ryjin_syrupy_loaded = syrupy_loaded
         self.ryjin_inline_snapshot_loaded = inline_snapshot_loaded
+        self.ryjin_benchmark_loaded = benchmark_loaded
+        self.ryjin_split_loaded = split_loaded
+        self.ryjin_randomly_loaded = randomly_loaded
 
     def pytest_addoption(self, parser: Any) -> None:
         grp = parser.getgroup("ryjin_consolidated_plugins")
@@ -2070,23 +2102,32 @@ class _RyjinBuiltinFlagsPlugin:
             (("-n", "--numprocesses"), {"action": "store", "default": None, "dest": "ryjin_numprocesses"}),
             (("--dist",), {"action": "store", "default": None, "dest": "ryjin_dist"}),
             (("--maxprocesses",), {"action": "store", "default": None, "dest": "ryjin_maxprocesses"}),
-            (("--splits",), {"action": "store", "default": None, "dest": "ryjin_splits"}),
-            (("--group",), {"action": "store", "default": None, "dest": "ryjin_group"}),
-            (("--randomly-seed",), {"action": "store", "default": None, "dest": "ryjin_randomly_seed"}),
-            (("--randomly-dont-reset-seed",), {"action": "store_true", "default": False}),
-            (("--randomly-dont-reorganize",), {"action": "store_true", "default": False}),
-            (("--benchmark-columns",), {"action": "store", "default": None}),
-            (("--benchmark-group-by",), {"action": "store", "default": None}),
-            (("--benchmark-warmup",), {"action": "store", "nargs": "?"}),
-            (("--benchmark-disable",), {"action": "store_true", "default": False}),
-            (("--benchmark-only",), {"action": "store_true", "default": False}),
-            (("--benchmark-skip",), {"action": "store_true", "default": False}),
             (("--junitxml",), {"action": "store", "default": None, "dest": "ryjin_junitxml"}),
             (("--junit-xml",), {"action": "store", "default": None, "dest": "ryjin_junitxml"}),
             (("--reruns",), {"action": "store", "type": int, "default": 0, "dest": "ryjin_reruns"}),
             (("--reruns-delay",), {"action": "store", "type": float, "default": 0.0, "dest": "ryjin_reruns_delay"}),
             (("--only-rerun",), {"action": "append", "default": [], "dest": "ryjin_only_rerun"}),
         ]
+        if not self.ryjin_split_loaded:
+            specs.extend([
+                (("--splits",), {"action": "store", "default": None, "dest": "ryjin_splits"}),
+                (("--group",), {"action": "store", "default": None, "dest": "ryjin_group"}),
+            ])
+        if not self.ryjin_randomly_loaded:
+            specs.extend([
+                (("--randomly-seed",), {"action": "store", "default": None, "dest": "ryjin_randomly_seed"}),
+                (("--randomly-dont-reset-seed",), {"action": "store_true", "default": False}),
+                (("--randomly-dont-reorganize",), {"action": "store_true", "default": False}),
+            ])
+        if not self.ryjin_benchmark_loaded:
+            specs.extend([
+                (("--benchmark-columns",), {"action": "store", "default": None}),
+                (("--benchmark-group-by",), {"action": "store", "default": None}),
+                (("--benchmark-warmup",), {"action": "store", "nargs": "?"}),
+                (("--benchmark-disable",), {"action": "store_true", "default": False}),
+                (("--benchmark-only",), {"action": "store_true", "default": False}),
+                (("--benchmark-skip",), {"action": "store_true", "default": False}),
+            ])
         if not self.ryjin_syrupy_loaded:
             specs.extend([
                 (("--snapshot-update",), {"action": "store_true", "default": False, "dest": "ryjin_snapshot_update"}),
@@ -2106,12 +2147,12 @@ class _RyjinBuiltinFlagsPlugin:
                 except Exception:
                     try:
                         grp.addoption("--numprocesses", **clean_kw)
-                    except ValueError:
+                    except (ValueError, argparse.ArgumentError):
                         pass
                     continue
             try:
                 grp.addoption(*names, **clean_kw)
-            except ValueError:
+            except (ValueError, argparse.ArgumentError):
                 pass
 
         for ini_name, ini_help, ini_type, ini_default in (
@@ -2170,13 +2211,69 @@ class _RyjinBuiltinFlagsPlugin:
             items[:] = keep
 
 
+def _make_xdist_compat_plugin(worker_id: str = "master", testrun_uid: str = "") -> Any:
+    import pytest
+
+    class _RyjinXdistCompatPlugin:
+        def __init__(self, wid: str, uid: str) -> None:
+            self._worker_id = wid
+            self._testrun_uid = uid
+
+        def pytest_configure(self, config: Any) -> None:
+            config._ryjin_worker_id = self._worker_id
+            config._ryjin_testrun_uid = self._testrun_uid
+
+        @pytest.fixture(scope="session")
+        @staticmethod
+        def worker_id(request: Any) -> str:
+            return str(getattr(request.config, "_ryjin_worker_id", "master"))
+
+        @pytest.fixture(scope="session")
+        @staticmethod
+        def testrun_uid(request: Any) -> str:
+            return str(getattr(request.config, "_ryjin_testrun_uid", ""))
+
+    return _RyjinXdistCompatPlugin(worker_id, testrun_uid)
+
+
+def _apply_worker_xdist_identity(
+    cfg: Any,
+    sess: Any,
+    wid_label: str,
+    run_uid: str,
+    set_env: bool,
+    requested_workers: int,
+) -> None:
+    cfg._ryjin_worker_id = wid_label
+    cfg._ryjin_testrun_uid = run_uid
+    fm = getattr(sess, "_fixturemanager", None)
+    if fm is not None:
+        raw_fmap = getattr(fm, "_arg2node2fixturedefs", getattr(fm, "_arg2fixturedefs", {}))
+        for fname in ("worker_id", "testrun_uid"):
+            val = raw_fmap.get(fname)
+            if isinstance(val, dict):
+                for fds in val.values():
+                    for fd in fds:
+                        fd.cached_result = None
+            elif val:
+                for fd in val:
+                    fd.cached_result = None
+    if set_env:
+        if requested_workers > 1:
+            os.environ["PYTEST_XDIST_WORKER"] = wid_label
+            os.environ["PYTEST_XDIST_WORKER_COUNT"] = str(requested_workers)
+        else:
+            os.environ.pop("PYTEST_XDIST_WORKER", None)
+            os.environ.pop("PYTEST_XDIST_WORKER_COUNT", None)
+
+
 BUILTIN_SAFE_PLUGINS = {
     "runner", "python", "unittest", "capturemanager", "logging-plugin", "warnings",
     "assertion", "nose", "tmpdir", "monkeypatch", "recwarn", "pastebin", "legacypath",
     "terminalreporter", "lfplugin", "nfplugin", "stepwiseplugin", "cacheprovider",
     "debugging", "faulthandler", "doctest", "junitxml", "setuponly", "setupplan",
     "threadexception", "unraisableexception", "marks", "mark", "main", "session", "skipping",
-    "subtests", "ryjin_subinterp_cext_detector",
+    "subtests", "ryjin_subinterp_cext_detector", "ryjin_xdist_compat",
 }
 
 
@@ -2191,6 +2288,8 @@ _PROC_GLOBAL_HAZARD_MARKERS = (
     "os.unsetenv(",
     "tracemalloc",
     "faulthandler",
+    "time_machine",
+    "_time_machine",
     "pytester",
     "testdir",
 )
@@ -2412,6 +2511,295 @@ def _syrupy_installed() -> bool:
         return False
 
 
+_DEAD_SUBINTERPRETERS: list[Any] = []
+_PYTEST11_SCAN_CACHE: dict[tuple[tuple[str, int], ...], tuple[tuple[str, str], ...]] = {}
+DENYLIST_PYTEST11 = frozenset({
+    "pytest_cov",
+    "pytest_cov.plugin",
+    "cov",
+    "xdist",
+    "xdist.plugin",
+    "xdist.looponfail",
+    "xdist.dession",
+    "xdist.dsession",
+    "pytest_xdist",
+    "pytest_split",
+    "split",
+    "pytest_randomly",
+    "randomly",
+    "pytest_rerunfailures",
+    "rerunfailures",
+    "flaky",
+    "pytest_sugar",
+    "sugar",
+    "pytest_clarity",
+    "clarity",
+    "pytest_instafail",
+    "instafail",
+    "pytest_tldr",
+    "tldr",
+    "pytest_icdiff",
+    "icdiff",
+})
+
+
+def _normalize_plugin_key(name: str) -> str:
+    return name.strip().lower().replace("-", "_")
+
+
+def _plugin_key_variants(name: str, mod_path: str = "") -> set[str]:
+    out: set[str] = set()
+    for raw in (name, mod_path):
+        clean = raw.strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        norm = low.replace("-", "_")
+        out.add(low)
+        out.add(norm)
+        top = norm.split(".", 1)[0]
+        out.add(top)
+        if top.startswith("pytest_"):
+            out.add(top[7:])
+        else:
+            out.add(f"pytest_{top}")
+    return out
+
+
+def _is_denylisted_plugin(ep_name: str, ep_value: str) -> bool:
+    mod_path = ep_value.split(":", 1)[0].strip().lower().replace("-", "_")
+    name_norm = _normalize_plugin_key(ep_name)
+    top_mod = mod_path.split(".", 1)[0]
+    return (
+        ep_name.strip().lower() in DENYLIST_PYTEST11
+        or name_norm in DENYLIST_PYTEST11
+        or mod_path in DENYLIST_PYTEST11
+        or top_mod in DENYLIST_PYTEST11
+    )
+
+
+def _split_addopts_str(raw: Any) -> list[str]:
+    import shlex
+    if isinstance(raw, (list, tuple)):
+        return [str(x) for x in raw]
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        return shlex.split(raw, posix=os.name != "nt")
+    except ValueError:
+        return raw.split()
+
+
+def _read_active_addopts_tokens(
+    root: Path,
+    override_ini: list[str] | None = None,
+    config_file: str | None = None,
+) -> list[str]:
+    tokens: list[str] = []
+    ov_addopts: str | None = None
+    for raw_entry in (override_ini or ()):
+        if "=" in raw_entry:
+            k, v = raw_entry.split("=", 1)
+            if k.strip() == "addopts":
+                ov_addopts = v
+    if ov_addopts is not None:
+        tokens.extend(_split_addopts_str(ov_addopts))
+    else:
+        allow_pytest_toml = _pytest_major_version() >= 9
+        candidates: list[tuple[str, Path]] = []
+        if config_file:
+            cfp = Path(config_file)
+            if not cfp.is_absolute():
+                cfp = root / cfp
+            candidates.append((cfp.name, cfp))
+        else:
+            for cfg_name in _CONFIG_FILES:
+                if not allow_pytest_toml and cfg_name in ("pytest.toml", ".pytest.toml"):
+                    continue
+                candidates.append((cfg_name, root / cfg_name))
+        for cfg_name, cp_path in candidates:
+            if not cp_path.is_file():
+                continue
+            if cfg_name in ("pytest.toml", ".pytest.toml") or (
+                config_file and cfg_name != "pyproject.toml" and cp_path.suffix == ".toml"
+            ):
+                try:
+                    import tomllib
+                    data = tomllib.loads(cp_path.read_text(encoding="utf-8", errors="ignore"))
+                    tbl = data.get("pytest", {})
+                    if isinstance(tbl, dict) and "addopts" in tbl:
+                        tokens.extend(_split_addopts_str(tbl["addopts"]))
+                except Exception:
+                    pass
+                break
+            if cfg_name == "pyproject.toml":
+                try:
+                    import tomllib
+                    data = tomllib.loads(cp_path.read_text(encoding="utf-8", errors="ignore"))
+                    pt = data.get("tool", {}).get("pytest", {})
+                    if not isinstance(pt, dict):
+                        continue
+                    ini_opts = pt.get("ini_options")
+                    has_ini = isinstance(ini_opts, dict)
+                    if not has_ini and not pt:
+                        continue
+                    tbl = ini_opts if has_ini else pt
+                    if "addopts" in tbl:
+                        tokens.extend(_split_addopts_str(tbl["addopts"]))
+                except Exception:
+                    continue
+                break
+            section = "tool:pytest" if cfg_name == "setup.cfg" else "pytest"
+            parser = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                parser.read(cp_path, encoding="utf-8")
+            except Exception:
+                continue
+            if parser.has_section(section):
+                raw_ao = parser.get(section, "addopts", fallback=None)
+                if raw_ao is not None:
+                    tokens.extend(_split_addopts_str(raw_ao))
+                break
+    env_ao = os.environ.get("PYTEST_ADDOPTS", "")
+    if env_ao:
+        tokens.extend(_split_addopts_str(env_ao))
+    return tokens
+
+
+def _parse_plugin_directives(
+    root: Path,
+    override_ini: list[str] | None = None,
+    config_file: str | None = None,
+    cli_plugins: list[str] | None = None,
+) -> tuple[list[str], set[str], list[str], set[str]]:
+    raw_args: list[str] = []
+    ao_toks = _read_active_addopts_tokens(root, override_ini=override_ini, config_file=config_file)
+    idx = 0
+    while idx < len(ao_toks):
+        tok = ao_toks[idx]
+        if tok == "-p" and idx + 1 < len(ao_toks):
+            raw_args.append(ao_toks[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("-p="):
+            raw_args.append(tok[3:])
+        elif tok.startswith("-p") and len(tok) > 2:
+            raw_args.append(tok[2:])
+        idx += 1
+    for p in (cli_plugins or ()):
+        if p and p.strip():
+            raw_args.append(p.strip())
+
+    disabled_order: list[str] = []
+    disabled_keys: set[str] = set()
+    enabled_order: list[str] = []
+    enabled_keys: set[str] = set()
+    for arg in raw_args:
+        clean = arg.strip()
+        if not clean:
+            continue
+        if clean.startswith("no:"):
+            name = clean[3:].strip()
+            if not name:
+                continue
+            norm = _normalize_plugin_key(name)
+            enabled_order = [e for e in enabled_order if _normalize_plugin_key(e) != norm]
+            enabled_keys -= {name.lower(), norm}
+            if name not in disabled_order:
+                disabled_order.append(name)
+            disabled_keys.update({name.lower(), norm})
+            if not norm.startswith("pytest_"):
+                disabled_keys.add(f"pytest_{norm}")
+        else:
+            norm = _normalize_plugin_key(clean)
+            disabled_order = [d for d in disabled_order if _normalize_plugin_key(d) != norm]
+            disabled_keys -= {clean.lower(), norm}
+            if norm.startswith("pytest_"):
+                disabled_keys.discard(norm[7:])
+            else:
+                disabled_keys.discard(f"pytest_{norm}")
+            if clean not in enabled_order:
+                enabled_order.append(clean)
+            enabled_keys.update({clean.lower(), norm})
+    return disabled_order, disabled_keys, enabled_order, enabled_keys
+
+
+def _scan_installed_pytest11_plugins(root: Path) -> tuple[tuple[str, str], ...]:
+    root_key = _canonical_fs_key(str(root))
+    cache_key_parts: list[tuple[str, int]] = []
+    dirs_to_scan: list[str] = []
+    seen_dirs: set[str] = set()
+    for raw_dir in sys.path:
+        if not isinstance(raw_dir, str) or not raw_dir:
+            continue
+        dkey = _canonical_fs_key(raw_dir)
+        if dkey in seen_dirs:
+            continue
+        seen_dirs.add(dkey)
+        try:
+            st = os.stat(raw_dir)
+        except OSError:
+            continue
+        if not os.path.isdir(raw_dir):
+            continue
+        cache_key_parts.append((dkey, st.st_mtime_ns))
+        dirs_to_scan.append(raw_dir)
+
+    cache_key = tuple(cache_key_parts)
+    cached = _PYTEST11_SCAN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    found: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    for dpath in dirs_to_scan:
+        try:
+            with os.scandir(dpath) as it:
+                meta_dirs = sorted(
+                    (
+                        ent.path
+                        for ent in it
+                        if ent.name.endswith((".dist-info", ".egg-info")) and ent.is_dir()
+                    )
+                )
+        except OSError:
+            continue
+        for md in meta_dirs:
+            ep_file = os.path.join(md, "entry_points.txt")
+            if not os.path.isfile(ep_file):
+                continue
+            cp = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",))
+            cp.optionxform = str  # type: ignore[method-assign]
+            try:
+                cp.read(ep_file, encoding="utf-8")
+            except Exception:
+                continue
+            if not cp.has_section("pytest11"):
+                continue
+            for ep_name, ep_val in cp.items("pytest11"):
+                name = ep_name.strip()
+                val = ep_val.strip()
+                if not name or not val:
+                    continue
+                nkey = _normalize_plugin_key(name)
+                if nkey in seen_names:
+                    continue
+                if _canonical_fs_key(dpath) == root_key and _is_denylisted_plugin(name, val):
+                    continue
+                seen_names.add(nkey)
+                found.append((name, val))
+    result = tuple(found)
+    _PYTEST11_SCAN_CACHE[cache_key] = result
+    return result
+
+
+def _is_plugin_disabled(ep_name: str, ep_value: str, disabled_keys: set[str]) -> bool:
+    if not disabled_keys:
+        return False
+    mod_path = ep_value.split(":", 1)[0].strip()
+    return bool(_plugin_key_variants(ep_name, mod_path) & disabled_keys)
+
+
 def _discover_needed_plugins(
     root: Path,
     inline_snapshot_mode: str | None = None,
@@ -2421,67 +2809,156 @@ def _discover_needed_plugins(
     snapshot_warn_unused: bool = False,
     snapshot_details: bool = False,
     has_async_tests: bool = False,
-) -> tuple[list[str], bool]:
-    """Load only relevant installed plugins while keeping startup lean (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`)."""
+    override_ini: list[str] | None = None,
+    config_file: str | None = None,
+    cli_plugins: list[str] | None = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Discover installed `[pytest11]` plugins via a cached `.dist-info/entry_points.txt` scan
+    with a denylist for plugins replaced natively by ryjin, keeping `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`."""
+    disabled_order, disabled_keys, enabled_order, enabled_keys = _parse_plugin_directives(
+        root,
+        override_ini=override_ini,
+        config_file=config_file,
+        cli_plugins=cli_plugins,
+    )
     boot_args: list[str] = []
-    pyproject = root / "pyproject.toml"
-    py_txt = pyproject.read_text(errors="ignore") if pyproject.is_file() else ""
-    candidates = [
-        ("pytest_mock", True),
-        ("pytest_timeout", "timeout" in py_txt),
-        ("anyio.pytest_plugin", "anyio" in py_txt or has_async_tests),
-        ("pytest_asyncio.plugin", "asyncio" in py_txt or has_async_tests),
-        ("hypothesis.extra.pytestplugin", "hypothesis" in py_txt and "not property" not in py_txt),
-        ("time_machine", "time_machine" in py_txt or "time-machine" in py_txt),
-    ]
-    for mod_name, needed in candidates:
-        if not needed:
+    added_keys: set[str] = set()
+    active_iso_reason: str | None = None
+
+    for dname in disabled_order:
+        if _normalize_plugin_key(dname) != "xdist":
+            boot_args.extend(["-p", f"no:{dname}"])
+
+    def _add_plugin(spec: str, mod_path: str = "") -> None:
+        nonlocal active_iso_reason
+        nkey = _normalize_plugin_key(spec)
+        if nkey in added_keys or nkey == "xdist":
+            return
+        added_keys.add(nkey)
+        boot_args.extend(["-p", spec])
+        variants = _plugin_key_variants(spec, mod_path)
+        if active_iso_reason is None:
+            if variants & {"time_machine", "_time_machine"}:
+                active_iso_reason = "time_machine requires OS process isolation"
+            elif variants & {"django", "pytest_django"}:
+                active_iso_reason = "pytest_django requires OS process isolation"
+            elif "pytester" in variants:
+                active_iso_reason = "pytester requires OS process isolation"
+
+    eff_snap_mode = (inline_snapshot_mode or "").strip()
+    inline_explicit = bool(
+        {"inline_snapshot", "inline_snapshot.pytest_plugin"} & enabled_keys
+    )
+    need_inline_snap = inline_explicit or bool(has_empty_snapshot_call) or (
+        bool(eff_snap_mode) and eff_snap_mode != "disable"
+    )
+    inline_snapshot_loaded = False
+    syrupy_loaded = False
+    benchmark_loaded = False
+    split_loaded = False
+    randomly_loaded = False
+
+    def _record_flags(ep_name: str, ep_value: str) -> None:
+        nonlocal inline_snapshot_loaded, syrupy_loaded, benchmark_loaded, split_loaded, randomly_loaded
+        mod_path = ep_value.split(":", 1)[0].strip()
+        vars_set = _plugin_key_variants(ep_name, mod_path)
+        if vars_set & {"inline_snapshot", "inline_snapshot.pytest_plugin"}:
+            inline_snapshot_loaded = True
+        if "syrupy" in vars_set:
+            syrupy_loaded = True
+        if vars_set & {"benchmark", "pytest_benchmark"}:
+            benchmark_loaded = True
+        if vars_set & {"split", "pytest_split"}:
+            split_loaded = True
+        if vars_set & {"randomly", "pytest_randomly"}:
+            randomly_loaded = True
+
+    installed = _scan_installed_pytest11_plugins(root)
+    for ep_name, ep_val in installed:
+        mod_path = ep_val.split(":", 1)[0].strip()
+        if _is_denylisted_plugin(ep_name, ep_val):
             continue
+        if _is_plugin_disabled(ep_name, ep_val, disabled_keys):
+            continue
+        vars_set = _plugin_key_variants(ep_name, mod_path)
+        if (vars_set & {"inline_snapshot", "inline_snapshot.pytest_plugin"}) and not need_inline_snap:
+            continue
+        _add_plugin(ep_name, mod_path)
+        _record_flags(ep_name, ep_val)
+
+    # Support stubbed/namespace modules in tests that lack `.dist-info/entry_points.txt`.
+    if not syrupy_loaded and "syrupy" not in disabled_keys and "pytest_syrupy" not in disabled_keys:
+        if _syrupy_installed():
+            _add_plugin("syrupy", "syrupy")
+            syrupy_loaded = True
+    if not inline_snapshot_loaded and need_inline_snap and "inline_snapshot" not in disabled_keys:
         try:
-            if importlib.util.find_spec(mod_name.split(".", 1)[0]) is not None:
-                boot_args.extend(["-p", mod_name])
+            if importlib.util.find_spec("inline_snapshot") is not None:
+                _add_plugin("inline_snapshot.pytest_plugin", "inline_snapshot.pytest_plugin")
+                inline_snapshot_loaded = True
         except Exception:
             pass
-    if _syrupy_installed():
-        boot_args.extend(["-p", "syrupy"])
+    if active_iso_reason is None and "time_machine" not in disabled_keys:
+        try:
+            if importlib.util.find_spec("time_machine") is not None and (
+                "time_machine" in enabled_keys
+                or (
+                    (root / "pyproject.toml").is_file()
+                    and ("time_machine" in (root / "pyproject.toml").read_text(errors="ignore")
+                         or "time-machine" in (root / "pyproject.toml").read_text(errors="ignore"))
+                )
+            ):
+                _add_plugin("time_machine", "time_machine")
+        except Exception:
+            pass
+
+    if syrupy_loaded:
         if snapshot_update:
             boot_args.append("--snapshot-update")
         if snapshot_warn_unused:
             boot_args.append("--snapshot-warn-unused")
         if snapshot_details:
             boot_args.append("--snapshot-details")
-    inline_snapshot_loaded = False
-    eff_snap_mode = (inline_snapshot_mode or "").strip()
-    need_inline_snap = bool(has_empty_snapshot_call) or (
-        bool(eff_snap_mode) and eff_snap_mode != "disable"
-    )
-    if need_inline_snap:
-        try:
-            if importlib.util.find_spec("inline_snapshot") is not None:
-                boot_args.extend(["-p", "inline_snapshot.pytest_plugin"])
-                inline_snapshot_loaded = True
-                if eff_snap_mode:
-                    boot_args.append(f"--inline-snapshot={eff_snap_mode}")
-        except Exception:
-            pass
+    if inline_snapshot_loaded and eff_snap_mode:
+        boot_args.append(f"--inline-snapshot={eff_snap_mode}")
+
     # Load self-hosted `[project.entry-points.pytest11]` plugins declared in pyproject.toml.
-    if py_txt and "pytest11" in py_txt:
-        try:
-            import tomllib
-            pdata = tomllib.loads(py_txt)
-            ep_11 = (
-                pdata.get("project", {}).get("entry-points", {}).get("pytest11", {})
-                or pdata.get("tool", {}).get("poetry", {}).get("plugins", {}).get("pytest11", {})
-            )
-            if isinstance(ep_11, dict):
-                for _, target in ep_11.items():
-                    if isinstance(target, str):
-                        mod_path = target.split(":")[0].strip()
-                        if mod_path and mod_path not in boot_args:
-                            boot_args.extend(["-p", mod_path])
-        except Exception:
-            pass
-    return boot_args, inline_snapshot_loaded
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        py_txt = pyproject.read_text(errors="ignore")
+        if "pytest11" in py_txt:
+            try:
+                import tomllib
+                pdata = tomllib.loads(py_txt)
+                ep_11 = (
+                    pdata.get("project", {}).get("entry-points", {}).get("pytest11", {})
+                    or pdata.get("tool", {}).get("poetry", {}).get("plugins", {}).get("pytest11", {})
+                )
+                if isinstance(ep_11, dict):
+                    for ep_name, target in ep_11.items():
+                        if isinstance(target, str):
+                            mod_path = target.split(":", 1)[0].strip()
+                            if mod_path and not _is_plugin_disabled(ep_name, target, disabled_keys):
+                                _add_plugin(mod_path, mod_path)
+                                _record_flags(ep_name, target)
+            except Exception:
+                pass
+
+    # Forward explicit `-p <name>` directives from addopts / CLI.
+    for en in enabled_order:
+        if _normalize_plugin_key(en) == "xdist":
+            continue
+        _add_plugin(en, en)
+        _record_flags(en, en)
+
+    return boot_args, {
+        "inline_snapshot_loaded": inline_snapshot_loaded,
+        "syrupy_loaded": syrupy_loaded,
+        "benchmark_loaded": benchmark_loaded,
+        "split_loaded": split_loaded,
+        "randomly_loaded": randomly_loaded,
+        "process_isolation_reason": active_iso_reason,
+    }
 
 
 def _resolve_item_retry_policy(item: Any, default_reruns: int, default_delay: float) -> tuple[int, float]:
@@ -2872,7 +3349,7 @@ def _run_item_with_retry(
 
 
 _BLOCKED_DIRECT_MARKERS = frozenset({
-    "skip", "skipif", "xfail", "timeout", "filterwarnings", "flaky",
+    "skip", "skipif", "xfail", "timeout", "filterwarnings", "flaky", "time_machine", "freeze_time",
 })
 _BLOCKED_CLS_HOOKS = (
     "setup_class", "teardown_class", "setup_method", "teardown_method", "setUp", "tearDown",
@@ -2921,8 +3398,10 @@ def _is_positive_or_invalid_timeout(raw: Any) -> bool:
 
 
 def _has_active_pytest_timeout(cfg: Any) -> bool:
-    if hasattr(cfg.hook, "pytest_timeout_set_timer") and cfg.hook.pytest_timeout_set_timer.get_hookimpls():
-        return True
+    if hasattr(cfg.hook, "pytest_timeout_set_timer"):
+        for impl in cfg.hook.pytest_timeout_set_timer.get_hookimpls():
+            if (getattr(impl.function, "__module__", "") or "") != "pytest_timeout":
+                return True
     if _is_positive_or_invalid_timeout(os.environ.get("PYTEST_TIMEOUT")):
         return True
     opt = getattr(cfg, "option", None)
@@ -2982,6 +3461,16 @@ def _compile_direct_item_plan(
         or inspect.isgeneratorfunction(raw_fn)
         or hasattr(fn, "is_hypothesis_test")
         or hasattr(raw_fn, "is_hypothesis_test")
+        or hasattr(fn, "is_hypothesis_strategy_function")
+        or hasattr(raw_fn, "is_hypothesis_strategy_function")
+        or hasattr(fn, "hypothesis_explicit_examples")
+        or hasattr(raw_fn, "hypothesis_explicit_examples")
+        or hasattr(fn, "_hypothesis_internal_use_seed")
+        or hasattr(raw_fn, "_hypothesis_internal_use_seed")
+        or hasattr(fn, "_hypothesis_internal_settings_applied")
+        or hasattr(raw_fn, "_hypothesis_internal_settings_applied")
+        or hasattr(fn, "_hypothesis_internal_use_reproduce_failure")
+        or hasattr(raw_fn, "_hypothesis_internal_use_reproduce_failure")
         or getattr(fn, "patchings", None)
         or getattr(raw_fn, "patchings", None)
         or (raw_fn.__code__.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
@@ -3519,6 +4008,17 @@ def _build_session_and_plan(
     lf_nodeids: list[str] | None = None,
     has_async_tests: bool = False,
     capture_durations: bool = False,
+    ignore_globs: list[str] | None = None,
+    deselect: list[str] | None = None,
+    basetemp: str | None = None,
+    config_file: str | None = None,
+    disable_warnings: bool = False,
+    import_mode: str | None = None,
+    dist: str | None = None,
+    plugins: list[str] | None = None,
+    xdist_worker_id: str = "master",
+    xdist_testrun_uid: str = "",
+    subinterp_wid: int = 0,
 ) -> dict[str, Any]:
     """Collect once in a fresh Session and build the fixture-scope execution plan."""
     t_col0 = time.perf_counter()
@@ -3539,11 +4039,11 @@ def _build_session_and_plan(
 
     _install_zero_assert_bypass(root, set(zero_assert_files))
 
-    cli_args: list[str] = ["-p", "no:junitxml", "-p", "no:lfplugin"]
+    cli_args: list[str] = ["-p", "no:junitxml", "-p", "no:lfplugin", "-p", "no:xdist"]
     # `faulthandler` refuses initialization inside sub-interpreters.
     if in_subinterpreter:
         cli_args.extend(["-p", "no:faulthandler"])
-    discovered_plugins, inline_snapshot_loaded = _discover_needed_plugins(
+    discovered_plugins, plugin_meta = _discover_needed_plugins(
         root,
         inline_snapshot_mode=inline_snapshot_mode,
         has_empty_snapshot_call=has_empty_snapshot_call,
@@ -3552,10 +4052,27 @@ def _build_session_and_plan(
         snapshot_warn_unused=snapshot_warn_unused,
         snapshot_details=snapshot_details,
         has_async_tests=has_async_tests,
+        override_ini=override_ini,
+        config_file=config_file,
+        cli_plugins=plugins,
     )
+    inline_snapshot_loaded = bool(plugin_meta["inline_snapshot_loaded"])
     cli_args.extend([*discovered_plugins, "-q"])
+    if config_file:
+        cli_args.extend(["-c", config_file])
+    if disable_warnings:
+        cli_args.append("--disable-warnings")
+    if import_mode:
+        cli_args.extend(["--import-mode", import_mode])
+    if basetemp:
+        eff_bt = os.path.join(basetemp, f"gw{subinterp_wid}") if in_subinterpreter else basetemp
+        cli_args.extend(["--basetemp", eff_bt])
     for ig in (ignores or ()):
         cli_args.extend(["--ignore", ig])
+    for igg in (ignore_globs or ()):
+        cli_args.extend(["--ignore-glob", igg])
+    for ds in (deselect or ()):
+        cli_args.extend(["--deselect", ds])
     for ov in (override_ini or ()):
         cli_args.extend(["-o", ov])
     for wf in (warnings_filters or ()):
@@ -3651,9 +4168,13 @@ def _build_session_and_plan(
                     benchmark_disable=benchmark_disable,
                     benchmark_skip=benchmark_skip,
                     benchmark_only=benchmark_only,
-                    syrupy_loaded=syrupy_available,
+                    syrupy_loaded=bool(plugin_meta["syrupy_loaded"]) or syrupy_available,
                     inline_snapshot_loaded=inline_snapshot_loaded,
-                )
+                    benchmark_loaded=bool(plugin_meta["benchmark_loaded"]),
+                    split_loaded=bool(plugin_meta["split_loaded"]),
+                    randomly_loaded=bool(plugin_meta["randomly_loaded"]),
+                ),
+                _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid),
             ],
         )
         cfg._do_configure()
@@ -3710,6 +4231,12 @@ def _build_session_and_plan(
             for impl in getattr(cfg.hook, hname).get_hookimpls():
                 if _is_builtin_safe_hookimpl(impl):
                     continue
+                fmod = getattr(impl.function, "__module__", "") or ""
+                if (
+                    hname in ("pytest_runtest_call", "pytest_runtest_makereport", "pytest_collection_modifyitems")
+                    and fmod in ("_hypothesis_pytestplugin", "hypothesis.extra.pytestplugin")
+                ):
+                    continue
                 return True
             return False
 
@@ -3723,6 +4250,17 @@ def _build_session_and_plan(
                 if hname in ("pytest_pyfunc_call", "pytest_fixture_setup") and fmod in (
                     "anyio.pytest_plugin",
                     "pytest_asyncio.plugin",
+                ):
+                    continue
+                if hname == "pytest_pyfunc_call" and fmod.startswith("pytest_trio"):
+                    try:
+                        if not bool(cfg.getini("trio_mode")):
+                            continue
+                    except Exception:
+                        pass
+                if (
+                    hname in ("pytest_runtest_call", "pytest_runtest_makereport", "pytest_collection_modifyitems")
+                    and fmod in ("_hypothesis_pytestplugin", "hypothesis.extra.pytestplugin")
                 ):
                     continue
                 if (
@@ -3773,6 +4311,8 @@ def _build_session_and_plan(
             and not lf_active
             and not ff_active
             and not capture_durations
+            and not deselect
+            and dist != "loadfile"
         )
 
         sess = pytest.Session.from_config(cfg)
@@ -3807,7 +4347,7 @@ def _build_session_and_plan(
                 or hasattr(funcobj, "is_hypothesis_test")
             ):
                 return orig_genfunctions(self, name, funcobj)
-            if fn_marks & {"skip", "skipif", "xfail", "timeout", "usefixtures", "filterwarnings", "flaky", "xdist_group"}:
+            if fn_marks & {"skip", "skipif", "xfail", "timeout", "usefixtures", "filterwarnings", "flaky", "xdist_group", "time_machine", "freeze_time"}:
                 return orig_genfunctions(self, name, funcobj)
 
             cls_obj = None
@@ -4072,6 +4612,8 @@ def _build_session_and_plan(
         "record_testsuite_property",
         "tmp_path_factory",
         "tmpdir_factory",
+        "worker_id",
+        "testrun_uid",
     })
 
     def _is_stateless_anyio_fd(fname: str, fd: Any) -> bool:
@@ -4285,12 +4827,13 @@ def _build_session_and_plan(
     # independent of `n_workers` and locked files keep declaration order.
     shard_m = shard[0] if shard is not None else 1
     shard_n = shard[1] if shard is not None else 1
-    w_eff = max(1, n_workers)
+    w_eff = 1 if dist == "no" else max(1, n_workers)
     use_fine_lpt = (
         shard_n == 1
         and randomly_seed is None
         and not mutating_inline_snapshot
         and not (syrupy_loaded and snapshot_update)
+        and dist not in ("loadfile", "loadscope", "no")
     )
     std_total = sum(len(v) for v in stateful_buckets.values()) + sum(len(v) for v in stateless_cls_buckets.values()) + len(free_std)
     dominant_thresh = (
@@ -4425,8 +4968,8 @@ def _build_session_and_plan(
             dir_items.sort(key=lambda idxs: 0 if any(_item_in_lf(all_items[i]) for i in idxs) else 1)
         for d_idxs in dir_items:
             tagged_units.append(("std", d_idxs, True))
-    elif mutating_inline_snapshot:
-        # Keep every test in a file on one worker so inline-snapshot write-backs never race.
+    elif mutating_inline_snapshot or dist == "loadfile":
+        # Keep every test in a file on one worker for inline-snapshot safety or `--dist=loadfile`.
         pinned_paths = {str(all_items[i].path) for i in pinned_w0}
         by_file: dict[str, list[int]] = {}
         new_pinned = []
@@ -4486,7 +5029,7 @@ def _build_session_and_plan(
         free_by_file = {}
         for idx in free_std:
             free_by_file.setdefault(all_items[idx].path, []).append(idx)
-        if shard_n > 1 or randomly_seed is not None or len(free_by_file) >= 2 * w_eff:
+        if shard_n > 1 or randomly_seed is not None or dist == "loadscope" or len(free_by_file) >= 2 * w_eff:
             for _, f_idxs in free_by_file.items():
                 tagged_units.append(("std", list(f_idxs), False))
         else:
@@ -4564,7 +5107,7 @@ def _build_session_and_plan(
         units = [(ukind, upayload) for ukind, upayload, _ in tagged_units]
 
     has_any_retry = any(r > 0 for r, _ in item_retry_policies)
-    cap_workers_one = bool(syrupy_loaded and snapshot_warn_unused)
+    cap_workers_one = bool((syrupy_loaded and snapshot_warn_unused) or dist == "no")
     serialize_syrupy_update = bool(syrupy_loaded and snapshot_update)
 
     can_reuse_subinterp_plan = (
@@ -4579,6 +5122,7 @@ def _build_session_and_plan(
         and shard_n == 1
         and randomly_seed is None
         and not disable_direct_call
+        and not basetemp
     )
 
     return {
@@ -4987,6 +5531,10 @@ def _execute_shard_in_current_subinterp(
     capture_durations: bool = False,
     durations_n: int | None = None,
     durations_min: float = 0.005,
+    worker_id_label: str = "master",
+    testrun_uid: str = "",
+    set_xdist_env: bool = False,
+    requested_workers: int = 1,
 ) -> dict[str, Any]:
     """Runs inside a `PEP 734` sub-interpreter (or `inproc-serial` / `--dap`) with isolated
     `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=4`)."""
@@ -5004,6 +5552,14 @@ def _execute_shard_in_current_subinterp(
     root_real = os.path.realpath(str(root))
     cfg = plan["cfg"]
     sess = plan["sess"]
+    _apply_worker_xdist_identity(
+        cfg,
+        sess,
+        wid_label=worker_id_label,
+        run_uid=testrun_uid,
+        set_env=set_xdist_env,
+        requested_workers=requested_workers,
+    )
     sess.testsfailed = 0
     sess.shouldfail = False
     sess.shouldstop = False
@@ -5325,38 +5881,48 @@ def _execute_shard_in_current_subinterp(
                             prog_batcher.record(failed=1, file=rel_it)
                         _record_final_failure(1)
                 else:
-                    nxt_idx = indices[pos_i + 1] if pos_i + 1 < len(indices) else None
-                    if nxt_idx is not None:
-                        nxt = sess if direct_single[nxt_idx] else all_items[nxt_idx]
-                    else:
-                        nxt = next_after_unit
-                    item_reruns, item_delay = item_retry_policies[k]
-                    if item_reruns > 0 or emit_test_cases:
-                        r_inc, f_inc = _run_item_with_retry(
-                            cfg=cfg,
-                            sess=sess,
-                            it=it,
-                            nxt=nxt,
-                            rec=rec,
-                            item_reruns=item_reruns,
-                            item_delay=item_delay,
-                            compiled_only_rerun=compiled_only_rerun,
-                            emit_test_cases=emit_test_cases,
-                            root_real=root_real,
-                            counts=counts,
-                            failures=failures,
-                            test_cases=test_cases,
-                            prog_batcher=prog_batcher,
-                            item_rel=rel_it,
-                            item_hit_project=item_hit_project,
-                        )
-                        reruns_total += r_inc
-                        flaky_total += f_inc
-                        n_new_fails = len(failures) - prev_fail_len
-                        if n_new_fails > 0:
-                            _record_final_failure(n_new_fails)
-                    else:
-                        cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                    fnames_s = getattr(it, "fixturenames", ())
+                    uses_pytester_s = "pytester" in fnames_s or "testdir" in fnames_s
+                    restore_xdist_s = False
+                    if set_xdist_env and uses_pytester_s:
+                        os.environ.pop("PYTEST_XDIST_WORKER", None)
+                        restore_xdist_s = requested_workers > 1
+                    try:
+                        nxt_idx = indices[pos_i + 1] if pos_i + 1 < len(indices) else None
+                        if nxt_idx is not None:
+                            nxt = sess if direct_single[nxt_idx] else all_items[nxt_idx]
+                        else:
+                            nxt = next_after_unit
+                        item_reruns, item_delay = item_retry_policies[k]
+                        if item_reruns > 0 or emit_test_cases:
+                            r_inc, f_inc = _run_item_with_retry(
+                                cfg=cfg,
+                                sess=sess,
+                                it=it,
+                                nxt=nxt,
+                                rec=rec,
+                                item_reruns=item_reruns,
+                                item_delay=item_delay,
+                                compiled_only_rerun=compiled_only_rerun,
+                                emit_test_cases=emit_test_cases,
+                                root_real=root_real,
+                                counts=counts,
+                                failures=failures,
+                                test_cases=test_cases,
+                                prog_batcher=prog_batcher,
+                                item_rel=rel_it,
+                                item_hit_project=item_hit_project,
+                            )
+                            reruns_total += r_inc
+                            flaky_total += f_inc
+                            n_new_fails = len(failures) - prev_fail_len
+                            if n_new_fails > 0:
+                                _record_final_failure(n_new_fails)
+                        else:
+                            cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                    finally:
+                        if restore_xdist_s:
+                            os.environ["PYTEST_XDIST_WORKER"] = worker_id_label
             finally:
                 dt_ms = (time.perf_counter() - t_it0) * 1000.0
                 file_durations_ms[rel_it] = file_durations_ms.get(rel_it, 0.0) + dt_ms
@@ -5568,8 +6134,35 @@ else:
             lf_nodeids=list(_ryjin_lf_nodeids),
             has_async_tests=bool(_ryjin_has_async_tests),
             capture_durations=bool(_ryjin_capture_durations),
+            ignore_globs=list(_ryjin_ignore_globs),
+            deselect=list(_ryjin_deselect),
+            basetemp=_ryjin_basetemp,
+            config_file=_ryjin_config_file,
+            disable_warnings=bool(_ryjin_disable_warnings),
+            import_mode=_ryjin_import_mode,
+            dist=_ryjin_dist,
+            plugins=list(_ryjin_plugins),
+            subinterp_wid=int(_ryjin_wid),
         )
-        if _RYJIN_PLAN["collection_failed"]:
+        _has_tm = ("time_machine" in sys.modules or "_time_machine" in sys.modules)
+        _has_django = ("pytest_django" in sys.modules)
+        if _has_tm or _has_django:
+            _tr = _RYJIN_PLAN["cfg"].pluginmanager.get_plugin("terminalreporter")
+            if _tr is not None:
+                _RYJIN_PLAN["cfg"].pluginmanager.unregister(_tr)
+            _reason = (
+                "time_machine requires OS process isolation"
+                if _has_tm
+                else "pytest_django requires OS process isolation"
+            )
+            _ryjin_boot_q.put(json.dumps({
+                "wid": int(_ryjin_wid),
+                "ok": False,
+                "retain_unclosed": bool(_has_tm),
+                "exc_type": "ProcessIsolationRequired",
+                "error": _reason,
+            }))
+        elif _RYJIN_PLAN["collection_failed"]:
             _cfg = _RYJIN_PLAN["cfg"]
             _sess = _RYJIN_PLAN["sess"]
             _tr = _cfg.pluginmanager.get_plugin("terminalreporter")
@@ -5578,6 +6171,7 @@ else:
             _ryjin_boot_q.put(json.dumps({
                 "wid": int(_ryjin_wid),
                 "ok": True,
+                "retain_unclosed": bool(_has_tm),
                 "collection_failed": True,
                 "collect_failures": list(_RYJIN_PLAN.get("collect_failures") or ()),
                 "collect_ms": _RYJIN_PLAN["collect_ms"],
@@ -5606,6 +6200,7 @@ else:
         _ryjin_boot_q.put(json.dumps({
             "wid": int(_ryjin_wid),
             "ok": False,
+            "retain_unclosed": bool("time_machine" in sys.modules or "_time_machine" in sys.modules),
             "exc_type": type(_exc).__name__,
             "error": f"{_exc}\\n{traceback.format_exc()}",
         }))
@@ -5642,6 +6237,10 @@ try:
         capture_durations=bool(_ryjin_capture_durations),
         durations_n=_ryjin_durations_n,
         durations_min=float(_ryjin_durations_min),
+        worker_id_label=("master" if int(_ryjin_req_workers) <= 1 else f"gw{int(_ryjin_wid)}"),
+        testrun_uid=str(_ryjin_run_uid),
+        set_xdist_env=False,
+        requested_workers=int(_ryjin_req_workers),
     )
     _ryjin_last_failed = len(_res["failures"])
     _ryjin_res_q.put(_pkl.dumps(_res, protocol=5))
@@ -5689,6 +6288,7 @@ class SubInterpreterPlanPool:
         direct_cases: int,
         total_cases: int = 0,
         eff_maxfail: int = 0,
+        requested_workers: int = 1,
     ) -> None:
         self.root = root
         self.root_real = os.path.realpath(str(root))
@@ -5702,6 +6302,7 @@ class SubInterpreterPlanPool:
         self.direct_cases = direct_cases
         self.total_cases = total_cases
         self.eff_maxfail = eff_maxfail
+        self.requested_workers = requested_workers
         self.closed = False
 
     @classmethod
@@ -5739,6 +6340,14 @@ class SubInterpreterPlanPool:
         lf_nodeids: list[str] | None = None,
         has_async_tests: bool = False,
         capture_durations: bool = False,
+        ignore_globs: list[str] | None = None,
+        deselect: list[str] | None = None,
+        basetemp: str | None = None,
+        config_file: str | None = None,
+        disable_warnings: bool = False,
+        import_mode: str | None = None,
+        dist: str | None = None,
+        plugins: list[str] | None = None,
     ) -> tuple[SubInterpreterPlanPool | None, dict[str, Any] | None, str | None]:
         """Creates and boots `PEP 734` sub-interpreters with serialized `i0` initialization.
         Returns `(pool, collection_error_response, fallback_reason)`."""
@@ -5747,13 +6356,30 @@ class SubInterpreterPlanPool:
 
         t_boot0 = time.perf_counter()
         _configure_sys_path(root)
+        _, _pre_pmeta = _discover_needed_plugins(
+            root,
+            inline_snapshot_mode=inline_snapshot_mode,
+            has_empty_snapshot_call=has_empty_snapshot_call,
+            uses_inline_snapshot=uses_inline_snapshot,
+            snapshot_update=snapshot_update,
+            snapshot_warn_unused=snapshot_warn_unused,
+            snapshot_details=snapshot_details,
+            has_async_tests=has_async_tests,
+            override_ini=override_ini,
+            config_file=config_file,
+            cli_plugins=plugins,
+        )
+        _iso_reason = _pre_pmeta.get("process_isolation_reason")
+        if _iso_reason:
+            return None, None, str(_iso_reason)
+
         _prewarm_main_cext_imports()
 
         host_dir = str(Path(__file__).resolve().parent)
         base_paths = [p for p in sys.path if isinstance(p, str) and p != host_dir]
         forwarded_sys_path = tuple([*base_paths, host_dir])
         boot_q = _pep734_ci.create_queue()
-        target_workers = max(1, n_workers)
+        target_workers = 1 if dist == "no" else max(1, n_workers)
         interps: list[Any] = []
         common_boot_kw: dict[str, Any] = {
             "_ryjin_sys_path": forwarded_sys_path,
@@ -5764,6 +6390,14 @@ class SubInterpreterPlanPool:
             "_ryjin_zero_assert": tuple(zero_assert_files),
             "_ryjin_workers": target_workers,
             "_ryjin_ignores": tuple(ignores or ()),
+            "_ryjin_ignore_globs": tuple(ignore_globs or ()),
+            "_ryjin_deselect": tuple(deselect or ()),
+            "_ryjin_basetemp": basetemp,
+            "_ryjin_config_file": config_file,
+            "_ryjin_disable_warnings": bool(disable_warnings),
+            "_ryjin_import_mode": import_mode,
+            "_ryjin_dist": dist,
+            "_ryjin_plugins": tuple(plugins or ()),
             "_ryjin_override_ini": tuple(override_ini or ()),
             "_ryjin_warnings": tuple(warnings_filters or ()),
             "_ryjin_shard": tuple(shard) if shard is not None else None,
@@ -5792,6 +6426,16 @@ class SubInterpreterPlanPool:
             "_ryjin_boot_q": boot_q,
         }
 
+        def _discard_interp(it: Any, retain: bool) -> None:
+            if retain:
+                # Retain interpreters that imported `_time_machine` so its teardown never aborts the daemon.
+                _DEAD_SUBINTERPRETERS.append(it)
+            else:
+                try:
+                    it.close()
+                except Exception:
+                    pass
+
         try:
             # Serialize initial sub-interpreter imports (`i0` before `i1..i_{W-1}`).
             i0 = _create_pep734_subinterpreter()
@@ -5804,18 +6448,14 @@ class SubInterpreterPlanPool:
             i0.exec(_SUBINTERP_BOOT_SNIPPET)
             meta0 = json.loads(boot_q.get())
             if not meta0.get("ok", False):
+                retain0 = bool(meta0.get("retain_unclosed", False))
                 for it in interps:
-                    try:
-                        it.close()
-                    except Exception:
-                        pass
+                    _discard_interp(it, retain0)
                 return None, None, f"{meta0.get('exc_type')}: {meta0.get('error')}"
             if meta0.get("collection_failed", False):
+                retain0 = bool(meta0.get("retain_unclosed", False))
                 for it in interps:
-                    try:
-                        it.close()
-                    except Exception:
-                        pass
+                    _discard_interp(it, retain0)
                 return None, _build_collection_error_response(
                     backend_label="pep734-subinterp",
                     raw_failures=list(meta0.get("collect_failures") or ()),
@@ -5859,20 +6499,19 @@ class SubInterpreterPlanPool:
                     bt.join()
                 if boot_errs:
                     for it in interps:
-                        try:
-                            it.close()
-                        except Exception:
-                            pass
+                        _discard_interp(it, False)
                     return None, None, "; ".join(boot_errs)
-                for _ in rest_interps:
-                    metaw = json.loads(boot_q.get())
-                    if not metaw.get("ok", False):
-                        for it in interps:
-                            try:
-                                it.close()
-                            except Exception:
-                                pass
-                        return None, None, f"{metaw.get('exc_type')}: {metaw.get('error')}"
+                worker_metas = [json.loads(boot_q.get()) for _ in rest_interps]
+                bad_metas = [m for m in worker_metas if not m.get("ok", False)]
+                if bad_metas:
+                    retain_by_wid = {
+                        int(m.get("wid", -1)): bool(m.get("retain_unclosed", False))
+                        for m in worker_metas
+                    }
+                    for wid_i, it in enumerate(interps):
+                        _discard_interp(it, retain_by_wid.get(wid_i, False))
+                    first_bad = bad_metas[0]
+                    return None, None, f"{first_bad.get('exc_type')}: {first_bad.get('error')}"
 
             boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 2)
             pool = cls(
@@ -5887,6 +6526,7 @@ class SubInterpreterPlanPool:
                 direct_cases=int(meta0["direct_cases"]),
                 total_cases=int(meta0.get("total_cases", 0)),
                 eff_maxfail=int(meta0.get("eff_maxfail", 0)),
+                requested_workers=target_workers,
             )
             return pool, None, None
         except BaseException as exc:
@@ -6043,6 +6683,7 @@ class SubInterpreterPlanPool:
             enable_cov=enable_cov,
             active=(enable_cov or track_dyn_reach),
         )
+        run_uid = uuid.uuid4().hex
         timed_out_flag = False
         try:
             with spool_env:
@@ -6050,6 +6691,8 @@ class SubInterpreterPlanPool:
                     try:
                         interp.prepare_main(
                             _ryjin_wid=wid,
+                            _ryjin_req_workers=self.requested_workers,
+                            _ryjin_run_uid=run_uid,
                             _ryjin_work_q=work_q,
                             _ryjin_res_q=res_q,
                             _ryjin_use_cov=enable_cov,
@@ -6461,11 +7104,15 @@ def _execute_plan_spawned(
     acc_thread.start()
 
     spec_path = os.path.join(tmp_dir, "spawn_spec.json")
+    run_uid = uuid.uuid4().hex
+    requested_workers = 1 if opts.get("dist") == "no" else max(1, int(opts["workers"]))
     spec = {
         "root": str(root),
         "q_port": q_port,
         "q_token": q_token,
         "abort_flag_path": abort_flag_path,
+        "run_uid": run_uid,
+        "requested_workers": requested_workers,
         "maxfail": opts["maxfail"],
         "lf_active": bool(opts["lf_active"]),
         "ff_active": bool(opts["ff_active"]),
@@ -6484,6 +7131,14 @@ def _execute_plan_spawned(
         "zero_assert": opts["zero_assert"],
         "locked_files": opts["locked_files"],
         "ignores": opts["ignores"],
+        "ignore_globs": opts["ignore_globs"],
+        "deselect": opts["deselect"],
+        "basetemp": opts["basetemp"],
+        "config_file": opts["config_file"],
+        "disable_warnings": bool(opts["disable_warnings"]),
+        "import_mode": opts["import_mode"],
+        "dist": opts["dist"],
+        "plugins": opts["plugins"],
         "override_ini": opts["override_ini"],
         "warnings_f": opts["warnings_f"],
         "shard": list(opts["shard"]) if opts["shard"] is not None else None,
@@ -6706,7 +7361,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
     root = Path(spec["root"]).resolve()
     if "env_baseline" in spec:
         _ENV_OVERLAY_MGR.seed_baseline(spec["env_baseline"], spec.get("env_last_overlay"))
-    _ENV_OVERLAY_MGR.apply_for_root(root, list(spec["override_ini"]))
+    _ENV_OVERLAY_MGR.apply_for_root(root, list(spec["override_ini"]), config_file=spec.get("config_file"))
     snap_mod = None
     if spec.get("snapshot_update"):
         _configure_sys_path(root)
@@ -6715,6 +7370,11 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         _rsnap._reset_update_mode(True)
         snap_mod = _rsnap
 
+    requested_workers = max(1, int(spec.get("requested_workers", 1)))
+    wid_label = "master" if requested_workers <= 1 else f"gw{wid}"
+    run_uid = str(spec.get("run_uid") or uuid.uuid4().hex)
+    raw_bt = spec.get("basetemp")
+    worker_bt = os.path.join(raw_bt, f"gw{wid}") if raw_bt else None
     plan = _build_session_and_plan(
         root=root,
         targets=list(spec["targets"]),
@@ -6750,6 +7410,16 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         lf_nodeids=list(spec.get("lf_nodeids") or ()),
         has_async_tests=bool(spec.get("has_async_tests", False)),
         capture_durations=bool(spec.get("capture_durations", False)),
+        ignore_globs=list(spec.get("ignore_globs") or ()),
+        deselect=list(spec.get("deselect") or ()),
+        basetemp=worker_bt,
+        config_file=spec.get("config_file"),
+        disable_warnings=bool(spec.get("disable_warnings", False)),
+        import_mode=spec.get("import_mode"),
+        dist=spec.get("dist"),
+        plugins=list(spec.get("plugins") or ()),
+        xdist_worker_id=wid_label,
+        xdist_testrun_uid=run_uid,
     )
     if plan["collection_failed"]:
         raise RuntimeError("collection failed inside spawn worker")
@@ -6870,6 +7540,10 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             capture_durations=bool(spec.get("capture_durations", False)),
             durations_n=spec.get("durations_n"),
             durations_min=float(spec.get("durations_min", 0.005)),
+            worker_id_label=wid_label,
+            testrun_uid=run_uid,
+            set_xdist_env=True,
+            requested_workers=requested_workers,
         )
         if serialize_finish:
             conn.sendall(b"F")
@@ -7011,6 +7685,8 @@ def _execute_plan_forked(
         }
 
     # Do not fork if OS lacks fork or background threads exist (`Threads > 1`).
+    run_uid = uuid.uuid4().hex
+    requested_workers = max(1, int(n_workers))
     if not hasattr(os, "fork") or fcntl is None or _process_threads_count() > 1:
         q_dummy: list[int] = list(range(len(units))) + [-1]
 
@@ -7072,6 +7748,10 @@ def _execute_plan_forked(
                                 capture_durations=capture_durations,
                                 durations_n=durations_n,
                                 durations_min=durations_min,
+                                worker_id_label=("master" if requested_workers <= 1 else "gw0"),
+                                testrun_uid=run_uid,
+                                set_xdist_env=False,
+                                requested_workers=requested_workers,
                             )
                         )
                     except BaseException as exc:
@@ -7119,6 +7799,10 @@ def _execute_plan_forked(
                     capture_durations=capture_durations,
                     durations_n=durations_n,
                     durations_min=durations_min,
+                    worker_id_label=("master" if requested_workers <= 1 else "gw0"),
+                    testrun_uid=run_uid,
+                    set_xdist_env=False,
+                    requested_workers=requested_workers,
                 )
 
             merged_cov_s: dict[str, set[int]] = {k: set(v) for k, v in part["cov"].items()}
@@ -7349,6 +8033,15 @@ def _execute_plan_forked(
                         sess.testsfailed = 0
                         sess.shouldfail = False
                         sess.shouldstop = False
+                        wid_label = "master" if requested_workers <= 1 else f"gw{w}"
+                        _apply_worker_xdist_identity(
+                            cfg,
+                            sess,
+                            wid_label=wid_label,
+                            run_uid=run_uid,
+                            set_env=True,
+                            requested_workers=requested_workers,
+                        )
 
                         def _build_fail_entry(report: Any, prefix_txt: str = "", track_pending: bool = True) -> dict[str, Any]:
                             raw_txt = getattr(report, "longreprtext", None) or str(report.longrepr)
@@ -7588,42 +8281,46 @@ def _execute_plan_forked(
                                     else:
                                         fnames = getattr(it, "fixturenames", ())
                                         uses_pytester = "pytester" in fnames or "testdir" in fnames
-                                        if not uses_pytester:
-                                            os.environ["PYTEST_XDIST_WORKER"] = f"gw{w}"
-                                        else:
+                                        restore_xdist = False
+                                        if uses_pytester:
                                             os.environ.pop("PYTEST_XDIST_WORKER", None)
-                                        nxt_idx = indices[pos_i + 1] if pos_i + 1 < len(indices) else None
-                                        if nxt_idx is not None:
-                                            nxt = sess if direct_single[nxt_idx] else all_items[nxt_idx]
-                                        else:
-                                            nxt = unit_next
-                                        item_reruns, item_delay = item_retry_policies[k]
-                                        if item_reruns > 0 or emit_test_cases:
-                                            r_inc, f_inc = _run_item_with_retry(
-                                                cfg=cfg,
-                                                sess=sess,
-                                                it=it,
-                                                nxt=nxt,
-                                                rec=rec,
-                                                item_reruns=item_reruns,
-                                                item_delay=item_delay,
-                                                compiled_only_rerun=compiled_only_rerun,
-                                                emit_test_cases=emit_test_cases,
-                                                root_real=root_real,
-                                                counts=counts,
-                                                failures=failures,
-                                                test_cases=test_cases,
-                                                prog_batcher=prog_batcher,
-                                                item_rel=rel_it,
-                                                item_hit_project=item_hit_project,
-                                            )
-                                            reruns_total += r_inc
-                                            flaky_total += f_inc
-                                            n_new_fails = len(failures) - prev_fail_len
-                                            if n_new_fails > 0:
-                                                _record_final_failure(n_new_fails)
-                                        else:
-                                            cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                                            restore_xdist = requested_workers > 1
+                                        try:
+                                            nxt_idx = indices[pos_i + 1] if pos_i + 1 < len(indices) else None
+                                            if nxt_idx is not None:
+                                                nxt = sess if direct_single[nxt_idx] else all_items[nxt_idx]
+                                            else:
+                                                nxt = unit_next
+                                            item_reruns, item_delay = item_retry_policies[k]
+                                            if item_reruns > 0 or emit_test_cases:
+                                                r_inc, f_inc = _run_item_with_retry(
+                                                    cfg=cfg,
+                                                    sess=sess,
+                                                    it=it,
+                                                    nxt=nxt,
+                                                    rec=rec,
+                                                    item_reruns=item_reruns,
+                                                    item_delay=item_delay,
+                                                    compiled_only_rerun=compiled_only_rerun,
+                                                    emit_test_cases=emit_test_cases,
+                                                    root_real=root_real,
+                                                    counts=counts,
+                                                    failures=failures,
+                                                    test_cases=test_cases,
+                                                    prog_batcher=prog_batcher,
+                                                    item_rel=rel_it,
+                                                    item_hit_project=item_hit_project,
+                                                )
+                                                reruns_total += r_inc
+                                                flaky_total += f_inc
+                                                n_new_fails = len(failures) - prev_fail_len
+                                                if n_new_fails > 0:
+                                                    _record_final_failure(n_new_fails)
+                                            else:
+                                                cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                                        finally:
+                                            if restore_xdist:
+                                                os.environ["PYTEST_XDIST_WORKER"] = wid_label
                                 finally:
                                     dt_ms = (time.perf_counter() - t_it0) * 1000.0
                                     file_durations_ms[rel_it] = file_durations_ms.get(rel_it, 0.0) + dt_ms
@@ -8026,7 +8723,11 @@ _MANIFEST_SKIP_DIRS = frozenset({
 })
 
 
-def _compute_repo_py_manifest(root: Path, override_ini: list[str] | None = None) -> dict[str, tuple[int, int]]:
+def _compute_repo_py_manifest(
+    root: Path,
+    override_ini: list[str] | None = None,
+    config_file: str | None = None,
+) -> dict[str, tuple[int, int]]:
     """Fast stat snapshot of all first-party Python files, pytest configs, and dotenv files."""
     manifest: dict[str, tuple[int, int]] = {}
     for cfg_name in _CONFIG_FILES:
@@ -8037,7 +8738,17 @@ def _compute_repo_py_manifest(root: Path, override_ini: list[str] | None = None)
                 manifest[str(cp)] = (st.st_mtime_ns, st.st_size)
             except OSError:
                 pass
-    env_files_cfg, _, _ = _parse_env_config(root, override_ini)
+    if config_file:
+        cfp = Path(config_file)
+        if not cfp.is_absolute():
+            cfp = root / cfp
+        if cfp.is_file():
+            try:
+                st = os.stat(cfp)
+                manifest[str(cfp)] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+    env_files_cfg, _, _ = _parse_env_config(root, override_ini, config_file=config_file)
     env_candidates = [root / ".env"]
     for ef in env_files_cfg:
         ep = Path(ef)
@@ -8222,6 +8933,14 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "zero_assert": list(req.get("zero_assert_files") or []),
         "locked_files": list(req.get("stateful_order_locked_files") or []),
         "ignores": list(req.get("ignores") or []),
+        "ignore_globs": list(req.get("ignore_globs") or []),
+        "deselect": list(req.get("deselect") or []),
+        "basetemp": req.get("basetemp"),
+        "config_file": req.get("config_file"),
+        "disable_warnings": bool(req.get("disable_warnings", False)),
+        "import_mode": req.get("import_mode"),
+        "dist": req.get("dist"),
+        "plugins": list(req.get("plugins") or []),
         "override_ini": list(req.get("override_ini") or []),
         "warnings_f": list(req.get("warnings") or []),
         "requested_backend": req.get("backend") or "auto",
@@ -8435,6 +9154,14 @@ def _serve_loop(
                 lf_nodeids=spec_opts["lf_nodeids"],
                 has_async_tests=spec_opts["has_async_tests"],
                 capture_durations=spec_opts["capture_durations"],
+                ignore_globs=spec_opts["ignore_globs"],
+                deselect=spec_opts["deselect"],
+                basetemp=spec_opts["basetemp"],
+                config_file=spec_opts["config_file"],
+                disable_warnings=spec_opts["disable_warnings"],
+                import_mode=spec_opts["import_mode"],
+                dist=spec_opts["dist"],
+                plugins=spec_opts["plugins"],
             )
             if col_err_resp is not None or pool is None:
                 if pool is not None:
@@ -8497,7 +9224,9 @@ def _serve_loop(
         last_idle_check = now
         try:
             idle_manifest = _compute_repo_py_manifest(
-                root, override_ini=last_pep734_opts["override_ini"]
+                root,
+                override_ini=last_pep734_opts["override_ini"],
+                config_file=last_pep734_opts["config_file"],
             )
             idle_changed = (
                 {fp for fp, st in idle_manifest.items() if manifest.get(fp) != st}
@@ -8595,7 +9324,11 @@ def _serve_loop(
                 send_lock = threading.Lock()
                 try:
                     t0 = time.perf_counter()
-                    new_manifest = _compute_repo_py_manifest(root, override_ini=req.get("override_ini"))
+                    new_manifest = _compute_repo_py_manifest(
+                        root,
+                        override_ini=req.get("override_ini"),
+                        config_file=req.get("config_file"),
+                    )
                     changed_files = (
                         {fp for fp, st in new_manifest.items() if manifest.get(fp) != st}
                         | (set(manifest.keys()) - set(new_manifest.keys()))
@@ -8623,7 +9356,9 @@ def _serve_loop(
                                     pass
 
                         emit_progress = _emit_rpc_prog
-                    env_changed, _ = _ENV_OVERLAY_MGR.apply_for_root(root, opts["override_ini"])
+                    env_changed, _ = _ENV_OVERLAY_MGR.apply_for_root(
+                        root, opts["override_ini"], config_file=opts["config_file"]
+                    )
                     if env_changed:
                         if _harvest_bg_prewarm(install_if_match=False):
                             _abort_wedged_daemon(conn)
@@ -8639,6 +9374,14 @@ def _serve_loop(
                         opts["markexpr"] or "",
                         opts["workers"],
                         tuple(opts["ignores"]),
+                        tuple(opts["ignore_globs"]),
+                        tuple(opts["deselect"]),
+                        opts["basetemp"] or "",
+                        opts["config_file"] or "",
+                        opts["disable_warnings"],
+                        opts["import_mode"] or "",
+                        opts["dist"] or "",
+                        tuple(opts["plugins"]),
                         tuple(opts["override_ini"]),
                         tuple(opts["warnings_f"]),
                         opts["shard"],
@@ -8730,6 +9473,14 @@ def _serve_loop(
                                 lf_nodeids=opts["lf_nodeids"],
                                 has_async_tests=opts["has_async_tests"],
                                 capture_durations=opts["capture_durations"],
+                                ignore_globs=opts["ignore_globs"],
+                                deselect=opts["deselect"],
+                                basetemp=opts["basetemp"],
+                                config_file=opts["config_file"],
+                                disable_warnings=opts["disable_warnings"],
+                                import_mode=opts["import_mode"],
+                                dist=opts["dist"],
+                                plugins=opts["plugins"],
                             )
                             if col_err_resp is not None:
                                 if opts["llm"] and not opts["llm_full_tb"]:
@@ -8789,6 +9540,7 @@ def _serve_loop(
                         requested_backend = opts["requested_backend"]
                         use_spawn = _needs_spawn_backend(requested_backend)
                         mutating_snap = _is_mutating_inline_snapshot_mode(opts["inline_snapshot_mode"])
+                        eff_workers_req = 1 if opts["dist"] == "no" else opts["workers"]
                         if use_spawn:
                             _safe_emit(emit_progress, {"phase": "collecting"})
                             plan = _build_session_and_plan(
@@ -8797,7 +9549,7 @@ def _serve_loop(
                                 keyword=opts["keyword"],
                                 markexpr=opts["markexpr"],
                                 zero_assert_files=opts["zero_assert"],
-                                n_workers=opts["workers"],
+                                n_workers=eff_workers_req,
                                 in_subinterpreter=False,
                                 ignores=opts["ignores"],
                                 override_ini=opts["override_ini"],
@@ -8826,6 +9578,14 @@ def _serve_loop(
                                 lf_nodeids=opts["lf_nodeids"],
                                 has_async_tests=opts["has_async_tests"],
                                 capture_durations=opts["capture_durations"],
+                                ignore_globs=opts["ignore_globs"],
+                                deselect=opts["deselect"],
+                                basetemp=opts["basetemp"],
+                                config_file=opts["config_file"],
+                                disable_warnings=opts["disable_warnings"],
+                                import_mode=opts["import_mode"],
+                                dist=opts["dist"],
+                                plugins=opts["plugins"],
                             )
                             res = _execute_plan_spawned(
                                 root,
@@ -8860,7 +9620,7 @@ def _serve_loop(
                                     keyword=opts["keyword"],
                                     markexpr=opts["markexpr"],
                                     zero_assert_files=opts["zero_assert"],
-                                    n_workers=opts["workers"],
+                                    n_workers=eff_workers_req,
                                     in_subinterpreter=False,
                                     ignores=opts["ignores"],
                                     override_ini=opts["override_ini"],
@@ -8888,18 +9648,27 @@ def _serve_loop(
                                     lf_nodeids=opts["lf_nodeids"],
                                     has_async_tests=opts["has_async_tests"],
                                     capture_durations=opts["capture_durations"],
+                                    ignore_globs=opts["ignore_globs"],
+                                    deselect=opts["deselect"],
+                                    basetemp=opts["basetemp"],
+                                    config_file=opts["config_file"],
+                                    disable_warnings=opts["disable_warnings"],
+                                    import_mode=opts["import_mode"],
+                                    dist=opts["dist"],
+                                    plugins=opts["plugins"],
                                 )
                                 if (
                                     not plan["collection_failed"]
                                     and not opts["probes"]
                                     and not opts["snapshot_update"]
                                     and not mutating_snap
+                                    and not opts["basetemp"]
                                 ):
                                     plan_cache[cache_key] = plan
                             res = _execute_plan_forked(
                                 root,
                                 plan,
-                                opts["workers"],
+                                eff_workers_req,
                                 opts["enable_cov"],
                                 backend_label=backend_lbl,
                                 timeout_sec=opts["timeout_sec"],
@@ -9008,9 +9777,12 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                         pass
 
             emit_progress = _emit_cold_prog
-        _ENV_OVERLAY_MGR.apply_for_root(root, opts["override_ini"])
+        _ENV_OVERLAY_MGR.apply_for_root(
+            root, opts["override_ini"], config_file=opts["config_file"]
+        )
         res: dict[str, Any] | None = None
         fallback_reason: str | None = None
+        eff_workers_req = 1 if opts["dist"] == "no" else opts["workers"]
 
         prefer_cow_fork = _should_prefer_cow_fork(
             opts["requested_backend"], _repo_has_conftest_hooks(root)
@@ -9023,7 +9795,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 keyword=opts["keyword"],
                 markexpr=opts["markexpr"],
                 zero_assert_files=opts["zero_assert"],
-                n_workers=opts["workers"],
+                n_workers=eff_workers_req,
                 ignores=opts["ignores"],
                 override_ini=opts["override_ini"],
                 warnings_filters=opts["warnings_f"],
@@ -9050,6 +9822,14 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 lf_nodeids=opts["lf_nodeids"],
                 has_async_tests=opts["has_async_tests"],
                 capture_durations=opts["capture_durations"],
+                ignore_globs=opts["ignore_globs"],
+                deselect=opts["deselect"],
+                basetemp=opts["basetemp"],
+                config_file=opts["config_file"],
+                disable_warnings=opts["disable_warnings"],
+                import_mode=opts["import_mode"],
+                dist=opts["dist"],
+                plugins=opts["plugins"],
             )
             if col_err_resp is not None:
                 if opts["llm"] and not opts["llm_full_tb"]:
@@ -9108,7 +9888,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 keyword=opts["keyword"],
                 markexpr=opts["markexpr"],
                 zero_assert_files=opts["zero_assert"],
-                n_workers=opts["workers"],
+                n_workers=eff_workers_req,
                 in_subinterpreter=False,
                 ignores=opts["ignores"],
                 override_ini=opts["override_ini"],
@@ -9137,6 +9917,14 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 lf_nodeids=opts["lf_nodeids"],
                 has_async_tests=opts["has_async_tests"],
                 capture_durations=opts["capture_durations"],
+                ignore_globs=opts["ignore_globs"],
+                deselect=opts["deselect"],
+                basetemp=opts["basetemp"],
+                config_file=opts["config_file"],
+                disable_warnings=opts["disable_warnings"],
+                import_mode=opts["import_mode"],
+                dist=opts["dist"],
+                plugins=opts["plugins"],
             )
             if use_spawn:
                 res = _execute_plan_spawned(
@@ -9151,7 +9939,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 res = _execute_plan_forked(
                     root,
                     plan,
-                    opts["workers"],
+                    eff_workers_req,
                     opts["enable_cov"],
                     backend_label=backend_lbl,
                     timeout_sec=opts["timeout_sec"],
@@ -9514,6 +10302,14 @@ class DapDebugServer:
                 lf_active=opts["lf_active"],
                 ff_active=opts["ff_active"],
                 lf_nodeids=opts["lf_nodeids"],
+                ignore_globs=opts["ignore_globs"],
+                deselect=opts["deselect"],
+                basetemp=opts["basetemp"],
+                config_file=opts["config_file"],
+                disable_warnings=opts["disable_warnings"],
+                import_mode=opts["import_mode"],
+                dist=opts["dist"],
+                plugins=opts["plugins"],
             )
             self.scan_loaded_modules()
             if plan["collection_failed"]:
