@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, cli_flags, collector, coverage, daemon, dev, diff_cov, doctor, durations, lastfailed,
-    pure_opt, pytest_config, red_green, reports, runner, snapshot, uv_workspace, watch,
+    affected, cli_flags, collector, cov_config, coverage, daemon, dev, diff_cov, doctor, durations,
+    lastfailed, pure_opt, pytest_config, red_green, reports, runner, snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -127,30 +127,6 @@ enum Commands {
 
 fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> {
     let t_wall = Instant::now();
-    let effective_inline_snapshot = cfg
-        .inline_snapshot
-        .clone()
-        .or_else(|| snapshot::read_configured_inline_snapshot_mode(root, &cfg.override_ini));
-    if effective_inline_snapshot
-        .as_deref()
-        .is_some_and(|mode| mode.split(',').any(|m| m.trim() == "review"))
-    {
-        if cfg.expect_red {
-            anyhow::bail!(
-                "--expect-red cannot be combined with configured --inline-snapshot=review passthrough"
-            );
-        }
-        let (_root_override, python, jb_runner_script, pytest_args) =
-            cli::strip_ryjin_flags_for_passthrough(raw_args);
-        let py = cfg.python.as_deref().or(python.as_deref());
-        let status =
-            daemon::run_passthrough_pytest(root, py, &pytest_args, jb_runner_script.as_deref())?;
-        if !status.success() {
-            std::process::exit(status.code().unwrap_or(1));
-        }
-        return Ok(());
-    }
-
     let start_epoch_ms = reports::current_epoch_ms();
     let timestamp_iso = reports::format_iso8601_utc(start_epoch_ms);
     let mut cfg_eff = cfg.clone();
@@ -163,46 +139,152 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cfg_eff.diff_cov = Some(Some(cand));
         }
     }
-    let mut eff_cov_sources_cfg = cfg_eff.cov_sources.clone();
-    let mut eff_cov_fail_under = cfg_eff.cov_fail_under;
+    let settings = pytest_config::resolve_active_settings(
+        root,
+        cfg_eff.config_file.as_deref(),
+        &cfg_eff.override_ini,
+        cfg_eff.python.as_deref(),
+        raw_args,
+    );
+    let effective_inline_snapshot = cfg_eff
+        .inline_snapshot
+        .clone()
+        .or_else(|| snapshot::extract_inline_snapshot_from_tokens(&settings.addopts_tokens));
+    if effective_inline_snapshot
+        .as_deref()
+        .is_some_and(|mode| mode.split(',').any(|m| m.trim() == "review"))
+    {
+        if cfg_eff.expect_red {
+            anyhow::bail!(
+                "--expect-red cannot be combined with configured --inline-snapshot=review passthrough"
+            );
+        }
+        let (_root_override, python, jb_runner_script, pytest_args) =
+            cli::strip_ryjin_flags_for_passthrough(raw_args);
+        let py = cfg_eff.python.as_deref().or(python.as_deref());
+        let status =
+            daemon::run_passthrough_pytest(root, py, &pytest_args, jb_runner_script.as_deref())?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        return Ok(());
+    }
+
+    let mut cov_resolved = coverage::ResolvedCovConfig::default();
     if cfg_eff.cov {
-        let branch_from_cfg = coverage::apply_cov_config_defaults(
+        cov_resolved = coverage::resolve_cov_config(
             root,
             cfg_eff.cov_config.as_deref(),
-            &mut eff_cov_sources_cfg,
-            &mut eff_cov_fail_under,
+            &cfg_eff.cov_sources,
+            cfg_eff.cov_fail_under,
         )?;
-        if branch_from_cfg {
+        if cov_resolved.branch_enabled
+            && cov_config::python_has_pytest_cov(root, cfg_eff.python.as_deref())
+        {
             if cfg_eff.expect_red {
                 anyhow::bail!("--expect-red cannot be combined with branch coverage passthrough");
             }
-            let (_root_override, python, jb_runner_script, pytest_args) =
+            let (_root_override, python, jb_runner_script, mut pytest_args) =
                 cli::strip_ryjin_flags_for_passthrough(raw_args);
             let py = cfg_eff.python.as_deref().or(python.as_deref());
-            let status = daemon::run_passthrough_pytest(
-                root,
-                py,
-                &pytest_args,
-                jb_runner_script.as_deref(),
-            )?;
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+            let want_diff_cov = cfg_eff.diff_cov.is_some() || cfg_eff.diff_cov_fail_under.is_some();
+            let tmp_cov_json = want_diff_cov.then(|| {
+                std::env::temp_dir().join(format!(
+                    "ryjin_branch_cov_{}_{}.json",
+                    std::process::id(),
+                    reports::current_epoch_ms()
+                ))
+            });
+            if let Some(ref jp) = tmp_cov_json {
+                if !pytest_args
+                    .iter()
+                    .any(|a| a == "--cov-report" || a.starts_with("--cov-report="))
+                {
+                    pytest_args.push("--cov-report=term".to_string());
+                }
+                pytest_args.push(format!("--cov-report=json:{}", jp.display()));
+            }
+            let (exit_code, llm_counts) = if cfg_eff.llm {
+                let (code, p, f, s) = cov_config::run_pytest_passthrough_captured(
+                    root,
+                    py,
+                    &pytest_args,
+                    jb_runner_script.as_deref(),
+                )?;
+                (code, Some((p, f, s)))
+            } else {
+                let status = daemon::run_passthrough_pytest(
+                    root,
+                    py,
+                    &pytest_args,
+                    jb_runner_script.as_deref(),
+                )?;
+                (status.code().unwrap_or(1), None)
+            };
+            let mut dc_opt = None;
+            let mut dc_failed = false;
+            if let Some(ref jp) = tmp_cov_json {
+                if exit_code != 0 {
+                    let _ = std::fs::remove_file(jp);
+                } else {
+                    let parsed_res = coverage::parse_coverage_py_json_lines(root, jp);
+                    let _ = std::fs::remove_file(jp);
+                    let raw_cov = parsed_res.map_err(|e| {
+                        anyhow::anyhow!(
+                            "branch coverage passthrough did not produce coverage data required for --diff-cov: {e}"
+                        )
+                    })?;
+                    let summary = coverage::build_coverage_summary_scoped(
+                        root,
+                        &raw_cov,
+                        &cov_resolved.sources,
+                        &cov_resolved.omit,
+                        &cov_resolved.include,
+                        &rustc_hash::FxHashSet::default(),
+                    );
+                    let base_opt = cfg_eff.diff_cov.as_ref().and_then(|o| o.as_deref());
+                    let (label, changed_lines) = diff_cov::collect_changed_lines(root, base_opt)?;
+                    let dc =
+                        diff_cov::build_diff_coverage_summary(&summary, &label, &changed_lines);
+                    dc_failed = cfg_eff
+                        .diff_cov_fail_under
+                        .is_some_and(|th| dc.percent + f64::EPSILON < th);
+                    dc_opt = Some(dc);
+                }
+            }
+            if let Some((p, f, s)) = llm_counts {
+                let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                let mut out = json!({
+                    "t": "summary",
+                    "backend": "pytest-passthrough",
+                    "passed": p,
+                    "failed": f,
+                    "skipped": s,
+                    "wall_ms": (wall_ms * 100.0).round() / 100.0,
+                });
+                if let Some(ref dc) = dc_opt {
+                    diff_cov::attach_llm_fields(&mut out, dc, dc_failed);
+                }
+                println!("{out}");
+            } else if let Some(ref dc) = dc_opt {
+                print!("{}", diff_cov::format_diff_cov_term(dc));
+            }
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            if dc_failed {
+                std::process::exit(2);
             }
             return Ok(());
         }
     }
+    let eff_cov_sources_cfg = cov_resolved.sources.clone();
+    let eff_cov_fail_under = cov_resolved.fail_under;
     if let Some(ref raw_bt) = cfg_eff.basetemp {
         cfg_eff.basetemp = Some(cli_flags::validate_and_prepare_basetemp(root, raw_bt)?);
     }
     let cfg = &cfg_eff;
 
-    let settings = pytest_config::resolve_active_settings(
-        root,
-        cfg.config_file.as_deref(),
-        &cfg.override_ini,
-        cfg.python.as_deref(),
-        raw_args,
-    );
     let report_opts = settings.report_options.clone();
     let resolve_report_path = |p: PathBuf| {
         if p.is_absolute() { p } else { root.join(p) }
@@ -461,11 +543,12 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                     ..
                 } => {
                     pending_green_hashes = computed_hashes;
-                    let mut aff = affected::compute_affected_tests_with_patterns(
+                    let mut aff = affected::compute_affected_tests_scoped(
                         root,
                         &semantically_changed,
                         Some(&active_py_files),
                         settings.testpaths.as_deref(),
+                        settings.doctest_modules,
                     )?;
                     aff.affected_test_files.retain(|tf| {
                         !lastfailed::is_rel_ignored(root, root, tf, &cfg.ignores, &cfg.ignore_globs)
@@ -512,6 +595,8 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             cache_dir: &lf_opts.cache_dir,
             allow_pytest_cache,
             python_files: Some(&active_py_files),
+            testpaths: settings.testpaths.as_deref(),
+            doctest_modules: settings.doctest_modules,
             default_markexpr: settings.default_markexpr.as_deref(),
             force_rootdir: None,
             prev_lastfailed: &prev_lastfailed,
@@ -599,10 +684,12 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         }
         coverage::save_cov_cache(root, &raw_cov);
         let collected_tests = runner::extract_collected_test_files(&resp);
-        let summary = coverage::build_coverage_summary_with_tests(
+        let summary = coverage::build_coverage_summary_scoped(
             root,
             &raw_cov,
             &eff_cov_sources_cfg,
+            &cov_resolved.omit,
+            &cov_resolved.include,
             &collected_tests,
         );
         cov_pct_opt = Some(summary.percent);

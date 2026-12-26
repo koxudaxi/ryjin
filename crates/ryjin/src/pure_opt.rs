@@ -678,6 +678,7 @@ pub fn audit_and_prune_test_files_full(
         markexpr,
         default_mark.as_deref(),
         python_files,
+        None,
         true,
     )
 }
@@ -692,6 +693,7 @@ pub fn audit_and_prune_test_files_scoped(
     markexpr: Option<&str>,
     default_markexpr: Option<&str>,
     python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
     targets_are_explicit: bool,
 ) -> PruneAuditSummary {
     let t0 = Instant::now();
@@ -703,15 +705,17 @@ pub fn audit_and_prune_test_files_scoped(
     let mk_expr = effective_mark.as_deref().and_then(parse_filter_expr);
 
     let search_roots: Vec<PathBuf> = if targets.is_empty() {
-        let mut found = Vec::new();
-        for cand in ["tests", "testing", "test"] {
-            let td = root.join(cand);
-            if td.exists() {
-                found.push(td);
-            }
-        }
-        if !found.is_empty() {
-            found
+        if let Some(tps) = testpaths.filter(|v| !v.is_empty()) {
+            tps.iter()
+                .map(|tp| {
+                    let p = Path::new(tp);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        root.join(p)
+                    }
+                })
+                .collect()
         } else {
             vec![root.to_path_buf()]
         }
@@ -785,6 +789,20 @@ pub fn audit_and_prune_test_files_scoped(
                 let name = entry.file_name().to_string_lossy();
                 // Skip test fixture data trees like dcg's 18,253 files under tests/data/
                 if name == "data" && rel.starts_with("tests/") {
+                    return false;
+                }
+                if entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && (matches!(
+                        name.as_ref(),
+                        ".git"
+                            | ".venv"
+                            | "venv"
+                            | "target"
+                            | "node_modules"
+                            | ".ryjin_cache"
+                            | ".pytest_cache"
+                    ) || name.starts_with(".venv"))
+                {
                     return false;
                 }
                 if !has_explicit_node_ids

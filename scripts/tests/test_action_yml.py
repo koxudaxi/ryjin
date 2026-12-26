@@ -262,6 +262,13 @@ def test_action_cache_partitions_by_python_identity_and_runner_supports_py39(
     # Explicit --python overrides take precedence over .venv and PATH.
     assert py_id._extract_python_override("--cold --python /opt/py314t tests/") == "/opt/py314t"
     assert py_id._extract_python_override('-n 2 --python="/opt/py313"') == "/opt/py313"
+    assert (
+        py_id._extract_python_override(
+            r'--python="C:\Program Files\Python\python.exe" tests/',
+            runner_os="Windows",
+        )
+        == r"C:\Program Files\Python\python.exe"
+    )
     assert py_id._extract_python_override("tests/ -- --python /ignored") is None
     assert py_id._candidate_python("--python /opt/py314t tests/") == os.path.abspath("/opt/py314t")
 

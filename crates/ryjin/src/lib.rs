@@ -2,6 +2,7 @@ pub mod affected;
 pub mod cli;
 pub mod cli_flags;
 pub mod collector;
+pub mod cov_config;
 pub mod coverage;
 pub mod daemon;
 pub mod dev;

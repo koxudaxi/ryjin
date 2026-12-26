@@ -9,14 +9,14 @@ use crate::pure_opt::{self, EarlyCutoffOutcome};
 use crate::pytest_config;
 use crate::runner::{self, SuiteRunInput, SuiteRunOutcome};
 use crate::uv_workspace_rebase::{
-    collect_excluded_dirs, member_excluded_by_ignore_globs, normalize_target_against_root,
-    prefix_rel_path, rebase_deselect_for_member, rebase_ignores_for_member,
-    rebase_probes_for_member,
+    collect_excluded_dirs, expand_reverse_dependents_impl, member_excluded_by_ignore_globs,
+    normalize_target_against_root, parse_member_metadata, prefix_rel_path,
+    rebase_deselect_for_member, rebase_ignores_for_member, rebase_probes_for_member,
 };
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -107,77 +107,6 @@ pub fn normalize_pkg_name(raw: &str) -> String {
         out.pop();
     }
     out
-}
-
-fn extract_dep_name(spec: &str) -> Option<String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let end = trimmed
-        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
-        .unwrap_or(trimmed.len());
-    let name = &trimmed[..end];
-    (!name.is_empty()).then(|| normalize_pkg_name(name))
-}
-
-fn parse_member_metadata(member_root: &Path) -> (Option<String>, Vec<String>) {
-    let Ok(txt) = std::fs::read_to_string(member_root.join("pyproject.toml")) else {
-        return (None, Vec::new());
-    };
-    let Ok(val) = toml::from_str::<toml::Value>(&txt) else {
-        return (None, Vec::new());
-    };
-    let name = val
-        .get("project")
-        .and_then(|p| p.get("name"))
-        .and_then(|n| n.as_str())
-        .map(normalize_pkg_name);
-    let mut deps = BTreeSet::new();
-    if let Some(arr) = val
-        .get("project")
-        .and_then(|p| p.get("dependencies"))
-        .and_then(|d| d.as_array())
-    {
-        for item in arr {
-            if let Some(s) = item.as_str()
-                && let Some(dep) = extract_dep_name(s)
-            {
-                deps.insert(dep);
-            }
-        }
-    }
-    if let Some(opt_tbl) = val
-        .get("project")
-        .and_then(|p| p.get("optional-dependencies"))
-        .and_then(|d| d.as_table())
-    {
-        for list_val in opt_tbl.values() {
-            if let Some(arr) = list_val.as_array() {
-                for item in arr {
-                    if let Some(s) = item.as_str()
-                        && let Some(dep) = extract_dep_name(s)
-                    {
-                        deps.insert(dep);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(groups_tbl) = val.get("dependency-groups").and_then(|d| d.as_table()) {
-        for list_val in groups_tbl.values() {
-            if let Some(arr) = list_val.as_array() {
-                for item in arr {
-                    if let Some(s) = item.as_str()
-                        && let Some(dep) = extract_dep_name(s)
-                    {
-                        deps.insert(dep);
-                    }
-                }
-            }
-        }
-    }
-    (name, deps.into_iter().collect())
 }
 
 fn compile_glob_set(patterns: &[String]) -> Result<GlobSet> {
@@ -316,7 +245,8 @@ fn discover_uv_workspace_internal(
     members.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let descendant_rels: Vec<String> = members.iter().map(|m| m.rel_path.clone()).collect();
     let py_file_pats =
-        lastfailed::read_active_python_files_for_runner(root, config_file, override_ini, python);
+        pytest_config::resolve_active_settings(root, config_file, override_ini, python, &[])
+            .python_files;
     let explicit_root_target = explicit_paths.iter().any(|raw| {
         let path_part = raw.split_once("::").map_or(raw.as_str(), |(a, _)| a);
         let norm = normalize_target_against_root(root, path_part);
@@ -538,32 +468,7 @@ pub fn expand_reverse_dependents(
     members: &[WorkspaceMember],
     seed_indices: &BTreeSet<usize>,
 ) -> BTreeSet<usize> {
-    let mut name_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    for (i, m) in members.iter().enumerate() {
-        if let Some(ref n) = m.name {
-            name_to_idx.insert(n.as_str(), i);
-        }
-    }
-    let mut rdeps: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
-    for (i, m) in members.iter().enumerate() {
-        for dep in &m.deps {
-            if let Some(&dep_idx) = name_to_idx.get(dep.as_str())
-                && dep_idx != i
-            {
-                rdeps[dep_idx].push(i);
-            }
-        }
-    }
-    let mut visited = seed_indices.clone();
-    let mut q: VecDeque<usize> = seed_indices.iter().copied().collect();
-    while let Some(cur) = q.pop_front() {
-        for &nxt in &rdeps[cur] {
-            if visited.insert(nxt) {
-                q.push_back(nxt);
-            }
-        }
-    }
-    visited
+    expand_reverse_dependents_impl(members, seed_indices)
 }
 
 fn merge_member_response(member_rel: &str, part: &Value, agg: &mut Value) {
@@ -843,8 +748,10 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             let mut seed_record: BTreeMap<usize, bool> = BTreeMap::new();
             for (idx, inner_files) in owned_changes {
                 let m = &members[idx];
-                let m_settings = pytest_config::resolve_active_settings(
+                let forced_rootdir = (m.rel_path != ".").then_some(m.root.as_path());
+                let m_settings = pytest_config::resolve_active_settings_with_rootdir(
                     &m.root,
+                    forced_rootdir,
                     resolved_ws_cfg.as_deref(),
                     &cfg.override_ini,
                     cfg.python.as_deref(),
@@ -873,12 +780,22 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                         computed_hashes,
                         ..
                     } => {
-                        let mut aff = affected::compute_affected_tests_with_patterns(
+                        let mut aff = affected::compute_affected_tests_scoped(
                             &m.root,
                             &semantically_changed,
                             Some(&m_settings.python_files),
                             m_settings.testpaths.as_deref(),
+                            m_settings.doctest_modules,
                         )?;
+                        aff.affected_test_files.retain(|tf| {
+                            !lastfailed::is_rel_ignored(
+                                root,
+                                &m.root,
+                                tf,
+                                &cfg.ignores,
+                                &cfg.ignore_globs,
+                            )
+                        });
                         if !m.extra_ignores.is_empty() {
                             aff.affected_test_files.retain(|tf| {
                                 !m.extra_ignores
@@ -1034,11 +951,16 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         ) {
             continue;
         }
+        let explicit_for_ignores: &[String] = if item.targets_are_explicit {
+            &item.targets
+        } else {
+            &[]
+        };
         let Some(rebased_ignores) = rebase_ignores_for_member(
             root,
             m,
             &cfg.ignores,
-            &item.targets,
+            explicit_for_ignores,
             item.explicit_member_dir,
         ) else {
             continue;
@@ -1075,17 +997,28 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             } else {
                 m.rel_path.replace('/', "__")
             };
-            member_cfg.basetemp = Some(base.join(slug));
+            let member_bt = base.join(slug);
+            std::fs::create_dir_all(&member_bt)?;
+            member_cfg.basetemp = Some(member_bt);
         }
         member_cfg.deselect = rebased_deselect;
         member_cfg.probes = rebase_probes_for_member(root, &cfg.probes);
-        let m_settings = pytest_config::resolve_active_settings(
+        let force_rootdir = (m.rel_path != ".").then_some(m.root.as_path());
+        let m_settings = pytest_config::resolve_active_settings_with_rootdir(
             &m.root,
+            force_rootdir,
             member_cfg.config_file.as_deref(),
             &member_cfg.override_ini,
             member_cfg.python.as_deref(),
             raw_args,
         );
+        let member_inline_snap = member_cfg
+            .inline_snapshot
+            .clone()
+            .or_else(|| {
+                crate::snapshot::extract_inline_snapshot_from_tokens(&m_settings.addopts_tokens)
+            })
+            .or_else(|| effective_inline_snapshot.map(str::to_string));
         let lf_opts = m_settings.lastfailed_cfg.clone();
         let allow_pytest_cache =
             !lastfailed::is_cacheprovider_disabled(&lf_opts, &member_cfg.plugins);
@@ -1110,7 +1043,6 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
                 l.saturating_sub(accum_failed)
             }
         });
-        let force_rootdir = (m.rel_path != ".").then_some(m.root.as_path());
         let err_ctx = format!("Worker error in workspace member `{}`", m.rel_path);
         let outcome = runner::execute_single_suite(&SuiteRunInput {
             root: &m.root,
@@ -1121,7 +1053,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             extra_ignores: &m.extra_ignores,
             cov_sources: &[],
             effective_backend,
-            effective_inline_snapshot,
+            effective_inline_snapshot: member_inline_snap.as_deref(),
             eff_maxfail: rem_maxfail,
             eff_lf,
             eff_ff,
@@ -1131,6 +1063,8 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             cache_dir: &lf_opts.cache_dir,
             allow_pytest_cache,
             python_files: Some(&m_settings.python_files),
+            testpaths: m_settings.testpaths.as_deref(),
+            doctest_modules: m_settings.doctest_modules,
             default_markexpr: m_settings.default_markexpr.as_deref(),
             force_rootdir,
             prev_lastfailed: &prev_lf,

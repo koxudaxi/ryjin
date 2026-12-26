@@ -52,7 +52,7 @@ fn split_addopts(raw: &str) -> Vec<String> {
     out
 }
 
-fn extract_inline_snapshot_from_tokens(tokens: &[String]) -> Option<String> {
+pub fn extract_inline_snapshot_from_tokens(tokens: &[String]) -> Option<String> {
     let mut found = None;
     let mut i = 0usize;
     while i < tokens.len() {

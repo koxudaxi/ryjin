@@ -317,10 +317,12 @@ struct DepGraphCache {
     python_files: Vec<String>,
     #[serde(default)]
     testpaths: Option<Vec<String>>,
+    #[serde(default)]
+    doctest_modules: bool,
     nodes: Vec<ModuleNode>,
 }
 
-fn rel_in_testpaths(rel_posix: &str, testpaths: Option<&[String]>) -> bool {
+pub(crate) fn rel_in_testpaths(rel_posix: &str, testpaths: Option<&[String]>) -> bool {
     let Some(tps) = testpaths.filter(|s| !s.is_empty()) else {
         return true;
     };
@@ -331,7 +333,7 @@ fn rel_in_testpaths(rel_posix: &str, testpaths: Option<&[String]>) -> bool {
 }
 
 pub fn compute_affected_tests(root: &Path, changed_paths: &[PathBuf]) -> Result<AffectedSummary> {
-    compute_affected_tests_with_patterns(root, changed_paths, None, None)
+    compute_affected_tests_scoped(root, changed_paths, None, None, false)
 }
 
 pub fn compute_affected_tests_with_patterns(
@@ -339,6 +341,16 @@ pub fn compute_affected_tests_with_patterns(
     changed_paths: &[PathBuf],
     python_files: Option<&[String]>,
     testpaths: Option<&[String]>,
+) -> Result<AffectedSummary> {
+    compute_affected_tests_scoped(root, changed_paths, python_files, testpaths, false)
+}
+
+pub fn compute_affected_tests_scoped(
+    root: &Path,
+    changed_paths: &[PathBuf],
+    python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
+    doctest_modules: bool,
 ) -> Result<AffectedSummary> {
     let t0 = Instant::now();
     unlink_stale_pycs_for_paths(root, changed_paths);
@@ -355,7 +367,11 @@ pub fn compute_affected_tests_with_patterns(
     let cached_map: FxHashMap<String, ModuleNode> = std::fs::read(&cache_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<DepGraphCache>(&bytes).ok())
-        .filter(|c| c.python_files == py_pats && c.testpaths == tp_owned)
+        .filter(|c| {
+            c.python_files == py_pats
+                && c.testpaths == tp_owned
+                && c.doctest_modules == doctest_modules
+        })
         .map(|c| {
             c.nodes
                 .into_iter()
@@ -388,6 +404,7 @@ pub fn compute_affected_tests_with_patterns(
                 profile,
                 &py_pats,
                 tp_owned.as_deref(),
+                doctest_modules,
             )
             .ok()
             .map(|n| (n, false))
@@ -419,6 +436,7 @@ pub fn compute_affected_tests_with_patterns(
         if let Ok(encoded) = serde_json::to_vec(&DepGraphCache {
             python_files: py_pats.clone(),
             testpaths: tp_owned.clone(),
+            doctest_modules,
             nodes: nodes.clone(),
         }) {
             let _ = std::fs::write(&cache_path, encoded);
@@ -604,13 +622,16 @@ fn parse_module_node(
     profile: RuntimeProfile,
     py_pats: &[String],
     testpaths: Option<&[String]>,
+    doctest_modules: bool,
 ) -> Result<ModuleNode> {
     let (module_name, is_package) = module_name_from_rel_path(&rel_path);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_conftest = file_name == "conftest.py";
     let is_test_file = !is_conftest
         && rel_in_testpaths(&rel_path, testpaths)
-        && crate::lastfailed::matches_pytest_python_files_path(path, &rel_path, file_name, py_pats);
+        && (crate::lastfailed::matches_pytest_python_files_path(
+            path, &rel_path, file_name, py_pats,
+        ) || (doctest_modules && file_name != "setup.py" && file_name != "__main__.py"));
     let conftest_dir = is_conftest.then(|| {
         Path::new(&rel_path)
             .parent()

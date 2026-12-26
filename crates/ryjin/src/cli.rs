@@ -484,13 +484,26 @@ fn is_benign_pytest_flag(arg: &str) -> bool {
 }
 
 fn build_passthrough_mode(raw: &[String]) -> Result<RunMode> {
-    if raw
+    let pre_dd: Vec<&str> = raw
         .iter()
         .take_while(|a| a.as_str() != "--")
-        .any(|a| a == "--expect-red")
-    {
+        .map(String::as_str)
+        .collect();
+    if pre_dd.contains(&"--expect-red") {
         bail!(
             "--expect-red is not supported with pytest passthrough flags (such as --pdb, -s, or --inline-snapshot=review)"
+        );
+    }
+    let has_cov_branch = pre_dd.contains(&"--cov-branch");
+    let has_diff_cov = pre_dd.iter().any(|a| {
+        *a == "--diff-cov"
+            || a.starts_with("--diff-cov=")
+            || *a == "--diff-cov-fail-under"
+            || a.starts_with("--diff-cov-fail-under=")
+    });
+    if has_cov_branch && has_diff_cov {
+        bail!(
+            "--diff-cov and --diff-cov-fail-under cannot be combined with --cov-branch passthrough"
         );
     }
     let (root_override, python, jb_runner_script, pytest_args) =

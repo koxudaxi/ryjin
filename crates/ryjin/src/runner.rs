@@ -155,6 +155,8 @@ pub struct SuiteRunInput<'a> {
     pub cache_dir: &'a str,
     pub allow_pytest_cache: bool,
     pub python_files: Option<&'a [String]>,
+    pub testpaths: Option<&'a [String]>,
+    pub doctest_modules: bool,
     pub default_markexpr: Option<&'a str>,
     pub force_rootdir: Option<&'a Path>,
     pub prev_lastfailed: &'a BTreeSet<String>,
@@ -186,7 +188,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         }
     }
     if input.eff_lf {
-        match lastfailed::plan_last_failed_for_roots(
+        match crate::pytest_config::plan_last_failed_scoped(
             input.root,
             input.lf_root,
             &targets,
@@ -194,6 +196,9 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             input.eff_lfnf,
             &all_ignores,
             &cfg.ignore_globs,
+            input.python_files,
+            input.testpaths,
+            input.doctest_modules,
         ) {
             lastfailed::LastFailedPlan::DeselectAll => {
                 return Ok(SuiteRunOutcome::DeselectedByLastFailed);
@@ -222,6 +227,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         cfg.markexpr.as_deref(),
         input.default_markexpr,
         input.python_files,
+        input.testpaths,
         targets_are_explicit,
     );
     if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
@@ -279,9 +285,8 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     let shard_val = cfg.shard.map(|(m, n)| json!([m, n]));
     let progress_enabled = cfg.progress.is_enabled(cfg.llm);
 
-    let caller_disable_autoload = std::env::var("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
-        .ok()
-        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false"));
+    let caller_disable_autoload =
+        std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty());
     let mut req_payload = json!({
         "cmd": "run",
         "targets": effective_targets,

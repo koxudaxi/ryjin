@@ -73,10 +73,9 @@ def _canonical_fs_key(path_str: str) -> str:
 
 
 _HOST_FILE_REAL = _canonical_fs_key(__file__)
+_INTERNAL_PLUGIN_TOKEN = object()
 # Captured before any internal suppression so caller opt-out is preserved.
-_INITIAL_DISABLE_PLUGIN_AUTOLOAD = os.environ.get(
-    "PYTEST_DISABLE_PLUGIN_AUTOLOAD", ""
-).strip().lower() not in ("", "0", "false")
+_INITIAL_DISABLE_PLUGIN_AUTOLOAD = bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"))
 
 
 def _canonical_with_tail(path_str: str) -> str:
@@ -2094,6 +2093,8 @@ def _make_benchmark_plugin(skip: bool) -> Any:
     import pytest
 
     class _RyjinPassthroughBenchmarkPlugin:
+        _ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
+
         @pytest.fixture(name="benchmark")
         def benchmark(self) -> _PassthroughBenchmark:
             return _PassthroughBenchmark(skip=skip)
@@ -2264,6 +2265,8 @@ def _make_xdist_compat_plugin(worker_id: str = "master", testrun_uid: str = "") 
     _testrun_uid_fn._ryjin_builtin_xdist = True  # type: ignore[attr-defined]
 
     class _RyjinXdistCompatPlugin:
+        _ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
+
         def __init__(self, wid: str, uid: str) -> None:
             self._worker_id = wid
             self._testrun_uid = uid
@@ -2601,13 +2604,13 @@ def _resolve_effective_import_mode(
 def _configure_sys_path(root: Path, import_mode: str | None = None) -> None:
     os.chdir(root)
     # Place non-package `tests/` helper directory on sys.path (e.g. Click's `from test_options import ...`)
-    # unless importlib mode explicitly isolates test modules from bare sibling imports.
+    # unless importlib/append mode specifies isolated or trailing import precedence.
     tests_dir = root / "tests"
     if tests_dir.is_dir() and not (tests_dir / "__init__.py").exists():
         t_str = str(tests_dir)
         if t_str in sys.path:
             sys.path.remove(t_str)
-        if import_mode != "importlib":
+        if import_mode not in ("importlib", "append"):
             sys.path.insert(0, t_str)
 
     r_str = str(root)
@@ -2959,6 +2962,8 @@ class _RyjinEntrypointLoader:
 
     Defers entry-point imports until `consider_env()`, after pytest configures
     `pythonpath` and assertion rewriting and honors `addopts` autoload opt-outs."""
+
+    _ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
 
     def __init__(self, names: list[str] | tuple[str, ...]) -> None:
         self._names = tuple(names)
@@ -4313,6 +4318,8 @@ def _build_session_and_plan(
         cli_args.extend(["--import-mode", import_mode])
     if basetemp:
         _validate_basetemp_dir(root, basetemp)
+        if in_subinterpreter:
+            os.makedirs(basetemp, exist_ok=True)
         eff_bt = os.path.join(basetemp, f"gw{subinterp_wid}") if in_subinterpreter else basetemp
         cli_args.extend(["--basetemp", eff_bt])
     for ig in (ignores or ()):
@@ -4370,6 +4377,8 @@ def _build_session_and_plan(
     sess_ref: list[Any] = [None]
 
     class _CollectionMonitor:
+        _ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
+
         def pytest_collectreport(self, report: Any) -> None:
             if report.skipped:
                 collect_skipped_box[0] += 1
@@ -4460,7 +4469,7 @@ def _build_session_and_plan(
                 pname in BUILTIN_SAFE_PLUGINS
                 or pname.startswith("_pytest.")
                 or fmod.startswith("_pytest.")
-                or pname.startswith("ryjin_")
+                or getattr(plug, "_ryjin_internal_token", None) is _INTERNAL_PLUGIN_TOKEN
             )
 
         def extract_direct_hooks(hname: str, allowed_args: set[str]) -> tuple[list[tuple[Any, tuple[str, ...]]], list[str]]:
@@ -4476,7 +4485,14 @@ def _build_session_and_plan(
                     direct_fns.append((impl.function, tuple(impl.argnames)))
             return direct_fns, blocking
 
-        has_hyp_plugin = bool(cfg.pluginmanager.hasplugin("hypothesispytest"))
+        has_hyp_plugin = bool(
+            cfg.pluginmanager.hasplugin("hypothesispytest")
+            or cfg.pluginmanager.hasplugin("_hypothesis_pytestplugin")
+            or any(
+                (getattr(impl.function, "__module__", "") or "") == "_hypothesis_pytestplugin"
+                for impl in cfg.hook.pytest_runtest_call.get_hookimpls()
+            )
+        )
         if not has_hyp_plugin:
             hyp_inactive_pre = True
         elif uses_hypothesis is not None:
@@ -4569,6 +4585,7 @@ def _build_session_and_plan(
             and not capture_durations
             and not deselect
             and not bool(getattr(cfg.option, "deselect", None))
+            and not bool(getattr(sys.flags, "context_aware_warnings", 0))
             and dist not in ("loadfile", "loadscope")
         )
 
@@ -5187,7 +5204,7 @@ def _build_session_and_plan(
         ff_pulled: list[int] = []
         kept_stateless: dict[Any, list[int]] = {}
         for sk, idxs in stateless_cls_buckets.items():
-            has_locked = any(
+            has_locked = dist == "loadscope" or any(
                 _normalize_rel_posix(str(all_items[i].path), root_real) in locked_rel_set
                 for i in idxs
             )
@@ -5212,7 +5229,10 @@ def _build_session_and_plan(
             free_by_file_tmp.setdefault(all_items[i].path, []).append(i)
         new_free_std: list[int] = []
         for fpath, f_idxs in free_by_file_tmp.items():
-            is_locked_file = _normalize_rel_posix(str(fpath), root_real) in locked_rel_set
+            is_locked_file = (
+                dist == "loadscope"
+                or _normalize_rel_posix(str(fpath), root_real) in locked_rel_set
+            )
             if is_locked_file:
                 if any(_item_in_lf(all_items[i]) for i in f_idxs):
                     ff_stateful_units.append(list(f_idxs))
@@ -6110,6 +6130,7 @@ def _execute_shard_in_current_subinterp(
             exc_val = None
 
     rec = Rec()
+    rec._ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
     cfg.pluginmanager.register(rec, f"ryjin_sub_rec_{wid}")
     devnull_out = io.StringIO()
     devnull_err = io.StringIO()
@@ -7695,11 +7716,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
     _, _env_overlay = _ENV_OVERLAY_MGR.apply_for_root(
         root, list(spec["override_ini"]), config_file=spec.get("config_file")
     )
-    _env_no_auto = _env_overlay.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "").strip().lower() not in (
-        "",
-        "0",
-        "false",
-    )
+    _env_no_auto = bool(_env_overlay.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"))
     disable_plugin_autoload = bool(spec.get("disable_plugin_autoload", False)) or _env_no_auto
     snap_mod = None
     if spec.get("snapshot_update"):
@@ -8537,6 +8554,7 @@ def _execute_plan_forked(
                                 exc_val = None
 
                         rec = Rec()
+                        rec._ryjin_internal_token = _INTERNAL_PLUGIN_TOKEN
                         cfg.pluginmanager.register(rec, f"ryjin_rec_{w}")
                         devnull_out = io.StringIO()
                         devnull_err = io.StringIO()
@@ -9736,11 +9754,7 @@ def _serve_loop(
                     env_changed, env_overlay = _ENV_OVERLAY_MGR.apply_for_root(
                         root, opts["override_ini"], config_file=opts["config_file"]
                     )
-                    if env_overlay.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "").strip().lower() not in (
-                        "",
-                        "0",
-                        "false",
-                    ):
+                    if env_overlay.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
                         opts["disable_plugin_autoload"] = True
                     if env_changed:
                         if _harvest_bg_prewarm(install_if_match=False):
@@ -10175,11 +10189,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
         _, cold_env_overlay = _ENV_OVERLAY_MGR.apply_for_root(
             root, opts["override_ini"], config_file=opts["config_file"]
         )
-        if cold_env_overlay.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "").strip().lower() not in (
-            "",
-            "0",
-            "false",
-        ):
+        if cold_env_overlay.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
             opts["disable_plugin_autoload"] = True
         res: dict[str, Any] | None = None
         fallback_reason: str | None = None

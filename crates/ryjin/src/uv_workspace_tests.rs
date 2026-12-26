@@ -1,4 +1,5 @@
 use super::*;
+use crate::uv_workspace_rebase::extract_dep_name;
 
 #[test]
 fn normalizes_names_and_routes_member_paths() {

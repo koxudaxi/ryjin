@@ -15,6 +15,8 @@ pub struct ActivePytestSettings {
     pub testpaths: Option<Vec<String>>,
     pub default_markexpr: Option<String>,
     pub doctest_active: bool,
+    pub doctest_modules: bool,
+    pub has_selection_filters: bool,
     pub report_options: ConfiguredReportOptions,
     pub lastfailed_cfg: LastFailedConfig,
     pub scope_key: String,
@@ -188,18 +190,21 @@ fn extract_default_markexpr(tokens: &[String]) -> Option<String> {
     found.filter(|s| !s.trim().is_empty())
 }
 
-fn tokens_enable_doctest(tokens: &[String]) -> bool {
+fn tokens_enable_doctest(tokens: &[String]) -> (bool, bool) {
     let mut disabled = false;
-    let mut enabled = false;
+    let mut enabled_any = false;
+    let mut enabled_modules = false;
     let mut i = 0usize;
     while i < tokens.len() {
         let t = tokens[i].as_str();
-        if t == "--doctest-modules"
-            || t == "--doctest-continue-on-failure"
+        if t == "--doctest-modules" {
+            enabled_any = true;
+            enabled_modules = true;
+        } else if t == "--doctest-continue-on-failure"
             || t == "--doctest-glob"
             || t.starts_with("--doctest-glob=")
         {
-            enabled = true;
+            enabled_any = true;
         } else if t == "-p" && i + 1 < tokens.len() {
             let v = tokens[i + 1].trim();
             if v == "no:doctest" {
@@ -222,51 +227,202 @@ fn tokens_enable_doctest(tokens: &[String]) -> bool {
         }
         i += 1;
     }
-    enabled && !disabled
+    (enabled_any && !disabled, enabled_modules && !disabled)
 }
 
-fn rebase_testpath(root: &Path, effective_rootdir: &Path, raw: &str) -> String {
-    let cleaned = raw.trim().trim_start_matches("./").trim_end_matches('/');
-    if cleaned.is_empty() || cleaned == "." {
-        if effective_rootdir == root {
-            return ".".to_string();
+fn extract_rootdir_flag(tokens: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        if t == "--" {
+            break;
         }
-        return effective_rootdir
-            .strip_prefix(root)
-            .map(|r| {
-                let s = r.to_string_lossy().replace('\\', "/");
-                if s.is_empty() { ".".to_string() } else { s }
-            })
-            .unwrap_or_else(|_| effective_rootdir.to_string_lossy().replace('\\', "/"));
+        if t == "--rootdir" && i + 1 < tokens.len() {
+            found = Some(tokens[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("--rootdir=") {
+            found = Some(v.to_string());
+        }
+        i += 1;
     }
-    let abs = if Path::new(cleaned).is_absolute() {
-        PathBuf::from(cleaned)
-    } else {
-        effective_rootdir.join(cleaned)
-    };
-    let abs_norm = std::path::absolute(&abs).unwrap_or(abs);
-    if let Ok(rel) = abs_norm.strip_prefix(root) {
-        let s = rel.to_string_lossy().replace('\\', "/");
-        let s = s.trim_end_matches('/');
-        if s.is_empty() {
-            ".".to_string()
-        } else {
-            s.to_string()
+    found.filter(|s| !s.trim().is_empty())
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let aa = std::path::absolute(a).unwrap_or_else(|_| a.to_path_buf());
+    let ab = std::path::absolute(b).unwrap_or_else(|_| b.to_path_buf());
+    if aa == ab {
+        return true;
+    }
+    std::fs::canonicalize(&aa)
+        .ok()
+        .zip(std::fs::canonicalize(&ab).ok())
+        .is_some_and(|(ca, cb)| ca == cb)
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+fn glob_segments_match(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        if glob_segments_match(&pat[1..], path) {
+            return true;
         }
-    } else if let (Ok(ca), Ok(cr)) = (
-        std::fs::canonicalize(&abs_norm),
-        std::fs::canonicalize(root),
-    ) && let Ok(rel) = ca.strip_prefix(&cr)
-    {
-        let s = rel.to_string_lossy().replace('\\', "/");
-        let s = s.trim_end_matches('/');
-        if s.is_empty() {
-            ".".to_string()
-        } else {
-            s.to_string()
+        return !path.is_empty()
+            && !path[0].starts_with('.')
+            && glob_segments_match(pat, &path[1..]);
+    }
+    if path.is_empty() {
+        return false;
+    }
+    if path[0].starts_with('.') && !pat[0].starts_with('.') {
+        return false;
+    }
+    lastfailed::fnmatch_str(pat[0], path[0]) && glob_segments_match(&pat[1..], &path[1..])
+}
+
+fn expand_testpaths_for_root(root: &Path, raw_entries: &[String]) -> Option<Vec<String>> {
+    if raw_entries.is_empty() {
+        return None;
+    }
+    let mut matched: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut has_any_glob = false;
+    let mut glob_pats: Vec<String> = Vec::new();
+    for raw in raw_entries {
+        let mut cleaned = raw.trim().replace('\\', "/");
+        while let Some(rest) = cleaned.strip_prefix("./") {
+            cleaned = rest.to_string();
         }
-    } else {
-        abs_norm.to_string_lossy().replace('\\', "/")
+        let cleaned = cleaned.trim_end_matches('/');
+        if cleaned.is_empty() || cleaned == "." {
+            matched.insert(".".to_string());
+            continue;
+        }
+        if has_glob_meta(cleaned) {
+            has_any_glob = true;
+            glob_pats.push(cleaned.to_string());
+            continue;
+        }
+        let abs = if Path::new(cleaned).is_absolute() {
+            PathBuf::from(cleaned)
+        } else {
+            root.join(cleaned)
+        };
+        if abs.exists() {
+            let rel = abs
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| cleaned.to_string());
+            let rel = rel.trim_end_matches('/');
+            matched.insert(if rel.is_empty() {
+                ".".to_string()
+            } else {
+                rel.to_string()
+            });
+        }
+    }
+    if has_any_glob {
+        let walker = ignore::WalkBuilder::new(root)
+            .hidden(false)
+            .git_ignore(false)
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                !matches!(entry.file_name().to_string_lossy().as_ref(), ".git")
+            })
+            .build();
+        let split_pats: Vec<Vec<&str>> = glob_pats
+            .iter()
+            .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
+            .collect();
+        for entry in walker.flatten() {
+            if entry.depth() == 0 {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(root) else {
+                continue;
+            };
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            let rel_segs: Vec<&str> = rel_posix.split('/').filter(|s| !s.is_empty()).collect();
+            if split_pats.iter().any(|p| glob_segments_match(p, &rel_segs)) {
+                matched.insert(rel_posix);
+            }
+        }
+    }
+    (!matched.is_empty()).then(|| matched.into_iter().collect())
+}
+
+fn tokens_have_selection_filters(tokens: &[String], override_inis: &[String]) -> bool {
+    for tok in tokens {
+        let t = tok.as_str();
+        if matches!(
+            t,
+            "-k" | "-m"
+                | "--deselect"
+                | "--ignore"
+                | "--ignore-glob"
+                | "--lf"
+                | "--last-failed"
+                | "-x"
+                | "--exitfirst"
+                | "--maxfail"
+                | "-p"
+        ) || t.starts_with("-k=")
+            || t.starts_with("-m=")
+            || t.starts_with("--deselect=")
+            || t.starts_with("--ignore=")
+            || t.starts_with("--ignore-glob=")
+            || t.starts_with("--maxfail=")
+            || t.starts_with("-p=")
+            || (t.starts_with("-p") && t.len() > 2)
+        {
+            return true;
+        }
+    }
+    override_inis.iter().any(|ov| {
+        ov.split_once('=').is_some_and(|(k, _)| {
+            matches!(
+                k.trim(),
+                "python_files" | "testpaths" | "addopts" | "norecursedirs"
+            )
+        })
+    })
+}
+
+fn effective_ini_list(
+    table: Option<&toml::Table>,
+    cfg_addopts_ov: &[String],
+    env_ov: &[String],
+    cli_ov: &[String],
+    key: &str,
+) -> Option<Vec<String>> {
+    for src in [cli_ov, env_ov, cfg_addopts_ov] {
+        for (k, v) in src.iter().rev().filter_map(|o| o.split_once('=')) {
+            if k.trim() == key {
+                return Some(split_words(v));
+            }
+        }
+    }
+    let val = table?.get(key)?;
+    match val {
+        toml::Value::Array(arr) => Some(
+            arr.iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect(),
+        ),
+        toml::Value::String(s) => Some(split_words(s)),
+        other => Some(split_words(&other.to_string())),
     }
 }
 
@@ -302,10 +458,29 @@ pub fn resolve_active_settings(
     python: Option<&Path>,
     raw_cli_args: &[String],
 ) -> ActivePytestSettings {
+    resolve_active_settings_with_rootdir(
+        root,
+        None,
+        config_file,
+        cli_override_ini,
+        python,
+        raw_cli_args,
+    )
+}
+
+pub fn resolve_active_settings_with_rootdir(
+    root: &Path,
+    forced_rootdir: Option<&Path>,
+    config_file: Option<&Path>,
+    cli_override_ini: &[String],
+    python: Option<&Path>,
+    raw_cli_args: &[String],
+) -> ActivePytestSettings {
     let allow_pytest9 = pytest_major_at_least_9(root, config_file, python);
     let env_raw = std::env::var("PYTEST_ADDOPTS").ok();
-    resolve_active_settings_with_env(
+    resolve_active_settings_with_env_and_rootdir(
         root,
+        forced_rootdir,
         config_file,
         cli_override_ini,
         env_raw.as_deref(),
@@ -322,7 +497,27 @@ pub fn resolve_active_settings_with_env(
     allow_pytest9: bool,
     raw_cli_args: &[String],
 ) -> ActivePytestSettings {
-    let (active_config_path, table, effective_rootdir) = if let Some(cf) = config_file {
+    resolve_active_settings_with_env_and_rootdir(
+        root,
+        None,
+        config_file,
+        cli_override_ini,
+        pytest_addopts,
+        allow_pytest9,
+        raw_cli_args,
+    )
+}
+
+pub fn resolve_active_settings_with_env_and_rootdir(
+    root: &Path,
+    forced_rootdir: Option<&Path>,
+    config_file: Option<&Path>,
+    cli_override_ini: &[String],
+    pytest_addopts: Option<&str>,
+    allow_pytest9: bool,
+    raw_cli_args: &[String],
+) -> ActivePytestSettings {
+    let (active_config_path, table, cfg_rootdir) = if let Some(cf) = config_file {
         let joined = if cf.is_absolute() {
             cf.to_path_buf()
         } else {
@@ -366,14 +561,25 @@ pub fn resolve_active_settings_with_env(
     let mut addopts_tokens = cfg_addopts_toks;
     addopts_tokens.extend(env_toks);
 
-    let python_files = effective_ini_value(
+    let cli_rootdir = forced_rootdir
+        .map(Path::to_path_buf)
+        .or_else(|| extract_rootdir_flag(raw_cli_args).map(PathBuf::from))
+        .or_else(|| extract_rootdir_flag(&addopts_tokens).map(PathBuf::from));
+    let effective_rootdir = match cli_rootdir {
+        Some(rd) => {
+            let joined = if rd.is_absolute() { rd } else { root.join(rd) };
+            std::path::absolute(&joined).unwrap_or(joined)
+        }
+        None => cfg_rootdir,
+    };
+
+    let python_files = effective_ini_list(
         table.as_ref(),
         &cfg_addopts_ov,
         &env_ov,
         cli_override_ini,
         "python_files",
     )
-    .map(|s| split_words(&s))
     .filter(|v| !v.is_empty())
     .or_else(|| {
         table
@@ -382,20 +588,20 @@ pub fn resolve_active_settings_with_env(
     })
     .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]);
 
-    let testpaths = effective_ini_value(
+    let raw_testpaths = effective_ini_list(
         table.as_ref(),
         &cfg_addopts_ov,
         &env_ov,
         cli_override_ini,
         "testpaths",
     )
-    .map(|s| {
-        split_words(&s)
-            .into_iter()
-            .map(|tp| rebase_testpath(root, &effective_rootdir, &tp))
-            .collect::<Vec<_>>()
-    })
     .filter(|v| !v.is_empty());
+    // Match pytest `Config._decide_args`: apply `testpaths` only when invocation dir == rootdir.
+    let testpaths = if same_dir(root, &effective_rootdir) {
+        raw_testpaths.and_then(|entries| expand_testpaths_for_root(root, &entries))
+    } else {
+        None
+    };
 
     let default_markexpr = extract_default_markexpr(&addopts_tokens);
 
@@ -411,7 +617,9 @@ pub fn resolve_active_settings_with_env(
     });
     let mut combined_doc_toks = addopts_tokens.clone();
     combined_doc_toks.extend(raw_cli_args.iter().cloned());
-    let doctest_active = doctest_ini || tokens_enable_doctest(&combined_doc_toks);
+    let (doc_flags_any, doctest_modules) = tokens_enable_doctest(&combined_doc_toks);
+    let doctest_active = doctest_ini || doc_flags_any;
+    let has_selection_filters = tokens_have_selection_filters(&addopts_tokens, cli_override_ini);
 
     let junit_suite_name = effective_ini_value(
         table.as_ref(),
@@ -461,7 +669,50 @@ pub fn resolve_active_settings_with_env(
         }
     }
     hasher.update(b"\0");
-    hasher.update(&[u8::from(doctest_active)]);
+    hasher.update(&[u8::from(doctest_active), u8::from(doctest_modules)]);
+    hasher.update(b"\0");
+    for tok in &addopts_tokens {
+        hasher.update(tok.as_bytes());
+        hasher.update(b"\x1f");
+    }
+    hasher.update(b"\0");
+    for ov in cli_override_ini {
+        hasher.update(ov.as_bytes());
+        hasher.update(b"\x1f");
+    }
+    hasher.update(b"\0");
+    let mut ri = 0usize;
+    while ri < raw_cli_args.len() {
+        let a = raw_cli_args[ri].as_str();
+        if matches!(a, "-p" | "--rootdir" | "--import-mode" | "--doctest-glob") {
+            hasher.update(a.as_bytes());
+            hasher.update(b"\x1f");
+            if let Some(v) = raw_cli_args.get(ri + 1) {
+                hasher.update(v.as_bytes());
+                hasher.update(b"\x1f");
+            }
+            ri += 2;
+            continue;
+        }
+        if a.starts_with("-p")
+            || a.starts_with("--rootdir=")
+            || a.starts_with("--import-mode=")
+            || a.starts_with("--doctest-")
+        {
+            hasher.update(a.as_bytes());
+            hasher.update(b"\x1f");
+        }
+        ri += 1;
+    }
+    hasher.update(b"\0");
+    hasher.update(
+        std::env::var("PYTEST_PLUGINS")
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    hasher.update(&[u8::from(
+        std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty()),
+    )]);
     let scope_key = hasher.finalize().to_hex()[..16].to_string();
 
     ActivePytestSettings {
@@ -472,9 +723,143 @@ pub fn resolve_active_settings_with_env(
         testpaths,
         default_markexpr,
         doctest_active,
+        doctest_modules,
+        has_selection_filters,
         report_options,
         lastfailed_cfg,
         scope_key,
         allow_pytest9,
+    }
+}
+
+/// Last-failed planner that normalizes explicit targets against `invocation_root`
+/// and restricts implicit cached failures to active discovery settings.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_last_failed_scoped(
+    invocation_root: &Path,
+    lf_root: &Path,
+    targets: &[String],
+    prev: &std::collections::BTreeSet<String>,
+    lfnf: &str,
+    ignores: &[String],
+    ignore_globs: &[String],
+    python_files: Option<&[String]>,
+    testpaths: Option<&[String]>,
+    doctest_modules: bool,
+) -> lastfailed::LastFailedPlan {
+    let fallback = || {
+        if lfnf == "none" {
+            lastfailed::LastFailedPlan::DeselectAll
+        } else {
+            lastfailed::LastFailedPlan::RunAll
+        }
+    };
+    if prev.is_empty() {
+        return fallback();
+    }
+    let resolved_targets: Vec<(PathBuf, Option<String>)> = targets
+        .iter()
+        .map(|raw| {
+            let (f_part, suffix) = match raw.split_once("::") {
+                Some((a, b)) => (a, Some(format!("::{b}"))),
+                None => (raw.as_str(), None),
+            };
+            let cleaned = if f_part.is_empty() { "." } else { f_part };
+            let p = Path::new(cleaned);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                invocation_root.join(p)
+            };
+            (std::path::absolute(&full).unwrap_or(full), suffix)
+        })
+        .collect();
+    let inv_abs =
+        std::path::absolute(invocation_root).unwrap_or_else(|_| invocation_root.to_path_buf());
+    let inv_canon = std::fs::canonicalize(&inv_abs).ok();
+    let default_pats = vec!["test_*.py".to_string(), "*_test.py".to_string()];
+    let py_pats = python_files.unwrap_or(&default_pats);
+    let (mut files, mut nodeids) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
+    for entry in prev {
+        let norm = lastfailed::normalize_nodeid(entry);
+        let (rel, entry_suffix) = match norm.split_once("::") {
+            Some((f, s)) => (f, format!("::{s}")),
+            None => (norm.as_str(), String::new()),
+        };
+        let abs_file = std::path::absolute(lf_root.join(rel)).unwrap_or_else(|_| lf_root.join(rel));
+        if !abs_file.is_file() {
+            continue;
+        }
+        let abs_canon = std::fs::canonicalize(&abs_file).ok();
+        let hit = if resolved_targets.is_empty() {
+            let inv_rel = abs_file
+                .strip_prefix(&inv_abs)
+                .ok()
+                .or_else(|| {
+                    inv_canon
+                        .as_deref()
+                        .zip(abs_canon.as_deref())
+                        .and_then(|(ic, ac)| ac.strip_prefix(ic).ok())
+                })
+                .map(|r| r.to_string_lossy().replace('\\', "/"));
+            let Some(inv_rel) = inv_rel else {
+                continue;
+            };
+            let fname = abs_file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            crate::affected::rel_in_testpaths(&inv_rel, testpaths)
+                && (lastfailed::matches_pytest_python_files_path(
+                    &abs_file, &inv_rel, fname, py_pats,
+                ) || (doctest_modules && fname != "setup.py" && fname != "__main__.py"))
+        } else {
+            resolved_targets.iter().any(|(t_abs, t_suf)| {
+                let t_canon = std::fs::canonicalize(t_abs).ok();
+                let same_file = abs_file == *t_abs
+                    || abs_canon
+                        .as_deref()
+                        .zip(t_canon.as_deref())
+                        .is_some_and(|(a, b)| a == b);
+                let inside_dir = abs_file.starts_with(t_abs)
+                    || abs_canon
+                        .as_deref()
+                        .zip(t_canon.as_deref())
+                        .is_some_and(|(a, b)| a.starts_with(b));
+                match t_suf {
+                    Some(ts) => {
+                        same_file
+                            && (entry_suffix == *ts
+                                || entry_suffix
+                                    .strip_prefix(ts.as_str())
+                                    .is_some_and(|r| r.starts_with("::") || r.starts_with('[')))
+                    }
+                    None => same_file || inside_dir,
+                }
+            })
+        };
+        if hit && !lastfailed::is_rel_ignored(invocation_root, lf_root, rel, ignores, ignore_globs)
+        {
+            let target_path = if same_dir(lf_root, invocation_root) {
+                rel.to_string()
+            } else {
+                abs_file
+                    .strip_prefix(&inv_abs)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| abs_file.to_string_lossy().replace('\\', "/"))
+            };
+            files.insert(target_path);
+            nodeids.insert(norm);
+        }
+    }
+    if !nodeids.is_empty() {
+        lastfailed::LastFailedPlan::Selected {
+            target_files: files.into_iter().collect(),
+            nodeids: nodeids.into_iter().collect(),
+        }
+    } else if !targets.is_empty() {
+        lastfailed::LastFailedPlan::RunAll
+    } else {
+        fallback()
     }
 }

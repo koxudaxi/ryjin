@@ -761,6 +761,8 @@ pub fn is_rel_ignored(
             return true;
         }
     }
+    let abs_inv_root =
+        std::path::absolute(invocation_root).unwrap_or_else(|_| invocation_root.to_path_buf());
     for g in ignore_globs {
         let trimmed = g.trim();
         if trimmed.is_empty() {
@@ -776,6 +778,17 @@ pub fn is_rel_ignored(
         .replace('\\', "/");
         if fnmatch_str(&abs_pat, &abs_full) {
             return true;
+        }
+        let mut cur = std::path::absolute(base_for_rel.join(&norm_rel))
+            .unwrap_or_else(|_| base_for_rel.join(&norm_rel));
+        while cur.pop() {
+            if cur == abs_inv_root {
+                break;
+            }
+            let cur_posix = cur.to_string_lossy().replace('\\', "/");
+            if fnmatch_str(&abs_pat, &cur_posix) {
+                return true;
+            }
         }
     }
     false

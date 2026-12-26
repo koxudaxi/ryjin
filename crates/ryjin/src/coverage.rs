@@ -74,123 +74,7 @@ pub fn save_cov_cache(root: &Path, current: &FxHashMap<String, Vec<u32>>) {
     }
 }
 
-/// Normalize a coverage `source` entry (filesystem path or import module name)
-/// to a root-relative POSIX path when it refers to a path inside `root`.
-pub fn normalize_cov_source(root: &Path, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." {
-        return ".".to_string();
-    }
-    let mut cleaned = trimmed;
-    while let Some(rest) = cleaned
-        .strip_prefix("./")
-        .or_else(|| cleaned.strip_prefix(".\\"))
-    {
-        cleaned = rest;
-    }
-    if cleaned.is_empty() {
-        return ".".to_string();
-    }
-    let is_abs = Path::new(trimmed).is_absolute();
-    let cand = if is_abs {
-        PathBuf::from(trimmed)
-    } else {
-        root.join(cleaned)
-    };
-    if is_abs || cand.exists() {
-        if let Ok(rel) = cand.strip_prefix(root) {
-            let s = rel.to_string_lossy().replace('\\', "/");
-            let s = s.trim_end_matches('/');
-            return if s.is_empty() {
-                ".".to_string()
-            } else {
-                s.to_string()
-            };
-        }
-        if let (Ok(c_cand), Ok(c_root)) =
-            (std::fs::canonicalize(&cand), std::fs::canonicalize(root))
-            && let Ok(rel) = c_cand.strip_prefix(&c_root)
-        {
-            let s = rel.to_string_lossy().replace('\\', "/");
-            let s = s.trim_end_matches('/');
-            return if s.is_empty() {
-                ".".to_string()
-            } else {
-                s.to_string()
-            };
-        }
-        if let (Ok(a_cand), Ok(a_root)) = (std::path::absolute(&cand), std::path::absolute(root))
-            && let Ok(rel) = a_cand.strip_prefix(&a_root)
-        {
-            let s = rel.to_string_lossy().replace('\\', "/");
-            let s = s.trim_end_matches('/');
-            return if s.is_empty() {
-                ".".to_string()
-            } else {
-                s.to_string()
-            };
-        }
-    }
-    let norm = cleaned.trim_end_matches(['/', '\\']).replace('\\', "/");
-    if norm.is_empty() {
-        ".".to_string()
-    } else {
-        norm
-    }
-}
-
-fn parse_cov_ini_bool(val: &str) -> bool {
-    matches!(
-        val.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
-fn read_cov_toml_branch(doc: &toml::Value) -> bool {
-    doc.get("tool")
-        .and_then(|t| t.get("coverage"))
-        .and_then(|c| c.get("run"))
-        .and_then(|r| r.get("branch"))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false)
-}
-
-fn detect_default_cov_branch(root: &Path) -> bool {
-    for (name, allowed) in [
-        (".coveragerc", &["run", "coverage:run"][..]),
-        ("setup.cfg", &["coverage:run"][..]),
-        ("tox.ini", &["coverage:run"][..]),
-    ] {
-        let p = root.join(name);
-        let Ok(txt) = std::fs::read_to_string(&p) else {
-            continue;
-        };
-        let mut section = String::new();
-        for line in txt.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with(['#', ';']) {
-                continue;
-            }
-            if let Some(h) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                section = h.trim().to_ascii_lowercase();
-                continue;
-            }
-            if allowed.contains(&section.as_str())
-                && let Some(pos) = t.find(['=', ':'])
-                && t[..pos].trim().eq_ignore_ascii_case("branch")
-            {
-                return parse_cov_ini_bool(&t[pos + 1..]);
-            }
-        }
-    }
-    let pp = root.join("pyproject.toml");
-    if let Ok(txt) = std::fs::read_to_string(&pp)
-        && let Ok(doc) = toml::from_str::<toml::Value>(&txt)
-    {
-        return read_cov_toml_branch(&doc);
-    }
-    false
-}
+pub use crate::cov_config::{ResolvedCovConfig, normalize_cov_source, resolve_cov_config};
 
 /// Apply coverage configuration defaults and normalize `cov_sources`.
 /// Returns `Ok(true)` when branch coverage is enabled by configuration.
@@ -200,151 +84,37 @@ pub fn apply_cov_config_defaults(
     cov_sources: &mut Vec<String>,
     cov_fail_under: &mut Option<f64>,
 ) -> anyhow::Result<bool> {
-    for s in cov_sources.iter_mut() {
-        *s = normalize_cov_source(root, s);
-    }
-    let Some(cfg_path) = cov_config else {
-        return Ok(detect_default_cov_branch(root));
-    };
-    let raw = cfg_path.to_string_lossy();
-    if raw == "/dev/null" || raw.eq_ignore_ascii_case("NUL") {
-        return Ok(false);
-    }
-    let full = if cfg_path.is_absolute() {
-        cfg_path.to_path_buf()
-    } else {
-        root.join(cfg_path)
-    };
-    let txt = std::fs::read_to_string(&full)
-        .map_err(|e| anyhow::anyhow!("failed to read --cov-config `{}`: {e}", full.display()))?;
-    if full.extension().and_then(|e| e.to_str()) == Some("toml") {
-        let doc = toml::from_str::<toml::Value>(&txt).map_err(|e| {
-            anyhow::anyhow!("invalid TOML in --cov-config `{}`: {e}", full.display())
-        })?;
-        let cov_tbl = doc.get("tool").and_then(|t| t.get("coverage"));
-        let branch_enabled = read_cov_toml_branch(&doc);
-        if cov_sources.is_empty()
-            && let Some(src) = cov_tbl
-                .and_then(|c| c.get("run"))
-                .and_then(|r| r.get("source"))
-        {
-            if let Some(arr) = src.as_array() {
-                cov_sources.extend(
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| normalize_cov_source(root, s)),
-                );
-            } else if let Some(s) = src.as_str() {
-                cov_sources.extend(
-                    s.split([',', '\n'])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| normalize_cov_source(root, s)),
-                );
-            }
-        }
-        if cov_fail_under.is_none()
-            && let Some(val) = cov_tbl
-                .and_then(|c| c.get("report"))
-                .and_then(|r| r.get("fail_under"))
-        {
-            let parsed = val
-                .as_float()
-                .or_else(|| val.as_integer().map(|i| i as f64))
-                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
-            match parsed {
-                Some(pct) => *cov_fail_under = Some(pct),
-                None => anyhow::bail!(
-                    "invalid tool.coverage.report.fail_under value in --cov-config `{}`",
-                    full.display()
-                ),
-            }
-        }
-        return Ok(branch_enabled);
-    }
-    let mut branch_enabled = false;
-    let mut section = String::new();
-    let mut in_section = false;
-    let mut lines = txt.lines().peekable();
-    while let Some(line) = lines.next() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with(['#', ';']) {
+    let resolved = resolve_cov_config(root, cov_config, cov_sources, *cov_fail_under)?;
+    *cov_sources = resolved.sources;
+    *cov_fail_under = resolved.fail_under;
+    Ok(resolved.branch_enabled)
+}
+
+/// Parse `coverage.py` JSON output (`files.<path>.executed_lines`) into root-relative line hits.
+pub fn parse_coverage_py_json_lines(
+    root: &Path,
+    json_path: &Path,
+) -> Result<FxHashMap<String, Vec<u32>>> {
+    let raw_bytes = std::fs::read(json_path)?;
+    let doc: serde_json::Value = serde_json::from_slice(&raw_bytes)?;
+    let files = doc["files"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("coverage JSON missing `files` object"))?;
+    let mut out = FxHashMap::default();
+    for (raw_path, meta) in files {
+        let rel = normalize_cov_source(root, raw_path);
+        let Some(arr) = meta["executed_lines"].as_array() else {
             continue;
-        }
-        if line.starts_with([' ', '\t']) {
-            anyhow::bail!(
-                "invalid INI indentation in --cov-config `{}`: `{t}`",
-                full.display()
-            );
-        }
-        if let Some(h) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = h.trim().to_ascii_lowercase();
-            in_section = true;
-            continue;
-        }
-        if !in_section {
-            anyhow::bail!(
-                "invalid INI syntax in --cov-config `{}`: missing section header before `{t}`",
-                full.display()
-            );
-        }
-        let eq_pos = t.find('=');
-        let col_pos = t.find(':');
-        let sep_pos = match (eq_pos, col_pos) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
         };
-        let Some(pos) = sep_pos else {
-            anyhow::bail!(
-                "invalid INI syntax in --cov-config `{}`: expected key/value at `{t}`",
-                full.display()
-            );
-        };
-        let key = t[..pos].trim().to_ascii_lowercase();
-        let mut val = t[pos + 1..].trim().to_string();
-        while let Some(next_line) = lines.peek() {
-            let nt = next_line.trim();
-            if nt.is_empty() || nt.starts_with(['#', ';']) {
-                lines.next();
-                continue;
-            }
-            if next_line.starts_with([' ', '\t']) {
-                lines.next();
-                if !val.is_empty() {
-                    val.push('\n');
-                }
-                val.push_str(nt);
-            } else {
-                break;
-            }
-        }
-        if (section == "run" || section == "coverage:run") && key == "branch" {
-            branch_enabled = parse_cov_ini_bool(&val);
-        } else if (section == "run" || section == "coverage:run")
-            && key == "source"
-            && cov_sources.is_empty()
-        {
-            cov_sources.extend(
-                val.split([',', ' ', '\t', '\n'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| normalize_cov_source(root, s)),
-            );
-        } else if (section == "report" || section == "coverage:report")
-            && key == "fail_under"
-            && cov_fail_under.is_none()
-        {
-            let pct = val.parse::<f64>().map_err(|e| {
-                anyhow::anyhow!(
-                    "invalid fail_under `{val}` in --cov-config `{}`: {e}",
-                    full.display()
-                )
-            })?;
-            *cov_fail_under = Some(pct);
-        }
+        let mut lines: Vec<u32> = arr
+            .iter()
+            .filter_map(|v| v.as_u64().map(|n| n as u32))
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        out.insert(rel, lines);
     }
-    Ok(branch_enabled)
+    Ok(out)
 }
 
 pub fn dyn_reach_cache_path(root: &Path) -> std::path::PathBuf {
@@ -749,6 +519,24 @@ pub fn build_coverage_summary_with_tests(
     cov_sources: &[String],
     collected_test_files: &FxHashSet<String>,
 ) -> CoverageSummary {
+    build_coverage_summary_scoped(
+        root,
+        raw_file_lines,
+        cov_sources,
+        &[],
+        &[],
+        collected_test_files,
+    )
+}
+
+pub fn build_coverage_summary_scoped(
+    root: &Path,
+    raw_file_lines: &FxHashMap<String, Vec<u32>>,
+    cov_sources: &[String],
+    cov_omit: &[String],
+    cov_include: &[String],
+    collected_test_files: &FxHashSet<String>,
+) -> CoverageSummary {
     let all_py = resolve_cov_source_paths(root, cov_sources)
         .unwrap_or_else(|| discover_all_project_python_files(root));
     let mut files: Vec<FileCoverage> = all_py
@@ -759,7 +547,9 @@ pub fn build_coverage_summary_with_tests(
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if !is_source_file_in_scope(&rel, cov_sources, collected_test_files) {
+            if !is_source_file_in_scope(&rel, cov_sources, collected_test_files)
+                || !crate::cov_config::matches_cov_file_filters(root, &rel, cov_omit, cov_include)
+            {
                 return None;
             }
             let src = read_source(path).ok()?;

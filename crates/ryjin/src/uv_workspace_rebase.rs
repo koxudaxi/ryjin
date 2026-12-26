@@ -2,6 +2,7 @@
 
 use crate::uv_workspace::WorkspaceMember;
 use globset::GlobSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 const REBASE_SKIP_DIRS: &[&str] = &[
@@ -241,6 +242,109 @@ pub(crate) fn rebase_deselect_for_member(
         }
     }
     Some(out)
+}
+
+pub(crate) fn extract_dep_name(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+        .unwrap_or(trimmed.len());
+    let name = &trimmed[..end];
+    (!name.is_empty()).then(|| crate::uv_workspace::normalize_pkg_name(name))
+}
+
+pub(crate) fn parse_member_metadata(member_root: &Path) -> (Option<String>, Vec<String>) {
+    let Ok(txt) = std::fs::read_to_string(member_root.join("pyproject.toml")) else {
+        return (None, Vec::new());
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&txt) else {
+        return (None, Vec::new());
+    };
+    let name = val
+        .get("project")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(crate::uv_workspace::normalize_pkg_name);
+    let mut deps = BTreeSet::new();
+    if let Some(arr) = val
+        .get("project")
+        .and_then(|p| p.get("dependencies"))
+        .and_then(|d| d.as_array())
+    {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && let Some(dep) = extract_dep_name(s)
+            {
+                deps.insert(dep);
+            }
+        }
+    }
+    if let Some(opt_tbl) = val
+        .get("project")
+        .and_then(|p| p.get("optional-dependencies"))
+        .and_then(|d| d.as_table())
+    {
+        for list_val in opt_tbl.values() {
+            if let Some(arr) = list_val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str()
+                        && let Some(dep) = extract_dep_name(s)
+                    {
+                        deps.insert(dep);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(groups_tbl) = val.get("dependency-groups").and_then(|d| d.as_table()) {
+        for list_val in groups_tbl.values() {
+            if let Some(arr) = list_val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str()
+                        && let Some(dep) = extract_dep_name(s)
+                    {
+                        deps.insert(dep);
+                    }
+                }
+            }
+        }
+    }
+    (name, deps.into_iter().collect())
+}
+
+pub(crate) fn expand_reverse_dependents_impl(
+    members: &[WorkspaceMember],
+    seed_indices: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    let mut name_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, m) in members.iter().enumerate() {
+        if let Some(ref n) = m.name {
+            name_to_idx.insert(n.as_str(), i);
+        }
+    }
+    let mut rdeps: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+    for (i, m) in members.iter().enumerate() {
+        for dep in &m.deps {
+            if let Some(&dep_idx) = name_to_idx.get(dep.as_str())
+                && dep_idx != i
+            {
+                rdeps[dep_idx].push(i);
+            }
+        }
+    }
+    let mut visited = seed_indices.clone();
+    let mut q: VecDeque<usize> = seed_indices.iter().copied().collect();
+    while let Some(cur) = q.pop_front() {
+        for &nxt in &rdeps[cur] {
+            if visited.insert(nxt) {
+                q.push_back(nxt);
+            }
+        }
+    }
+    visited
 }
 
 pub(crate) fn prefix_rel_path(member_rel: &str, raw: &str) -> String {

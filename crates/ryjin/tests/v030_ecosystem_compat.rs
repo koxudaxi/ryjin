@@ -1290,8 +1290,8 @@ fn active_config_scopes_semantic_cache_pruning_reports_lf_and_git_affected() {
     );
     assert_eq!(
         parse_summary(&d_pass.stdout)["passed"].as_u64(),
-        Some(1),
-        "expected initial doctest.ini run to execute tests/test_calc.py: stdout={}",
+        Some(2),
+        "expected initial doctest.ini run to execute both calc.py doctest and tests/test_calc.py: stdout={}",
         String::from_utf8_lossy(&d_pass.stdout)
     );
     doc.write(
@@ -1311,15 +1311,19 @@ fn active_config_scopes_semantic_cache_pruning_reports_lf_and_git_affected() {
         &doc.python,
     ]);
     let d_fail_sum = parse_summary(&d_fail.stdout);
+    assert!(
+        !d_fail.status.success(),
+        "broken doctest under -c doctest.ini must fail: {d_fail_sum}"
+    );
     assert_ne!(
         d_fail_sum["early_cutoff"].as_bool(),
         Some(true),
         "docstring change under -c doctest.ini must not hit early_cutoff: {d_fail_sum}"
     );
     assert_eq!(
-        d_fail_sum["passed"].as_u64(),
+        d_fail_sum["failed"].as_u64(),
         Some(1),
-        "expected affected test to re-run after docstring edit under -c doctest.ini: {d_fail_sum}"
+        "expected broken calc.py doctest to fail under -c doctest.ini: {d_fail_sum}"
     );
 
     // 3. Static marker pruning uses active `-c` config instead of inactive `pyproject.toml`.
