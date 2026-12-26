@@ -358,7 +358,10 @@ fn render_junit_xml(
 ) -> String {
     let errors = cases.iter().filter(|c| c.status == "error").count();
     let failures = cases.iter().filter(|c| c.status == "failed").count();
-    let skipped = cases.iter().filter(|c| c.status == "skipped").count();
+    let skipped = cases
+        .iter()
+        .filter(|c| matches!(c.status.as_str(), "skipped" | "xfailed"))
+        .count();
     let suite_time = if wall_ms.is_finite() && wall_ms > 0.0 {
         wall_ms / 1000.0
     } else {
@@ -409,28 +412,48 @@ fn render_junit_xml(
             let _ = write!(system_out, "[rerun #{}]\n{trace}", idx + 1);
         }
         let stderr = case.stderr.as_deref().filter(|s| !s.is_empty());
-        let has_children = matches!(case.status.as_str(), "failed" | "error" | "skipped")
-            || !system_out.is_empty()
+        let has_children = matches!(
+            case.status.as_str(),
+            "failed" | "error" | "skipped" | "xfailed"
+        ) || !system_out.is_empty()
             || stderr.is_some();
 
         if !has_children {
+            if case.file.is_empty() {
+                let _ = writeln!(
+                    xml,
+                    r#"    <testcase classname="{}" name="{}" time="{case_time:.3}"/>"#,
+                    xml_escape(&case.classname),
+                    xml_escape(&case.name),
+                );
+            } else {
+                let _ = writeln!(
+                    xml,
+                    r#"    <testcase classname="{}" name="{}" file="{}" time="{case_time:.3}"/>"#,
+                    xml_escape(&case.classname),
+                    xml_escape(&case.name),
+                    xml_escape(&case.file),
+                );
+            }
+            continue;
+        }
+
+        if case.file.is_empty() {
             let _ = writeln!(
                 xml,
-                r#"    <testcase classname="{}" name="{}" file="{}" time="{case_time:.3}"/>"#,
+                r#"    <testcase classname="{}" name="{}" time="{case_time:.3}">"#,
+                xml_escape(&case.classname),
+                xml_escape(&case.name),
+            );
+        } else {
+            let _ = writeln!(
+                xml,
+                r#"    <testcase classname="{}" name="{}" file="{}" time="{case_time:.3}">"#,
                 xml_escape(&case.classname),
                 xml_escape(&case.name),
                 xml_escape(&case.file),
             );
-            continue;
         }
-
-        let _ = writeln!(
-            xml,
-            r#"    <testcase classname="{}" name="{}" file="{}" time="{case_time:.3}">"#,
-            xml_escape(&case.classname),
-            xml_escape(&case.name),
-            xml_escape(&case.file),
-        );
 
         match case.status.as_str() {
             "failed" => {
@@ -457,6 +480,16 @@ fn render_junit_xml(
                 let _ = writeln!(
                     xml,
                     r#"      <error message="{}">{}</error>"#,
+                    xml_escape(message),
+                    xml_escape(body),
+                );
+            }
+            "xfailed" => {
+                let message = case.message.as_deref().unwrap_or("");
+                let body = case.trace.as_deref().unwrap_or("");
+                let _ = writeln!(
+                    xml,
+                    r#"      <skipped type="pytest.xfail" message="{}">{}</skipped>"#,
                     xml_escape(message),
                     xml_escape(body),
                 );
@@ -530,7 +563,7 @@ fn render_ctrf_json(
                 failed += 1;
                 "failed"
             }
-            "skipped" => {
+            "skipped" | "xfailed" => {
                 skipped += 1;
                 "skipped"
             }
@@ -969,5 +1002,64 @@ addopts = "--junit-xml=out/junit.xml --ctrf out/ctrf.json"
         assert_eq!(timeout_cases.len(), 1);
         assert_eq!(timeout_cases[0].node_id, "<timeout>");
         assert_eq!(timeout_cases[0].status, "error");
+    }
+
+    #[test]
+    fn junit_xml_and_ctrf_handle_xfailed_and_fileless_module_skip() {
+        let dir = temp_dir("xfail_modskip");
+        let junit_path = dir.join("junit.xml");
+        let ctrf_path = dir.join("ctrf.json");
+        let cases = vec![
+            TestCaseRecord {
+                node_id: "tests/test_a.py::test_xfail".to_string(),
+                file: "tests/test_a.py".to_string(),
+                classname: "tests.test_a".to_string(),
+                name: "test_xfail".to_string(),
+                status: "xfailed".to_string(),
+                duration_ms: 0.4,
+                message: Some("known bug".to_string()),
+                trace: Some(String::new()),
+                ..Default::default()
+            },
+            TestCaseRecord {
+                node_id: "tests/test_mod.py".to_string(),
+                file: String::new(),
+                classname: String::new(),
+                name: "tests.test_mod".to_string(),
+                status: "skipped".to_string(),
+                duration_ms: 0.1,
+                message: Some("collection skipped".to_string()),
+                trace: Some("missing optional dep".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        write_junit_xml(
+            &junit_path,
+            "pytest",
+            &cases,
+            1.0,
+            "2024-02-29T12:05:45.000Z",
+        )
+        .unwrap();
+        let xml = std::fs::read_to_string(&junit_path).unwrap();
+        assert!(xml.contains(r#"skipped="2" tests="2""#), "xml={xml}");
+        assert!(
+            xml.contains(r#"<skipped type="pytest.xfail" message="known bug"></skipped>"#),
+            "xml={xml}"
+        );
+        assert!(
+            xml.contains(r#"<testcase classname="" name="tests.test_mod" time="0.000">"#),
+            "xml={xml}"
+        );
+        assert!(!xml.contains(r#"file="""#), "xml={xml}");
+
+        write_ctrf_json(&ctrf_path, "0.3.0", &cases, 1000, 1001).unwrap();
+        let parsed: Value = serde_json::from_slice(&std::fs::read(&ctrf_path).unwrap()).unwrap();
+        assert_eq!(parsed["results"]["summary"]["tests"], 2);
+        assert_eq!(parsed["results"]["summary"]["skipped"], 2);
+        assert_eq!(parsed["results"]["tests"][0]["status"], "skipped");
+        assert_eq!(parsed["results"]["tests"][1]["status"], "skipped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

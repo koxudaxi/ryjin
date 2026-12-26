@@ -52,7 +52,7 @@ INLINE_CODE_OR_ACTIVE_MARKDOWN_RE = re.compile(
     rf"(?P<code>`[^`\n]+`)|{ACTIVE_MARKDOWN_RE.pattern}",
     ACTIVE_MARKDOWN_RE.flags,
 )
-ITEM_TITLE_START_RE = re.compile(r"(?:[A-Za-z]|`[A-Za-z0-9_.:/-]+`)")
+ITEM_TITLE_START_RE = re.compile(r"(?:[A-Za-z]|`[A-Za-z0-9_.:/= -]+`)")
 PLAIN_TEXT_MARKDOWN_RE = re.compile(r"[\[\]<>@#]")
 
 

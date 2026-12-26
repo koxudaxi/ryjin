@@ -4679,6 +4679,15 @@ def _split_nodeid_for_junit(nodeid: str, path: str, root_real: str) -> tuple[str
     return (file_rel, classname, name)
 
 
+def _split_collect_nodeid_for_junit(nodeid: str, path: str, root_real: str) -> tuple[str, str]:
+    if "::" not in nodeid:
+        rel = nodeid.replace("\\", "/") if nodeid else (_normalize_rel_posix(path, root_real) if path else "")
+        mod = rel[:-3] if rel.endswith(".py") else rel
+        return ("", mod.replace("/", "."))
+    _, classname, name = _split_nodeid_for_junit(nodeid, path, root_real)
+    return (classname, name)
+
+
 def _extract_skip_reason(report: Any) -> str:
     lr = getattr(report, "longrepr", None)
     if isinstance(lr, tuple) and len(lr) == 3:
@@ -4752,7 +4761,11 @@ def _record_attempt_report(
     if when == "setup":
         if report.skipped:
             state["setup_skipped"] = True
-            state["setup_skip_msg"] = _extract_skip_reason(report)
+            if hasattr(report, "wasxfail"):
+                state["call_was_xfail"] = True
+                state["setup_skip_msg"] = str(getattr(report, "wasxfail", "") or "").removeprefix("reason: ")
+            else:
+                state["setup_skip_msg"] = _extract_skip_reason(report)
         elif report.failed:
             state["setup_failed"] = True
             raw_txt = f"error_setup: {getattr(report, 'longreprtext', None) or str(report.longrepr)}"
@@ -4762,10 +4775,10 @@ def _record_attempt_report(
         state["call_outcome"] = report.outcome
         if hasattr(report, "wasxfail") and report.outcome in ("skipped", "xfailed"):
             state["call_was_xfail"] = True
-            state["call_skip_msg"] = str(getattr(report, "wasxfail", "") or "")
+            state["call_skip_msg"] = str(getattr(report, "wasxfail", "") or "").removeprefix("reason: ")
         elif report.outcome == "xfailed":
             state["call_was_xfail"] = True
-            state["call_skip_msg"] = str(getattr(report, "wasxfail", "") or "")
+            state["call_skip_msg"] = str(getattr(report, "wasxfail", "") or "").removeprefix("reason: ")
         elif report.outcome == "skipped":
             state["call_skip_msg"] = _extract_skip_reason(report)
         elif report.failed or report.outcome not in ("passed", "skipped", "xfailed"):
@@ -4976,7 +4989,10 @@ def _run_item_with_retry(
             first_entry, first_raw, first_exc, _ = final_state["attempt_failures"][0]
             longrepr_val = first_entry.get("longrepr") or first_raw
             msg = first_exc or _extract_short_failure_message(first_raw)
-        elif outcome in ("skipped", "xfailed"):
+        elif outcome == "xfailed":
+            msg = final_state["call_skip_msg"] or final_state["setup_skip_msg"]
+            longrepr_val = ""
+        elif outcome == "skipped":
             skip_msg = final_state["call_skip_msg"] or final_state["setup_skip_msg"]
             msg = skip_msg
             longrepr_val = skip_msg
@@ -4988,7 +5004,7 @@ def _run_item_with_retry(
             "file": file_rel,
             "classname": classname,
             "name": name,
-            "status": "skipped" if outcome == "xfailed" else outcome,
+            "status": outcome,
             "duration_ms": dur_ms,
             "retries": retries_used,
             "flaky": bool(flaky_inc),
@@ -6214,6 +6230,7 @@ def _build_session_and_plan(
     subinterp_cext_errors: list[str] = []
     collect_failures: list[dict[str, Any]] = []
     collect_skipped_box = [0]
+    collect_skipped_cases: list[dict[str, Any]] = []
     sess_ref: list[Any] = [None]
 
     class _CollectionMonitor:
@@ -6222,6 +6239,26 @@ def _build_session_and_plan(
         def pytest_collectreport(self, report: Any) -> None:
             if report.skipped:
                 collect_skipped_box[0] += 1
+                raw_nid = getattr(report, "nodeid", "") or ""
+                loc = getattr(report, "location", None)
+                loc_file = str(loc[0]) if isinstance(loc, tuple) and len(loc) >= 1 and loc[0] else ""
+                c_cls, c_name = _split_collect_nodeid_for_junit(raw_nid, loc_file, root_real)
+                skip_txt = getattr(report, "longreprtext", None) or str(getattr(report, "longrepr", "") or "")
+                collect_skipped_cases.append({
+                    "node_id": raw_nid,
+                    "file": "",
+                    "classname": c_cls,
+                    "name": c_name,
+                    "status": "skipped",
+                    "duration_ms": round(float(getattr(report, "duration", 0.0) or 0.0) * 1000.0, 2),
+                    "retries": 0,
+                    "flaky": False,
+                    "message": "collection skipped",
+                    "trace": _scrub_secrets_in_text(skip_txt) if skip_txt else None,
+                    "stdout": None,
+                    "stderr": None,
+                    "rerun_traces": [],
+                })
             elif report.failed:
                 txt = getattr(report, "longreprtext", None) or str(report.longrepr)
                 exc_name = _extract_exc_type_from_report(report, txt, "collect")
@@ -7407,6 +7444,7 @@ def _build_session_and_plan(
         "can_reuse_subinterp_plan": can_reuse_subinterp_plan,
         "collect_ms": collect_ms,
         "collect_skipped": collect_skipped_box[0],
+        "collect_skipped_cases": collect_skipped_cases,
         "sym_cases": sym_cases_total,
         "direct_cases": sym_cases_total + direct_single_total,
         "total_cases": len(all_items) - len(sym_units) + sym_cases_total,
@@ -8071,7 +8109,11 @@ def _execute_shard_in_current_subinterp(
     failures: list[dict[str, Any]] = []
     reruns_total = 0
     flaky_total = 0
-    test_cases: list[dict[str, Any]] = []
+    test_cases: list[dict[str, Any]] = (
+        [dict(tc) for tc in (plan.get("collect_skipped_cases") or ())]
+        if (emit_test_cases and wid == 0)
+        else []
+    )
     pending_fail_refs: dict[tuple[str, str], dict[str, Any]] = {}
     async_runner_box: list[Any] = [None]
     phase_durations: list[tuple[float, str, str]] = []
@@ -8681,6 +8723,7 @@ else:
                 "direct_cases": _RYJIN_PLAN["direct_cases"],
                 "total_cases": _RYJIN_PLAN["total_cases"],
                 "collected_test_files": list(_RYJIN_PLAN.get("collected_test_files") or ()),
+                "collect_skipped_cases": list(_RYJIN_PLAN.get("collect_skipped_cases") or ()),
                 "import_cov": _imp_cov,
                 "import_branches": _imp_br,
                 "collection_data_files": _col_data,
@@ -8784,6 +8827,7 @@ class SubInterpreterPlanPool:
         import_cov: dict[str, set[int]] | None = None,
         import_branches: dict[str, set[tuple[int, int]]] | None = None,
         collection_data_files: dict[str, tuple[int, int]] | None = None,
+        collect_skipped_cases: list[dict[str, Any]] | None = None,
     ) -> None:
         self.root = root
         self.root_real = os.path.realpath(str(root))
@@ -8799,6 +8843,7 @@ class SubInterpreterPlanPool:
         self.eff_maxfail = eff_maxfail
         self.requested_workers = requested_workers
         self.collected_test_files = list(collected_test_files or ())
+        self.collect_skipped_cases = [dict(tc) for tc in (collect_skipped_cases or ())]
         self.import_cov: dict[str, set[int]] = {k: set(v) for k, v in (import_cov or {}).items()}
         self.import_branches: dict[str, set[tuple[int, int]]] = {
             k: set(v) for k, v in (import_branches or {}).items()
@@ -9073,6 +9118,7 @@ class SubInterpreterPlanPool:
                 import_cov=imp_cov_0,
                 import_branches=imp_br_0,
                 collection_data_files=col_data_0,
+                collect_skipped_cases=list(meta0.get("collect_skipped_cases") or ()),
             )
             return pool, None, None
         except BaseException as exc:
@@ -9155,7 +9201,7 @@ class SubInterpreterPlanPool:
                 "file_durations_ms": {},
                 "reruns": 0,
                 "flaky": 0,
-                "test_cases": [],
+                "test_cases": [dict(tc) for tc in self.collect_skipped_cases] if emit_test_cases else [],
                 "collect_ms": self.collect_ms,
                 "exec_ms": 0.0,
                 "sym_cases": 0,
@@ -9558,7 +9604,7 @@ def _execute_plan_spawned(
             "file_durations_ms": {},
             "reruns": 0,
             "flaky": 0,
-            "test_cases": [],
+            "test_cases": [dict(tc) for tc in (plan.get("collect_skipped_cases") or ())] if opts["emit_test_cases"] else [],
             "collect_ms": plan["collect_ms"],
             "exec_ms": 0.0,
             "sym_cases": 0,
@@ -10339,7 +10385,7 @@ def _execute_plan_forked(
             "file_durations_ms": {},
             "reruns": 0,
             "flaky": 0,
-            "test_cases": [],
+            "test_cases": [dict(tc) for tc in (plan.get("collect_skipped_cases") or ())] if emit_test_cases else [],
             "collect_ms": plan["collect_ms"],
             "exec_ms": 0.0,
             "sym_cases": 0,
@@ -10716,7 +10762,11 @@ def _execute_plan_forked(
                         maxfail_reached = False
                         cleared_lastfailed: set[str] = set()
                         last_item_box: list[Any] = [None]
-                        test_cases: list[dict[str, Any]] = []
+                        test_cases: list[dict[str, Any]] = (
+                            [dict(tc) for tc in (plan.get("collect_skipped_cases") or ())]
+                            if (emit_test_cases and w == 0)
+                            else []
+                        )
                         pending_fail_refs: dict[tuple[str, str], dict[str, Any]] = {}
                         async_runner_box: list[Any] = [None]
                         phase_durations: list[tuple[float, str, str]] = []
