@@ -3776,8 +3776,14 @@ def _build_session_and_plan(
                     clean_vals = list(av_list)
                 else:
                     clean_vals = []
-                    for v in av_list:
+                    all_psets: list[Any] = []
+                    kept_indices: list[int] = []
+                    for idx_v, v in enumerate(av_list):
                         if isinstance(v, ParameterSet):
+                            if len(v.values) != len(an_tuple):
+                                bail_out = True
+                                break
+                            all_psets.append(ParameterSet(values=tuple(v.values), marks=(), id=None))
                             if v.marks or v.id is not None:
                                 pm_names = {mk.name for mk in v.marks if hasattr(mk, "name")}
                                 if (
@@ -3789,17 +3795,50 @@ def _build_session_and_plan(
                                 bail_out = True
                                 break
                             clean_vals.append(v.values if is_multi else v.values[0])
+                            kept_indices.append(idx_v)
                         else:
+                            if is_multi:
+                                try:
+                                    tup_v = tuple(v)
+                                except TypeError:
+                                    bail_out = True
+                                    break
+                                if len(tup_v) != len(an_tuple):
+                                    bail_out = True
+                                    break
+                            else:
+                                tup_v = (v,)
+                            all_psets.append(ParameterSet(values=tup_v, marks=(), id=None))
                             clean_vals.append(v)
+                            kept_indices.append(idx_v)
                     if bail_out:
                         break
+                    if not clean_vals:
+                        return iter(())
+                    im_kwargs: dict[str, Any] = {
+                        "argnames": an_tuple,
+                        "parametersets": all_psets,
+                        "idfn": None,
+                        "ids": None,
+                        "config": cfg,
+                        "nodeid": f"{self.nodeid}::{name}",
+                    }
+                    if _sym_im_has_func_name:
+                        im_kwargs["func_name"] = name
+                    im = _SymIdMaker(**im_kwargs)
+                    all_ids = im.make_unique_parameterset_ids()
+                    axes_names.append(an_tuple)
+                    axes_vals.append(clean_vals)
+                    axes_ids.append(tuple(str(all_ids[i]) for i in kept_indices))
+                    axis_multi.append(is_multi)
+                    continue
                 if not clean_vals:
                     return iter(())
                 psets = [
                     ParameterSet(values=(tuple(v) if is_multi else (v,)), marks=(), id=None)
                     for v in clean_vals
                 ]
-                im_kwargs: dict[str, Any] = {
+                im_kwargs = {
                     "argnames": an_tuple,
                     "parametersets": psets,
                     "idfn": None,

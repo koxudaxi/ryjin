@@ -793,6 +793,68 @@ def test_obj(o):
         .unwrap();
     assert_eq!(sum2["passed"].as_u64(), Some(0));
     assert_eq!(sum2["failed"].as_u64(), Some(6));
+
+    // Deselecting an earlier duplicate parameter via -m must preserve pytest's suffix.
+    repo.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\nmarkers = [\"slow\"]\n",
+    );
+    repo.write(
+        "tests/test_sym_mark_dup.py",
+        r#"
+import pytest
+
+@pytest.mark.parametrize("m", [pytest.param("a", marks=pytest.mark.slow), "a"])
+def test_marked_dup(m):
+    assert False
+"#,
+    );
+    let r3 = repo.run(&[
+        "tests/test_sym_mark_dup.py",
+        "--cold",
+        "-n",
+        "1",
+        "-m",
+        "not slow",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert_eq!(r3.status.code(), Some(1));
+    let fail_ids3: Vec<String> = parse_jsonl(&r3.stdout)
+        .into_iter()
+        .filter(|e| e["t"] == "fail")
+        .filter_map(|e| e["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        fail_ids3,
+        vec!["tests/test_sym_mark_dup.py::test_marked_dup[a1]"]
+    );
+
+    let r4 = repo.run(&[
+        "tests/test_sym_mark_dup.py",
+        "--cold",
+        "-n",
+        "1",
+        "--lf",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert_eq!(r4.status.code(), Some(1));
+    let evs4 = parse_jsonl(&r4.stdout);
+    let sum4 = evs4.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(sum4["passed"].as_u64(), Some(0));
+    assert_eq!(sum4["failed"].as_u64(), Some(1));
+    let fail_ids4: Vec<String> = evs4
+        .into_iter()
+        .filter(|e| e["t"] == "fail")
+        .filter_map(|e| e["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        fail_ids4,
+        vec!["tests/test_sym_mark_dup.py::test_marked_dup[a1]"]
+    );
 }
 
 #[test]
