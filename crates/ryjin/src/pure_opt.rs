@@ -299,6 +299,219 @@ pub fn stmt_contains_assert(stmts: &[Stmt]) -> bool {
     false
 }
 
+fn is_run_in_subprocess_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Name(n) => n.id.as_str() == "run_in_subprocess",
+        Expr::Attribute(a) => a.attr.as_str() == "run_in_subprocess",
+        Expr::Call(c) => is_run_in_subprocess_expr(&c.func),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct EnvModMutationScanner {
+    os_aliases: FxHashSet<String>,
+    sys_aliases: FxHashSet<String>,
+    env_aliases: FxHashSet<String>,
+    mod_aliases: FxHashSet<String>,
+    mutates_env: bool,
+    mutates_sys_modules: bool,
+}
+
+impl EnvModMutationScanner {
+    fn classify_target(&self, expr: &Expr) -> (bool, bool) {
+        match expr {
+            Expr::Attribute(attr) => match &*attr.value {
+                Expr::Name(base) => {
+                    let is_env = attr.attr.as_str() == "environ"
+                        && (base.id.as_str() == "os"
+                            || self.os_aliases.contains(base.id.as_str()));
+                    let is_mod = attr.attr.as_str() == "modules"
+                        && (base.id.as_str() == "sys"
+                            || self.sys_aliases.contains(base.id.as_str()));
+                    (is_env, is_mod)
+                }
+                _ => (false, false),
+            },
+            Expr::Name(n) => (
+                self.env_aliases.contains(n.id.as_str()),
+                self.mod_aliases.contains(n.id.as_str()),
+            ),
+            _ => (false, false),
+        }
+    }
+
+    fn scan_mutation_target(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Subscript(sub) => {
+                let (is_env, is_mod) = self.classify_target(&sub.value);
+                self.mutates_env |= is_env;
+                self.mutates_sys_modules |= is_mod;
+                heki_ast::raw_ast::visitor::Visitor::visit_expr(self, &sub.slice);
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    self.scan_mutation_target(elt);
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    self.scan_mutation_target(elt);
+                }
+            }
+            Expr::Starred(s) => self.scan_mutation_target(&s.value),
+            _ => {}
+        }
+    }
+}
+
+impl<'a> heki_ast::raw_ast::visitor::Visitor<'a> for EnvModMutationScanner {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::Import(im) => {
+                for alias in &im.names {
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.as_str())
+                        .unwrap_or_else(|| alias.name.split('.').next().unwrap_or(""));
+                    if alias.name.as_str() == "os" {
+                        self.os_aliases.insert(bound.to_string());
+                    } else if alias.name.as_str() == "sys" {
+                        self.sys_aliases.insert(bound.to_string());
+                    }
+                }
+            }
+            Stmt::ImportFrom(im) => {
+                if im.level == 0 {
+                    for alias in &im.names {
+                        let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                        if im.module.as_deref() == Some("os") && alias.name.as_str() == "environ" {
+                            self.env_aliases.insert(bound.to_string());
+                        } else if im.module.as_deref() == Some("sys")
+                            && alias.name.as_str() == "modules"
+                        {
+                            self.mod_aliases.insert(bound.to_string());
+                        }
+                    }
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                if f.decorator_list
+                    .iter()
+                    .any(|d| is_run_in_subprocess_expr(&d.expression))
+                {
+                    return;
+                }
+                let saved = (
+                    self.os_aliases.clone(),
+                    self.sys_aliases.clone(),
+                    self.env_aliases.clone(),
+                    self.mod_aliases.clone(),
+                );
+                heki_ast::raw_ast::visitor::walk_stmt(self, stmt);
+                (
+                    self.os_aliases,
+                    self.sys_aliases,
+                    self.env_aliases,
+                    self.mod_aliases,
+                ) = saved;
+            }
+            Stmt::ClassDef(_) => {
+                let saved = (
+                    self.os_aliases.clone(),
+                    self.sys_aliases.clone(),
+                    self.env_aliases.clone(),
+                    self.mod_aliases.clone(),
+                );
+                heki_ast::raw_ast::visitor::walk_stmt(self, stmt);
+                (
+                    self.os_aliases,
+                    self.sys_aliases,
+                    self.env_aliases,
+                    self.mod_aliases,
+                ) = saved;
+            }
+            Stmt::Assign(a) => {
+                for t in &a.targets {
+                    self.scan_mutation_target(t);
+                }
+                self.visit_expr(&a.value);
+            }
+            Stmt::AugAssign(a) => {
+                self.scan_mutation_target(&a.target);
+                self.visit_expr(&a.value);
+            }
+            Stmt::AnnAssign(a) => {
+                if let Some(ref val) = a.value {
+                    self.scan_mutation_target(&a.target);
+                    self.visit_expr(val);
+                }
+            }
+            Stmt::Delete(d) => {
+                for t in &d.targets {
+                    self.scan_mutation_target(t);
+                }
+            }
+            _ => heki_ast::raw_ast::visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr
+            && let Expr::Attribute(attr) = &*call.func
+            && matches!(
+                attr.attr.as_str(),
+                "update" | "pop" | "setdefault" | "clear" | "popitem"
+            )
+        {
+            let (is_env, is_mod) = self.classify_target(&attr.value);
+            self.mutates_env |= is_env;
+            self.mutates_sys_modules |= is_mod;
+        }
+        heki_ast::raw_ast::visitor::walk_expr(self, expr);
+    }
+}
+
+fn scan_process_and_module_mutations(stmts: &[Stmt]) -> (bool, bool) {
+    let mut scanner = EnvModMutationScanner::default();
+    for s in stmts {
+        heki_ast::raw_ast::visitor::Visitor::visit_stmt(&mut scanner, s);
+    }
+    (scanner.mutates_env, scanner.mutates_sys_modules)
+}
+
+fn classify_hazard_flags(src: &str, parsed: Option<&heki_ast::ParsedModule>) -> (bool, bool) {
+    let (mut_env, mut_sys_mod) = parsed
+        .map(|m| scan_process_and_module_mutations(m.suite()))
+        .unwrap_or((false, false));
+
+    let proc_global_hazard = mut_env
+        || src.contains("os.umask(")
+        || src.contains("os.chdir(")
+        || src.contains("monkeypatch.chdir(")
+        || src.contains("monkeypatch.setenv(")
+        || src.contains("monkeypatch.delenv(")
+        || src.contains("os.putenv(")
+        || src.contains("os.unsetenv(")
+        || src.contains("os.environ.update(")
+        || src.contains("os.environ.pop(")
+        || src.contains("os.environ.setdefault(")
+        || src.contains("os.environ.clear(")
+        || src.contains("tracemalloc")
+        || src.contains("faulthandler")
+        || src.contains("pytester")
+        || src.contains("testdir");
+
+    let stateful_order_locked = mut_env
+        || mut_sys_mod
+        || src.contains("os.chdir(")
+        || src.contains("os.umask(")
+        || parsed.is_some_and(|m| suite_has_global_stmt(m.suite()));
+
+    (proc_global_hazard, stateful_order_locked)
+}
+
 fn suite_has_global_stmt(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match s {
@@ -629,29 +842,11 @@ pub fn audit_and_prune_test_files_with_ignores(
             }
 
             // Route tests and conftest files with process-global mutations to the fork backend.
-            let proc_global_hazard = (keep_test || is_conftest)
-                && (src.contains("os.umask(")
-                    || src.contains("os.chdir(")
-                    || src.contains("monkeypatch.chdir(")
-                    || src.contains("monkeypatch.setenv(")
-                    || src.contains("monkeypatch.delenv(")
-                    || src.contains("os.putenv(")
-                    || src.contains("os.unsetenv(")
-                    || src.contains("os.environ.update(")
-                    || src.contains("os.environ.pop(")
-                    || src.contains("os.environ.setdefault(")
-                    || src.contains("os.environ.clear(")
-                    || src.contains("tracemalloc")
-                    || src.contains("faulthandler")
-                    || src.contains("pytester")
-                    || src.contains("testdir"));
-
-            let stateful_order_locked = (keep_test || is_conftest)
-                && (src.contains("os.chdir(")
-                    || src.contains("os.umask(")
-                    || parsed
-                        .as_ref()
-                        .is_some_and(|m| suite_has_global_stmt(m.suite())));
+            let (proc_global_hazard, stateful_order_locked) = if keep_test || is_conftest {
+                classify_hazard_flags(&src, parsed.as_ref())
+            } else {
+                (false, false)
+            };
 
             let has_empty_snapshot_call = (keep_test || is_conftest)
                 && parsed.as_ref().is_some_and(|m| {
@@ -1593,5 +1788,46 @@ def calc(x: int) -> float:
             semantic_hash_source(with_lineno).unwrap(),
             semantic_hash_source(with_blank).unwrap()
         );
+    }
+
+    #[test]
+    fn test_hazard_flags_detect_env_and_sys_modules_mutations() {
+        let check = |src: &str| {
+            let parsed = parse_module(src).unwrap();
+            classify_hazard_flags(src, Some(&parsed))
+        };
+
+        // Read-only accesses and dict unpacking do not lock or force fork isolation.
+        assert_eq!(
+            check(
+                "import os, sys\ndef test_ro():\n    v = os.environ.get('K')\n    _ = os.environ['K']\n    copy = {**os.environ}\n    assert 'm' in sys.modules and v and copy\n"
+            ),
+            (false, false)
+        );
+        // Subprocess-decorated functions stay isolated from the worker process.
+        assert_eq!(
+            check(
+                "import os\n@run_in_subprocess\ndef test_sub():\n    os.environ['K'] = '1'\n"
+            ),
+            (false, false)
+        );
+        // Direct os.environ subscript and method mutations set both flags.
+        for src in [
+            "import os\ndef test_w():\n    os.environ['K'] = '1'\n",
+            "import os\ndef test_d():\n    del os.environ['K']\n",
+            "from os import environ as env\ndef test_a():\n    env['K'] = '1'\n",
+            "import os as o\ndef test_m():\n    o.environ.pop('K', None)\n",
+        ] {
+            assert_eq!(check(src), (true, true), "failed for:\n{src}");
+        }
+        // sys.modules mutations lock ordering without forcing fork isolation.
+        for src in [
+            "import sys\ndef test_w():\n    sys.modules['m'] = object()\n",
+            "import sys\ndef test_d():\n    del sys.modules['m']\n",
+            "import sys\ndef test_p():\n    sys.modules.pop('m', None)\n",
+            "from sys import modules as mods\ndef test_a():\n    mods.setdefault('m', object())\n",
+        ] {
+            assert_eq!(check(src), (false, true), "failed for:\n{src}");
+        }
     }
 }
