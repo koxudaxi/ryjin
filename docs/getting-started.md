@@ -76,11 +76,17 @@ $ ryjin -n auto --cov
 $ ryjin -n auto --cov=src/pkg --cov-report=term-missing --cov-report=xml:coverage.xml
 $ ryjin -n auto --cov --cov-report=lcov:coverage.lcov --cov-report=json:coverage.json
 $ ryjin -n auto --cov --cov-fail-under 85
+$ ryjin -n auto --diff-cov --diff-cov-fail-under 90
+$ ryjin --durations 10 --durations-min 0.01
 ```
 
 ryjin computes executable lines in parallel with `heki_ast` and `rayon` and renders `term`,
-`term-missing`, `xml`, `lcov`, and `json` reports. When `--cov-fail-under` is not met and all tests
-passed, ryjin exits with `2`.
+`term-missing`, `xml`, `lcov`, and `json` reports. `--diff-cov` intersects `git diff -U0` hunks
+with executable lines and emits compact `diff_cov_pct`, `diff_cov_lines`, and `diff_cov_missing`
+fields under `--llm`. When `--cov-fail-under` or `--diff-cov-fail-under` is not met and all tests
+passed, ryjin exits with `2`. In `[tool.uv.workspace]` monorepos, ryjin runs each member in
+isolation (preventing `sys.path` / `sys.modules` collisions) and aggregates coverage, durations,
+JUnit XML, CTRF, and `--llm` summaries into a single report.
 
 ## Affected tests and semantic early cutoff
 
@@ -99,6 +105,19 @@ deleted `.py` file, or a non-Markdown file under `tests/` / `testing/` changes, 
 cutoff and conservatively runs the full suite. Files referencing `getsource`, `getsourcelines`,
 `linecache`, `f_lineno`, or `co_firstlineno` also bypass comment/whitespace hash normalization.
 
+For staged-file checks on every commit, use
+[`koxudaxi/ryjin-pre-commit`](https://github.com/koxudaxi/ryjin-pre-commit) (it runs
+`ryjin --affected` and exits `0` on semantic early cutoff or zero affected tests, while preferring
+your project's `./.venv` over pre-commit's isolated environment):
+
+```yaml
+repos:
+  - repo: https://github.com/koxudaxi/ryjin-pre-commit
+    rev: v0.3.0
+    hooks:
+      - id: ryjin
+```
+
 ## Snapshot testing
 
 Use the zero-dependency built-in `from ryjin import snapshot` helper:
@@ -115,12 +134,14 @@ Run `ryjin --snapshot-update -n auto` to populate or update expectations atomica
 values for the same `snapshot()` call in one run, ryjin reports a conflict and leaves the source
 file untouched.
 
-For projects using third-party `inline-snapshot`, ryjin passes `--inline-snapshot=disable`
-automatically when no empty `snapshot()` call is present, groups tests by file with serialized
-`pytest_sessionfinish` write-backs for `create`/`fix`/`update`, and forwards `review` directly to
-single-process `pytest`. When `syrupy` is installed, `--snapshot-update`, `--snapshot-warn-unused`,
-and `--snapshot-details` are forwarded alongside built-in `ryjin.snapshot`, grouping tests by
-parent directory with serialized write-backs during updates.
+For projects using third-party [inline-snapshot](https://15r10nk.github.io/inline-snapshot/) (a
+Python plugin that writes assertion expectations inline inside test source files), ryjin skips
+loading `inline_snapshot.pytest_plugin` when no empty `snapshot()` call and no active
+`--inline-snapshot` reporting/mutating mode is present (keeping the direct call fast path active),
+groups tests by file with serialized `pytest_sessionfinish` write-backs for `create`/`fix`/`update`,
+and forwards `review` directly to single-process `pytest`. When `syrupy` is installed, `--snapshot-update`,
+`--snapshot-warn-unused`, and `--snapshot-details` are forwarded alongside built-in
+`ryjin.snapshot`, grouping tests by parent directory with serialized write-backs during updates.
 
 ## Fail-fast and last-failed reruns
 

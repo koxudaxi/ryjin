@@ -47,6 +47,21 @@ Wheels are published for these platforms:
 | macOS | Apple silicon, Intel |
 | Windows | x86-64 |
 
+## In pre-commit
+
+Add the hook from [`koxudaxi/ryjin-pre-commit`](https://github.com/koxudaxi/ryjin-pre-commit)
+to `.pre-commit-config.yaml`. It installs the prebuilt wheel from PyPI (no Rust toolchain needed),
+passes staged Python files to `ryjin --affected`, and automatically prefers your project's
+`./.venv` over pre-commit's isolated hook environment:
+
+```yaml
+repos:
+  - repo: https://github.com/koxudaxi/ryjin-pre-commit
+    rev: v0.3.0
+    hooks:
+      - id: ryjin
+```
+
 ## In GitHub Actions
 
 Use the composite GitHub Action (`./action.yml`) to install the prebuilt wheel for the runner

@@ -17,11 +17,30 @@ Event types:
 | `t` field | Purpose | Key fields |
 | --- | --- | --- |
 | `probe` | Captured `sys.monitoring` probe hit | `at`, `fn`, `stack`, `locals` |
-| `fail` | Failing test case | `id`, `msg`, `locals` (with `--locals`) |
-| `summary` | Run outcome and timings | `backend`, `passed`, `failed`, `skipped`, `cov_lines_hit`, `cov_pct`, `wall_ms`, `early_cutoff`, `timed_out`, `cov_fail_under_failed` |
+| `fail` | Failing test case | `id`, `stage` (`collect` / `setup` / `call` / `teardown`), `exc_type`, `hit_project_code`, `msg`, `locals` (with `--locals`), `reruns` |
+| `summary` | Run outcome and timings | `backend`, `passed`, `failed`, `skipped`, `red_status` (`valid_red` / `unexpected_green` / `bad_red`), `red_hint`, `cov_lines_hit`, `cov_pct`, `diff_cov_pct`, `diff_cov_lines`, `diff_cov_missing`, `durations`, `wall_ms`, `early_cutoff`, `timed_out`, `cov_fail_under_failed`, `diff_cov_fail_under_failed` |
 
 In `--llm` mode, tracebacks elide third-party frames to focus on first-party code. Pass
 `--llm-full-tb` when you need complete unelided tracebacks.
+
+### Validating TDD failures with `--expect-red`
+
+Before writing implementation code, pass `--expect-red` so ryjin verifies mechanically that your new
+failing test fails for the right reason:
+
+```console
+$ ryjin tests/test_orders.py --expect-red --llm --locals
+```
+
+- **`valid_red` (exit `0`)**: at least one target test executed, every failure occurred in
+  `"stage": "call"`, reached first-party non-test project code (`"hit_project_code": true`), and
+  was not a `SyntaxError`, `IndentationError`, `TabError`, `ImportError`, `ModuleNotFoundError`,
+  `FixtureLookupError`, or `CollectError`. The failing node ID is saved to `lastfailed` so
+  `ryjin --lf --llm` immediately verifies the Green step.
+- **`unexpected_green` (exit `1`)**: target tests passed instead of reproducing the missing behavior.
+- **`bad_red` (exit `1`)**: a test failed during `collect` / `setup` / `teardown`, raised an
+  import/syntax/fixture error, executed zero tests, or never reached project code
+  (`"hit_project_code": false`). Fix the test before editing implementation code.
 
 ### Locals and secret redaction
 
@@ -30,60 +49,44 @@ re-execution. Values are bounded in depth and length, and sensitive variable or 
 matching secret patterns (such as tokens, secrets, passwords, API keys, credentials, and bearer
 headers) are replaced with `[REDACTED]`.
 
-## Recommended agent workflow
+## Official Red-Green agent snippet (`AGENTS.md` / `SKILL.md`)
 
-1. Run targeted affected tests after edits:
+Paste this snippet directly into `AGENTS.md` or a TDD skill for Claude Code, Codex, Antigravity, or
+[`obra/superpowers`](https://github.com/obra/superpowers):
 
-    ```console
-    $ ryjin --affected --llm --locals
-    ```
+```markdown
+## TDD with ryjin
 
-2. When a failure needs state from an inner function that did not raise directly, attach a one-shot
-   probe without editing any source file:
-
-    ```console
-    $ ryjin --llm --probe pkg.orders:apply_discount --vars price,coupon_rate tests/test_orders.py
-    ```
-
-3. Use `ryjin doctor --json` or `ryjin plan --json` when inspecting repository compatibility or
-   shard layout programmatically.
-
-4. Before finishing, run the relevant suite or full cold verification if requested by the project:
-
-    ```console
-    $ ryjin --cold -n auto --llm
-    ```
+1. **RED**: Write a failing test, then run `ryjin <target> --expect-red --llm --locals`.
+   - Exit `0` (`"red_status": "valid_red"`): confirm failure locals, then implement.
+   - Exit `1` (`"bad_red"` or `"unexpected_green"`): fix the test first; do not edit app code.
+2. **GREEN**: Write the minimal fix and run `ryjin --lf --llm --locals`.
+   - Do not add `print()` calls; inspect state with `ryjin --probe <mod:qualname> --llm`.
+3. **VERIFY**: Run `ryjin --affected --llm` to confirm related tests stay green.
+```
 
 See [Debugging & Live Probing](debugging.md) for `--probe`, `ryjin watch --dap`, `ryjin dev`, and
 `ryjin attach`.
 
 ## Pydantic AI V2 (`RyjinCapability`)
 
-The ryjin wheel bundles `ryjin.pydantic_ai.RyjinCapability` with zero required dependencies
-(`pydantic-ai` is an optional dependency you install only when using this integration). It adds:
+[Pydantic AI](https://ai.pydantic.dev/) (`pydantic-ai`) is a type-safe Python agent framework for
+building tool-using LLM applications. Its capability interface lets reusable toolsets plug straight
+into an `Agent`.
 
-- `ryjin_test`: runs `ryjin` with `--llm --locals` and returns structured output.
+The ryjin wheel bundles `ryjin.pydantic_ai.RyjinCapability` with zero required dependencies
+(`pydantic-ai` is optional—install it only if you use this integration). It adds:
+
+- `ryjin_test(paths=None, keyword=None, affected=False, include_locals=True, expect_red=False, last_failed=False)`:
+  runs `ryjin --llm` and returns parsed JSONL events.
 - `ryjin_probe`: runs targeted `--probe` captures without editing source files.
-- A post-edit `after_tool_execute` hook that tracks edited files for fast feedback.
-- Built-in instructions encouraging agents to use `--locals` and `--probe` instead of inserting
-  temporary `print` statements.
+- A post-edit `after_tool_execute` hook that tracks edited `.py` files and runs `--affected`.
+- Built-in instructions enforcing the Red (`expect_red=True`) -> Green (`last_failed=True` /
+  `ryjin_probe`) -> Verify (`affected=True`) workflow without temporary `print` statements.
 
 ```python
 from pydantic_ai import Agent
 from ryjin.pydantic_ai import RyjinCapability
 
 agent = Agent("anthropic:claude-sonnet-4-5", capabilities=[RyjinCapability()])
-```
-
-## Using ryjin inside `AGENTS.md`
-
-Add a short instruction block to your project's `AGENTS.md` so coding agents prefer ryjin's
-structured feedback loop:
-
-```markdown
-## Testing
-
-- Run affected tests with `ryjin --affected --llm --locals` after edits.
-- Prefer `ryjin --probe module:qualname --vars a,b --llm` over temporary `print` debugging.
-- Run `ryjin --cold -n auto --cov` before finalizing cross-cutting changes.
 ```

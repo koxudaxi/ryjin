@@ -1,0 +1,649 @@
+//! Integration tests for async direct-call isolation, pure session `autouse` direct-call
+//! allowance, clean background daemon prewarming, `--diff-cov`, `[tool.uv.workspace]` isolation,
+//! and `--durations` reporting.
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempRepo {
+    path: PathBuf,
+    python: String,
+    stop_daemon: bool,
+}
+
+impl TempRepo {
+    fn new(prefix: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ryjin_v030m_{prefix}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let python = std::env::var("RYJIN_TEST_PYTHON")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let dcg_py = Path::new("/Users/koudai/dcg-remote/bench/.venv/bin/python");
+                if dcg_py.exists() && Command::new(dcg_py).arg("--version").output().is_ok() {
+                    dcg_py.to_string_lossy().to_string()
+                } else if cfg!(windows) {
+                    "python".to_string()
+                } else {
+                    "python3".to_string()
+                }
+            });
+        Self {
+            path,
+            python,
+            stop_daemon: false,
+        }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.path.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    fn bin() -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_ryjin"))
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        Command::new(Self::bin())
+            .arg("--root")
+            .arg(&self.path)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to run ryjin")
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&self.path)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn has_module(&self, mod_name: &str) -> bool {
+        Command::new(&self.python)
+            .args([
+                "-c",
+                &format!("import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({mod_name:?}) else 1)"),
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        if self.stop_daemon {
+            let _ = Command::new(Self::bin())
+                .arg("--root")
+                .arg(&self.path)
+                .args(["daemon", "stop", "--python", &self.python])
+                .output();
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn parse_jsonl(bytes: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|ln| serde_json::from_str::<Value>(ln).ok())
+        .collect()
+}
+
+#[test]
+fn session_autouse_non_generator_runs_once_and_impure_autouse_falls_back() {
+    let repo = TempRepo::new("sess_autouse");
+    repo.write(
+        "tests/test_autouse.py",
+        r#"
+import unittest
+import pytest
+
+EVENTS = []
+
+@pytest.fixture(scope="session", autouse=True)
+def pure_session_setup():
+    EVENTS.append("sess")
+    return "ready"
+
+@pytest.fixture(scope="function")
+def val(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("ok")
+    return p.read_text()
+
+def test_a(val):
+    assert val == "ok"
+    assert EVENTS.count("sess") == 1
+
+def test_b(val):
+    assert val == "ok"
+    assert EVENTS.count("sess") == 1
+
+class TestUnit(unittest.TestCase):
+    def test_unit_kept(self):
+        self.assertEqual(2 + 2, 4)
+"#,
+    );
+    repo.write(
+        "tests/test_impure_autouse.py",
+        r#"
+import pytest
+
+LOG = []
+
+@pytest.fixture(scope="function", autouse=True)
+def fn_au():
+    LOG.append("enter")
+    yield
+    LOG.append("exit")
+
+def test_first():
+    assert LOG == ["enter"]
+
+def test_second():
+    assert LOG == ["enter", "exit", "enter"]
+"#,
+    );
+    let out = repo.run(&["--cold", "-n", "1", "--llm", "--python", &repo.python]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let evs = parse_jsonl(&out.stdout);
+    let sum = evs.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(sum["passed"].as_u64(), Some(5));
+    assert_eq!(sum["failed"].as_u64(), Some(0));
+
+    // Also verify `_compile_direct_item_plan` accepts pure session autouse and rejects impure ones.
+    let probe = Command::new(&repo.python)
+        .args([
+            "-c",
+            r#"
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("zh", sys.argv[1])
+zh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(zh)
+p = pathlib.Path(sys.argv[2])
+plan = zh._build_session_and_plan(p, ["tests"], None, None, [], 1)
+by_name = {it.name: bool(plan["direct_single"][i]) for i, it in enumerate(plan["all_items"])}
+assert by_name["test_a"] is True, by_name
+assert by_name["test_b"] is True, by_name
+assert by_name["test_unit_kept"] is False, by_name
+assert by_name["test_first"] is False, by_name
+assert by_name["test_second"] is False, by_name
+"#,
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/zygote_host.py")
+                .to_string_lossy(),
+            &repo.path.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "probe stderr={}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
+#[test]
+fn async_direct_call_isolates_contextvars_and_drains_tasks() {
+    let repo = TempRepo::new("async_direct");
+    let has_anyio = repo.has_module("anyio");
+    let has_pytest_asyncio = repo.has_module("pytest_asyncio");
+    if !has_anyio && !has_pytest_asyncio {
+        return;
+    }
+
+    let mut content = String::from(
+        r#"
+import asyncio
+import contextvars
+import pytest
+
+VAR = contextvars.ContextVar("ryjin_test_var", default="clean")
+LEAKED_CANCELLED = []
+
+@pytest.fixture(scope="session", autouse=True)
+def pure_sess():
+    return True
+
+@pytest.fixture(scope="function")
+def helper(tmp_path):
+    return str(tmp_path.name)
+
+async def _bg_task():
+    try:
+        await asyncio.sleep(30)
+    except asyncio.CancelledError:
+        LEAKED_CANCELLED.append(True)
+        raise
+"#,
+    );
+    if has_anyio {
+        content.push_str(
+            r#"
+@pytest.mark.anyio
+async def test_anyio_first(helper, anyio_backend):
+    assert VAR.get() == "clean"
+    VAR.set("dirty")
+    if anyio_backend == "asyncio":
+        asyncio.create_task(_bg_task())
+        await asyncio.sleep(0)
+    assert helper
+
+@pytest.mark.anyio
+async def test_anyio_second(helper):
+    assert VAR.get() == "clean"
+    assert helper
+"#,
+        );
+    }
+    if has_pytest_asyncio {
+        content.push_str(
+            r#"
+@pytest.mark.asyncio
+async def test_asyncio_first(helper):
+    assert VAR.get() == "clean"
+    VAR.set("dirty")
+    asyncio.create_task(_bg_task())
+    await asyncio.sleep(0)
+    assert helper
+
+@pytest.mark.asyncio
+async def test_asyncio_second(helper):
+    assert VAR.get() == "clean"
+    assert helper
+"#,
+        );
+    }
+    repo.write("pyproject.toml", "[project]\nname = \"async_demo\"\n");
+    repo.write("tests/test_async.py", &content);
+
+    let out = repo.run(&["--cold", "-n", "1", "--llm", "--python", &repo.python]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let evs = parse_jsonl(&out.stdout);
+    let sum = evs.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(sum["failed"].as_u64(), Some(0));
+    assert!(sum["passed"].as_u64().unwrap() >= 2);
+
+    // Confirm asyncio direct-call compiled while trio stayed on standard protocol.
+    let probe = Command::new(&repo.python)
+        .args([
+            "-c",
+            r#"
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("zh", sys.argv[1])
+zh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(zh)
+p = pathlib.Path(sys.argv[2])
+plan = zh._build_session_and_plan(p, ["tests"], None, None, [], 1, has_async_tests=True)
+by_id = {it.name: bool(plan["direct_single"][i]) for i, it in enumerate(plan["all_items"])}
+if "test_anyio_first[asyncio]" in by_id:
+    assert by_id["test_anyio_first[asyncio]"] is True, by_id
+if "test_anyio_first[trio]" in by_id:
+    assert by_id["test_anyio_first[trio]"] is False, by_id
+if "test_asyncio_first" in by_id:
+    assert by_id["test_asyncio_first"] is True, by_id
+"#,
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/zygote_host.py")
+                .to_string_lossy(),
+            &repo.path.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "async probe stderr={}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
+#[test]
+fn warm_daemon_background_prewarm_avoids_duplicate_register_on_edit() {
+    let mut repo = TempRepo::new("bg_prewarm");
+    repo.stop_daemon = true;
+    repo.write(
+        "reg.py",
+        r#"
+REGISTRY = []
+
+def register(name):
+    def deco(fn):
+        if name in REGISTRY:
+            raise RuntimeError(f"duplicate registration: {name}")
+        REGISTRY.append(name)
+        return fn
+    return deco
+
+@register("alpha")
+def alpha():
+    return 1
+"#,
+    );
+    repo.write(
+        "tests/test_reg.py",
+        r#"
+import reg
+
+def test_one():
+    assert reg.alpha() == 1
+    assert reg.REGISTRY == ["alpha"]
+
+def test_two():
+    assert len(reg.REGISTRY) == 1
+"#,
+    );
+
+    let r1 = repo.run(&["-n", "2", "--llm", "--python", &repo.python]);
+    assert!(
+        r1.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let evs1 = parse_jsonl(&r1.stdout);
+    let sum1 = evs1.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(sum1["passed"].as_u64(), Some(2));
+    if sum1["backend"].as_str() != Some("pep734-subinterp") {
+        return;
+    }
+
+    // Wait briefly so mtime differs, then edit the @register module.
+    std::thread::sleep(Duration::from_millis(50));
+    repo.write(
+        "reg.py",
+        r#"
+REGISTRY = []
+
+def register(name):
+    def deco(fn):
+        if name in REGISTRY:
+            raise RuntimeError(f"duplicate registration: {name}")
+        REGISTRY.append(name)
+        return fn
+    return deco
+
+@register("alpha")
+def alpha():
+    return 2
+"#,
+    );
+    repo.write(
+        "tests/test_reg.py",
+        r#"
+import reg
+
+def test_one():
+    assert reg.alpha() == 2
+    assert reg.REGISTRY == ["alpha"]
+
+def test_two():
+    assert len(reg.REGISTRY) == 1
+"#,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let st = repo.run(&["daemon", "status", "--python", &repo.python]);
+        if let Ok(v) = serde_json::from_slice::<Value>(&st.stdout)
+            && v["bg_prewarm_ready"].as_bool() == Some(true)
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    assert!(
+        ready,
+        "daemon did not finish clean background prewarm after edit"
+    );
+
+    let r2 = repo.run(&["-n", "2", "--llm", "--python", &repo.python]);
+    assert!(
+        r2.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let evs2 = parse_jsonl(&r2.stdout);
+    let sum2 = evs2.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(sum2["passed"].as_u64(), Some(2));
+    assert_eq!(sum2["failed"].as_u64(), Some(0));
+
+    let st_after = repo.run(&["daemon", "status", "--python", &repo.python]);
+    let sv: Value = serde_json::from_slice(&st_after.stdout).unwrap();
+    assert!(
+        sv["bg_prewarm_hits"].as_u64().unwrap_or(0) >= 1,
+        "expected bg_prewarm_hits >= 1, got {sv}"
+    );
+}
+
+#[test]
+fn diff_cov_reports_changed_lines_and_enforces_threshold() {
+    let repo = TempRepo::new("diff_cov");
+    repo.write("src/calc.py", "def add(a, b):\n    return a + b\n");
+    repo.write(
+        "tests/test_calc.py",
+        "from src.calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+    );
+    repo.git(&["init", "-q"]);
+    repo.git(&["config", "user.email", "test@example.com"]);
+    repo.git(&["config", "user.name", "Test"]);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "initial"]);
+
+    // Modify calc.py with 2 new executable lines, only 1 covered by test_calc.py.
+    repo.write(
+        "src/calc.py",
+        "def add(a, b):\n    return a + b\n\ndef branchy(x):\n    if x > 0:\n        return x\n    return -x\n",
+    );
+    repo.write(
+        "tests/test_calc.py",
+        "from src.calc import add, branchy\n\ndef test_add():\n    assert add(1, 2) == 3\n    assert branchy(5) == 5\n",
+    );
+
+    let fail_out = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov=src",
+        "--diff-cov",
+        "--diff-cov-fail-under=95",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert_eq!(
+        fail_out.status.code(),
+        Some(2),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let evs = parse_jsonl(&fail_out.stdout);
+    let sum = evs.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(sum["diff_cov_fail_under_failed"].as_bool(), Some(true));
+    assert!(sum["diff_cov_pct"].as_f64().unwrap() < 95.0);
+    assert!(sum["diff_cov_missing"]["src/calc.py"].is_array());
+
+    let ok_out = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov=src",
+        "--diff-cov",
+        "HEAD",
+        "--diff-cov-fail-under=50",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        ok_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("Diff coverage (vs HEAD):"));
+}
+
+#[test]
+fn uv_workspace_isolates_colliding_members_and_aggregates_reports() {
+    let repo = TempRepo::new("uv_ws");
+    repo.write(
+        "pyproject.toml",
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+    );
+    repo.write(
+        "packages/alpha/pyproject.toml",
+        "[project]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write("packages/alpha/app/__init__.py", "");
+    repo.write(
+        "packages/alpha/app/service.py",
+        "def who():\n    return 'alpha'\n",
+    );
+    repo.write("packages/alpha/tests/conftest.py", "LABEL = 'alpha'\n");
+    repo.write(
+        "packages/alpha/tests/test_service.py",
+        "from app.service import who\n\ndef test_alpha():\n    assert who() == 'alpha'\n",
+    );
+
+    repo.write(
+        "packages/beta/pyproject.toml",
+        "[project]\nname = \"beta\"\nversion = \"0.1.0\"\ndependencies = [\"alpha>=0.1.0\"]\n",
+    );
+    repo.write("packages/beta/app/__init__.py", "");
+    repo.write(
+        "packages/beta/app/service.py",
+        "def who():\n    return 'beta'\n",
+    );
+    repo.write("packages/beta/tests/conftest.py", "LABEL = 'beta'\n");
+    repo.write(
+        "packages/beta/tests/test_service.py",
+        "from app.service import who\n\ndef test_beta():\n    assert who() == 'beta'\n",
+    );
+
+    let out = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--cov",
+        "--junitxml=junit.xml",
+        "--ctrf=ctrf.json",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let evs = parse_jsonl(&out.stdout);
+    let sum = evs.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(sum["passed"].as_u64(), Some(2));
+    assert_eq!(sum["failed"].as_u64(), Some(0));
+    assert_eq!(
+        sum["workspace_members"],
+        serde_json::json!(["packages/alpha", "packages/beta"])
+    );
+    let junit = fs::read_to_string(repo.path.join("junit.xml")).unwrap();
+    assert!(
+        junit.contains("packages/alpha/tests/test_service.py"),
+        "{junit}"
+    );
+    assert!(
+        junit.contains("packages/beta/tests/test_service.py"),
+        "{junit}"
+    );
+    let ctrf: Value =
+        serde_json::from_str(&fs::read_to_string(repo.path.join("ctrf.json")).unwrap()).unwrap();
+    assert_eq!(ctrf["results"]["summary"]["passed"].as_u64(), Some(2));
+}
+
+#[test]
+fn durations_prints_slowest_phases_in_term_and_llm_modes() {
+    let repo = TempRepo::new("durations");
+    repo.write(
+        "tests/test_durs.py",
+        r#"
+import time
+
+def test_fast():
+    assert True
+
+def test_slow():
+    time.sleep(0.06)
+    assert True
+"#,
+    );
+    let term = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--durations=3",
+        "--durations-min=0",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        term.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&term.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&term.stdout);
+    assert!(stdout.contains("slowest 3 durations"), "{stdout}");
+    assert!(stdout.contains("test_slow"), "{stdout}");
+
+    let llm = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--durations=2",
+        "--durations-min=0",
+        "--llm",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(llm.status.success());
+    let evs = parse_jsonl(&llm.stdout);
+    let sum = evs.iter().find(|e| e["t"] == "summary").unwrap();
+    let durs = sum["durations"].as_array().unwrap();
+    assert_eq!(durs.len(), 2);
+    assert!(durs[0]["id"].as_str().unwrap().contains("test_slow"));
+    assert_eq!(durs[0]["when"].as_str(), Some("call"));
+}

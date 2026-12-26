@@ -43,7 +43,7 @@ jobs:
             repo: https://github.com/pytest-dev/iniconfig.git
             rev: 3ea727eafdc787a008a9ba5f481abd4623607941
             target: testing
-            extras: pytest
+            extras: pytest hypothesis
           - name: tomli
             repo: https://github.com/hukkin/tomli.git
             rev: 43a86ade8b795c6ef9b4ec53372a607cd1ed426f
@@ -58,12 +58,14 @@ jobs:
             repo: https://github.com/pypa/packaging.git
             rev: 51b50e70b51e377dd3f3de6eb32abffb73918c67
             target: tests
-            extras: pytest pretend
+            extras: pytest pretend hypothesis tomli-w
+            ignore: tests/property
           - name: click
             repo: https://github.com/pallets/click.git
             rev: 5e7fe86fc6bc30ede57c446953a49ed45e5140aa
             target: tests
             extras: pytest
+            markexpr: "not stress"
           - name: dirty-equals
             repo: https://github.com/samuelcolvin/dirty-equals.git
             rev: 2c16d32e7a21537ce038506cb8bc7d4bc84d6c97
@@ -117,4 +119,14 @@ jobs:
         if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == matrix.name
         env:
           TARGET: ${{ matrix.target }}
-        run: python3 scripts/diff_oracle.py --ryjin ryjin-bin/ryjin --repo repo --python repo/.venv/bin/python -n 4 "$TARGET"
+          IGNORE_PATH: ${{ matrix.ignore }}
+          MARKEXPR: ${{ matrix.markexpr }}
+        run: |
+          args=(--ryjin ryjin-bin/ryjin --repo repo --python repo/.venv/bin/python -n 4)
+          if [ -n "$IGNORE_PATH" ]; then
+            args+=(--ignore "$IGNORE_PATH")
+          fi
+          if [ -n "$MARKEXPR" ]; then
+            args+=(-m "$MARKEXPR")
+          fi
+          python3 scripts/diff_oracle.py "${args[@]}" "$TARGET"

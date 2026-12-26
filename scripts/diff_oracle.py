@@ -51,6 +51,7 @@ def main() -> int:
     ap.add_argument("--repo", type=Path, required=True, help="Target Python repository root")
     ap.add_argument("--python", default=sys.executable, help="Target Python interpreter")
     ap.add_argument("-n", "--workers", type=int, default=2, help="Worker count")
+    ap.add_argument("-m", "--markexpr", default=None, help="Optional pytest marker expression")
     ap.add_argument("--ignore", action="append", default=[], help="Paths to ignore")
     ap.add_argument("targets", nargs="*", help="Optional test paths")
     args = ap.parse_args()
@@ -63,12 +64,14 @@ def main() -> int:
     env["PYTHONPATH"] = pypath + (f":{env['PYTHONPATH']}" if "PYTHONPATH" in env else "")
 
     ig_flags = [f"--ignore={p}" for p in args.ignore]
+    mark_flags = ["-m", args.markexpr] if args.markexpr else []
 
     t0 = time.perf_counter()
     py_res = subprocess.run(
-        [args.python, "-m", "pytest", "-q", "-o", "addopts=", *ig_flags, *args.targets],
+        [args.python, "-m", "pytest", "-q", "-o", "addopts=", *mark_flags, *ig_flags, *args.targets],
         cwd=repo,
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -103,11 +106,15 @@ def main() -> int:
             "--llm",
             "--python",
             args.python,
+            "-o",
+            "addopts=",
+            *mark_flags,
             *ig_flags,
             *args.targets,
         ],
         cwd=repo,
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",

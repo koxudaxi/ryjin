@@ -38,10 +38,12 @@ except ImportError:
 
 
 RYJIN_AGENT_INSTRUCTIONS = (
-    "Never edit source files to add print() statements for debugging. "
-    "Use ryjin_probe to inspect runtime frame locals at a target function or "
-    "line without modifying code, or call ryjin_test(..., include_locals=True) "
-    "to capture failure-frame locals in a single execution."
+    "Follow the Red-Green-Verify loop without adding print() statements for debugging. "
+    "Red: write a failing test and run ryjin_test(paths=..., expect_red=True, include_locals=True) "
+    "to confirm red_status == 'valid_red' (exit 0) before editing implementation code. "
+    "Green: implement the minimal fix and run ryjin_test(last_failed=True, include_locals=True); "
+    "use ryjin_probe to inspect runtime locals without modifying source files. "
+    "Verify: run ryjin_test(affected=True) to check related tests."
 )
 
 _READ_ONLY_PREFIXES = (
@@ -128,6 +130,7 @@ def _parse_jsonl_output(
                 and ev["failed"] > 0
             )
             or bool(ev.get("cov_fail_under_failed"))
+            or ev.get("red_status") in ("unexpected_green", "bad_red")
             for ev in events
         )
         if not has_failure:
@@ -181,6 +184,8 @@ def ryjin_test(
     keyword: str | None = None,
     affected: bool | list[str] = False,
     include_locals: bool = True,
+    expect_red: bool = False,
+    last_failed: bool = False,
     *,
     root: str | Path | None = None,
     python: str | None = None,
@@ -201,6 +206,10 @@ def ryjin_test(
     args.append("--llm")
     if include_locals:
         args.append("--locals")
+    if expect_red:
+        args.append("--expect-red")
+    if last_failed:
+        args.append("--lf")
     if python:
         args.extend(["--python", str(python)])
     return _run_ryjin_jsonl(args, root=root, binary=binary)
@@ -339,6 +348,8 @@ class RyjinCapability(_BaseCapability):
             keyword: str | None = None,
             affected: bool | list[str] = False,
             include_locals: bool = True,
+            expect_red: bool = False,
+            last_failed: bool = False,
         ) -> list[dict[str, Any]]:
             """Run pytest tests with `ryjin --llm` and return structured JSONL events."""
             return ryjin_test(
@@ -346,6 +357,8 @@ class RyjinCapability(_BaseCapability):
                 keyword=keyword,
                 affected=affected,
                 include_locals=include_locals,
+                expect_red=expect_red,
+                last_failed=last_failed,
                 root=cap_root,
                 python=cap_python,
                 binary=cap_binary,

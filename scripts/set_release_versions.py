@@ -7,7 +7,7 @@ Updated files:
 - `python/ryjin/__init__.py`
 - `CHANGELOG.md` (when `--changelog YYYY-MM-DD` is provided)
 
-Vendored `heki_*` crates keep their workspace version (`0.38.0`).
+Vendored `heki_*` crates keep their workspace version (`0.39.0`).
 
 Usage:
     python3 scripts/set_release_versions.py 0.1.0
@@ -46,6 +46,19 @@ RELEASED_HEADING = re.compile(
 )
 UNRELEASED_SECTION = re.compile(r"^## \[Unreleased\]", re.MULTILINE | re.IGNORECASE)
 LINK_DEFINITION = re.compile(r"^\[(?P<label>[^\]]+)\]: (?P<url>\S+)$", re.MULTILINE)
+
+PINNED_DOCS = (
+    "README.md",
+    "docs/index.md",
+    "docs/installation.md",
+    "docs/getting-started.md",
+    "docs/coding-agents.md",
+)
+PRECOMMIT_REV = re.compile(
+    r"(^ *- repo: https://github\.com/koxudaxi/ryjin-pre-commit\n +rev: v)(?P<value>\S+)$",
+    re.MULTILINE,
+)
+ACTION_REF = re.compile(r"(uses: koxudaxi/ryjin@v)(?P<value>[^\s'\"`]+)")
 
 WORKSPACE_VERSION = "crates/ryjin/Cargo.toml"
 
@@ -241,6 +254,15 @@ def release_files(root: Path, version: str, changelog_date: str | None) -> dict[
         repository = tomllib.loads(new_cargo)["package"]["repository"].rstrip("/")
         changelog = chg_p.read_text(encoding="utf-8")
         written[chg_p] = dated_changelog(changelog, version, changelog_date, repository)
+    for rel in PINNED_DOCS:
+        doc_p = root / rel
+        if not doc_p.is_file():
+            continue
+        orig = doc_p.read_text(encoding="utf-8")
+        updated = PRECOMMIT_REV.sub(lambda m: f"{m.group(1)}{version}", orig)
+        updated = ACTION_REF.sub(lambda m: f"{m.group(1)}{version}", updated)
+        if updated != orig:
+            written[doc_p] = updated
     return written
 
 

@@ -397,6 +397,7 @@ pub struct PruneAuditSummary {
     pub requires_process_isolation: bool,
     pub has_empty_snapshot_call: bool,
     pub uses_inline_snapshot: bool,
+    pub has_async_tests: bool,
 }
 
 pub fn audit_and_prune_test_files(
@@ -539,6 +540,7 @@ pub fn audit_and_prune_test_files_with_ignores(
         proc_global_hazard: bool,
         has_empty_snapshot_call: bool,
         uses_inline_snapshot: bool,
+        has_async_tests: bool,
     }
 
     let audits: Vec<FileAudit> = all_py
@@ -634,17 +636,19 @@ pub fn audit_and_prune_test_files_with_ignores(
                     || src.contains("monkeypatch.setenv(")
                     || src.contains("monkeypatch.delenv(")
                     || src.contains("os.putenv(")
+                    || src.contains("os.unsetenv(")
+                    || src.contains("os.environ.update(")
+                    || src.contains("os.environ.pop(")
+                    || src.contains("os.environ.setdefault(")
+                    || src.contains("os.environ.clear(")
                     || src.contains("tracemalloc")
                     || src.contains("faulthandler")
                     || src.contains("pytester")
                     || src.contains("testdir"));
 
             let stateful_order_locked = (keep_test || is_conftest)
-                && (src.contains("os.environ")
-                    || src.contains("sys.modules")
-                    || src.contains("os.chdir(")
+                && (src.contains("os.chdir(")
                     || src.contains("os.umask(")
-                    || src.contains("monkeypatch")
                     || parsed
                         .as_ref()
                         .is_some_and(|m| suite_has_global_stmt(m.suite())));
@@ -655,6 +659,7 @@ pub fn audit_and_prune_test_files_with_ignores(
                 });
             let uses_inline_snapshot = (keep_test || is_conftest)
                 && (src.contains("inline_snapshot") || src.contains("inline-snapshot"));
+            let has_async_tests = (keep_test || is_conftest) && src.contains("async def ");
 
             Some(FileAudit {
                 rel,
@@ -666,6 +671,7 @@ pub fn audit_and_prune_test_files_with_ignores(
                 proc_global_hazard,
                 has_empty_snapshot_call,
                 uses_inline_snapshot,
+                has_async_tests,
             })
         })
         .collect();
@@ -677,6 +683,7 @@ pub fn audit_and_prune_test_files_with_ignores(
     let mut requires_process_isolation = false;
     let mut has_empty_snapshot_call = false;
     let mut uses_inline_snapshot = false;
+    let mut has_async_tests = false;
 
     for a in audits {
         if a.zero_assert && !has_explicit_node_ids {
@@ -690,6 +697,9 @@ pub fn audit_and_prune_test_files_with_ignores(
         }
         if a.uses_inline_snapshot {
             uses_inline_snapshot = true;
+        }
+        if a.has_async_tests {
+            has_async_tests = true;
         }
         if a.is_conftest && a.proc_global_hazard {
             requires_process_isolation = true;
@@ -716,6 +726,7 @@ pub fn audit_and_prune_test_files_with_ignores(
             requires_process_isolation,
             has_empty_snapshot_call,
             uses_inline_snapshot,
+            has_async_tests,
         };
     }
 
@@ -730,6 +741,7 @@ pub fn audit_and_prune_test_files_with_ignores(
         requires_process_isolation,
         has_empty_snapshot_call,
         uses_inline_snapshot,
+        has_async_tests,
     }
 }
 

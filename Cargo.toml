@@ -8,16 +8,16 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.38.0"
+version = "0.39.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 
 [workspace.dependencies]
-# Vendored lightweight crates from koxudaxi/heki (keep 0.38.0 so heki_env's `>=0.2` schema test passes)
-heki_ast = { path = "crates/heki_ast", version = "0.38.0" }
-heki_env = { path = "crates/heki_env", version = "0.38.0" }
-heki_semantic = { path = "crates/heki_semantic", version = "0.38.0" }
+# Vendored lightweight crates from koxudaxi/heki (keep 0.39.0 so heki_env's `>=0.2` schema test passes)
+heki_ast = { path = "crates/heki_ast", version = "0.39.0" }
+heki_env = { path = "crates/heki_env", version = "0.39.0" }
+heki_semantic = { path = "crates/heki_semantic", version = "0.39.0" }
 
 # Frontend parser (STRICTLY isolated to heki_ast)
 ruff_python_parser = { git = "https://github.com/astral-sh/ruff", tag = "0.17.8" }

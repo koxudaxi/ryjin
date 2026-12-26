@@ -65,8 +65,10 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
           DATE: ${{ steps.release.outputs.date }}
         run: uv run --no-project --python 3.14 scripts/set_release_versions.py "$VERSION" --changelog "$DATE"
-      - name: Rebuild llms.txt documentation
-        run: uv run --no-project --python 3.14 scripts/build_llms_txt.py
+      - name: Rebuild documentation from README and llms.txt
+        run: |
+          uv run --no-project --python 3.14 scripts/build_docs.py
+          uv run --no-project --python 3.14 scripts/build_llms_txt.py
       - name: Create the patch
         id: patch
         env:
@@ -129,7 +131,7 @@ jobs:
 
           body="$RUNNER_TEMP/release-sync-body.md"
           cat > "$body" <<EOF
-          Brings \`main\` to release v$VERSION: updates \`crates/ryjin/Cargo.toml\`, \`pyproject.toml\`, \`Cargo.lock\`, \`python/ryjin/__init__.py\`, and \`CHANGELOG.md\` (\`scripts/set_release_versions.py\`).
+          Brings \`main\` to release v$VERSION: updates \`crates/ryjin/Cargo.toml\`, \`pyproject.toml\`, \`Cargo.lock\`, \`python/ryjin/__init__.py\`, \`CHANGELOG.md\`, \`README.md\`, and \`docs/\` (\`scripts/set_release_versions.py\`).
 
           A workflow opened this pull request with \`GITHUB_TOKEN\`, so GitHub holds its CI runs: close and reopen it to start them, or select **Approve workflows to run** in the merge box.
           EOF

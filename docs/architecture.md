@@ -16,22 +16,25 @@ runtime test protocol inside isolated workers.
 | `crates/ryjin/src/collector.rs` | Zero-import parallel static AST test, fixture, and Cartesian `parametrize` collector |
 | `crates/ryjin/src/affected.rs` | Transitive reverse-import closure (`src`-layout, flat-layout, `conftest.py`) unioned with dynamic edges |
 | `crates/ryjin/src/coverage.rs` | Parallel `heki_ast` + `rayon` executable-line analysis and report renderers (`term`, `term-missing`, `xml`, `lcov`, `json`) |
+| `crates/ryjin/src/diff_cov.rs` | Unified `git diff -U0` changed-line coverage intersection and `--diff-cov-fail-under` gating |
+| `crates/ryjin/src/durations.rs` | Slowest `setup` / `call` / `teardown` phase duration sorting and formatting (`--durations` / `--durations-min`) |
+| `crates/ryjin/src/uv_workspace.rs` | `[tool.uv.workspace]` member discovery, isolated per-member execution, dependency propagation, and unified report aggregation |
 | `crates/ryjin/src/daemon.rs` | Cross-OS warm daemon supervisor (UDS on POSIX, authenticated loopback TCP on Windows), cold runner, and passthrough |
 | `crates/ryjin/src/doctor.rs` | Static repository audit (`ryjin doctor`) and shard visualizer (`ryjin plan`) |
 | `crates/ryjin/src/watch.rs` | `notify`-based file watcher with debounced semantic early cutoff and `--dap` integration |
 | `crates/ryjin/src/dev.rs` | `ryjin dev --cmd` supervisor and `ryjin attach` (`PEP 768` + loopback fallback) |
 | `crates/ryjin/src/` (worker host) | Embedded Python worker host supporting the sub-interpreter backend, fork backend, and in-process serial fallback |
 | `python/ryjin/` | Companion wheel package exposing `find_ryjin_binary()` and `ryjin.pydantic_ai.RyjinCapability` |
-| `crates/heki_ast` | Vendored `heki` parser crate (`0.38.0`); sole crate permitted to depend on `ruff_python_*` |
-| `crates/heki_env` | Vendored `heki` environment and config crate (`0.38.0`) |
-| `crates/heki_semantic` | Vendored `heki` semantic analysis crate (`0.38.0`) |
+| `crates/heki_ast` | Vendored `heki` parser crate (`0.39.0`); sole crate permitted to depend on `ruff_python_*` |
+| `crates/heki_env` | Vendored `heki` environment and config crate (`0.39.0`) |
+| `crates/heki_semantic` | Vendored `heki` semantic analysis crate (`0.39.0`) |
 
 ## Workspace invariants
 
 - `unsafe_code = "forbid"` applies across the entire Cargo workspace.
 - `crates/ryjin` never depends on `heki_effect`.
 - Only `crates/heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or `ruff_text_size`.
-- Vendored `heki_*` crates stay at workspace version `0.38.0`, while `crates/ryjin`,
+- Vendored `heki_*` crates stay at workspace version `0.39.0`, while `crates/ryjin`,
   `pyproject.toml`, `Cargo.lock`, and `python/ryjin/__init__.py` carry the ryjin release version.
 - Python interpreter paths are normalized with `std::path::absolute`, never `Path::canonicalize`,
   so `.venv/bin/python` symlinks stay intact and CPython keeps `pyvenv.cfg`.
@@ -84,10 +87,19 @@ and module-resolution facts.
   hooks, dynamic markers, or parametrized IDs could alter selection, the file evaluates to `Unknown`
   and is imported and filtered by `pytest`. Only files proven `False` are skipped.
 - **Runtime hook inspection before direct calls**: The direct call fast path (including pure
-  `scope="function"` fixtures and `tmp_path`) activates only after post-collection runtime hook
-  inspection confirms no non-builtin hook or wrapper (including `pytest_runtest_logreport` and
-  other report hooks) is registered and all item parameters resolve to direct identity projections.
-  Any custom plugin or fixture runs through the standard `pytest_runtest_protocol`.
+  synchronous `scope="function"` fixtures, `tmp_path`, pure non-generator `scope="session"`
+  `autouse` fixtures, and function-scoped `asyncio` tests via a per-worker `asyncio.Runner` with
+  fresh `contextvars.Context()` and pending-task drain) activates only after post-collection
+  runtime hook inspection confirms no non-builtin hook or wrapper (other than `anyio.pytest_plugin`
+  and `pytest_asyncio.plugin` execution hooks) is registered and all item parameters resolve to
+  direct identity projections. `trio`, async generator fixtures, custom `loop_scope`,
+  `function`/`class`/`module` `autouse` fixtures, `unittest.TestCase`, and custom plugins always
+  run through the standard `pytest_runtest_protocol`.
+- **Clean background prewarming without partial `sys.modules` eviction**: When the warm daemon
+  detects file edits while idle, it tears down stale state cleanly (full coordinator eviction, never
+  partial `sys.modules.pop` that could duplicate `@register` decorators) and prewarms a fresh
+  `SubInterpreterPlanPool` on a background thread. Incoming runs always join that thread before
+  checking thread count or calling `os.fork()`.
 
 Three edge cases remain inherent to incremental selection and shared OS processes, each guarded by
 explicit defenses:

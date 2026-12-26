@@ -22,6 +22,7 @@ nav = [
   ]},
   { "Background" = [
     { "Architecture" = "architecture.md" },
+    { "Comparison" = "comparison.md" },
   ]},
 ]
 

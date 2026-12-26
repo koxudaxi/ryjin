@@ -86,6 +86,34 @@ fn has_path_component(p: &Path) -> bool {
     p.is_absolute() || p.parent().is_some_and(|par| !par.as_os_str().is_empty())
 }
 
+pub fn is_pre_commit_env_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("pre-commit"))
+    })
+}
+
+fn venv_root_from_python(python: &Path) -> Option<PathBuf> {
+    if !has_path_component(python) {
+        return None;
+    }
+    let bin_dir = python.parent()?;
+    let venv_dir = bin_dir.parent()?;
+    venv_dir
+        .join("pyvenv.cfg")
+        .is_file()
+        .then(|| venv_dir.to_path_buf())
+}
+
+fn path_without_pre_commit() -> Option<std::ffi::OsString> {
+    let raw = std::env::var_os("PATH")?;
+    let kept: Vec<PathBuf> = std::env::split_paths(&raw)
+        .filter(|dir| !is_pre_commit_env_path(dir))
+        .collect();
+    std::env::join_paths(kept).ok()
+}
+
 pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
     // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
@@ -100,17 +128,82 @@ pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     let candidates = [
         root.join(".venv").join("Scripts").join("python.exe"),
         root.join(".venv-314t").join("Scripts").join("python.exe"),
+        root.join("venv").join("Scripts").join("python.exe"),
     ];
     #[cfg(not(windows))]
     let candidates = [
         root.join(".venv/bin/python"),
         root.join(".venv-314t/bin/python"),
+        root.join("venv/bin/python"),
+        root.join(".venv/bin/python3"),
+        root.join("venv/bin/python3"),
     ];
     for cand in candidates {
         if cand.exists() {
             return std::path::absolute(&cand).unwrap_or(cand);
         }
     }
+    for ancestor in root.ancestors().skip(1) {
+        #[cfg(windows)]
+        let anc_cands = [
+            ancestor.join(".venv").join("Scripts").join("python.exe"),
+            ancestor
+                .join(".venv-314t")
+                .join("Scripts")
+                .join("python.exe"),
+            ancestor.join("venv").join("Scripts").join("python.exe"),
+        ];
+        #[cfg(not(windows))]
+        let anc_cands = [
+            ancestor.join(".venv/bin/python"),
+            ancestor.join(".venv-314t/bin/python"),
+            ancestor.join("venv/bin/python"),
+            ancestor.join(".venv/bin/python3"),
+            ancestor.join("venv/bin/python3"),
+        ];
+        for cand in anc_cands {
+            if cand.exists() {
+                return std::path::absolute(&cand).unwrap_or(cand);
+            }
+        }
+    }
+
+    let venv_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    let venv_is_pre_commit = venv_env.as_deref().is_some_and(is_pre_commit_env_path);
+    if let Some(venv) = venv_env.as_deref()
+        && !venv_is_pre_commit
+    {
+        #[cfg(windows)]
+        let cand = venv.join("Scripts").join("python.exe");
+        #[cfg(not(windows))]
+        let cand = venv.join("bin").join("python");
+        if cand.exists() {
+            return std::path::absolute(&cand).unwrap_or(cand);
+        }
+    }
+
+    let path_has_pre_commit = std::env::var_os("PATH")
+        .is_some_and(|raw| std::env::split_paths(&raw).any(|d| is_pre_commit_env_path(&d)));
+    if (venv_is_pre_commit || path_has_pre_commit)
+        && let Some(raw_path) = std::env::var_os("PATH")
+    {
+        #[cfg(windows)]
+        let names = ["python.exe", "python3.exe"];
+        #[cfg(not(windows))]
+        let names = ["python3", "python"];
+        for dir in std::env::split_paths(&raw_path) {
+            if is_pre_commit_env_path(&dir) {
+                continue;
+            }
+            for name in names {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return std::path::absolute(&cand).unwrap_or(cand);
+                }
+            }
+        }
+    }
+
     PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
 }
 
@@ -260,6 +353,9 @@ fn synthesize_timeout_response(timeout_sec: f64) -> Value {
         "failures": [{
             "node_id": "<timeout>",
             "duration_ms": (timeout_sec * 1000.0).round(),
+            "stage": "call",
+            "exc_type": "TimeoutError",
+            "hit_project_code": false,
             "longrepr": format!("Execution exceeded hard wall-clock timeout ({timeout_sec:.2}s); hung workers were terminated."),
             "locals": null,
         }],
@@ -394,6 +490,55 @@ pub fn run_cold_once(root: &Path, python: Option<&Path>, payload: &Value) -> Res
     run_cold_once_with_timeout(root, python, payload, None)
 }
 
+pub(crate) fn apply_macos_fork_safety_env(cmd: &mut Command) {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("OBJC_DISABLE_INITIALIZE_FORK_SAFETY").is_none() {
+        // Why: `libobjc` reads this flag in its `dyld` initializer before `main()`. If any
+        // library imported during collection initializes CoreFoundation/Objective-C state
+        // (e.g., `_scproxy` via `httpx` or OpenTelemetry), forked workers on macOS abort with
+        // `SIGABRT` unless fork-safety enforcement was disabled at interpreter launch.
+        cmd.env("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = cmd;
+}
+
+pub(crate) fn configure_python_child_env(cmd: &mut Command, resolved_py: &Path) {
+    apply_macos_fork_safety_env(cmd);
+    let venv_is_pre_commit =
+        std::env::var_os("VIRTUAL_ENV").is_some_and(|v| is_pre_commit_env_path(Path::new(&v)));
+    let path_has_pre_commit = std::env::var_os("PATH")
+        .is_some_and(|raw| std::env::split_paths(&raw).any(|d| is_pre_commit_env_path(&d)));
+    if !venv_is_pre_commit && !path_has_pre_commit {
+        return;
+    }
+    let scrubbed_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|d| !is_pre_commit_env_path(d))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(venv_dir) = venv_root_from_python(resolved_py) {
+        cmd.env("VIRTUAL_ENV", &venv_dir);
+        let mut next_path = Vec::with_capacity(scrubbed_dirs.len() + 1);
+        if let Some(bin_dir) = resolved_py.parent() {
+            next_path.push(bin_dir.to_path_buf());
+        }
+        next_path.extend(scrubbed_dirs);
+        if let Ok(joined) = std::env::join_paths(next_path) {
+            cmd.env("PATH", joined);
+        }
+    } else {
+        if venv_is_pre_commit {
+            cmd.env_remove("VIRTUAL_ENV");
+        }
+        if let Some(joined) = path_without_pre_commit() {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
 pub fn run_cold_once_streaming<F: FnMut(&Value)>(
     root: &Path,
     python: Option<&Path>,
@@ -416,7 +561,9 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
 
     let result = (|| -> Result<Value> {
         let stderr_file = std::fs::File::create(&stderr_path)?;
-        let mut child = Command::new(&py)
+        let mut cmd = Command::new(&py);
+        configure_python_child_env(&mut cmd, &py);
+        let mut child = cmd
             .arg(&script)
             .arg("--cold")
             .arg(root)
@@ -544,6 +691,7 @@ pub fn ensure_daemon(
     let script = script_path()?;
 
     let mut cmd = Command::new(&py);
+    configure_python_child_env(&mut cmd, &py);
     #[cfg(windows)]
     let launcher_exits_early = {
         // Use Python's `subprocess.Popen(..., close_fds=True)` so the background daemon never
@@ -631,6 +779,7 @@ pub fn run_passthrough_pytest(
 ) -> Result<ExitStatus> {
     let py = resolve_python(root, python);
     let mut cmd = Command::new(&py);
+    configure_python_child_env(&mut cmd, &py);
     cmd.current_dir(root)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())

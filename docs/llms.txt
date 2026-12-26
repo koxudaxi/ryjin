@@ -20,7 +20,7 @@
 | --- | --- |
 | `0` | all executed tests passed (or semantic early cutoff / zero matching tests) |
 | `1` | one or more tests failed, timed out, or failed a runtime check (`ryjin attach`) |
-| `2` | configuration, argument, missing interpreter/feature, or `--cov-fail-under` failure |
+| `2` | configuration, argument, missing interpreter/feature, `--cov-fail-under`, or `--diff-cov-fail-under` failure |
 
 ## Docs
 
@@ -38,8 +38,9 @@
 
 ## Reference
 
-- [CLI Reference](https://ryjin.koxudaxi.dev/cli-reference/): Exit codes: 0 all executed tests passed (or semantic early cutoff / zero matching tests), 1 one or more tests failed, timed out, or failed a runtime check (ryjin attach), 2 configuration, argument, missing interpreter/feature, or --cov-fail-under failure
+- [CLI Reference](https://ryjin.koxudaxi.dev/cli-reference/): Exit codes: 0 all executed tests passed (or semantic early cutoff / zero matching tests), 1 one or more tests failed, timed out, or failed a runtime check (ryjin attach), 2 configuration, argument, missing interpreter/feature, --cov-fail-under, or --diff-cov-fail-under failure
 
 ## Background
 
 - [Architecture](https://ryjin.koxudaxi.dev/architecture/): ryjin splits static planning from Python test execution: Rust handles file discovery, AST pruning, dependency graphs, coverage aggregation, scheduling, and daemon supervision; Python hosts only the runtime test protocol inside isolated workers
+- [Comparison](https://ryjin.koxudaxi.dev/comparison/): Every benchmark below compares ryjin and upstream pytest with the same worker count (-n auto), the same Python interpreter, and line coverage enabled (--cov) — no single-core comparisons and no omitted coverage

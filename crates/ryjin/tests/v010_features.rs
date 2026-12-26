@@ -1083,10 +1083,11 @@ fn inline_snapshot_flag_forwarding_and_review_passthrough() {
         "{}",
         String::from_utf8_lossy(&out_pop.stderr)
     );
-    let modes_pop = fs::read_to_string(repo.path.join("plugin_modes.log")).unwrap();
+    // When no empty snapshot() exists and no mutating/reporting mode is requested,
+    // inline_snapshot.pytest_plugin is skipped entirely so direct-call stays active.
     assert!(
-        modes_pop.lines().any(|ln| ln == "disable"),
-        "got {modes_pop:?}"
+        !repo.path.join("plugin_modes.log").exists(),
+        "expected inline_snapshot.pytest_plugin to be skipped when disabled"
     );
 
     // Empty `snapshot()` prevents auto-disabling.

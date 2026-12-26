@@ -45,7 +45,7 @@ def test_updates_ryjin_manifests_and_preserves_heki_crates(tmp_path: Path, capsy
     lock = tomllib.loads((checkout / "Cargo.lock").read_text(encoding="utf-8"))
     for pkg in lock["package"]:
         if pkg["name"].startswith("heki_"):
-            assert pkg["version"] == "0.38.0"
+            assert pkg["version"] == "0.39.0"
         elif pkg["name"] == "ryjin" and "source" not in pkg:
             assert pkg["version"] == "99.0.0"
     assert (checkout / "CHANGELOG.md").read_text(encoding="utf-8") == before_changelog
@@ -122,3 +122,21 @@ def test_release_versions_order_prereleases_before_final() -> None:
 )
 def test_dated_changelog_links(changelog: str, expected: str) -> None:
     assert release.dated_changelog(changelog, "0.1.2" if "0.1.2" in changelog else "0.1.0", "2026-12-26", REPOSITORY) == expected
+
+
+def test_updates_precommit_and_action_version_pins(tmp_path: Path) -> None:
+    checkout = _copy_checkout(tmp_path)
+    (checkout / "README.md").write_text(
+        "```yaml\n"
+        "- repo: https://github.com/koxudaxi/ryjin-pre-commit\n"
+        "  rev: v0.2.0\n"
+        "  hooks:\n"
+        "    - id: ryjin\n"
+        "- uses: koxudaxi/ryjin@v0.2.0\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    assert release.main(["0.3.0", "--root", str(checkout)]) == 0
+    readme = (checkout / "README.md").read_text(encoding="utf-8")
+    assert "rev: v0.3.0" in readme
+    assert "uses: koxudaxi/ryjin@v0.3.0" in readme
