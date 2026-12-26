@@ -54,10 +54,10 @@ daemon.
 
 Each bar in the chart above splits total wall-clock time into two segments:
 
-- **Pure test & fixture execution (solid)** — critical-path time spent inside test functions and
+- **Pure test & fixture execution (light base)** — critical-path time spent inside test functions and
   fixture setup/call/teardown across 12 workers with coverage disabled (measured per worker with
   warm duration-weighted scheduling enabled).
-- **Runner, collection & `--cov` overhead (hatched)** — total wall-clock time minus pure test
+- **Runner, collection & `--cov` overhead (solid)** — total wall-clock time minus pure test
   execution: interpreter startup, collection, worker dispatch/IPC, hook framing, coverage tracing,
   and report merging.
 
