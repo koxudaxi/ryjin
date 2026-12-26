@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import configparser
+import contextlib
 import dis
 import gc
 import heapq
@@ -325,6 +326,8 @@ class _ScopedCoverageController:
         self._active = False
         self._prev_profile: Any = None
         self._profile_active = False
+        self._prev_trace: Any = None
+        self._trace_active = False
         self._bound_codes: set[types.CodeType] = set()
         self._code_hit_sets: dict[types.CodeType, set[int]] = {}
         self._cls_cache: dict[str, tuple[bool, bool, str]] = {}
@@ -369,10 +372,27 @@ class _ScopedCoverageController:
                         return prev_prof(frame, event, arg)
                     return None
 
-                self._prev_profile = prev_prof
-                self._profile_active = True
-                sys.setprofile(_prof)
-                return True
+                if prev_prof is None or callable(prev_prof):
+                    self._prev_profile = prev_prof
+                    self._profile_active = True
+                    sys.setprofile(_prof)
+                    return True
+                # Preserve non-callable C profilers (such as cProfile.Profile) by using settrace.
+                prev_trace = sys.gettrace()
+                if prev_trace is None or callable(prev_trace):
+                    def _trace(frame: Any, event: str, arg: Any) -> Any:
+                        if not item_hit_project[0] and event == "call":
+                            if classify(frame.f_code.co_filename)[1]:
+                                item_hit_project[0] = True
+                        if prev_trace is not None:
+                            return prev_trace(frame, event, arg)
+                        return _trace
+
+                    self._prev_trace = prev_trace
+                    self._trace_active = True
+                    sys.settrace(_trace)
+                    return True
+                return False
             return False
         try:
             mon.restart_events()
@@ -458,6 +478,10 @@ class _ScopedCoverageController:
         return True
 
     def uninstall(self) -> None:
+        if self._trace_active:
+            sys.settrace(self._prev_trace)
+            self._prev_trace = None
+            self._trace_active = False
         if self._profile_active:
             sys.setprofile(self._prev_profile)
             self._prev_profile = None
@@ -1501,7 +1525,7 @@ def _make_timeout_response(
     return res
 
 
-_CONFIG_FILES = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
+_CONFIG_FILES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DOTENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _PYTEST_ENV_VAR_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -3189,91 +3213,101 @@ def _run_direct_item(
     t_setup0 = t_it0
     t_call0: float | None = None
     t_call_end: float | None = None
+    cfg_has_warnings = bool(
+        getattr(cfg.option, "pythonwarnings", None)
+        or (hasattr(cfg, "getini") and cfg.getini("filterwarnings"))
+    )
+    warn_ctx = (
+        cfg._catch_configured_warnings(record=False)
+        if cfg_has_warnings and hasattr(cfg, "_catch_configured_warnings")
+        else contextlib.nullcontext()
+    )
     try:
-        for sfn, sargs in s_direct:
-            sfn(item=it) if "item" in sargs else sfn()
-        for s_name, s_fd, s_fn, s_deps in sess_autouse_steps:
-            cached = getattr(s_fd, "cached_result", None)
-            if cached is not None:
-                if len(cached) >= 3 and cached[2] is not None:
-                    exc_info = cached[2]
-                    if isinstance(exc_info, tuple) and len(exc_info) == 2:
-                        exc_obj, exc_tb = exc_info
-                        raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
-                    raise exc_info
-                env_vals[s_name] = cached[0]
-            else:
-                try:
-                    s_val = s_fn(*(env_vals[d] for d in s_deps))
-                except BaseException as s_exc:
-                    s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
-                    raise
-                s_fd.cached_result = (s_val, None, None)
-                env_vals[s_name] = s_val
-        if uses_tmp_path:
-            created_tmp = cfg._tmp_path_factory.mktemp(sanitized_prefix, numbered=True)
-            env_vals["tmp_path"] = created_tmp
-        item_ctx = None
-        _ctxvars = None
-        if is_async_fn:
-            import contextvars as _ctxvars_mod
-            _ctxvars = _ctxvars_mod
-            item_ctx = _ctxvars.Context()
-        for fx_name, fx_fn, fx_deps in topo_steps:
-            if item_ctx is not None:
-                env_vals[fx_name] = item_ctx.run(fx_fn, *(env_vals[d] for d in fx_deps))
-            else:
-                env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
-        in_setup = False
-        t_call0 = time.perf_counter()
-        if record_phase_fn is not None:
-            record_phase_fn(t_call0 - t_setup0, "setup", it.nodeid)
-        call_kwargs = {a: env_vals[a] for a in item_argnames}
-        target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
-        if is_async_fn:
-            assert _ctxvars is not None and item_ctx is not None
-            if is_pytest_asyncio_coro:
-                with asyncio.Runner() as local_runner:
+        with warn_ctx:
+            for sfn, sargs in s_direct:
+                sfn(item=it) if "item" in sargs else sfn()
+            for s_name, s_fd, s_fn, s_deps in sess_autouse_steps:
+                cached = getattr(s_fd, "cached_result", None)
+                if cached is not None:
+                    if len(cached) >= 3 and cached[2] is not None:
+                        exc_info = cached[2]
+                        if isinstance(exc_info, tuple) and len(exc_info) == 2:
+                            exc_obj, exc_tb = exc_info
+                            raise exc_obj.with_traceback(exc_tb) if exc_tb is not None else exc_obj
+                        raise exc_info
+                    env_vals[s_name] = cached[0]
+                else:
                     try:
-                        local_runner.run(target_fn(**call_kwargs), context=item_ctx)
-                    finally:
-                        _drain_runner_pending_tasks(local_runner, _ctxvars)
-            else:
-                if async_runner_box is None:
-                    async_runner_box = [None]
-                runner = async_runner_box[0]
-                if runner is not None and runner.get_loop().is_closed():
-                    try:
-                        runner.__exit__(None, None, None)
-                    except Exception:
-                        pass
-                    runner = None
-                    async_runner_box[0] = None
-                if runner is None:
-                    runner = asyncio.Runner()
-                    runner.__enter__()
-                    async_runner_box[0] = runner
-                try:
-                    runner.run(target_fn(**call_kwargs), context=item_ctx)
-                finally:
-                    _drain_runner_pending_tasks(runner, _ctxvars)
-                    loop = runner.get_loop()
-                    if (
-                        loop.is_closed()
-                        or loop.get_exception_handler() is not None
-                        or loop.get_task_factory() is not None
-                        or loop.get_debug()
-                    ):
+                        s_val = s_fn(*(env_vals[d] for d in s_deps))
+                    except BaseException as s_exc:
+                        s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
+                        raise
+                    s_fd.cached_result = (s_val, None, None)
+                    env_vals[s_name] = s_val
+            if uses_tmp_path:
+                created_tmp = cfg._tmp_path_factory.mktemp(sanitized_prefix, numbered=True)
+                env_vals["tmp_path"] = created_tmp
+            item_ctx = None
+            _ctxvars = None
+            if is_async_fn:
+                import contextvars as _ctxvars_mod
+                _ctxvars = _ctxvars_mod
+                item_ctx = _ctxvars.Context()
+            for fx_name, fx_fn, fx_deps in topo_steps:
+                if item_ctx is not None:
+                    env_vals[fx_name] = item_ctx.run(fx_fn, *(env_vals[d] for d in fx_deps))
+                else:
+                    env_vals[fx_name] = fx_fn(*(env_vals[d] for d in fx_deps))
+            in_setup = False
+            t_call0 = time.perf_counter()
+            if record_phase_fn is not None:
+                record_phase_fn(t_call0 - t_setup0, "setup", it.nodeid)
+            call_kwargs = {a: env_vals[a] for a in item_argnames}
+            target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
+            if is_async_fn:
+                assert _ctxvars is not None and item_ctx is not None
+                if is_pytest_asyncio_coro:
+                    with asyncio.Runner() as local_runner:
+                        try:
+                            local_runner.run(target_fn(**call_kwargs), context=item_ctx)
+                        finally:
+                            _drain_runner_pending_tasks(local_runner, _ctxvars)
+                else:
+                    if async_runner_box is None:
+                        async_runner_box = [None]
+                    runner = async_runner_box[0]
+                    if runner is not None and runner.get_loop().is_closed():
                         try:
                             runner.__exit__(None, None, None)
                         except Exception:
                             pass
+                        runner = None
                         async_runner_box[0] = None
-        else:
-            target_fn(**call_kwargs)
-        t_call_end = time.perf_counter()
-        if record_phase_fn is not None:
-            record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
+                    if runner is None:
+                        runner = asyncio.Runner()
+                        runner.__enter__()
+                        async_runner_box[0] = runner
+                    try:
+                        runner.run(target_fn(**call_kwargs), context=item_ctx)
+                    finally:
+                        _drain_runner_pending_tasks(runner, _ctxvars)
+                        loop = runner.get_loop()
+                        if (
+                            loop.is_closed()
+                            or loop.get_exception_handler() is not None
+                            or loop.get_task_factory() is not None
+                            or loop.get_debug()
+                        ):
+                            try:
+                                runner.__exit__(None, None, None)
+                            except Exception:
+                                pass
+                            async_runner_box[0] = None
+            else:
+                target_fn(**call_kwargs)
+            t_call_end = time.perf_counter()
+            if record_phase_fn is not None:
+                record_phase_fn(t_call_end - t_call0, "call", it.nodeid)
     except Skipped:
         outcome = "skipped"
         t_now = time.perf_counter()
@@ -4075,6 +4109,7 @@ def _build_session_and_plan(
     item_retry_policies: list[tuple[int, float]] = [(0, 0.0)] * len(all_items)
     sym_units: list[tuple[str, Any, int]] = []
     pinned_w0: list[int] = []
+    pinned_xdist_groups: set[str] = set()
     stateful_buckets: dict[Any, list[int]] = {}
     stateless_cls_buckets: dict[Any, list[int]] = {}
     free_std: list[int] = []
@@ -4145,6 +4180,8 @@ def _build_session_and_plan(
         if item_has_session:
             used_custom_session_fixture = True
             pinned_w0.append(idx)
+            if (xg_name := _xdist_group_name(it)) is not None:
+                pinned_xdist_groups.add(xg_name)
         elif (xg_name := _xdist_group_name(it)) is not None:
             stateful_buckets.setdefault(("xdist_group", xg_name), []).append(idx)
         elif item_has_pkg:
@@ -4171,6 +4208,13 @@ def _build_session_and_plan(
             else:
                 free_std.append(idx)
         pinned_w0 = []
+    elif pinned_w0 and pinned_xdist_groups:
+        # Propagate worker-0 pinning across the entire xdist_group to preserve group affinity.
+        for xg_name in pinned_xdist_groups:
+            extra_idxs = stateful_buckets.pop(("xdist_group", xg_name), None)
+            if extra_idxs:
+                pinned_w0.extend(extra_idxs)
+        pinned_w0.sort()
 
     # Stateless class & dominant-module scope-safe tail-skew splitting.
     # When sharding (`shard_n > 1`) or seeding (`randomly_seed is not None`), keep
@@ -4560,6 +4604,20 @@ def _run_symbolic_group(
         if item_hit_project is not None:
             item_hit_project[0] = False
 
+    vc_cfg = getattr(vc, "config", None)
+    vc_has_warnings = bool(
+        vc_cfg is not None
+        and (
+            getattr(vc_cfg.option, "pythonwarnings", None)
+            or (hasattr(vc_cfg, "getini") and vc_cfg.getini("filterwarnings"))
+        )
+    )
+    sym_warn_ctx = (
+        vc_cfg._catch_configured_warnings(record=False)
+        if vc_has_warnings and hasattr(vc_cfg, "_catch_configured_warnings")
+        else contextlib.nullcontext()
+    )
+
     def rec_fail(idx_tuple: tuple[int, ...], exc: BaseException, stage: str = "call") -> None:
         nonlocal aborted
         tb = exc.__traceback__
@@ -4582,266 +4640,267 @@ def _run_symbolic_group(
         if on_fail_fn is not None and on_fail_fn(1):
             aborted = True
 
-    if anames is None and n_axes == 1:
-        m0 = am[0]
-        if c_cls is None and not m0:
-            for i0_rel, v0 in enumerate(ax0):
-                if check_abort and should_abort_fn is not None and should_abort_fn():
-                    break
-                _reset_hit()
-                try:
-                    if s_call is not None:
-                        s_call()
-                    fn(v0)
-                    passed += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except Skipped:
-                    skipped += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except XFailed:
-                    xfailed += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except BaseException as exc:
-                    rec_fail((o_lo + i0_rel,), exc)
-                finally:
-                    if t_call is not None:
-                        t_call()
-                if aborted:
-                    break
-        elif c_cls is None and m0:
-            for i0_rel, v0 in enumerate(ax0):
-                if check_abort and should_abort_fn is not None and should_abort_fn():
-                    break
-                _reset_hit()
-                try:
-                    if s_call is not None:
-                        s_call()
-                    fn(*v0)
-                    passed += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except Skipped:
-                    skipped += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except XFailed:
-                    xfailed += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except BaseException as exc:
-                    rec_fail((o_lo + i0_rel,), exc)
-                finally:
-                    if t_call is not None:
-                        t_call()
-                if aborted:
-                    break
-        elif c_cls is not None and not m0:
-            for i0_rel, v0 in enumerate(ax0):
-                if check_abort and should_abort_fn is not None and should_abort_fn():
-                    break
-                _reset_hit()
-                try:
-                    if s_call is not None:
-                        s_call()
-                    fn(c_cls(), v0)
-                    passed += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except Skipped:
-                    skipped += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except XFailed:
-                    xfailed += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except BaseException as exc:
-                    rec_fail((o_lo + i0_rel,), exc)
-                finally:
-                    if t_call is not None:
-                        t_call()
-                if aborted:
-                    break
-        else:
-            for i0_rel, v0 in enumerate(ax0):
-                if check_abort and should_abort_fn is not None and should_abort_fn():
-                    break
-                _reset_hit()
-                try:
-                    if s_call is not None:
-                        s_call()
-                    fn(c_cls(), *v0)
-                    passed += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except Skipped:
-                    skipped += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except XFailed:
-                    xfailed += 1
-                    if track_cleared:
-                        _clear_label((o_lo + i0_rel,))
-                except BaseException as exc:
-                    rec_fail((o_lo + i0_rel,), exc)
-                finally:
-                    if t_call is not None:
-                        t_call()
-                if aborted:
-                    break
-    elif anames is None and n_axes == 2:
-        ax1 = axes[1]
-        m0, m1 = am[0], am[1]
-        if c_cls is None and not m0 and not m1:
-            for i0_rel, v0 in enumerate(ax0):
-                if aborted:
-                    break
-                g0 = o_lo + i0_rel
-                for i1, v1 in enumerate(ax1):
+    with sym_warn_ctx:
+        if anames is None and n_axes == 1:
+            m0 = am[0]
+            if c_cls is None and not m0:
+                for i0_rel, v0 in enumerate(ax0):
                     if check_abort and should_abort_fn is not None and should_abort_fn():
-                        aborted = True
                         break
                     _reset_hit()
                     try:
                         if s_call is not None:
                             s_call()
-                        fn(v0, v1)
+                        fn(v0)
                         passed += 1
                         if track_cleared:
-                            _clear_label((g0, i1))
+                            _clear_label((o_lo + i0_rel,))
                     except Skipped:
                         skipped += 1
                         if track_cleared:
-                            _clear_label((g0, i1))
+                            _clear_label((o_lo + i0_rel,))
                     except XFailed:
                         xfailed += 1
                         if track_cleared:
-                            _clear_label((g0, i1))
+                            _clear_label((o_lo + i0_rel,))
                     except BaseException as exc:
-                        rec_fail((g0, i1), exc)
+                        rec_fail((o_lo + i0_rel,), exc)
                     finally:
                         if t_call is not None:
                             t_call()
                     if aborted:
                         break
-        elif c_cls is not None and not m0 and not m1:
-            for i0_rel, v0 in enumerate(ax0):
-                if aborted:
-                    break
-                g0 = o_lo + i0_rel
-                for i1, v1 in enumerate(ax1):
+            elif c_cls is None and m0:
+                for i0_rel, v0 in enumerate(ax0):
                     if check_abort and should_abort_fn is not None and should_abort_fn():
-                        aborted = True
                         break
                     _reset_hit()
                     try:
                         if s_call is not None:
                             s_call()
-                        fn(c_cls(), v0, v1)
+                        fn(*v0)
                         passed += 1
                         if track_cleared:
-                            _clear_label((g0, i1))
+                            _clear_label((o_lo + i0_rel,))
                     except Skipped:
                         skipped += 1
                         if track_cleared:
-                            _clear_label((g0, i1))
+                            _clear_label((o_lo + i0_rel,))
                     except XFailed:
                         xfailed += 1
                         if track_cleared:
-                            _clear_label((g0, i1))
+                            _clear_label((o_lo + i0_rel,))
                     except BaseException as exc:
-                        rec_fail((g0, i1), exc)
+                        rec_fail((o_lo + i0_rel,), exc)
                     finally:
                         if t_call is not None:
                             t_call()
                     if aborted:
                         break
-        else:
-            for i0_rel, v0 in enumerate(ax0):
-                if aborted:
-                    break
-                g0 = o_lo + i0_rel
-                t0_part = tuple(v0) if m0 else (v0,)
-                for i1, v1 in enumerate(ax1):
+            elif c_cls is not None and not m0:
+                for i0_rel, v0 in enumerate(ax0):
                     if check_abort and should_abort_fn is not None and should_abort_fn():
-                        aborted = True
                         break
-                    args = t0_part + (tuple(v1) if m1 else (v1,))
                     _reset_hit()
                     try:
                         if s_call is not None:
                             s_call()
+                        fn(c_cls(), v0)
+                        passed += 1
+                        if track_cleared:
+                            _clear_label((o_lo + i0_rel,))
+                    except Skipped:
+                        skipped += 1
+                        if track_cleared:
+                            _clear_label((o_lo + i0_rel,))
+                    except XFailed:
+                        xfailed += 1
+                        if track_cleared:
+                            _clear_label((o_lo + i0_rel,))
+                    except BaseException as exc:
+                        rec_fail((o_lo + i0_rel,), exc)
+                    finally:
+                        if t_call is not None:
+                            t_call()
+                    if aborted:
+                        break
+            else:
+                for i0_rel, v0 in enumerate(ax0):
+                    if check_abort and should_abort_fn is not None and should_abort_fn():
+                        break
+                    _reset_hit()
+                    try:
+                        if s_call is not None:
+                            s_call()
+                        fn(c_cls(), *v0)
+                        passed += 1
+                        if track_cleared:
+                            _clear_label((o_lo + i0_rel,))
+                    except Skipped:
+                        skipped += 1
+                        if track_cleared:
+                            _clear_label((o_lo + i0_rel,))
+                    except XFailed:
+                        xfailed += 1
+                        if track_cleared:
+                            _clear_label((o_lo + i0_rel,))
+                    except BaseException as exc:
+                        rec_fail((o_lo + i0_rel,), exc)
+                    finally:
+                        if t_call is not None:
+                            t_call()
+                    if aborted:
+                        break
+        elif anames is None and n_axes == 2:
+            ax1 = axes[1]
+            m0, m1 = am[0], am[1]
+            if c_cls is None and not m0 and not m1:
+                for i0_rel, v0 in enumerate(ax0):
+                    if aborted:
+                        break
+                    g0 = o_lo + i0_rel
+                    for i1, v1 in enumerate(ax1):
+                        if check_abort and should_abort_fn is not None and should_abort_fn():
+                            aborted = True
+                            break
+                        _reset_hit()
+                        try:
+                            if s_call is not None:
+                                s_call()
+                            fn(v0, v1)
+                            passed += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except Skipped:
+                            skipped += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except XFailed:
+                            xfailed += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except BaseException as exc:
+                            rec_fail((g0, i1), exc)
+                        finally:
+                            if t_call is not None:
+                                t_call()
+                        if aborted:
+                            break
+            elif c_cls is not None and not m0 and not m1:
+                for i0_rel, v0 in enumerate(ax0):
+                    if aborted:
+                        break
+                    g0 = o_lo + i0_rel
+                    for i1, v1 in enumerate(ax1):
+                        if check_abort and should_abort_fn is not None and should_abort_fn():
+                            aborted = True
+                            break
+                        _reset_hit()
+                        try:
+                            if s_call is not None:
+                                s_call()
+                            fn(c_cls(), v0, v1)
+                            passed += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except Skipped:
+                            skipped += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except XFailed:
+                            xfailed += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except BaseException as exc:
+                            rec_fail((g0, i1), exc)
+                        finally:
+                            if t_call is not None:
+                                t_call()
+                        if aborted:
+                            break
+            else:
+                for i0_rel, v0 in enumerate(ax0):
+                    if aborted:
+                        break
+                    g0 = o_lo + i0_rel
+                    t0_part = tuple(v0) if m0 else (v0,)
+                    for i1, v1 in enumerate(ax1):
+                        if check_abort and should_abort_fn is not None and should_abort_fn():
+                            aborted = True
+                            break
+                        args = t0_part + (tuple(v1) if m1 else (v1,))
+                        _reset_hit()
+                        try:
+                            if s_call is not None:
+                                s_call()
+                            if c_cls is not None:
+                                fn(c_cls(), *args)
+                            else:
+                                fn(*args)
+                            passed += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except Skipped:
+                            skipped += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except XFailed:
+                            xfailed += 1
+                            if track_cleared:
+                                _clear_label((g0, i1))
+                        except BaseException as exc:
+                            rec_fail((g0, i1), exc)
+                        finally:
+                            if t_call is not None:
+                                t_call()
+                        if aborted:
+                            break
+        else:
+            sub_axes = [ax0] + axes[1:]
+            for idx_prod in itertools.product(*(range(len(a)) for a in sub_axes)):
+                if check_abort and should_abort_fn is not None and should_abort_fn():
+                    break
+                global_idxs = (o_lo + idx_prod[0], *idx_prod[1:])
+                flat: list[Any] = []
+                for idx_a, pos_a in enumerate(idx_prod):
+                    val = sub_axes[idx_a][pos_a]
+                    if am[idx_a]:
+                        flat.extend(val)
+                    else:
+                        flat.append(val)
+                _reset_hit()
+                try:
+                    if s_call is not None:
+                        s_call()
+                    if anames is None:
                         if c_cls is not None:
-                            fn(c_cls(), *args)
+                            fn(c_cls(), *flat)
                         else:
-                            fn(*args)
-                        passed += 1
-                        if track_cleared:
-                            _clear_label((g0, i1))
-                    except Skipped:
-                        skipped += 1
-                        if track_cleared:
-                            _clear_label((g0, i1))
-                    except XFailed:
-                        xfailed += 1
-                        if track_cleared:
-                            _clear_label((g0, i1))
-                    except BaseException as exc:
-                        rec_fail((g0, i1), exc)
-                    finally:
-                        if t_call is not None:
-                            t_call()
-                    if aborted:
-                        break
-    else:
-        sub_axes = [ax0] + axes[1:]
-        for idx_prod in itertools.product(*(range(len(a)) for a in sub_axes)):
-            if check_abort and should_abort_fn is not None and should_abort_fn():
-                break
-            global_idxs = (o_lo + idx_prod[0], *idx_prod[1:])
-            flat: list[Any] = []
-            for idx_a, pos_a in enumerate(idx_prod):
-                val = sub_axes[idx_a][pos_a]
-                if am[idx_a]:
-                    flat.extend(val)
-                else:
-                    flat.append(val)
-            _reset_hit()
-            try:
-                if s_call is not None:
-                    s_call()
-                if anames is None:
-                    if c_cls is not None:
-                        fn(c_cls(), *flat)
+                            fn(*flat)
                     else:
-                        fn(*flat)
-                else:
-                    kw = dict(zip(anames, flat))
-                    if c_cls is not None:
-                        getattr(c_cls(), fn.__name__)(**kw)
-                    else:
-                        fn(**kw)
-                passed += 1
-                if track_cleared:
-                    _clear_label(global_idxs)
-            except Skipped:
-                skipped += 1
-                if track_cleared:
-                    _clear_label(global_idxs)
-            except XFailed:
-                xfailed += 1
-                if track_cleared:
-                    _clear_label(global_idxs)
-            except BaseException as exc:
-                rec_fail(global_idxs, exc)
-            finally:
-                if t_call is not None:
-                    t_call()
-            if aborted:
-                break
+                        kw = dict(zip(anames, flat))
+                        if c_cls is not None:
+                            getattr(c_cls(), fn.__name__)(**kw)
+                        else:
+                            fn(**kw)
+                    passed += 1
+                    if track_cleared:
+                        _clear_label(global_idxs)
+                except Skipped:
+                    skipped += 1
+                    if track_cleared:
+                        _clear_label(global_idxs)
+                except XFailed:
+                    xfailed += 1
+                    if track_cleared:
+                        _clear_label(global_idxs)
+                except BaseException as exc:
+                    rec_fail(global_idxs, exc)
+                finally:
+                    if t_call is not None:
+                        t_call()
+                if aborted:
+                    break
 
     return passed, skipped, xfailed, fails
 
@@ -6048,7 +6107,7 @@ class SubInterpreterPlanPool:
                 except Exception:
                     pass
             if prog_thread is not None:
-                prog_thread.join(timeout=1.0)
+                prog_thread.join(timeout=5.0)
 
         if finalize_and_close and not process_exiting:
             self.close()
@@ -8192,14 +8251,45 @@ def _serve_loop(
         conftest_hooks_cache[0] = (manifest_gen, val)
         return val
 
-    def _pop_bg_prewarm(cancel_if_running: bool = False) -> tuple[int, tuple[Any, ...] | None, SubInterpreterPlanPool | None]:
+    def _abort_wedged_daemon(conn: socket.socket | None = None) -> None:
+        _unlink_cleanup()
+        try:
+            srv.close()
+        except Exception:
+            pass
+        if conn is not None:
+            try:
+                _send_msg(conn, {"ok": False, "restart_daemon": True})
+            except Exception:
+                pass
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        os._exit(0)
+
+    def _pop_bg_prewarm(
+        cancel_if_running: bool = False,
+    ) -> tuple[int, tuple[Any, ...] | None, SubInterpreterPlanPool | None, bool]:
         with bg_lock:
             th = bg_state["thread"]
             cancel = bg_state["cancel"]
             if cancel is not None and cancel_if_running:
                 cancel.set()
         if th is not None:
-            th.join()
+            if cancel_if_running:
+                th.join(timeout=0.5)
+            else:
+                th.join(timeout=3.0)
+                if th.is_alive() and cancel is not None:
+                    cancel.set()
+                    th.join(timeout=0.2)
+            if th.is_alive():
+                return -1, None, None, True
         with bg_lock:
             pool = bg_state["pool"]
             p_gen = bg_state["gen"]
@@ -8209,15 +8299,18 @@ def _serve_loop(
             bg_state["pool"] = None
             bg_state["gen"] = -1
             bg_state["key"] = None
-        return p_gen, p_key, pool
+        return p_gen, p_key, pool, False
 
     def _harvest_bg_prewarm(
         expected_gen: int | None = None,
         expected_key: tuple[Any, ...] | None = None,
         install_if_match: bool = True,
-    ) -> None:
-        p_gen, p_key, pool = _pop_bg_prewarm(cancel_if_running=not install_if_match)
+    ) -> bool:
+        p_gen, p_key, pool, hung = _pop_bg_prewarm(cancel_if_running=not install_if_match)
+        if hung:
+            return True
         _install_or_close_bg_pool(p_gen, p_key, pool, expected_gen, expected_key, install_if_match)
+        return False
 
     def _install_or_close_bg_pool(
         p_gen: int,
@@ -8360,7 +8453,8 @@ def _serve_loop(
             )
             if not idle_changed:
                 return
-            _harvest_bg_prewarm(install_if_match=False)
+            if _harvest_bg_prewarm(install_if_match=False):
+                _abort_wedged_daemon(None)
             _unlink_stale_pycs(idle_changed)
             _evict_all_first_party_modules(root)
             plan_cache.clear()
@@ -8456,7 +8550,8 @@ def _serve_loop(
                     )
                     evicted: list[str] = []
                     if changed_files:
-                        _harvest_bg_prewarm(install_if_match=False)
+                        if _harvest_bg_prewarm(install_if_match=False):
+                            _abort_wedged_daemon(conn)
                         evicted = _evict_changed_first_party_modules(root, manifest, new_manifest)
                         plan_cache.clear()
                         _close_all_subinterp_pools()
@@ -8477,7 +8572,8 @@ def _serve_loop(
                         emit_progress = _emit_rpc_prog
                     env_changed, _ = _ENV_OVERLAY_MGR.apply_for_root(root, opts["override_ini"])
                     if env_changed:
-                        _harvest_bg_prewarm(install_if_match=False)
+                        if _harvest_bg_prewarm(install_if_match=False):
+                            _abort_wedged_daemon(conn)
                         if not evicted:
                             evicted = _evict_all_first_party_modules(root)
                         plan_cache.clear()
@@ -8523,7 +8619,9 @@ def _serve_loop(
                         opts["requested_backend"],
                     )
                     # Join any background prewarm thread before checking thread count or forking.
-                    p_gen, p_key, bg_pool = _pop_bg_prewarm(cancel_if_running=False)
+                    p_gen, p_key, bg_pool, hung = _pop_bg_prewarm(cancel_if_running=False)
+                    if hung:
+                        _abort_wedged_daemon(conn)
                     prefer_cow_fork = _should_prefer_cow_fork(
                         opts["requested_backend"], _get_conftest_hooks()
                     )
@@ -9031,6 +9129,10 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
     except Exception as exc:
         res = {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"}
     Path(resp_path).write_text(json.dumps(res, ensure_ascii=False))
+    try:
+        orig_stdout.flush()
+    except Exception:
+        pass
     os._exit(0)
 
 

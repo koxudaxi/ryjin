@@ -292,11 +292,22 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             &mut |ev| progress.handle_event(ev),
         )
     } else {
-        daemon::ensure_daemon(input.root, py_override).and_then(|(ep, _, _)| {
+        let first = daemon::ensure_daemon(input.root, py_override).and_then(|(ep, _, _)| {
             daemon::send_rpc_endpoint_streaming(&ep, &req_payload, cfg.timeout_sec, &mut |ev| {
                 progress.handle_event(ev)
             })
-        })
+        });
+        if let Ok(ref v) = first
+            && v["restart_daemon"].as_bool() == Some(true)
+        {
+            daemon::ensure_daemon(input.root, py_override).and_then(|(ep, _, _)| {
+                daemon::send_rpc_endpoint_streaming(&ep, &req_payload, cfg.timeout_sec, &mut |ev| {
+                    progress.handle_event(ev)
+                })
+            })
+        } else {
+            first
+        }
     };
     progress.finish();
     drop(_prefetch);

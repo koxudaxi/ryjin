@@ -1155,3 +1155,119 @@ def test_slow():
     assert!(durs[0]["id"].as_str().unwrap().contains("test_slow"));
     assert_eq!(durs[0]["when"].as_str(), Some("call"));
 }
+
+#[test]
+fn llm_direct_calls_preserve_cli_and_ini_warning_filters() {
+    let repo = TempRepo::new("warn_filters");
+    repo.write(
+        "tests/test_warn.py",
+        "import warnings\n\ndef test_emits_warning():\n    warnings.warn('boom', UserWarning)\n",
+    );
+
+    let cli_out = repo.run(&[
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "-W",
+        "error::UserWarning",
+        "--python",
+        &repo.python,
+    ]);
+    assert_eq!(
+        cli_out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_evs = parse_jsonl(&cli_out.stdout);
+    let cli_sum = cli_evs.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(cli_sum["failed"].as_u64(), Some(1));
+
+    repo.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\nfilterwarnings = [\"error::UserWarning\"]\n",
+    );
+    let ini_out = repo.run(&["--cold", "-n", "1", "--llm", "--python", &repo.python]);
+    assert_eq!(
+        ini_out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ini_out.stdout),
+        String::from_utf8_lossy(&ini_out.stderr)
+    );
+    let ini_evs = parse_jsonl(&ini_out.stdout);
+    let ini_sum = ini_evs.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(ini_sum["failed"].as_u64(), Some(1));
+}
+
+#[test]
+fn wedged_background_prewarm_replaces_daemon_cleanly() {
+    let mut repo = TempRepo::new("wedged_prewarm");
+    repo.stop_daemon = true;
+    repo.write("helper.py", "def value():\n    return 1\n");
+    repo.write(
+        "tests/test_helper.py",
+        "import helper\n\ndef test_ok():\n    assert helper.value() == 1\n",
+    );
+
+    let r1 = repo.run(&["-n", "2", "--llm", "--python", &repo.python]);
+    assert!(
+        r1.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let evs1 = parse_jsonl(&r1.stdout);
+    let sum1 = evs1.iter().find(|e| e["t"] == "summary").unwrap();
+    if sum1["backend"].as_str() != Some("pep734-subinterp") {
+        return;
+    }
+
+    // Introduce a blocking import loop so idle prewarming hangs during collection.
+    std::thread::sleep(Duration::from_millis(50));
+    repo.write(
+        "helper.py",
+        "import time\nwhile True:\n    time.sleep(0.05)\n",
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut running = false;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        let st = repo.run(&["daemon", "status", "--python", &repo.python]);
+        if let Ok(v) = serde_json::from_slice::<Value>(&st.stdout)
+            && v["bg_prewarm_running"].as_bool() == Some(true)
+        {
+            running = true;
+            break;
+        }
+    }
+    assert!(running, "expected wedged background prewarm to start");
+
+    // Restore valid code and confirm ryjin replaces the wedged daemon instead of hanging forever.
+    repo.write("helper.py", "def value():\n    return 2\n");
+    repo.write(
+        "tests/test_helper.py",
+        "import helper\n\ndef test_ok():\n    assert helper.value() == 2\n",
+    );
+    let r2 = repo.run(&[
+        "-n",
+        "2",
+        "--llm",
+        "--timeout",
+        "10",
+        "--python",
+        &repo.python,
+    ]);
+    assert!(
+        r2.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let evs2 = parse_jsonl(&r2.stdout);
+    let sum2 = evs2.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(sum2["passed"].as_u64(), Some(1));
+    assert_eq!(sum2["failed"].as_u64(), Some(0));
+}

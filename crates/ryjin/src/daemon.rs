@@ -168,6 +168,19 @@ fn venv_candidates(base: &Path) -> Vec<PathBuf> {
     }
 }
 
+fn has_uv_workspace_table(pyproject_toml: &str) -> bool {
+    toml::from_str::<toml::Value>(pyproject_toml)
+        .ok()
+        .and_then(|doc| {
+            doc.get("tool")
+                .and_then(|t| t.get("uv"))
+                .and_then(|u| u.get("workspace"))
+                .and_then(toml::Value::as_table)
+                .map(|_| true)
+        })
+        .unwrap_or(false)
+}
+
 pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
     // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
@@ -203,8 +216,7 @@ pub fn resolve_python(root: &Path, explicit: Option<&Path>) -> PathBuf {
     for ancestor in root.ancestors().skip(1) {
         let pyproject = ancestor.join("pyproject.toml");
         if pyproject.is_file()
-            && std::fs::read_to_string(&pyproject)
-                .is_ok_and(|txt| txt.contains("[tool.uv.workspace]"))
+            && std::fs::read_to_string(&pyproject).is_ok_and(|txt| has_uv_workspace_table(&txt))
         {
             for cand in venv_candidates(ancestor) {
                 if is_executable_file(&cand) {
@@ -644,7 +656,7 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
                 }
             };
             // Drain any final progress lines flushed just before process exit without hanging if a grandchild kept stdout open.
-            let drain_deadline = Instant::now() + Duration::from_millis(200);
+            let drain_deadline = Instant::now() + Duration::from_secs(2);
             while !reader_handle.is_finished() && Instant::now() < drain_deadline {
                 match rx.recv_timeout(Duration::from_millis(15)) {
                     Ok(ev) => on_progress(&ev),
@@ -862,6 +874,22 @@ mod tests {
             assert!(resolved.to_string_lossy().contains(".venv/bin/python"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_uv_workspace_table_parses_toml_headers_accurately() {
+        assert!(has_uv_workspace_table(
+            "[tool.uv.workspace ]\nmembers = [\"packages/*\"]\n"
+        ));
+        assert!(has_uv_workspace_table(
+            "[tool.uv]\n[tool.uv.workspace]\nmembers = [\"a\"]\n"
+        ));
+        assert!(!has_uv_workspace_table(
+            "# [tool.uv.workspace]\n[project]\nname = \"demo\"\n"
+        ));
+        assert!(!has_uv_workspace_table(
+            "[project]\ndescription = \"mentions [tool.uv.workspace]\"\n"
+        ));
     }
 
     #[test]
