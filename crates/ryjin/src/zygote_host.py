@@ -2883,7 +2883,10 @@ def _discover_needed_plugins(
         vars_set = _plugin_key_variants(ep_name, mod_path)
         if (vars_set & {"inline_snapshot", "inline_snapshot.pytest_plugin"}) and not need_inline_snap:
             continue
-        _add_plugin(ep_name, mod_path)
+        # Pass the entry-point module path so names like `asyncio` (`pytest_asyncio.plugin`)
+        # do not collide with already-imported stdlib modules during assertion rewriting.
+        ep_spec = ep_name if (":" in ep_val and ep_name not in sys.modules) else mod_path
+        _add_plugin(ep_spec, mod_path)
         _record_flags(ep_name, ep_val)
 
     # Support stubbed/namespace modules in tests that lack `.dist-info/entry_points.txt`.
@@ -6861,8 +6864,9 @@ def _should_attempt_pep734(requested_backend: str) -> bool:
 
 
 def _needs_spawn_backend(requested_backend: str) -> bool:
-    """Use isolated spawned subprocess workers when requested or when `os.fork` is unsafe/absent."""
-    if requested_backend == "spawn":
+    """Use isolated spawned subprocess workers when requested, when `os.fork` is unsafe/absent,
+    or when an unclosed sub-interpreter is retained in this process (CPython 3.14 crashes on fork)."""
+    if requested_backend == "spawn" or bool(_DEAD_SUBINTERPRETERS):
         return True
     return not hasattr(os, "fork") or fcntl is None or _process_threads_count() > 1
 
@@ -9491,7 +9495,7 @@ def _serve_loop(
                             elif pool is None:
                                 pep734_incompatible_keys.add(cache_key)
                                 fallback_reason = fb_err
-                                if fb_err and _is_pep734_cext_error(fb_err):
+                                if (fb_err and _is_pep734_cext_error(fb_err)) or bool(_DEAD_SUBINTERPRETERS):
                                     daemon_pep734_cext_incompatible = True
 
                         if res is None and pool is not None:
