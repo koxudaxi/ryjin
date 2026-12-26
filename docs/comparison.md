@@ -34,8 +34,8 @@ comparisons and no omitted coverage. Parity is verified first with `scripts/diff
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmark-dark.svg">
-    <img alt="Benchmark comparing ryjin and pytest -n auto --cov across packaging, click, and fastapi" src="../assets/benchmark-light.svg" width="720">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-dark.svg">
+    <img alt="Benchmark comparing ryjin and pytest -n auto --cov across packaging, click, and fastapi" src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-light.svg" width="720">
   </picture>
 </p>
 
@@ -62,9 +62,21 @@ Python test runner, distinct from the Rust `rstest` crate.
 
 ## Reproduce the parity check & timings
 
-```console
-$ python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/repo -n 12 tests
-$ ryjin --cold -n auto --cov=<pkg> -o addopts= --no-progress tests
-$ COVERAGE_CORE=sysmon pytest -n auto --cov=<pkg> --cov-config=/dev/null -o addopts= -q tests
-$ COVERAGE_CORE=ctrace pytest -n auto --cov=<pkg> --cov-config=/dev/null -o addopts= -q tests
+```bash
+# pypa/packaging
+python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/packaging -n 12 --ignore=tests/property tests
+ryjin --cold -n auto --cov=packaging --ignore=tests/property -o addopts= --no-progress tests
+COVERAGE_CORE=sysmon pytest -n auto --cov=packaging --cov-config=/dev/null --ignore=tests/property -o addopts= -q tests
+COVERAGE_CORE=ctrace pytest -n auto --cov=packaging --cov-config=/dev/null --ignore=tests/property -o addopts= -q tests
+
+# pallets/click
+python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/click -n 12 -m "not stress" tests
+ryjin --cold -n auto --cov=click -m "not stress" -o addopts= --no-progress tests
+COVERAGE_CORE=sysmon pytest -n auto --cov=click --cov-config=/dev/null -m "not stress" -o addopts= -q tests
+COVERAGE_CORE=ctrace pytest -n auto --cov=click --cov-config=/dev/null -m "not stress" -o addopts= -q tests
+
+# fastapi/fastapi
+ryjin --cold -n auto --cov=fastapi -o addopts= --no-progress tests
+COVERAGE_CORE=sysmon pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests
+COVERAGE_CORE=ctrace pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests
 ```

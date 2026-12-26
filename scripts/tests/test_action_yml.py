@@ -217,7 +217,7 @@ def test_installer_resolve_version_precedence_and_validation() -> None:
 
 
 def test_runner_shlex_splitting(tmp_path: Path) -> None:
-    runner = _load_python_heredoc(1)
+    runner = _load_python_heredoc(2)
     out_file = tmp_path / "argv.txt"
     script = tmp_path / "record_args.py"
     script.write_text(
@@ -242,6 +242,18 @@ def test_runner_shlex_splitting(tmp_path: Path) -> None:
         == 0
     )
     assert out_file.read_text(encoding="utf-8") == '["tests\\\\test_app.py", "-k=foo bar", "--root=C:\\\\my repo"]'
+
+
+def test_action_cache_partitions_by_python_identity_and_runner_supports_py39() -> None:
+    text = (ROOT / "action.yml").read_text(encoding="utf-8")
+    assert "steps.python-id.outputs.python-key" in text
+    assert text.count("steps.python-id.outputs.python-key") >= 2
+    assert "from __future__ import annotations" in text
+    py_id = _load_python_heredoc(1)
+    key = py_id._probe_python_key(sys.executable)
+    assert key.startswith(f"{sys.implementation.name}-{sys.version_info[0]}.{sys.version_info[1]}.")
+    assert key.endswith(("-gil0", "-gil1"))
+    assert py_id._probe_python_key(None) == "unknown-python"
 
 
 def test_installer_detects_musl_loader_bytes(tmp_path: Path) -> None:
