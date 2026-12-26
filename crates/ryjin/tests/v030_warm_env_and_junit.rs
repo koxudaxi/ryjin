@@ -395,4 +395,35 @@ def test_matrix(a, b):
     assert_eq!(ctrf_doc["results"]["summary"]["passed"], 6);
     assert_eq!(ctrf_doc["results"]["summary"]["failed"], 1);
     assert_eq!(ctrf_doc["results"]["summary"]["skipped"], 1);
+
+    // Ensure capturemanager swaps on prior skipped/xfailed protocol items do not drop
+    // stdout from subsequent direct items under `--backend spawn -n 1`.
+    let cap_repo = TempRepo::new("spawn_junit_io", false);
+    cap_repo.write("pyproject.toml", "[tool.pytest.ini_options]\n");
+    cap_repo.write(
+        "tests/test_alpha.py",
+        "import pytest\ndef test_pass_io():\n    print('alpha-out')\n@pytest.mark.skip(reason='s')\ndef test_s(): pass\n@pytest.mark.xfail(reason='x')\ndef test_x(): assert False\n",
+    );
+    cap_repo.write(
+        "tests/test_beta.py",
+        "def test_fail_io():\n    print('beta-out\\x07')\n    assert 1 == 2, 'boom\\x08'\n",
+    );
+    let cap_junit = cap_repo.path.join("cap_junit.xml");
+    let cap_out = cap_repo.run(&[
+        "--cold",
+        "--backend",
+        "spawn",
+        "-n",
+        "1",
+        "--junitxml",
+        cap_junit.to_str().unwrap(),
+        "--python",
+        &cap_repo.python,
+    ]);
+    assert!(!cap_out.status.success());
+    let cap_xml = fs::read_to_string(&cap_junit).unwrap();
+    assert!(
+        cap_xml.contains("alpha-out") && cap_xml.contains("beta-out"),
+        "missing captured stdout across spawn direct/protocol items: {cap_xml}"
+    );
 }

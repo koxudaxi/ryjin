@@ -8725,31 +8725,37 @@ def _execute_shard_in_current_subinterp(
                 if _can_direct(k):
                     cls_p = it.getparent(Class)
                     nxt = all_items[indices[pos_i + 1]] if pos_i + 1 < len(indices) else next_after_unit
-                    outcome, fail_entry = _run_direct_item(
-                        it=it,
-                        direct_plan=direct_plans[k],
-                        cfg=cfg,
-                        sess=sess,
-                        cls_p=cls_p,
-                        nxt=nxt,
-                        s_direct=s_direct,
-                        t_direct=t_direct,
-                        root_real=root_real,
-                        llm=llm,
-                        llm_full_tb=llm_full_tb,
-                        capture_locals=capture_locals,
-                        t_it0=t_it0,
-                        Skipped=Skipped,
-                        XFailed=XFailed,
-                        item_hit_project=item_hit_project,
-                        async_runner_box=async_runner_box,
-                        record_phase_fn=_phase_cb,
-                        base_warn_filters=base_direct_warn_filters,
-                        test_cases_out=tc_sink,
-                        devnull_out=devnull_out,
-                        devnull_err=devnull_err,
-                        junit_log_pass=junit_log_pass,
-                    )
+                    # Rebind around each direct item because capturemanager may swap stdio during prior protocol items.
+                    prev_d_out, prev_d_err = sys.stdout, sys.stderr
+                    sys.stdout, sys.stderr = devnull_out, devnull_err
+                    try:
+                        outcome, fail_entry = _run_direct_item(
+                            it=it,
+                            direct_plan=direct_plans[k],
+                            cfg=cfg,
+                            sess=sess,
+                            cls_p=cls_p,
+                            nxt=nxt,
+                            s_direct=s_direct,
+                            t_direct=t_direct,
+                            root_real=root_real,
+                            llm=llm,
+                            llm_full_tb=llm_full_tb,
+                            capture_locals=capture_locals,
+                            t_it0=t_it0,
+                            Skipped=Skipped,
+                            XFailed=XFailed,
+                            item_hit_project=item_hit_project,
+                            async_runner_box=async_runner_box,
+                            record_phase_fn=_phase_cb,
+                            base_warn_filters=base_direct_warn_filters,
+                            test_cases_out=tc_sink,
+                            devnull_out=devnull_out,
+                            devnull_err=devnull_err,
+                            junit_log_pass=junit_log_pass,
+                        )
+                    finally:
+                        sys.stdout, sys.stderr = prev_d_out, prev_d_err
                     if outcome == "passed":
                         counts[0] += 1
                         if prog_batcher is not None:
@@ -8860,25 +8866,30 @@ def _execute_shard_in_current_subinterp(
                         os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_vc
                         last_env_rel[0] = rel_vc
                     t_sym0 = time.perf_counter()
-                    p_a, s_a, x_a, f_a = _run_symbolic_group(
-                        vc,
-                        s_call,
-                        t_call,
-                        root_real=root_real,
-                        llm=llm,
-                        llm_full_tb=llm_full_tb,
-                        capture_locals=capture_locals,
-                        should_abort_fn=_check_abort if eff_maxfail > 0 else None,
-                        on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
-                        prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
-                        cleared_out=cleared_lastfailed if prev_lf_set else None,
-                        rel_vc=rel_vc,
-                        item_hit_project=item_hit_project,
-                        test_cases_out=tc_sink,
-                        devnull_out=devnull_out,
-                        devnull_err=devnull_err,
-                        junit_log_pass=junit_log_pass,
-                    )
+                    prev_s_out, prev_s_err = sys.stdout, sys.stderr
+                    sys.stdout, sys.stderr = devnull_out, devnull_err
+                    try:
+                        p_a, s_a, x_a, f_a = _run_symbolic_group(
+                            vc,
+                            s_call,
+                            t_call,
+                            root_real=root_real,
+                            llm=llm,
+                            llm_full_tb=llm_full_tb,
+                            capture_locals=capture_locals,
+                            should_abort_fn=_check_abort if eff_maxfail > 0 else None,
+                            on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
+                            prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
+                            cleared_out=cleared_lastfailed if prev_lf_set else None,
+                            rel_vc=rel_vc,
+                            item_hit_project=item_hit_project,
+                            test_cases_out=tc_sink,
+                            devnull_out=devnull_out,
+                            devnull_err=devnull_err,
+                            junit_log_pass=junit_log_pass,
+                        )
+                    finally:
+                        sys.stdout, sys.stderr = prev_s_out, prev_s_err
                     file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
                         (time.perf_counter() - t_sym0) * 1000.0
                     )
