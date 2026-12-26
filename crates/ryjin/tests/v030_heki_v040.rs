@@ -359,3 +359,84 @@ fn dist_info_fingerprint_restarts_warm_daemon_when_changed() {
 
     let _ = ryjin::daemon::stop_daemon(&repo.path, Some(Path::new(&py)));
 }
+
+#[test]
+fn collector_ignores_inactive_or_configured_testpaths_for_explicit_targets() {
+    let repo = TempRepo::new("tp_clear");
+    repo.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    repo.write("tests/test_inside.py", "def test_in():\n    assert True\n");
+    repo.write(
+        "extra/test_outside.py",
+        "def test_out():\n    assert True\n",
+    );
+
+    let explicit = ryjin::collector::discover_candidate_files_with_config(
+        &repo.path,
+        &[PathBuf::from("extra")],
+        Some(&["test_*.py".to_string(), "*_test.py".to_string()]),
+        Some(&["tests".to_string()]),
+    );
+    assert!(
+        explicit
+            .iter()
+            .any(|p| p.ends_with("extra/test_outside.py")),
+        "explicit directory target must not be filtered by configured testpaths: {explicit:?}"
+    );
+
+    let cleared = ryjin::collector::discover_candidate_files_with_config(
+        &repo.path,
+        &[],
+        Some(&["test_*.py".to_string(), "*_test.py".to_string()]),
+        None,
+    );
+    assert!(
+        cleared.iter().any(|p| p.ends_with("extra/test_outside.py"))
+            && cleared.iter().any(|p| p.ends_with("tests/test_inside.py")),
+        "testpaths=None must disable config testpaths restriction: {cleared:?}"
+    );
+}
+
+#[test]
+fn affected_unions_dynamic_consumers_of_changed_data_files() {
+    let repo = TempRepo::new("dyn_data");
+    repo.write("pyproject.toml", "[tool.pytest.ini_options]\n");
+    repo.write("app.py", "VALUE = 1\n");
+    repo.write(
+        "test_app.py",
+        "from app import VALUE\ndef test_a(): assert VALUE == 1\n",
+    );
+    repo.write("test_data.py", "def test_d(): assert True\n");
+    repo.write("data/schema.json", "{\"v\": 1}\n");
+
+    let mut edges = FxHashMap::default();
+    edges.insert(
+        "data/schema.json".to_string(),
+        vec!["test_data.py".to_string()],
+    );
+    coverage::merge_and_save_dyn_reach(&repo.path, &edges);
+
+    let plan = affected::compute_affected_tests(
+        &repo.path,
+        &[PathBuf::from("app.py"), PathBuf::from("data/schema.json")],
+    )
+    .unwrap();
+    assert!(
+        !plan.fallback_full_suite,
+        "expected targeted selection when both Python and dyn-reached data match"
+    );
+    assert!(
+        plan.affected_test_files
+            .contains(&"test_app.py".to_string()),
+        "missing app consumer: {:?}",
+        plan.affected_test_files
+    );
+    assert!(
+        plan.affected_test_files
+            .contains(&"test_data.py".to_string()),
+        "missing dynamic consumer of changed data file: {:?}",
+        plan.affected_test_files
+    );
+}

@@ -191,9 +191,8 @@ pub(crate) fn effective_test_files(
     } else if settings.python_files().is_none() {
         overrides.push("python_files=test_*.py *_test.py".to_string());
     }
-    if let Some(tps) = testpaths {
-        overrides.push(format!("testpaths={}", tps.join(" ")));
-    }
+    // Always pass `testpaths=` when absent so nonexistent or overridden config testpaths do not filter discovery.
+    overrides.push(format!("testpaths={}", testpaths.unwrap_or(&[]).join(" ")));
     if let Ok(overridden) = settings.clone().with_overrides(&overrides) {
         settings = overridden;
     }

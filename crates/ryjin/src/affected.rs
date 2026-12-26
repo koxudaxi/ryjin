@@ -687,8 +687,33 @@ pub fn compute_affected_tests_scoped(
     let mut unindexed_change = false;
     let mut has_package_resource = false;
     let mut static_data_matched = false;
+    let mut selected_set: FxHashSet<String> = FxHashSet::default();
+    let mut dynamic_edges_used = 0usize;
     let dyn_reach = crate::coverage::load_dyn_reach(root);
     let tool_cfg = read_affected_tool_config(root);
+    let union_dyn_tests = |key: &str, sel: &mut FxHashSet<String>, dyn_used: &mut usize| -> bool {
+        let Some(tests) = dyn_reach.get(key) else {
+            return false;
+        };
+        let mut matched_valid = false;
+        for raw_t in tests {
+            let t = raw_t
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            let valid = path_to_idx
+                .get(&t)
+                .is_some_and(|&tidx| nodes[tidx].is_test_file)
+                || (root.join(&t).is_file() && is_explicit_testpath_file(&t, tp_owned.as_deref()));
+            if valid {
+                matched_valid = true;
+                if sel.insert(t) {
+                    *dyn_used += 1;
+                }
+            }
+        }
+        matched_valid
+    };
 
     for cpath in changed_paths {
         let rel = if cpath.is_absolute() {
@@ -733,7 +758,7 @@ pub fn compute_affected_tests_scoped(
                         }
                     }
                 }
-                if dyn_reach.get(&rel).is_some_and(|v| !v.is_empty()) {
+                if union_dyn_tests(&rel, &mut selected_set, &mut dynamic_edges_used) {
                     matched_hint_owners = true;
                     has_package_resource = true;
                 }
@@ -765,8 +790,6 @@ pub fn compute_affected_tests_scoped(
         }
     }
 
-    let mut selected_set: FxHashSet<String> = FxHashSet::default();
-    let mut dynamic_edges_used = 0usize;
     let _ = static_data_matched;
 
     let mut fallback_full_suite = parse_failures > 0 || unindexed_change;
@@ -804,22 +827,7 @@ pub fn compute_affected_tests_scoped(
                 selected_set.insert(n.rel_path.clone());
             }
             // Union dynamic subprocess reachability edges (`.marshal` spool) for scripts / CLI modules.
-            if let Some(tests) = dyn_reach.get(&n.rel_path) {
-                for raw_t in tests {
-                    let t = raw_t
-                        .replace('\\', "/")
-                        .trim_start_matches("./")
-                        .to_string();
-                    let valid = path_to_idx
-                        .get(&t)
-                        .is_some_and(|&tidx| nodes[tidx].is_test_file)
-                        || (root.join(&t).is_file()
-                            && is_explicit_testpath_file(&t, tp_owned.as_deref()));
-                    if valid && selected_set.insert(t) {
-                        dynamic_edges_used += 1;
-                    }
-                }
-            }
+            let _ = union_dyn_tests(&n.rel_path, &mut selected_set, &mut dynamic_edges_used);
         }
 
         if has_package_resource && selected_set.is_empty() {

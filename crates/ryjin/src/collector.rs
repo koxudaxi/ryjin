@@ -243,10 +243,15 @@ pub fn discover_candidate_files_with_config(
 
         let heki_test_files = {
             let mut s = heki_env::pytest_settings::resolve_pytest_settings(root, None);
-            let mut ov = vec![format!("python_files={}", py_pats.join(" "))];
-            if let Some(tps) = testpaths {
-                ov.push(format!("testpaths={}", tps.join(" ")));
-            }
+            let tp_override = if targets.is_empty() {
+                testpaths.unwrap_or(&[]).join(" ")
+            } else {
+                String::new()
+            };
+            let ov = vec![
+                format!("python_files={}", py_pats.join(" ")),
+                format!("testpaths={tp_override}"),
+            ];
             if let Ok(next) = s.clone().with_overrides(&ov) {
                 s = next;
             }
