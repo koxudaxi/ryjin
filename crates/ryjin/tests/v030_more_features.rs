@@ -494,8 +494,13 @@ def test_two():
         return;
     }
 
-    // Wait briefly so mtime differs, then edit the @register module.
-    std::thread::sleep(Duration::from_millis(50));
+    let r1_reg_mtime = fs::metadata(repo.path.join("reg.py"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    // Edit the @register module with identical size and same integer-second mtime
+    // so CPython's timestamp-based .pyc header collides unless stale bytecode is unlinked.
     repo.write(
         "reg.py",
         r#"
@@ -514,6 +519,18 @@ def alpha():
     return 2
 "#,
     );
+    let r1_dur = r1_reg_mtime.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let same_sec_ns = if r1_dur.subsec_nanos() < 500_000_000 {
+        r1_dur + Duration::from_nanos(1_000_000)
+    } else {
+        r1_dur - Duration::from_nanos(1_000_000)
+    };
+    fs::OpenOptions::new()
+        .write(true)
+        .open(repo.path.join("reg.py"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + same_sec_ns)
+        .unwrap();
     repo.write(
         "tests/test_reg.py",
         r#"
@@ -624,6 +641,86 @@ def alpha():
         ab["bg_prewarm_running"].as_bool(),
         Some(false),
         "expected disarmed daemon not to start background prewarm, got {ab}"
+    );
+
+    // Re-arm on benign code, then introduce a helper hazard alongside a collection error.
+    // Fixing only the test file must not trigger background prewarming on the hazard-bearing helper.
+    repo.write(
+        "tests/test_reg.py",
+        r#"
+import reg
+
+def test_one():
+    assert reg.alpha() == 3
+    assert reg.REGISTRY == ["alpha"]
+
+def test_two():
+    assert len(reg.REGISTRY) == 1
+"#,
+    );
+    let r_rearm = repo.run(&["-n", "2", "--llm", "--python", &repo.python]);
+    assert!(
+        r_rearm.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r_rearm.stdout),
+        String::from_utf8_lossy(&r_rearm.stderr)
+    );
+    let rearm_evs = parse_jsonl(&r_rearm.stdout);
+    let rearm_sum = rearm_evs.iter().find(|e| e["t"] == "summary").unwrap();
+    assert_eq!(rearm_sum["backend"].as_str(), Some("pep734-subinterp"));
+
+    std::thread::sleep(Duration::from_millis(50));
+    repo.write(
+        "reg.py",
+        r#"
+import os
+os.environ["RYJIN_R3_HAZ"] = "1"
+REGISTRY = []
+
+def register(name):
+    def deco(fn):
+        if name in REGISTRY:
+            raise RuntimeError(f"duplicate registration: {name}")
+        REGISTRY.append(name)
+        return fn
+    return deco
+
+@register("alpha")
+def alpha():
+    return 3
+"#,
+    );
+    repo.write("tests/test_reg.py", "def test_syntax_err(:\n    pass\n");
+    let col_err = repo.run(&["-n", "2", "--llm", "--python", &repo.python]);
+    assert!(
+        !col_err.status.success(),
+        "expected collection error to fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&col_err.stdout),
+        String::from_utf8_lossy(&col_err.stderr)
+    );
+
+    std::thread::sleep(Duration::from_millis(50));
+    repo.write(
+        "tests/test_reg.py",
+        r#"
+import reg
+
+def test_one():
+    assert reg.alpha() == 3
+"#,
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let st_after_col_err = repo.run(&["daemon", "status", "--python", &repo.python]);
+    let ce: Value = serde_json::from_slice(&st_after_col_err.stdout).unwrap();
+    assert_eq!(
+        ce["bg_prewarm_ready"].as_bool(),
+        Some(false),
+        "expected collection error run to disarm background prewarm, got {ce}"
+    );
+    assert_eq!(
+        ce["bg_prewarm_running"].as_bool(),
+        Some(false),
+        "expected collection error run not to restart background prewarm, got {ce}"
     );
 }
 

@@ -7939,6 +7939,22 @@ def _prewarm_deps_only(root: Path) -> dict[str, tuple[int, int]]:
     return _compute_repo_py_manifest(root)
 
 
+def _unlink_stale_pycs(changed_paths: set[str]) -> None:
+    """Remove bytecode caches for edited sources so same-second same-size writes recompile."""
+    for fp in changed_paths:
+        if not fp.endswith(".py"):
+            continue
+        for opt in ("", 1, 2):
+            try:
+                pyc = importlib.util.cache_from_source(fp, optimization=opt)
+            except (NotImplementedError, ValueError, TypeError):
+                continue
+            try:
+                os.unlink(pyc)
+            except OSError:
+                pass
+
+
 def _evict_all_first_party_modules(root: Path) -> list[str]:
     root_str = os.path.normcase(os.path.realpath(str(root)))
     evicted: list[str] = []
@@ -7966,6 +7982,7 @@ def _evict_changed_first_party_modules(root: Path, old_manifest: dict[str, tuple
     } | (set(old_manifest.keys()) - set(new_manifest.keys()))
     if not changed_paths:
         return []
+    _unlink_stale_pycs(changed_paths)
     return _evict_all_first_party_modules(root)
 
 
@@ -8305,6 +8322,7 @@ def _serve_loop(
             if not idle_changed:
                 return
             _harvest_bg_prewarm(install_if_match=False)
+            _unlink_stale_pycs(idle_changed)
             _evict_all_first_party_modules(root)
             plan_cache.clear()
             _close_all_subinterp_pools()
@@ -8387,6 +8405,8 @@ def _serve_loop(
                     pass
                 _cleanup()
             elif cmd == "run":
+                last_pep734_opts = None
+                last_pep734_key = None
                 send_lock = threading.Lock()
                 try:
                     t0 = time.perf_counter()
@@ -8535,9 +8555,6 @@ def _serve_loop(
 
                         if res is None and pool is not None:
                             keep_warm = pool.can_reuse
-                            if keep_warm and not opts["probes"] and not opts["snapshot_update"]:
-                                last_pep734_opts = dict(opts)
-                                last_pep734_key = cache_key
                             res = pool.execute(
                                 enable_cov=opts["enable_cov"],
                                 finalize_and_close=not keep_warm,
@@ -8570,6 +8587,9 @@ def _serve_loop(
                                 subinterp_pools.pop(cache_key, None)
                             elif keep_warm:
                                 subinterp_pools[cache_key] = pool
+                                if not opts["probes"] and not opts["snapshot_update"]:
+                                    last_pep734_opts = dict(opts)
+                                    last_pep734_key = cache_key
                             else:
                                 subinterp_pools.pop(cache_key, None)
 
