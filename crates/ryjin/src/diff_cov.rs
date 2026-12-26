@@ -94,9 +94,45 @@ fn run_git_text(root: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn list_untracked_python_files(root: &Path) -> Vec<String> {
+fn git_show_prefix(root: &Path) -> String {
+    let Some(raw) = run_git_text(root, &["rev-parse", "--show-prefix"]) else {
+        return String::new();
+    };
+    let norm = raw.trim().replace('\\', "/");
+    if norm.is_empty() {
+        norm
+    } else if norm.ends_with('/') {
+        norm
+    } else {
+        format!("{norm}/")
+    }
+}
+
+fn strip_repo_prefix(rel: String, prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        return Some(rel);
+    }
+    rel.strip_prefix(prefix)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn diff_lines_for_prefix(diff_txt: &str, prefix: &str) -> FxHashMap<String, ChangedLines> {
+    parse_unified_diff_lines(diff_txt)
+        .into_iter()
+        .filter_map(|(k, v)| strip_repo_prefix(k, prefix).map(|nk| (nk, ChangedLines::Lines(v))))
+        .collect()
+}
+
+fn list_untracked_python_files(root: &Path, prefix: &str) -> Vec<String> {
     let Some(out) = Command::new("git")
-        .args(["ls-files", "-z", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--full-name",
+            "--others",
+            "--exclude-standard",
+        ])
         .current_dir(root)
         .output()
         .ok()
@@ -109,7 +145,7 @@ fn list_untracked_python_files(root: &Path) -> Vec<String> {
     String::from_utf8_lossy(&out.stdout)
         .split('\0')
         .filter(|s| !s.is_empty() && s.ends_with(".py"))
-        .map(|s| s.replace('\\', "/"))
+        .filter_map(|s| strip_repo_prefix(s.replace('\\', "/"), prefix))
         .collect()
 }
 
@@ -117,6 +153,7 @@ pub fn collect_changed_lines(
     root: &Path,
     base_ref: Option<&str>,
 ) -> Result<(String, FxHashMap<String, ChangedLines>)> {
+    let prefix = git_show_prefix(root);
     if let Some(ref_str) = base_ref {
         let Some(diff_txt) = run_git_text(
             root,
@@ -124,11 +161,7 @@ pub fn collect_changed_lines(
         ) else {
             bail!("failed to run `git diff {ref_str}` in {}", root.display());
         };
-        let parsed = parse_unified_diff_lines(&diff_txt)
-            .into_iter()
-            .map(|(k, v)| (k, ChangedLines::Lines(v)))
-            .collect();
-        return Ok((ref_str.to_string(), parsed));
+        return Ok((ref_str.to_string(), diff_lines_for_prefix(&diff_txt, &prefix)));
     }
 
     let has_head = Command::new("git")
@@ -152,12 +185,9 @@ pub fn collect_changed_lines(
         run_git_text(root, &["diff", "-U0", "--no-color", "--no-ext-diff", "--"])
             .unwrap_or_default()
     };
-    let mut map: FxHashMap<String, ChangedLines> = parse_unified_diff_lines(&diff_txt)
-        .into_iter()
-        .map(|(k, v)| (k, ChangedLines::Lines(v)))
-        .collect();
+    let mut map = diff_lines_for_prefix(&diff_txt, &prefix);
 
-    for rel in list_untracked_python_files(root) {
+    for rel in list_untracked_python_files(root, &prefix) {
         map.insert(rel, ChangedLines::All);
     }
 
@@ -175,10 +205,7 @@ pub fn collect_changed_lines(
                         root,
                         &["diff", "-U0", "--no-color", "--no-ext-diff", mb, "--"],
                     ) {
-                        map = parse_unified_diff_lines(&mb_diff)
-                            .into_iter()
-                            .map(|(k, v)| (k, ChangedLines::Lines(v)))
-                            .collect();
+                        map = diff_lines_for_prefix(&mb_diff, &prefix);
                         label = format!("{cand}...HEAD");
                     }
                     break;
@@ -433,5 +460,47 @@ diff --git a/src/pkg/old.py b/src/pkg/old.py
         let dc = build_diff_coverage_summary(&cov, "HEAD", &FxHashMap::default());
         assert_eq!(dc.percent, 100.0);
         assert_eq!(dc.total_changed_lines, 0);
+    }
+
+    #[test]
+    fn collects_changed_lines_relative_to_subdirectory_root() {
+        let dir = std::env::temp_dir().join(format!("ryjin_diff_cov_sub_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("packages/alpha");
+        std::fs::create_dir_all(sub.join("pkg")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(sub.join("pkg/mod.py"), "x = 1\n").unwrap();
+        std::fs::write(dir.join("other/skip.py"), "y = 1\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        std::fs::write(sub.join("pkg/mod.py"), "x = 1\nz = 2\n").unwrap();
+        std::fs::write(sub.join("pkg/new.py"), "a = 1\n").unwrap();
+        std::fs::write(dir.join("other/skip.py"), "y = 2\n").unwrap();
+
+        let (_label, changed) = collect_changed_lines(&sub, None).unwrap();
+        assert!(matches!(
+            changed.get("pkg/mod.py"),
+            Some(ChangedLines::Lines(s)) if s.contains(&2)
+        ));
+        assert!(matches!(
+            changed.get("pkg/new.py"),
+            Some(ChangedLines::All)
+        ));
+        assert!(!changed.contains_key("other/skip.py"));
+        assert!(!changed.contains_key("packages/alpha/pkg/mod.py"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
