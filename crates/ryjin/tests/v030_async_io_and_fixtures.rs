@@ -1932,3 +1932,53 @@ def test_cycle_with_pre_fork_object_is_collected():
     assert_eq!(sum["passed"], 2);
     assert_eq!(sum["failed"], 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn warm_lpt_preserves_order_for_in_place_module_dict_and_list_mutations() {
+    let repo = TempRepo::new("mod_state_order");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"ordpkg\"\nversion = \"0.1.0\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    repo.write(
+        "tests/test_order.py",
+        r#"
+import time
+
+state = {"k": "init"}
+errors = []
+
+def test_first_checks_init():
+    assert state["k"] == "init"
+    state["k"] = "done"
+
+def test_second_slow_mutates():
+    time.sleep(0.06)
+    state["k"] = "done"
+    errors.append(1)
+    assert errors == [1]
+    errors.clear()
+"#,
+    );
+    for run_idx in 0..3 {
+        let out = repo.run_ryjin(&[
+            "--warm",
+            "--python",
+            &repo.python,
+            "-n",
+            "2",
+            "--llm",
+            "tests/test_order.py",
+        ]);
+        assert!(
+            out.status.success(),
+            "warm run {run_idx} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sum = parse_llm_summary(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(sum["passed"], 2, "warm run {run_idx}");
+        assert_eq!(sum["failed"], 0, "warm run {run_idx}");
+    }
+}

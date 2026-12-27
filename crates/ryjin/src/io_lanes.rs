@@ -825,3 +825,162 @@ pub fn classify_surviving_test_files(
     summary.hermetic_async_files.sort();
     summary
 }
+
+const INPLACE_MOD_MUT_METHODS: &str = "append extend insert pop popitem remove clear update \
+    setdefault add discard sort reverse __setitem__ __delitem__ __ior__ __iadd__";
+
+fn collect_top_level_mod_vars(stmts: &[Stmt], out: &mut FxHashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+            Stmt::Assign(a) => a.targets.iter().for_each(|t| collect_target_names(t, out)),
+            Stmt::AnnAssign(a) if a.value.is_some() => collect_target_names(&a.target, out),
+            Stmt::If(i) => {
+                collect_top_level_mod_vars(&i.body, out);
+                for clause in &i.elif_else_clauses {
+                    collect_top_level_mod_vars(&clause.body, out);
+                }
+            }
+            Stmt::Try(t) => {
+                collect_top_level_mod_vars(&t.body, out);
+                for h in &t.handlers {
+                    let heki_ast::raw_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    collect_top_level_mod_vars(&eh.body, out);
+                }
+                collect_top_level_mod_vars(&t.orelse, out);
+                collect_top_level_mod_vars(&t.finalbody, out);
+            }
+            Stmt::With(w) => {
+                for item in &w.items {
+                    if let Some(ref vars) = item.optional_vars {
+                        collect_target_names(vars, out);
+                    }
+                }
+                collect_top_level_mod_vars(&w.body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ModStateMutVisitor {
+    mod_vars: FxHashSet<String>,
+    locals: FxHashSet<String>,
+    fn_depth: usize,
+    mutated: bool,
+}
+
+impl ModStateMutVisitor {
+    fn is_mutated_mod_target(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Subscript(_) | Expr::Attribute(_) => {
+                self.fn_depth > 0
+                    && root_name(expr)
+                        .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+            }
+            Expr::Tuple(t) => t.elts.iter().any(|e| self.is_mutated_mod_target(e)),
+            Expr::List(l) => l.elts.iter().any(|e| self.is_mutated_mod_target(e)),
+            Expr::Starred(s) => self.is_mutated_mod_target(&s.value),
+            _ => false,
+        }
+    }
+}
+
+impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.mutated {
+            return;
+        }
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                for dec in &f.decorator_list {
+                    self.visit_expr(&dec.expression);
+                    if self.mutated {
+                        return;
+                    }
+                }
+                let saved_locals = self.locals.clone();
+                let saved_depth = self.fn_depth;
+                self.locals.extend(collect_bound_locals(f));
+                self.fn_depth += 1;
+                for body_stmt in &f.body {
+                    self.visit_stmt(body_stmt);
+                    if self.mutated {
+                        break;
+                    }
+                }
+                self.locals = saved_locals;
+                self.fn_depth = saved_depth;
+            }
+            Stmt::Assign(a) => {
+                if a.targets.iter().any(|t| self.is_mutated_mod_target(t)) {
+                    self.mutated = true;
+                    return;
+                }
+                self.visit_expr(&a.value);
+            }
+            Stmt::AugAssign(a) => {
+                if self.is_mutated_mod_target(&a.target) {
+                    self.mutated = true;
+                    return;
+                }
+                self.visit_expr(&a.value);
+            }
+            Stmt::AnnAssign(a) => {
+                if let Some(ref val) = a.value {
+                    if self.is_mutated_mod_target(&a.target) {
+                        self.mutated = true;
+                        return;
+                    }
+                    self.visit_expr(val);
+                }
+            }
+            Stmt::Delete(d) => {
+                if d.targets.iter().any(|t| self.is_mutated_mod_target(t)) {
+                    self.mutated = true;
+                }
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.mutated {
+            return;
+        }
+        if let Expr::Call(call) = expr
+            && let Expr::Attribute(attr) = &*call.func
+            && has_word(INPLACE_MOD_MUT_METHODS, attr.attr.as_str())
+            && self.fn_depth > 0
+            && root_name(&attr.value)
+                .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+        {
+            self.mutated = true;
+            return;
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+pub(crate) fn suite_mutates_module_vars(stmts: &[Stmt]) -> bool {
+    let mut mod_vars = FxHashSet::default();
+    collect_top_level_mod_vars(stmts, &mut mod_vars);
+    mod_vars.remove("pytestmark");
+    mod_vars.remove("__all__");
+    if mod_vars.is_empty() {
+        return false;
+    }
+    let mut v = ModStateMutVisitor {
+        mod_vars,
+        locals: FxHashSet::default(),
+        fn_depth: 0,
+        mutated: false,
+    };
+    for stmt in stmts {
+        visitor::Visitor::visit_stmt(&mut v, stmt);
+        if v.mutated {
+            return true;
+        }
+    }
+    false
+}
