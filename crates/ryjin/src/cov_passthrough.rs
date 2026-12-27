@@ -176,6 +176,7 @@ fn sanitize_branch_pytest_args(
     let mut has_cov_report = false;
     let mut has_cov_config = false;
     let mut has_junitxml = false;
+    let mut seen_cov_source = false;
     let mut i = 0usize;
     while i < raw_pytest_args.len() {
         let arg = raw_pytest_args[i].as_str();
@@ -186,8 +187,21 @@ fn sanitize_branch_pytest_args(
             continue;
         }
         if !after_dd {
-            // Strip bare `--cov` and `--cov=<v>` so pytest-cov never consumes positional test paths.
-            if arg == "--cov" || arg.starts_with("--cov=") {
+            // Strip `--cov [<SOURCE>]` and `--cov=<v>` so normalized `--cov=...` sources take effect
+            // without pytest-cov consuming positional test paths.
+            if arg == "--cov" {
+                if crate::cli_flags::cov_next_token_is_source(raw_pytest_args, i, seen_cov_source) {
+                    seen_cov_source = true;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(v) = arg.strip_prefix("--cov=") {
+                if !v.is_empty() {
+                    seen_cov_source = true;
+                }
                 i += 1;
                 continue;
             }
@@ -562,5 +576,32 @@ mod tests {
         );
         let (stripped, _, _, _) = sanitize_branch_pytest_args(&raw, true);
         assert_eq!(stripped, vec!["--", "tests/test_a.py"]);
+    }
+
+    #[test]
+    fn sanitize_strips_space_separated_cov_sources_but_preserves_test_targets() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let (dcg_out, _, _, _) = sanitize_branch_pytest_args(
+            &s(&[
+                "--cov",
+                "datamodel_code_generator",
+                "--cov",
+                "tests",
+                "--cov",
+                "scripts.ci_coverage",
+                "--cov",
+                "scripts.select_ci_test_shard",
+                "tests/test_main.py",
+            ]),
+            false,
+        );
+        assert_eq!(dcg_out, vec!["tests/test_main.py"]);
+
+        let (bare_out, _, _, _) = sanitize_branch_pytest_args(&s(&["--cov", "tests/"]), false);
+        assert_eq!(bare_out, vec!["tests/"]);
+
+        let (mixed_out, _, _, _) =
+            sanitize_branch_pytest_args(&s(&["--cov", "tests", "tests/a.py"]), false);
+        assert_eq!(mixed_out, vec!["tests/a.py"]);
     }
 }

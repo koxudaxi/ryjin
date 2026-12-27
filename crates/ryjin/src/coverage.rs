@@ -2,9 +2,7 @@
 //! plus dynamic subprocess reachability persistence (`.ryjin_cache/dyn_reach_v1.json`).
 
 use crate::affected::discover_all_project_python_files;
-use crate::cov_exclude::{
-    ExcludeMatcher, evaluate_file_branches_with_dead_lines_and_partial, range_is_excluded,
-};
+use crate::cov_exclude::{ExcludeMatcher, LineExcludeTable, evaluate_file_branches_with_tables};
 use anyhow::Result;
 use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt};
 use heki_ast::{LineIndex, Ranged, parse_module, read_source};
@@ -180,6 +178,9 @@ fn dead_type_checking_lines(
     line_idx: &LineIndex,
     profile: heki_env::RuntimeProfile,
 ) -> FxHashSet<u32> {
+    if !source.contains("TYPE_CHECKING") {
+        return FxHashSet::default();
+    }
     let model = heki_semantic::analyze_module(parsed, source, profile);
     let mut lines = FxHashSet::default();
     for clause in model.dead_clauses(parsed) {
@@ -217,7 +218,7 @@ struct StmtCollectCtx<'a> {
     parsed: &'a heki_ast::ParsedModule,
     line_idx: &'a LineIndex,
     source: &'a str,
-    matcher: &'a ExcludeMatcher,
+    exclude_table: &'a LineExcludeTable,
     dead_tc_lines: &'a FxHashSet<u32>,
     covered_hit_lines: &'a FxHashSet<u32>,
     deferred_class_annotations: bool,
@@ -265,7 +266,7 @@ impl StmtCollectCtx<'_> {
 
     fn excluded(&self, start: u32, end: u32) -> bool {
         (!self.dead_tc_lines.is_empty() && (start..=end).all(|ln| self.dead_tc_lines.contains(&ln)))
-            || range_is_excluded(self.line_idx, self.source, start, end, self.matcher)
+            || self.exclude_table.is_range_excluded(start, end)
     }
 
     fn record(&mut self, stmt_line: u32, hit_start: u32, hit_end: u32, in_excluded: bool) {
@@ -700,6 +701,110 @@ pub fn build_coverage_summary_scoped(
     .summary
 }
 
+pub fn discover_in_scope_cov_rel_paths(
+    root: &Path,
+    cfg: &ResolvedCovConfig,
+    collected_test_files: &FxHashSet<String>,
+    raw_file_lines: &FxHashMap<String, Vec<u32>>,
+    raw_branch_arcs: &FxHashMap<String, Vec<(u32, i32)>>,
+) -> Vec<String> {
+    let run_inc = cfg.effective_run_include();
+    let mut all_py = resolve_cov_source_paths(root, &cfg.sources)
+        .unwrap_or_else(|| discover_all_project_python_files(root));
+    for rel in raw_file_lines.keys().chain(raw_branch_arcs.keys()) {
+        let p = root.join(rel);
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py") {
+            all_py.push(p);
+        }
+    }
+    let mut rels: Vec<String> = all_py
+        .into_iter()
+        .filter_map(|path| {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_source_file_in_scope(&rel, &cfg.sources, collected_test_files)
+                && crate::cov_config::matches_cov_file_filters(
+                    root,
+                    &rel,
+                    &cfg.omit,
+                    run_inc,
+                    &cfg.report_include,
+                )
+            {
+                Some(rel)
+            } else {
+                None
+            }
+        })
+        .collect();
+    rels.sort();
+    rels.dedup();
+    rels
+}
+
+pub fn build_direct_cov_file_entries(
+    root: &Path,
+    cfg: &ResolvedCovConfig,
+    collected_test_files: &FxHashSet<String>,
+    raw_file_lines: &FxHashMap<String, Vec<u32>>,
+    raw_branch_arcs: &FxHashMap<String, Vec<(u32, i32)>>,
+) -> Vec<(String, Vec<u32>)> {
+    let matcher = ExcludeMatcher::new(&cfg.exclude_patterns);
+    let in_scope = discover_in_scope_cov_rel_paths(
+        root,
+        cfg,
+        collected_test_files,
+        raw_file_lines,
+        raw_branch_arcs,
+    );
+    let runtime_profile = crate::semantic_hazards::resolve_target_runtime_profile(root, None);
+    let mut entries: Vec<(String, Vec<u32>)> = in_scope
+        .par_iter()
+        .filter_map(|rel| {
+            let path = root.join(rel);
+            let src = read_source(&path).ok()?;
+            let parsed = parse_module(&src).ok()?;
+            let Some(raw_lines) = raw_file_lines.get(rel).filter(|v| !v.is_empty()) else {
+                return Some((rel.clone(), Vec::new()));
+            };
+            let line_idx = LineIndex::from_source(&src);
+            let exclude_table = LineExcludeTable::build(&line_idx, &src, &matcher);
+            let hit_set: FxHashSet<u32> = raw_lines.iter().copied().collect();
+            let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx, runtime_profile);
+            let deferred_class_annotations = cfg.python_version.is_some_and(|v| v >= (3, 14))
+                && !has_future_annotations(parsed.suite());
+            let mut ctx = StmtCollectCtx {
+                parsed: &parsed,
+                line_idx: &line_idx,
+                source: &src,
+                exclude_table: &exclude_table,
+                dead_tc_lines: &dead_tc_lines,
+                covered_hit_lines: &hit_set,
+                deferred_class_annotations,
+                out_stmts: Vec::new(),
+                out_hits: FxHashSet::default(),
+                out_excluded: Vec::new(),
+            };
+            ctx.collect(parsed.suite(), true, false, false, false);
+            let mut exec_stmts = ctx.out_stmts;
+            let hit_stmts = ctx.out_hits;
+            exec_stmts.sort_unstable();
+            exec_stmts.dedup();
+            let mut hit_lines: Vec<u32> = exec_stmts
+                .into_iter()
+                .filter(|ln| hit_stmts.contains(ln))
+                .collect();
+            hit_lines.sort_unstable();
+            Some((rel.clone(), hit_lines))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 pub fn analyze_coverage_with_branches(
     root: &Path,
     raw_file_lines: &FxHashMap<String, Vec<u32>>,
@@ -709,42 +814,27 @@ pub fn analyze_coverage_with_branches(
 ) -> BranchCoverageSummary {
     let matcher = ExcludeMatcher::new(&cfg.exclude_patterns);
     let partial_matcher = ExcludeMatcher::new(&cfg.partial_branch_patterns);
-    let run_inc = cfg.effective_run_include();
-    let mut all_py = resolve_cov_source_paths(root, &cfg.sources)
-        .unwrap_or_else(|| discover_all_project_python_files(root));
-    for rel in raw_file_lines.keys() {
-        let p = root.join(rel);
-        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py") {
-            all_py.push(p);
-        }
-    }
-    all_py.sort();
-    all_py.dedup();
+    let in_scope = discover_in_scope_cov_rel_paths(
+        root,
+        cfg,
+        collected_test_files,
+        raw_file_lines,
+        raw_branch_arcs,
+    );
     let runtime_profile = crate::semantic_hazards::resolve_target_runtime_profile(root, None);
-    let mut analyzed: Vec<(FileCoverage, Option<FileBranchCoverage>)> = all_py
+    let mut analyzed: Vec<(FileCoverage, Option<FileBranchCoverage>)> = in_scope
         .par_iter()
-        .filter_map(|path| {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if !is_source_file_in_scope(&rel, &cfg.sources, collected_test_files)
-                || !crate::cov_config::matches_cov_file_filters(
-                    root,
-                    &rel,
-                    &cfg.omit,
-                    run_inc,
-                    &cfg.report_include,
-                )
-            {
-                return None;
-            }
-            let src = read_source(path).ok()?;
+        .filter_map(|rel| {
+            let path = root.join(rel);
+            let src = read_source(&path).ok()?;
             let parsed = parse_module(&src).ok()?;
             let line_idx = LineIndex::from_source(&src);
+            let exclude_table = LineExcludeTable::build(&line_idx, &src, &matcher);
+            let partial_table = cfg
+                .branch_enabled
+                .then(|| LineExcludeTable::build(&line_idx, &src, &partial_matcher));
             let hit_set: FxHashSet<u32> = raw_file_lines
-                .get(&rel)
+                .get(rel)
                 .map(|v| v.iter().copied().collect())
                 .unwrap_or_default();
 
@@ -755,7 +845,7 @@ pub fn analyze_coverage_with_branches(
                 parsed: &parsed,
                 line_idx: &line_idx,
                 source: &src,
-                matcher: &matcher,
+                exclude_table: &exclude_table,
                 dead_tc_lines: &dead_tc_lines,
                 covered_hit_lines: &hit_set,
                 deferred_class_annotations,
@@ -791,15 +881,14 @@ pub fn analyze_coverage_with_branches(
                 (hit_lines.len() as f64 / exec_stmts.len() as f64) * 100.0
             };
 
-            let branch_cov = cfg.branch_enabled.then(|| {
-                let arcs = raw_branch_arcs.get(&rel).map(Vec::as_slice).unwrap_or(&[]);
-                evaluate_file_branches_with_dead_lines_and_partial(
+            let branch_cov = partial_table.as_ref().map(|ptable| {
+                let arcs = raw_branch_arcs.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+                evaluate_file_branches_with_tables(
                     rel.clone(),
                     parsed.suite(),
                     &line_idx,
-                    &src,
-                    &matcher,
-                    &partial_matcher,
+                    &exclude_table,
+                    ptable,
                     &dead_tc_lines,
                     arcs,
                 )
@@ -807,7 +896,7 @@ pub fn analyze_coverage_with_branches(
 
             Some((
                 FileCoverage {
-                    rel_path: rel,
+                    rel_path: rel.clone(),
                     executable_lines: exec_stmts,
                     hit_lines,
                     missing_lines,

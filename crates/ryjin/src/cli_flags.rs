@@ -510,3 +510,131 @@ pub fn is_ryjin_only_bool_flag(arg: &str) -> bool {
             | "--replay-cache"
     )
 }
+
+fn is_known_value_taking_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-n" | "--workers"
+            | "--numprocesses"
+            | "--maxprocesses"
+            | "-k"
+            | "--keyword"
+            | "-m"
+            | "--markexpr"
+            | "-p"
+            | "-o"
+            | "--override-ini"
+            | "-W"
+            | "--pythonwarnings"
+            | "-c"
+            | "--config-file"
+            | "--cov-report"
+            | "--cov-config"
+            | "--cov-fail-under"
+            | "--cov-context"
+            | "--junitxml"
+            | "--junit-xml"
+            | "--ctrf"
+            | "--ignore"
+            | "--ignore-glob"
+            | "--deselect"
+            | "--basetemp"
+            | "--rootdir"
+            | "--root"
+            | "--python"
+            | "--backend"
+            | "--timeout"
+            | "--shard"
+            | "--splits"
+            | "--group"
+            | "--dist"
+            | "--maxfail"
+            | "--lfnf"
+            | "--last-failed-no-failures"
+            | "--reruns"
+            | "--reruns-delay"
+            | "--only-rerun"
+            | "--durations"
+            | "--durations-min"
+            | "--inline-snapshot"
+            | "--log-cli-level"
+            | "--import-mode"
+            | "--randomly-seed"
+            | "--probe"
+            | "--vars"
+            | "--max-hits"
+            | "--progress"
+            | "--diff-cov-fail-under"
+            | "--daemon-ttl"
+            | "--ds"
+            | "--dc"
+            | "--asyncio-mode"
+            | "--tb"
+            | "-r"
+            | "--color"
+            | "--show-capture"
+            | "--doctest-glob"
+            | "--doctest-report"
+            | "--test-part"
+    )
+}
+
+/// Decide whether the token immediately following a bare `--cov` flag should be
+/// consumed as a coverage source rather than left as a positional test target.
+pub fn cov_next_token_is_source(
+    raw: &[String],
+    cov_idx: usize,
+    has_prior_cov_source: bool,
+) -> bool {
+    let Some(next) = raw.get(cov_idx + 1) else {
+        return false;
+    };
+    if next.is_empty() || next.starts_with('-') || next.contains("::") {
+        return false;
+    }
+    let mut norm = next.trim_end_matches(['/', '\\']);
+    while let Some(rest) = norm.strip_prefix("./").or_else(|| norm.strip_prefix(".\\")) {
+        norm = rest;
+    }
+    let fname = norm.rsplit(['/', '\\']).next().unwrap_or(norm);
+    if (fname.starts_with("test_") && fname.ends_with(".py"))
+        || fname.ends_with("_test.py")
+        || norm.starts_with("tests/")
+        || norm.starts_with("tests\\")
+        || norm.starts_with("test/")
+        || norm.starts_with("test\\")
+        || norm.starts_with("testing/")
+        || norm.starts_with("testing\\")
+    {
+        return false;
+    }
+    if matches!(norm, "tests" | "test" | "testing") {
+        if has_prior_cov_source {
+            return true;
+        }
+        let mut j = cov_idx + 2;
+        while j < raw.len() {
+            let tok = raw[j].as_str();
+            if tok == "--" {
+                break;
+            }
+            if tok == "--cov"
+                || tok.starts_with("--cov=")
+                || tok == "--test-part"
+                || tok.starts_with("--test-part=")
+            {
+                return true;
+            }
+            if is_known_value_taking_flag(tok) {
+                j += 2;
+                continue;
+            }
+            if !tok.is_empty() && !tok.starts_with('-') {
+                return true;
+            }
+            j += 1;
+        }
+        return false;
+    }
+    true
+}

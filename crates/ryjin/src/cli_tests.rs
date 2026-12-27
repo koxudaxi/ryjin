@@ -779,3 +779,98 @@ fn parse_run_args_accepts_space_separated_tb_reportchars_and_no_migrations() {
     assert!(drf.extra_cli_args.iter().any(|a| a == "--no-migrations"));
     assert_eq!(drf.paths, vec!["tests/"]);
 }
+
+#[test]
+fn parse_run_args_space_separated_cov_is_ambiguity_safe() {
+    use crate::cli_flags::cov_next_token_is_source;
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+    // Bare `--cov tests/` leaves `tests/` as a positional test target.
+    let RunMode::Native(bare) = parse_run_args(&s(&["--cov", "tests/"])).unwrap() else {
+        panic!("expected native mode");
+    };
+    assert!(bare.cov);
+    assert!(bare.cov_sources.is_empty());
+    assert_eq!(bare.paths, vec!["tests/"]);
+
+    // Trailing value-taking flags do not trick lookahead into treating `tests` as a source.
+    let RunMode::Native(with_flags) = parse_run_args(&s(&[
+        "--cov",
+        "./tests/",
+        "-n",
+        "2",
+        "-k",
+        "smoke",
+        "--cov-report",
+        "term",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode");
+    };
+    assert!(with_flags.cov);
+    assert!(with_flags.cov_sources.is_empty());
+    assert_eq!(with_flags.paths, vec!["./tests/"]);
+
+    // Multi-source space-separated `--cov` including `tests` consumes all 4 sources.
+    let RunMode::Native(dcg) = parse_run_args(&s(&[
+        "--cov",
+        "datamodel_code_generator",
+        "--cov",
+        "tests",
+        "--cov",
+        "scripts.ci_coverage",
+        "--cov",
+        "scripts.select_ci_test_shard",
+        "--cov-report=",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode");
+    };
+    assert!(dcg.cov);
+    assert_eq!(
+        dcg.cov_sources,
+        vec![
+            "datamodel_code_generator",
+            "tests",
+            "scripts.ci_coverage",
+            "scripts.select_ci_test_shard",
+        ]
+    );
+    assert_eq!(dcg.cov_reports, vec![""]);
+    assert!(dcg.paths.is_empty());
+
+    // `--cov tests tests/a.py` consumes `tests` as source because a later positional target exists.
+    let RunMode::Native(explicit_target) =
+        parse_run_args(&s(&["--cov", "tests", "tests/a.py"])).unwrap()
+    else {
+        panic!("expected native mode");
+    };
+    assert_eq!(explicit_target.cov_sources, vec!["tests"]);
+    assert_eq!(explicit_target.paths, vec!["tests/a.py"]);
+
+    // Test files, `tests/...` subpaths, node ids, and flags are never consumed as `--cov` sources.
+    for case in [
+        vec!["--cov", "tests/test_a.py"],
+        vec!["--cov", "unit_test.py"],
+        vec!["--cov", "tests/sub/mod.py"],
+        vec!["--cov", "tests/a.py::test_one"],
+    ] {
+        let RunMode::Native(c) = parse_run_args(&s(&case)).unwrap() else {
+            panic!("expected native mode for {case:?}");
+        };
+        assert!(c.cov);
+        assert!(
+            c.cov_sources.is_empty(),
+            "unexpected cov_sources for {case:?}"
+        );
+        assert_eq!(c.paths, vec![case[1]]);
+    }
+
+    // Lookahead recognizes `--test-part=` and stops at `--`.
+    let with_part = s(&["--cov", "tests", "--test-part=tests/a.py@1/2"]);
+    assert!(cov_next_token_is_source(&with_part, 0, false));
+    let with_dd = s(&["--cov", "tests", "--", "tests/a.py"]);
+    assert!(!cov_next_token_is_source(&with_dd, 0, false));
+    let with_prior = s(&["--cov", "tests"]);
+    assert!(cov_next_token_is_source(&with_prior, 0, true));
+}

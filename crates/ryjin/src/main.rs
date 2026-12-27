@@ -1,11 +1,13 @@
+mod cov_postrun;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, cli_flags, collector, cov_config, cov_datafile, cov_passthrough, coverage, daemon,
-    dev, diff_cov, doctor, durations, init_cmd, lastfailed, pure_opt, pytest_config, red_green,
-    replay_cache, reports, runner, snapshot, uv_workspace, watch,
+    affected, cli_flags, collector, cov_config, cov_passthrough, coverage, daemon, dev, doctor,
+    durations, init_cmd, lastfailed, pure_opt, pytest_config, red_green, replay_cache, reports,
+    runner, snapshot, uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -578,7 +580,9 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             && !eff_lf
             && !eff_ff
             && eff_maxfail.is_none()
-            && effective_inline_snapshot.is_none())
+            && replay_cache::inline_snapshot_is_readonly_or_none(
+                effective_inline_snapshot.as_deref(),
+            ))
         .then(|| {
             replay_cache::maybe_prepare_replay_plan(
                 root,
@@ -590,6 +594,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 &cov_resolved.paths,
                 emit_tc,
                 &active_py_files,
+                effective_inline_snapshot.as_deref(),
             )
         })
         .flatten();
@@ -728,74 +733,22 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         snap_outcome = snapshot::apply_snapshot_updates(root, &observations)?;
     }
 
-    // Rust rayon coverage reporter + `--cov-fail-under` / `--diff-cov` gates
-    let mut cov_pct_opt: Option<f64> = None;
-    let mut cov_term = String::new();
-    let mut cov_fail_under_failed = false;
-    let mut diff_cov_summary: Option<diff_cov::DiffCoverageSummary> = None;
-    let mut diff_cov_fail_under_failed = false;
-    let skip_cov_on_fail =
-        cfg.no_cov_on_fail && (failed > 0 || !snap_outcome.conflicts.is_empty() || maxfail_reached);
-    if cfg.cov && !skip_cov_on_fail {
-        let mut raw_cov = runner::extract_cov_file_lines(&resp);
-        if cfg.cov_append {
-            coverage::load_and_merge_cov_cache(root, &mut raw_cov);
-        }
-        coverage::save_cov_cache(root, &raw_cov);
-        let collected_tests = runner::extract_collected_test_files(&resp);
-        let raw_branches = if cfg.cov_branch {
-            coverage::extract_branch_arcs_from_response(&resp)
-        } else {
-            Default::default()
-        };
-        let mut eff_cov_cfg = cov_resolved.clone();
-        eff_cov_cfg.branch_enabled = cfg.cov_branch;
-        let branch_rep = coverage::analyze_coverage_with_branches(
-            root,
-            &raw_cov,
-            &raw_branches,
-            &eff_cov_cfg,
-            &collected_tests,
-        );
-        let summary = branch_rep.summary.clone();
-        let eff_pct = if branch_rep.branch_enabled {
-            branch_rep.combined_percent
-        } else {
-            summary.percent
-        };
-        cov_pct_opt = Some(eff_pct);
-        cov_term = coverage::emit_coverage_reports_with_branches(
-            root,
-            &branch_rep,
-            &cfg.cov_reports,
-            cfg.llm,
-        )?;
-        cov_datafile::write_coverage_datafile(
-            root,
-            Some(&resolved_py),
-            eff_cov_cfg.data_file.as_deref(),
-            cfg.cov_append,
-            &branch_rep,
-            &raw_cov,
-            &raw_branches,
-        )?;
-        if let Some(threshold) = eff_cov_fail_under
-            && eff_pct + f64::EPSILON < threshold
-        {
-            cov_fail_under_failed = true;
-        }
-        if let Some(ref base_opt) = cfg.diff_cov {
-            let (label, changed_lines) =
-                diff_cov::collect_changed_lines(root, base_opt.as_deref())?;
-            let dc = diff_cov::build_diff_coverage_summary(&summary, &label, &changed_lines);
-            if let Some(th) = cfg.diff_cov_fail_under
-                && dc.percent + f64::EPSILON < th
-            {
-                diff_cov_fail_under_failed = true;
-            }
-            diff_cov_summary = Some(dc);
-        }
-    }
+    let cov_out = cov_postrun::run_post_test_coverage(
+        root,
+        cfg,
+        &resp,
+        &resolved_py,
+        &cov_resolved,
+        eff_cov_fail_under,
+        failed,
+        snap_outcome.conflicts.len(),
+        maxfail_reached,
+    )?;
+    let cov_pct_opt = cov_out.cov_pct_opt;
+    let cov_term = cov_out.cov_term;
+    let cov_fail_under_failed = cov_out.cov_fail_under_failed;
+    let diff_cov_summary = cov_out.diff_cov_summary;
+    let diff_cov_fail_under_failed = cov_out.diff_cov_fail_under_failed;
     let durations_report = cfg
         .durations
         .map(|limit| durations::build_durations_report(&resp, limit, cfg.durations_min));
