@@ -29,6 +29,7 @@ pub mod red_green;
 pub mod replay_cache;
 pub mod reports;
 pub mod runner;
+pub mod semantic_hazards;
 pub mod snapshot;
 pub mod uv_workspace;
 mod uv_workspace_rebase;

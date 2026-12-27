@@ -558,10 +558,22 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
                     "1" | "true" | "yes" | "on"
                 )
             });
+    let plugin_mods = prefetch::active_pytest11_plugin_modules(
+        input.root,
+        py_override,
+        &cfg.plugins,
+        caller_disable_autoload,
+    );
     let need_prewarm_cexts = cfg!(unix)
         && ((dispatched_backend != "spawn" && effective_workers >= 2) || !no_subproc_zygote);
     let prewarm_cexts = if need_prewarm_cexts {
-        prefetch::compute_prewarm_cexts(input.root, py_override)
+        prefetch::compute_prewarm_cexts_scoped(
+            input.root,
+            py_override,
+            &effective_targets,
+            input.cov_sources,
+            &plugin_mods,
+        )
     } else {
         Vec::new()
     };
@@ -573,8 +585,15 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     let single_phase_exts = if dispatched_backend == "auto" {
         let exts = prefetch::find_single_phase_extensions(input.root, py_override);
         if !exts.is_empty() {
-            let dep_imports = crate::affected::collect_static_imported_modules(input.root);
-            prefetch::matches_single_phase_import(&dep_imports, &exts)
+            let scoped_imports: Vec<String> = prefetch::collect_target_scoped_external_imports(
+                input.root,
+                py_override,
+                &effective_targets,
+                &plugin_mods,
+            )
+            .into_keys()
+            .collect();
+            prefetch::matches_single_phase_import(&scoped_imports, &exts)
         } else {
             Vec::new()
         }

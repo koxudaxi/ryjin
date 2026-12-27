@@ -13,6 +13,8 @@ runtime test protocol inside isolated workers.
 | `crates/ryjin/src/lastfailed.rs` | `.pytest_cache/v/cache/lastfailed` read/write interop for `--lf`, `--ff`, `--lfnf`, and `--cache-clear` |
 | `crates/ryjin/src/prefetch.rs` | Concurrent cold `.pyc` page-cache prefetching ahead of worker imports |
 | `crates/ryjin/src/pure_opt.rs` | 3-valued static `-k`/`-m` filter, zero-`assert` audit, OS-global routing, chunk sizing, and semantic early cutoff |
+| `crates/ryjin/src/semantic_hazards.rs` | Shared target Python version resolution, alias-aware AST hazard flags (`ModuleHazardFlags`), `module_init_fp` hashing, and fail-closed `if TYPE_CHECKING:` pruning checks |
+| `crates/ryjin/src/fixture_usage.rs` | Unified pytest fixture definition (`@pytest.fixture(name=...)`) and usage extraction (`usefixtures`, `pytestmark`, `getfixturevalue`, `pytest_plugins`) |
 | `crates/ryjin/src/collector.rs` | Zero-import parallel static AST test, fixture, and Cartesian `parametrize` collector |
 | `crates/ryjin/src/affected.rs` | Transitive reverse-import closure (`src`-layout, flat-layout, `conftest.py`) unioned with dynamic edges |
 | `crates/ryjin/src/coverage.rs` | Parallel `heki_ast` + `rayon` executable-line analysis and report renderers (`term`, `term-missing`, `xml`, `lcov`, `json`) |
@@ -25,20 +27,29 @@ runtime test protocol inside isolated workers.
 | `crates/ryjin/src/dev.rs` | `ryjin dev --cmd` supervisor and `ryjin attach` (`PEP 768` + loopback fallback) |
 | `crates/ryjin/src/` (worker host) | Embedded Python worker host supporting the sub-interpreter backend, fork backend, and in-process serial fallback |
 | `python/ryjin/` | Companion wheel package exposing `find_ryjin_binary()` and `ryjin.pydantic_ai.RyjinCapability` |
-| `crates/heki_ast` | Vendored `heki` parser crate (`0.39.0`); sole crate permitted to depend on `ruff_python_*` |
-| `crates/heki_env` | Vendored `heki` environment and config crate (`0.39.0`) |
-| `crates/heki_semantic` | Vendored `heki` semantic analysis crate (`0.39.0`) |
+| `heki_ast` | External `heki` parser crate (`v0.40.0`); sole crate permitted to depend on `ruff_python_*` |
+| `heki_env` | External `heki` environment and config crate (`v0.40.0`, `default-features = false`) |
+| `heki_semantic` | External `heki` semantic analysis crate (`v0.40.0`) |
 
 ## Workspace invariants
 
 - `unsafe_code = "forbid"` applies across the entire Cargo workspace.
 - `crates/ryjin` never depends on `heki_effect`.
-- Only `crates/heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or `ruff_text_size`.
-- Vendored `heki_*` crates stay at workspace version `0.39.0`, while `crates/ryjin`,
-  `pyproject.toml`, `Cargo.lock`, and `python/ryjin/__init__.py` carry the ryjin release version.
+- Only `heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or `ruff_text_size`.
+- External `heki_ast`, `heki_env` (`default-features = false`), and `heki_semantic` are consumed
+  directly from `https://github.com/koxudaxi/heki` at tag `v0.40.0` (never vendored under
+  `crates/heki_*`), while root `Cargo.toml`, `crates/ryjin`, `pyproject.toml`, `Cargo.lock`, and
+  `python/ryjin/__init__.py` carry the ryjin release version.
 - Python interpreter paths are normalized with `std::path::absolute`, never `Path::canonicalize`,
   so `.venv/bin/python` symlinks stay intact and CPython keeps `pyvenv.cfg`.
 - `perform_collect()` / `pytest_collection` runs at most once per `pytest.Session`.
+- **Fail-closed static analysis boundaries**:
+  - Static planners and caches never hardcode third-party framework names to guess purity or
+    routing behavior.
+  - `ModuleHazardFlags == 0` never authorizes skipping a test execution; it only informs sound
+    isolation routing, replay fingerprinting, and early-cutoff guards.
+  - Fork servers never pre-import first-party application modules ahead of `os.fork()`, preventing
+    stale first-party state or duplicate import-time side effects across workers.
 
 ## Execution backends
 

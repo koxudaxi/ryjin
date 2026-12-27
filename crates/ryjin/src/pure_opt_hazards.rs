@@ -1,7 +1,24 @@
-//! AST hazard scanners for process-global and cross-test state mutations.
+//! AST hazard classification for process-global and cross-test state mutations,
+//! delegated to `crate::semantic_hazards::analyze_module_hazards`.
 
-use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt};
-use rustc_hash::FxHashSet;
+use crate::semantic_hazards::{ModuleHazardFlags, analyze_module_hazards};
+use heki_ast::Ranged;
+use heki_ast::raw_ast::visitor::{self, Visitor};
+use heki_ast::raw_ast::{Expr, Stmt};
+use heki_env::{PythonVersion, RuntimeProfile};
+use heki_semantic::{SemanticModel, analyze_module};
+use rustc_hash::FxHashMap;
+
+const DICT_MUT_METHODS: &[&str] = &[
+    "update",
+    "pop",
+    "setdefault",
+    "clear",
+    "popitem",
+    "__setitem__",
+    "__delitem__",
+    "__ior__",
+];
 
 fn is_run_in_subprocess_expr(expr: &Expr) -> bool {
     match expr {
@@ -12,330 +29,253 @@ fn is_run_in_subprocess_expr(expr: &Expr) -> bool {
     }
 }
 
-fn is_static_module_key(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::NumberLiteral(_)
-    )
+/// Checks whether a module performs mutations that are not automatically restored
+/// by per-test pytest fixtures (`global`, direct `os.environ` writes, or direct
+/// OS-process mutation calls such as `os.chdir`/`os.umask`/`os.putenv`).
+struct UnrestoredStateScanner<'m> {
+    sem: &'m SemanticModel,
+    aliases: FxHashMap<String, String>,
+    unrestored: bool,
 }
 
-#[derive(Default)]
-struct EnvModMutationScanner {
-    os_aliases: FxHashSet<String>,
-    sys_aliases: FxHashSet<String>,
-    env_aliases: FxHashSet<String>,
-    mod_aliases: FxHashSet<String>,
-    mutates_env: bool,
-    mutates_sys_modules: bool,
-    fn_depth: usize,
-    finally_depth: usize,
-    pending_dyn_writes: FxHashSet<String>,
-    has_untrackable_dyn_write: bool,
-    has_unpaired_pop_outside_finally: bool,
-}
-
-impl EnvModMutationScanner {
-    fn classify_target(&self, expr: &Expr) -> (bool, bool) {
-        match expr {
-            Expr::Attribute(attr) => match &*attr.value {
-                Expr::Name(base) => {
-                    let is_env = attr.attr.as_str() == "environ"
-                        && (base.id.as_str() == "os" || self.os_aliases.contains(base.id.as_str()));
-                    let is_mod = attr.attr.as_str() == "modules"
-                        && (base.id.as_str() == "sys"
-                            || self.sys_aliases.contains(base.id.as_str()));
-                    (is_env, is_mod)
+impl<'m> UnrestoredStateScanner<'m> {
+    fn new(sem: &'m SemanticModel) -> Self {
+        let mut aliases = FxHashMap::default();
+        for imp in &sem.imports {
+            if imp.level > 0 {
+                continue;
+            }
+            let full = if imp.is_from {
+                match &imp.module {
+                    Some(m) => format!("{m}.{}", imp.imported_name),
+                    None => imp.imported_name.clone(),
                 }
-                _ => (false, false),
-            },
-            Expr::Name(n) => (
-                self.env_aliases.contains(n.id.as_str()),
-                self.mod_aliases.contains(n.id.as_str()),
-            ),
-            _ => (false, false),
+            } else {
+                imp.module
+                    .clone()
+                    .unwrap_or_else(|| imp.imported_name.clone())
+            };
+            if imp.scope.0 == 0 && (imp.has_alias || imp.is_from) {
+                aliases.insert(imp.bound_name.clone(), full);
+            }
+        }
+        Self {
+            sem,
+            aliases,
+            unrestored: false,
         }
     }
 
-    fn scan_mutation_target(&mut self, expr: &Expr, allow_dyn_mod_write: bool) {
+    fn resolve_dotted(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Name(n) => Some(
+                self.aliases
+                    .get(n.id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| n.id.to_string()),
+            ),
+            Expr::Attribute(a) => Some(format!("{}.{}", self.resolve_dotted(&a.value)?, a.attr)),
+            _ => None,
+        }
+    }
+
+    fn is_os_environ(&self, expr: &Expr) -> bool {
+        self.resolve_dotted(expr).as_deref() == Some("os.environ")
+    }
+
+    fn scan_target(&mut self, expr: &Expr) {
+        if self.unrestored {
+            return;
+        }
         match expr {
             Expr::Subscript(sub) => {
-                let (is_env, is_mod) = self.classify_target(&sub.value);
-                self.mutates_env |= is_env;
-                if is_mod {
-                    if allow_dyn_mod_write && self.fn_depth > 0 && !is_static_module_key(&sub.slice)
-                    {
-                        if let Expr::Name(n) = &*sub.slice {
-                            self.pending_dyn_writes.insert(n.id.to_string());
-                        } else {
-                            self.has_untrackable_dyn_write = true;
-                        }
-                    } else {
-                        self.mutates_sys_modules = true;
-                    }
+                if self.is_os_environ(&sub.value) {
+                    self.unrestored = true;
+                    return;
                 }
-                heki_ast::raw_ast::visitor::Visitor::visit_expr(self, &sub.slice);
+                visitor::Visitor::visit_expr(self, &sub.slice);
             }
-            Expr::Tuple(t) => t
-                .elts
-                .iter()
-                .for_each(|e| self.scan_mutation_target(e, allow_dyn_mod_write)),
-            Expr::List(l) => l
-                .elts
-                .iter()
-                .for_each(|e| self.scan_mutation_target(e, allow_dyn_mod_write)),
-            Expr::Starred(s) => self.scan_mutation_target(&s.value, allow_dyn_mod_write),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| self.scan_target(e)),
+            Expr::List(l) => l.elts.iter().for_each(|e| self.scan_target(e)),
+            Expr::Starred(s) => self.scan_target(&s.value),
             _ => {}
         }
     }
 }
 
-impl<'a> heki_ast::raw_ast::visitor::Visitor<'a> for EnvModMutationScanner {
+impl<'a, 'm> Visitor<'a> for UnrestoredStateScanner<'m> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.unrestored {
+            return;
+        }
+        let start = stmt.range().start().to_u32();
+        let in_tc = self.sem.in_type_checking(start);
         match stmt {
             Stmt::Import(im) => {
-                for alias in &im.names {
-                    let bound = alias
-                        .asname
-                        .as_ref()
-                        .map(|a| a.as_str())
-                        .unwrap_or_else(|| alias.name.split('.').next().unwrap_or(""));
-                    if alias.name.as_str() == "os" {
-                        self.os_aliases.insert(bound.to_string());
-                    } else if alias.name.as_str() == "sys" {
-                        self.sys_aliases.insert(bound.to_string());
+                if !in_tc {
+                    for a in &im.names {
+                        let bound = a
+                            .asname
+                            .as_ref()
+                            .map(|n| n.as_str())
+                            .unwrap_or_else(|| a.name.split('.').next().unwrap_or(""));
+                        let mapped = if a.asname.is_some() {
+                            a.name.to_string()
+                        } else {
+                            bound.to_string()
+                        };
+                        self.aliases.insert(bound.to_string(), mapped);
                     }
                 }
             }
             Stmt::ImportFrom(im) => {
-                if im.level == 0 {
-                    for alias in &im.names {
-                        let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
-                        if im.module.as_deref() == Some("os") && alias.name.as_str() == "environ" {
-                            self.env_aliases.insert(bound.to_string());
-                        } else if im.module.as_deref() == Some("sys")
-                            && alias.name.as_str() == "modules"
-                        {
-                            self.mod_aliases.insert(bound.to_string());
-                        }
+                if !in_tc && im.level == 0 {
+                    let mod_name = im.module.as_deref().unwrap_or("");
+                    for a in &im.names {
+                        let bound = a.asname.as_ref().unwrap_or(&a.name).as_str();
+                        let full = if mod_name.is_empty() {
+                            a.name.to_string()
+                        } else {
+                            format!("{mod_name}.{}", a.name)
+                        };
+                        self.aliases.insert(bound.to_string(), full);
                     }
                 }
             }
+            Stmt::Global(_) => {
+                if !in_tc {
+                    self.unrestored = true;
+                }
+            }
             Stmt::FunctionDef(f) => {
+                for d in &f.decorator_list {
+                    self.visit_expr(&d.expression);
+                }
+                for p in f
+                    .parameters
+                    .posonlyargs
+                    .iter()
+                    .chain(&f.parameters.args)
+                    .chain(&f.parameters.kwonlyargs)
+                {
+                    if let Some(ref def) = p.default {
+                        self.visit_expr(def);
+                    }
+                }
                 if f.decorator_list
                     .iter()
                     .any(|d| is_run_in_subprocess_expr(&d.expression))
                 {
                     return;
                 }
-                let saved = (
-                    self.os_aliases.clone(),
-                    self.sys_aliases.clone(),
-                    self.env_aliases.clone(),
-                    self.mod_aliases.clone(),
-                );
-                let top_fn = self.fn_depth == 0;
-                if top_fn {
-                    self.pending_dyn_writes.clear();
-                    self.has_untrackable_dyn_write = false;
-                    self.has_unpaired_pop_outside_finally = false;
-                }
-                self.fn_depth += 1;
-                heki_ast::raw_ast::visitor::walk_stmt(self, stmt);
-                self.fn_depth -= 1;
-                if top_fn
-                    && (!self.pending_dyn_writes.is_empty()
-                        || self.has_untrackable_dyn_write
-                        || self.has_unpaired_pop_outside_finally)
-                {
-                    self.mutates_sys_modules = true;
-                }
-                (
-                    self.os_aliases,
-                    self.sys_aliases,
-                    self.env_aliases,
-                    self.mod_aliases,
-                ) = saved;
+                let saved = self.aliases.clone();
+                f.body.iter().for_each(|s| self.visit_stmt(s));
+                self.aliases = saved;
             }
             Stmt::ClassDef(_) => {
-                let saved = (
-                    self.os_aliases.clone(),
-                    self.sys_aliases.clone(),
-                    self.env_aliases.clone(),
-                    self.mod_aliases.clone(),
-                );
-                heki_ast::raw_ast::visitor::walk_stmt(self, stmt);
-                (
-                    self.os_aliases,
-                    self.sys_aliases,
-                    self.env_aliases,
-                    self.mod_aliases,
-                ) = saved;
-            }
-            Stmt::Try(t) => {
-                t.body.iter().for_each(|s| self.visit_stmt(s));
-                t.handlers
-                    .iter()
-                    .for_each(|h| heki_ast::raw_ast::visitor::walk_except_handler(self, h));
-                t.orelse.iter().for_each(|s| self.visit_stmt(s));
-                self.finally_depth += 1;
-                t.finalbody.iter().for_each(|s| self.visit_stmt(s));
-                self.finally_depth -= 1;
+                let saved = self.aliases.clone();
+                visitor::walk_stmt(self, stmt);
+                self.aliases = saved;
             }
             Stmt::Assign(a) => {
-                a.targets
-                    .iter()
-                    .for_each(|t| self.scan_mutation_target(t, true));
-                self.visit_expr(&a.value);
+                if !in_tc {
+                    a.targets.iter().for_each(|t| self.scan_target(t));
+                    self.visit_expr(&a.value);
+                }
             }
             Stmt::AugAssign(a) => {
-                let (is_env, is_mod) = self.classify_target(&a.target);
-                self.mutates_env |= is_env;
-                self.mutates_sys_modules |= is_mod;
-                self.scan_mutation_target(&a.target, false);
-                self.visit_expr(&a.value);
+                if !in_tc {
+                    if self.is_os_environ(&a.target) {
+                        self.unrestored = true;
+                        return;
+                    }
+                    self.scan_target(&a.target);
+                    self.visit_expr(&a.value);
+                }
             }
             Stmt::AnnAssign(a) => {
-                if let Some(ref val) = a.value {
-                    self.scan_mutation_target(&a.target, true);
+                if !in_tc && let Some(ref val) = a.value {
+                    self.scan_target(&a.target);
                     self.visit_expr(val);
                 }
             }
             Stmt::Delete(d) => {
-                d.targets
-                    .iter()
-                    .for_each(|t| self.scan_mutation_target(t, false));
+                if !in_tc {
+                    d.targets.iter().for_each(|t| self.scan_target(t));
+                }
             }
-            _ => heki_ast::raw_ast::visitor::walk_stmt(self, stmt),
+            _ => visitor::walk_stmt(self, stmt),
         }
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
-        if let Expr::Call(call) = expr
-            && let Expr::Attribute(attr) = &*call.func
-            && matches!(
-                attr.attr.as_str(),
-                "update"
-                    | "pop"
-                    | "setdefault"
-                    | "clear"
-                    | "popitem"
-                    | "__setitem__"
-                    | "__delitem__"
-                    | "__ior__"
-            )
+        if self.unrestored {
+            return;
+        }
+        let start = expr.range().start().to_u32();
+        if !self.sem.in_type_checking(start)
+            && let Expr::Call(call) = expr
         {
-            let (is_env, is_mod) = self.classify_target(&attr.value);
-            self.mutates_env |= is_env;
-            if is_mod {
-                if attr.attr.as_str() == "pop"
-                    && self.fn_depth > 0
-                    && call
-                        .arguments
-                        .args
-                        .first()
-                        .is_some_and(|a| !is_static_module_key(a))
-                {
-                    if let Some(Expr::Name(n)) = call.arguments.args.first() {
-                        let matched = self.pending_dyn_writes.remove(n.id.as_str());
-                        if !matched && self.finally_depth == 0 {
-                            self.has_unpaired_pop_outside_finally = true;
-                        }
-                    } else if self.finally_depth == 0 {
-                        self.has_unpaired_pop_outside_finally = true;
-                    }
-                } else {
-                    self.mutates_sys_modules = true;
-                }
+            if let Some(dotted) = self.resolve_dotted(&call.func)
+                && matches!(
+                    dotted.as_str(),
+                    "os.chdir"
+                        | "os.fchdir"
+                        | "os.umask"
+                        | "os.putenv"
+                        | "os.unsetenv"
+                        | "signal.signal"
+                        | "locale.setlocale"
+                )
+            {
+                self.unrestored = true;
+                return;
+            }
+            if let Expr::Attribute(attr) = &*call.func
+                && DICT_MUT_METHODS.contains(&attr.attr.as_str())
+                && self.is_os_environ(&attr.value)
+            {
+                self.unrestored = true;
+                return;
             }
         }
-        heki_ast::raw_ast::visitor::walk_expr(self, expr);
+        visitor::walk_expr(self, expr);
     }
 }
 
-fn scan_process_and_module_mutations(stmts: &[Stmt]) -> (bool, bool) {
-    let mut scanner = EnvModMutationScanner::default();
-    for s in stmts {
-        heki_ast::raw_ast::visitor::Visitor::visit_stmt(&mut scanner, s);
+fn has_unrestored_state_mutation(stmts: &[Stmt], sem: &SemanticModel) -> bool {
+    let mut scanner = UnrestoredStateScanner::new(sem);
+    for stmt in stmts {
+        scanner.visit_stmt(stmt);
+        if scanner.unrestored {
+            return true;
+        }
     }
-    (scanner.mutates_env, scanner.mutates_sys_modules)
+    false
 }
 
+#[allow(dead_code)]
 pub(super) fn classify_hazard_flags(
     src: &str,
     parsed: Option<&heki_ast::ParsedModule>,
 ) -> (bool, bool) {
-    let (mut_env, mut_sys_mod) = parsed
-        .map(|m| scan_process_and_module_mutations(m.suite()))
-        .unwrap_or((false, false));
-
-    let proc_global_hazard = mut_env
-        || src.contains("os.umask(")
-        || src.contains("os.chdir(")
-        || src.contains("monkeypatch.chdir(")
-        || src.contains("monkeypatch.setenv(")
-        || src.contains("monkeypatch.delenv(")
-        || src.contains("os.putenv(")
-        || src.contains("os.unsetenv(")
-        || src.contains("tracemalloc")
-        || src.contains("faulthandler")
-        || src.contains("time_machine")
-        || src.contains("_time_machine")
-        || src.contains("pytester")
-        || src.contains("testdir");
-
-    let stateful_order_locked = mut_env
-        || mut_sys_mod
-        || src.contains("os.chdir(")
-        || src.contains("os.umask(")
-        || parsed.is_some_and(|m| {
-            suite_has_global_stmt(m.suite())
-                || crate::io_lanes::suite_mutates_module_vars(m.suite())
-        });
-
-    (proc_global_hazard, stateful_order_locked)
+    classify_hazard_flags_with_profile(src, parsed, RuntimeProfile::from(PythonVersion::PY314))
 }
 
-fn suite_has_global_stmt(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::Global(_) => return true,
-            Stmt::FunctionDef(f) if suite_has_global_stmt(&f.body) => return true,
-            Stmt::ClassDef(c) if suite_has_global_stmt(&c.body) => return true,
-            Stmt::If(i) => {
-                if suite_has_global_stmt(&i.body)
-                    || i.elif_else_clauses
-                        .iter()
-                        .any(|c| suite_has_global_stmt(&c.body))
-                {
-                    return true;
-                }
-            }
-            Stmt::For(f) if suite_has_global_stmt(&f.body) || suite_has_global_stmt(&f.orelse) => {
-                return true;
-            }
-            Stmt::While(w)
-                if suite_has_global_stmt(&w.body) || suite_has_global_stmt(&w.orelse) =>
-            {
-                return true;
-            }
-            Stmt::With(w) if suite_has_global_stmt(&w.body) => return true,
-            Stmt::Try(t) => {
-                if suite_has_global_stmt(&t.body)
-                    || suite_has_global_stmt(&t.orelse)
-                    || suite_has_global_stmt(&t.finalbody)
-                    || t.handlers.iter().any(|h| {
-                        let ExceptHandler::ExceptHandler(eh) = h;
-                        suite_has_global_stmt(&eh.body)
-                    })
-                {
-                    return true;
-                }
-            }
-            Stmt::Match(m) if m.cases.iter().any(|c| suite_has_global_stmt(&c.body)) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+pub(super) fn classify_hazard_flags_with_profile(
+    src: &str,
+    parsed: Option<&heki_ast::ParsedModule>,
+    profile: RuntimeProfile,
+) -> (bool, bool) {
+    let Some(parsed) = parsed else {
+        return (false, false);
+    };
+    let sem = analyze_module(parsed, src, profile);
+    let flags = analyze_module_hazards(parsed, src, &sem).flags;
+    let proc_global_hazard = flags.contains(ModuleHazardFlags::MUTATES_PROCESS_GLOBALS);
+    let stateful_order_locked = flags.contains(ModuleHazardFlags::MUTATES_SYS_MODULES)
+        || crate::io_lanes::suite_mutates_module_vars(parsed.suite())
+        || ((proc_global_hazard || flags.contains(ModuleHazardFlags::MUTATES_GLOBAL_STATE))
+            && has_unrestored_state_mutation(parsed.suite(), &sem));
+    (proc_global_hazard, stateful_order_locked)
 }

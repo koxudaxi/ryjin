@@ -1,24 +1,34 @@
 //! Cross-file static affected-test selection engine powered by `heki_ast` & `heki_semantic`
-//! with an incremental `(mtime_ns, size)` disk cache (`.ryjin_cache/dep_graph_v1.json`).
+//! with an incremental `(mtime_ns, size)` disk cache (`.ryjin_cache/dep_graph_v3.json`).
 
+#[path = "affected_graph.rs"]
+mod affected_graph;
 #[path = "affected_hints.rs"]
 mod affected_hints;
 
 use crate::collector::read_norecursedirs;
+use crate::semantic_hazards::{
+    FileFixtureUsage, ModuleHazardFlags, analyze_module_hazards, conftest_fixture_fps,
+    extract_file_fixture_usage, resolve_target_runtime_profile,
+};
+use affected_graph::{
+    build_conftest_autouse_fps, build_reverse_deps, compute_conftest_module_init_fp,
+    compute_prev_baselines, expand_affected_bfs, extract_package_reexports, load_dep_baseline,
+    save_dep_baseline,
+};
 use affected_hints::{
-    CachedLoadHint, CachedLoadKind, effective_test_files, extract_load_hints,
-    hint_matches_data_rel, resolve_import_hint_targets,
+    CachedLoadHint, CachedLoadKind, effective_test_files, extract_load_hints, hint_matches_data_rel,
 };
 use anyhow::Result;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
-use heki_ast::{parse_module, read_source};
-use heki_env::{PythonVersion, RuntimeProfile};
-use heki_semantic::{ModuleIdentity, analyze_module_as, resolve_relative_module};
+use heki_ast::{LineIndex, parse_module, read_source};
+use heki_env::RuntimeProfile;
+use heki_semantic::{ModuleIdentity, analyze_module_as};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, UNIX_EPOCH};
@@ -428,26 +438,46 @@ pub struct AffectedSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ModuleNode {
-    module_name: String,
-    rel_path: String,
-    mtime_ns: u128,
-    size: u64,
-    is_package: bool,
-    is_test_file: bool,
-    is_conftest: bool,
-    conftest_dir: Option<String>,
-    runtime_imports: Vec<RawImport>,
+pub(crate) struct ModuleNode {
+    pub(crate) module_name: String,
+    pub(crate) rel_path: String,
+    pub(crate) mtime_ns: u128,
+    pub(crate) size: u64,
+    pub(crate) is_package: bool,
+    pub(crate) is_test_file: bool,
+    pub(crate) is_conftest: bool,
+    pub(crate) conftest_dir: Option<String>,
+    pub(crate) runtime_imports: Vec<RawImport>,
     #[serde(default)]
-    load_hints: Vec<CachedLoadHint>,
+    pub(crate) load_hints: Vec<CachedLoadHint>,
+    #[serde(default)]
+    pub(crate) content_hash: String,
+    #[serde(default)]
+    pub(crate) module_init_fp: String,
+    #[serde(default)]
+    pub(crate) all_is_open: bool,
+    #[serde(default)]
+    pub(crate) has_import_side_effects: bool,
+    #[serde(default)]
+    pub(crate) reexports: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) fixture_usage: FileFixtureUsage,
+    #[serde(default)]
+    pub(crate) conftest_fixture_fps: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) conftest_autouse_fps: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct RawImport {
-    module: Option<String>,
-    imported_name: String,
-    level: u32,
-    is_from: bool,
+pub(crate) struct RawImport {
+    pub(crate) module: Option<String>,
+    pub(crate) imported_name: String,
+    pub(crate) level: u32,
+    pub(crate) is_from: bool,
+    #[serde(default)]
+    pub(crate) in_type_checking: bool,
+    #[serde(default)]
+    pub(crate) prunable_tc: bool,
 }
 
 fn file_stamp(path: &Path) -> (u128, u64) {
@@ -572,9 +602,15 @@ pub fn compute_affected_tests_scoped(
             .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
     };
     let tp_owned: Option<Vec<String>> = testpaths.filter(|v| !v.is_empty()).map(|v| v.to_vec());
-    let profile = RuntimeProfile::from(PythonVersion::PY313);
+    let profile = resolve_target_runtime_profile(root, None);
+    let test_files = effective_test_files(root, Some(&py_pats), tp_owned.as_deref());
 
-    let cache_path = root.join(".ryjin_cache").join("dep_graph_v2.json");
+    let changed_rel_set: FxHashSet<String> = changed_paths
+        .iter()
+        .map(|p| to_rel_posix(root, p).trim_start_matches("./").to_string())
+        .collect();
+
+    let cache_path = root.join(".ryjin_cache").join("dep_graph_v3.json");
     let cached_map: FxHashMap<String, ModuleNode> = std::fs::read(&cache_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<DepGraphCache>(&bytes).ok())
@@ -601,20 +637,20 @@ pub fn compute_affected_tests_scoped(
                 .to_string_lossy()
                 .replace('\\', "/");
             let (mtime_ns, size) = file_stamp(path);
+            let force_reparse = changed_rel_set.contains(&rel_path);
             if let Some(existing) = cached_map.get(&rel_path) {
-                if existing.mtime_ns == mtime_ns && existing.size == size {
+                if !force_reparse && existing.mtime_ns == mtime_ns && existing.size == size {
                     return Some((existing.clone(), true));
                 }
                 unlink_stale_pyc_for_file(path);
             }
             parse_module_node(
-                root,
                 path,
                 rel_path,
                 mtime_ns,
                 size,
                 profile,
-                &py_pats,
+                &test_files,
                 tp_owned.as_deref(),
                 doctest_modules,
             )
@@ -641,6 +677,10 @@ pub fn compute_affected_tests_scoped(
         }
     }
 
+    let mut baseline_store = load_dep_baseline(root);
+    let (prev_baselines, baseline_dirty) =
+        compute_prev_baselines(&nodes, &cached_map, &mut baseline_store);
+
     if reparsed_files > 0 {
         let _ = crate::cache_dir::ensure_ryjin_cache_dir(root);
         if let Ok(encoded) = serde_json::to_vec(&DepGraphCache {
@@ -653,6 +693,9 @@ pub fn compute_affected_tests_scoped(
             let _ = std::fs::write(&cache_path, encoded);
         }
     }
+    if baseline_dirty {
+        save_dep_baseline(root, &baseline_store);
+    }
 
     let mut mod_to_idx: FxHashMap<String, usize> = FxHashMap::default();
     let mut path_to_idx: FxHashMap<String, usize> = FxHashMap::default();
@@ -661,28 +704,9 @@ pub fn compute_affected_tests_scoped(
         path_to_idx.insert(node.rel_path.clone(), idx);
     }
 
-    let mut reverse_deps: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    for (idx, node) in nodes.iter().enumerate() {
-        for imp in &node.runtime_imports {
-            for target_idx in resolve_import_targets(node, imp, &mod_to_idx) {
-                if target_idx != idx {
-                    reverse_deps[target_idx].push(idx);
-                }
-            }
-        }
-        for hint in &node.load_hints {
-            for target_idx in
-                resolve_import_hint_targets(&node.module_name, node.is_package, hint, &mod_to_idx)
-            {
-                if target_idx != idx {
-                    reverse_deps[target_idx].push(idx);
-                }
-            }
-        }
-    }
-
     let mut queue = VecDeque::new();
     let mut visited: FxHashSet<usize> = FxHashSet::default();
+    let mut directly_changed_indices: FxHashSet<usize> = FxHashSet::default();
     let mut changed_modules = Vec::new();
     let mut unindexed_change = false;
     let mut has_package_resource = false;
@@ -727,13 +751,14 @@ pub fn compute_affected_tests_scoped(
         };
         let rel = rel.trim_start_matches("./").to_string();
         if let Some(&idx) = path_to_idx.get(&rel) {
+            directly_changed_indices.insert(idx);
             if visited.insert(idx) {
                 changed_modules.push(nodes[idx].module_name.clone());
                 queue.push_back(idx);
             }
             continue;
         }
-        // Check static load_hints (`open`, `Path`, `importlib.resources`) and dynamic reachability.
+        // Check static load_hints (`open`, `Path`, `importlib.resources`, `FileRelativePath`) and dynamic reachability.
         let mut matched_hint_owners = false;
         if !rel.ends_with(".py") {
             let fname = rel.rsplit('/').next().unwrap_or(&rel);
@@ -747,8 +772,12 @@ pub fn compute_affected_tests_scoped(
             if !is_hard_fallback && !is_ignored {
                 for (idx, n) in nodes.iter().enumerate() {
                     if n.load_hints.iter().any(|h| {
-                        matches!(h.kind, CachedLoadKind::File | CachedLoadKind::Resource)
-                            && hint_matches_data_rel(root, h, &rel, &n.rel_path)
+                        matches!(
+                            h.kind,
+                            CachedLoadKind::File
+                                | CachedLoadKind::Resource
+                                | CachedLoadKind::FileRelativePath
+                        ) && hint_matches_data_rel(root, h, &rel, &n.rel_path)
                     }) {
                         matched_hint_owners = true;
                         static_data_matched = true;
@@ -776,11 +805,12 @@ pub fn compute_affected_tests_scoped(
                     unindexed_change = true;
                 } else {
                     has_package_resource = true;
-                    if let Some(&idx) = path_to_idx.get(&init_rel)
-                        && visited.insert(idx)
-                    {
-                        changed_modules.push(nodes[idx].module_name.clone());
-                        queue.push_back(idx);
+                    if let Some(&idx) = path_to_idx.get(&init_rel) {
+                        directly_changed_indices.insert(idx);
+                        if visited.insert(idx) {
+                            changed_modules.push(nodes[idx].module_name.clone());
+                            queue.push_back(idx);
+                        }
                     }
                 }
             }
@@ -792,6 +822,13 @@ pub fn compute_affected_tests_scoped(
 
     let _ = static_data_matched;
 
+    let reverse_deps = build_reverse_deps(
+        &nodes,
+        &mod_to_idx,
+        &directly_changed_indices,
+        &prev_baselines,
+    );
+
     let mut fallback_full_suite = parse_failures > 0 || unindexed_change;
     let affected_test_files = if fallback_full_suite {
         let mut all_tests: Vec<String> = nodes
@@ -802,24 +839,14 @@ pub fn compute_affected_tests_scoped(
         all_tests.sort();
         all_tests
     } else {
-        while let Some(curr) = queue.pop_front() {
-            for &importer in &reverse_deps[curr] {
-                if visited.insert(importer) {
-                    queue.push_back(importer);
-                }
-            }
-            if nodes[curr].is_conftest
-                && let Some(cdir) = &nodes[curr].conftest_dir
-            {
-                for (other_idx, other) in nodes.iter().enumerate() {
-                    let under_dir =
-                        cdir.is_empty() || other.rel_path.starts_with(&format!("{cdir}/"));
-                    if under_dir && visited.insert(other_idx) {
-                        queue.push_back(other_idx);
-                    }
-                }
-            }
-        }
+        visited = expand_affected_bfs(
+            &nodes,
+            &reverse_deps,
+            visited,
+            queue,
+            &directly_changed_indices,
+            &prev_baselines,
+        );
 
         for &idx in &visited {
             let n = &nodes[idx];
@@ -934,20 +961,18 @@ pub fn discover_all_project_python_files_with_norecurse(
 
 #[allow(clippy::too_many_arguments)]
 fn parse_module_node(
-    _root: &Path,
     path: &Path,
     rel_path: String,
     mtime_ns: u128,
     size: u64,
     profile: RuntimeProfile,
-    py_pats: &[String],
+    test_files: &heki_env::pytest_settings::TestFiles,
     testpaths: Option<&[String]>,
     doctest_modules: bool,
 ) -> Result<ModuleNode> {
     let (module_name, is_package) = module_name_from_rel_path(&rel_path);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_conftest = file_name == "conftest.py";
-    let test_files = effective_test_files(_root, Some(py_pats), testpaths);
     let is_test_file = !is_conftest
         && (is_explicit_testpath_file(&rel_path, testpaths)
             || test_files.contains(&rel_path)
@@ -963,6 +988,7 @@ fn parse_module_node(
     });
 
     let source = read_source(path)?;
+    let content_hash = blake3::hash(source.as_bytes()).to_hex().to_string();
     let parsed =
         parse_module(&source).map_err(|e| anyhow::anyhow!("parse error in {rel_path}: {e:?}"))?;
     let identity = ModuleIdentity {
@@ -971,17 +997,44 @@ fn parse_module_node(
         root_is_package: false,
     };
     let sem = analyze_module_as(&parsed, &source, profile, Some(identity));
+    let hazards = analyze_module_hazards(&parsed, &source, &sem);
     let load_hints = extract_load_hints(&sem, &parsed);
+    let line_idx = LineIndex::from_source(&source);
+
+    let fixture_usage = extract_file_fixture_usage(&parsed, &line_idx);
+    let (conftest_fixture_fps_map, conftest_autouse_fps_map, module_init_fp) = if is_conftest {
+        let all_fps = conftest_fixture_fps(&parsed, &source, &line_idx);
+        let autouse_fps = build_conftest_autouse_fps(&fixture_usage, &all_fps);
+        let init_fp = compute_conftest_module_init_fp(&parsed, &source, &line_idx);
+        (all_fps, autouse_fps, init_fp)
+    } else {
+        (
+            BTreeMap::new(),
+            BTreeMap::new(),
+            hazards.module_init_fp.clone(),
+        )
+    };
+    let reexports = if is_package {
+        extract_package_reexports(&parsed, &sem, &module_name)
+    } else {
+        BTreeMap::new()
+    };
 
     let runtime_imports = sem
         .imports
         .iter()
-        .filter(|imp| !imp.in_type_checking && !sem.in_main_guard(imp.span.start))
-        .map(|imp| RawImport {
-            module: imp.module.clone(),
-            imported_name: imp.imported_name.clone(),
-            level: imp.level,
-            is_from: imp.is_from,
+        .filter(|imp| !sem.in_main_guard(imp.span.start))
+        .map(|imp| {
+            let prunable_tc =
+                imp.in_type_checking && hazards.can_prune_type_checking_binding(&imp.bound_name);
+            RawImport {
+                module: imp.module.clone(),
+                imported_name: imp.imported_name.clone(),
+                level: imp.level,
+                is_from: imp.is_from,
+                in_type_checking: imp.in_type_checking,
+                prunable_tc,
+            }
         })
         .collect();
 
@@ -996,6 +1049,16 @@ fn parse_module_node(
         conftest_dir,
         runtime_imports,
         load_hints,
+        content_hash,
+        module_init_fp,
+        all_is_open: hazards.all_is_open,
+        has_import_side_effects: hazards
+            .flags
+            .contains(ModuleHazardFlags::HAS_IMPORT_SIDE_EFFECTS),
+        reexports,
+        fixture_usage,
+        conftest_fixture_fps: conftest_fixture_fps_map,
+        conftest_autouse_fps: conftest_autouse_fps_map,
     })
 }
 
@@ -1003,13 +1066,13 @@ fn parse_module_node(
 /// early negative filtering of confirmed single-phase C-extensions.
 pub fn collect_static_imported_modules(root: &Path) -> Vec<String> {
     let mut out = BTreeSet::new();
-    let cache_path = root.join(".ryjin_cache").join("dep_graph_v2.json");
+    let cache_path = root.join(".ryjin_cache").join("dep_graph_v3.json");
     if let Ok(bytes) = std::fs::read(&cache_path)
         && let Ok(cache) = serde_json::from_slice::<DepGraphCache>(&bytes)
     {
         for node in &cache.nodes {
             for imp in &node.runtime_imports {
-                if imp.level == 0 {
+                if imp.level == 0 && !imp.in_type_checking {
                     if let Some(ref m) = imp.module {
                         out.insert(m.clone());
                         if let Some(top) = m.split('.').next() {
@@ -1026,30 +1089,36 @@ pub fn collect_static_imported_modules(root: &Path) -> Vec<String> {
         }
         return out.into_iter().collect();
     }
-    let profile = RuntimeProfile::from(PythonVersion::PY315);
-    for p in discover_all_project_python_files(root).into_iter().take(64) {
-        let Ok(src) = read_source(&p) else { continue };
-        let Ok(parsed) = parse_module(&src) else {
-            continue;
-        };
-        let sem = analyze_module_as(&parsed, &src, profile, None);
-        for imp in sem
-            .imports
-            .iter()
-            .filter(|i| i.level == 0 && !i.in_type_checking)
-        {
-            if let Some(ref m) = imp.module {
-                out.insert(m.clone());
-                if let Some(top) = m.split('.').next() {
-                    out.insert(top.to_string());
-                }
-            } else {
-                out.insert(imp.imported_name.clone());
-                if let Some(top) = imp.imported_name.split('.').next() {
-                    out.insert(top.to_string());
+    let profile = resolve_target_runtime_profile(root, None);
+    let per_file: Vec<Vec<String>> = discover_all_project_python_files(root)
+        .par_iter()
+        .filter_map(|p| {
+            let src = read_source(p).ok()?;
+            let parsed = parse_module(&src).ok()?;
+            let sem = analyze_module_as(&parsed, &src, profile, None);
+            let mut mods = Vec::new();
+            for imp in sem
+                .imports
+                .iter()
+                .filter(|i| i.level == 0 && !i.in_type_checking)
+            {
+                if let Some(ref m) = imp.module {
+                    mods.push(m.clone());
+                    if let Some(top) = m.split('.').next() {
+                        mods.push(top.to_string());
+                    }
+                } else {
+                    mods.push(imp.imported_name.clone());
+                    if let Some(top) = imp.imported_name.split('.').next() {
+                        mods.push(top.to_string());
+                    }
                 }
             }
-        }
+            Some(mods)
+        })
+        .collect();
+    for mods in per_file {
+        out.extend(mods);
     }
     out.into_iter().collect()
 }
@@ -1064,63 +1133,6 @@ fn module_name_from_rel_path(rel_path: &str) -> (String, bool) {
     } else {
         (no_ext.replace('/', "."), false)
     }
-}
-
-fn resolve_import_targets(
-    importer: &ModuleNode,
-    imp: &RawImport,
-    mod_to_idx: &FxHashMap<String, usize>,
-) -> Vec<usize> {
-    let mut targets = Vec::new();
-    let base_mod = if imp.level > 0 {
-        resolve_relative_module(
-            &importer.module_name,
-            importer.is_package,
-            imp.level,
-            imp.module.as_deref(),
-            false,
-        )
-    } else {
-        imp.module.clone()
-    };
-
-    if imp.is_from {
-        if let Some(base) = base_mod {
-            let mut prefix = String::new();
-            for part in base.split('.').filter(|s| !s.is_empty()) {
-                if !prefix.is_empty() {
-                    prefix.push('.');
-                }
-                prefix.push_str(part);
-                if let Some(&idx) = mod_to_idx.get(&prefix) {
-                    targets.push(idx);
-                }
-            }
-            if !imp.imported_name.is_empty() && imp.imported_name != "*" {
-                let candidate = if base.is_empty() {
-                    imp.imported_name.clone()
-                } else {
-                    format!("{base}.{}", imp.imported_name)
-                };
-                if let Some(&sub_idx) = mod_to_idx.get(&candidate) {
-                    targets.push(sub_idx);
-                }
-            }
-        }
-    } else {
-        let full = base_mod.unwrap_or_else(|| imp.imported_name.clone());
-        let mut prefix = String::new();
-        for part in full.split('.') {
-            if !prefix.is_empty() {
-                prefix.push('.');
-            }
-            prefix.push_str(part);
-            if let Some(&idx) = mod_to_idx.get(&prefix) {
-                targets.push(idx);
-            }
-        }
-    }
-    targets
 }
 
 #[cfg(test)]

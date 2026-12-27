@@ -580,7 +580,10 @@ fake_reqs = {
     "my-beartype-user": ["beartype>=0.18"],
 }
 
-with patch.object(ilm, "requires", side_effect=lambda name: fake_reqs.get(name, [])):
+with (
+    patch.object(ilm, "requires", side_effect=lambda name: fake_reqs.get(name, [])),
+    patch.object(sz, "_spec_resolves_inside_root", return_value=False),
+):
     assert sz._dist_requires_unsafe_instrumentation("inflect") is True
     assert sz._dist_requires_unsafe_instrumentation("my-beartype-user") is True
     assert sz._dist_requires_unsafe_instrumentation("argcomplete") is False

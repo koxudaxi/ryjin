@@ -1,9 +1,10 @@
 //! Transitive static 3-lane I/O and hermeticity classification built on
 //! `heki_ast` and `heki_semantic`.
 
+use crate::semantic_hazards::{extract_fixture_def_meta, resolve_target_runtime_profile};
 use heki_ast::raw_ast::{Expr, Number, Stmt, StmtFunctionDef, UnaryOp, visitor};
-use heki_ast::{ParsedModule, Ranged, parse_module, read_source};
-use heki_env::{PythonVersion, RuntimeProfile};
+use heki_ast::{LineIndex, ParsedModule, Ranged, parse_module, read_source};
+use heki_env::RuntimeProfile;
 use heki_semantic::{
     GuardKind, ModuleIdentity, SemanticModel, analyze_module_as, resolve_relative_module,
 };
@@ -69,9 +70,20 @@ pub struct ExistingFileFlags {
 type AliasMap = FxHashMap<String, String>;
 type SpanImport = (u32, u8, Vec<String>);
 type Spans = Vec<(u32, u32)>;
-type Ctx<'a> = (&'a SemanticModel, &'a [(u32, u32)], &'a [SpanImport]);
+type Ctx<'a> = (
+    &'a SemanticModel,
+    &'a [(u32, u32)],
+    &'a [SpanImport],
+    &'a LineIndex,
+);
 type FixEnv<'a> = (&'a FxHashMap<String, Vec<Fix>>, &'a [Fix]);
-struct FileAst(ParsedModule, SemanticModel, Spans, Vec<SpanImport>);
+struct FileAst(
+    ParsedModule,
+    SemanticModel,
+    Spans,
+    Vec<SpanImport>,
+    LineIndex,
+);
 #[derive(Clone)]
 struct Fix(usize, String, bool, u8, Vec<String>, Vec<String>);
 #[derive(Clone)]
@@ -103,7 +115,10 @@ fn collect_target_names(expr: &Expr, out: &mut FxHashSet<String>) {
 fn collect_stmt_locals(stmts: &[Stmt], out: &mut FxHashSet<String>) {
     for stmt in stmts {
         match stmt {
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+            Stmt::FunctionDef(_) => {}
+            Stmt::ClassDef(c) => {
+                out.insert(c.name.to_string());
+            }
             Stmt::Assign(a) => a.targets.iter().for_each(|t| collect_target_names(t, out)),
             Stmt::AnnAssign(a) => collect_target_names(&a.target, out),
             Stmt::AugAssign(a) => collect_target_names(&a.target, out),
@@ -410,27 +425,6 @@ fn resolve_repo_targets(
     out
 }
 
-fn fixture_meta(f: &StmtFunctionDef) -> Option<(String, bool)> {
-    f.decorator_list
-        .iter()
-        .find_map(|dec| match &dec.expression {
-            e if sym_of(e) == Some("fixture") => Some((f.name.to_string(), false)),
-            Expr::Call(c) if sym_of(&c.func) == Some("fixture") => {
-                let (mut name, mut autouse) = (f.name.to_string(), false);
-                for kw in &c.arguments.keywords {
-                    match (kw.arg.as_deref(), &kw.value) {
-                        (Some("name"), Expr::StringLiteral(s)) => name = s.value.to_str().into(),
-                        (Some("autouse"), Expr::BooleanLiteral(b)) => autouse = b.value,
-                        (Some("autouse"), _) => autouse = true,
-                        _ => {}
-                    }
-                }
-                Some((name, autouse))
-            }
-            _ => None,
-        })
-}
-
 fn collect_uf(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Call(c) if sym_of(&c.func) == Some("usefixtures") => {
@@ -491,6 +485,7 @@ fn is_test_tree_module(rel: &str, test_dirs: &FxHashSet<String>) -> bool {
 
 struct Analyzer<'a> {
     root: &'a Path,
+    runtime_profile: RuntimeProfile,
     next_id: usize,
     test_dirs: FxHashSet<String>,
     helpers: FxHashMap<String, (u8, Vec<String>)>,
@@ -501,6 +496,7 @@ impl<'a> Analyzer<'a> {
     fn parse_file(&self, rel: &str) -> Option<FileAst> {
         let src = read_source(&self.root.join(rel)).ok()?;
         let parsed = parse_module(&src).ok()?;
+        let line_idx = LineIndex::from_source(&src);
         let stem = rel.strip_prefix("src/").unwrap_or(rel);
         let stem = stem.strip_suffix(".py").unwrap_or(stem);
         let is_pkg = stem == "__init__" || stem.ends_with("/__init__");
@@ -510,13 +506,12 @@ impl<'a> Analyzer<'a> {
             stem
         };
         let mod_name = base.replace('/', ".");
-        let prof = RuntimeProfile::from(PythonVersion::PY313);
         let id = ModuleIdentity {
             name: &mod_name,
             is_package: is_pkg,
             root_is_package: false,
         };
-        let sem = analyze_module_as(&parsed, &src, prof, Some(id));
+        let sem = analyze_module_as(&parsed, &src, self.runtime_profile, Some(id));
         let tc = sem
             .guards
             .iter()
@@ -538,7 +533,7 @@ impl<'a> Analyzer<'a> {
                 imps.push((i.span.start, fl, tgts));
             }
         }
-        Some(FileAst(parsed, sem, tc, imps))
+        Some(FileAst(parsed, sem, tc, imps, line_idx))
     }
 
     fn resolve_helpers(&mut self, initial: &[String]) -> u8 {
@@ -551,7 +546,7 @@ impl<'a> Analyzer<'a> {
         while let Some(rel) = q.pop_front() {
             let (fl, nexts) = self.helpers.get(&rel).cloned().unwrap_or_else(|| {
                 let mut res = (0u8, Vec::new());
-                if let Some(FileAst(p, sem, tc, imps)) = self.parse_file(&rel) {
+                if let Some(FileAst(p, sem, tc, imps, _)) = self.parse_file(&rel) {
                     let mut sc = ScopeScanner(&sem, &tc, AliasMap::default(), None, 0);
                     p.suite()
                         .iter()
@@ -598,7 +593,7 @@ impl<'a> Analyzer<'a> {
             }
             match stmt {
                 Stmt::FunctionDef(f) => {
-                    let meta = fixture_meta(f);
+                    let meta = extract_fixture_def_meta(f, ctx.3).map(|m| (m.name, m.autouse));
                     if meta.is_some() || (!is_cf && f.name.as_str().starts_with("test_")) {
                         fn_spans.push((f.range().start().to_u32(), f.range().end().to_u32()));
                         let (flags, repos, deps) = fn_parts(ctx, f, is_cls, &sc.2);
@@ -647,12 +642,12 @@ impl<'a> Analyzer<'a> {
         if is_cf && let Some(c) = self.conftests.get(rel) {
             return (c.clone(), Vec::new());
         }
-        let Some(FileAst(parsed, sem, tc, imps)) = self.parse_file(rel) else {
+        let Some(FileAst(parsed, sem, tc, imps, line_idx)) = self.parse_file(rel) else {
             return (Slots::default(), Vec::new());
         };
         let al = AliasMap::default();
         let (mut slots, fn_spans, tests) = self.walk_scope(
-            (&sem, &tc, &imps),
+            (&sem, &tc, &imps, &line_idx),
             parsed.suite(),
             u8::from(is_cf),
             &al,
@@ -751,6 +746,7 @@ pub fn classify_surviving_test_files(
         .collect();
     let mut az = Analyzer {
         root,
+        runtime_profile: resolve_target_runtime_profile(root, None),
         next_id: 0,
         test_dirs,
         helpers: FxHashMap::default(),
@@ -844,7 +840,10 @@ const INPLACE_MOD_MUT_METHODS: &str = "append extend insert pop popitem remove c
 fn collect_top_level_mod_vars(stmts: &[Stmt], out: &mut FxHashSet<String>) {
     for stmt in stmts {
         match stmt {
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+            Stmt::FunctionDef(_) => {}
+            Stmt::ClassDef(c) => {
+                out.insert(c.name.to_string());
+            }
             Stmt::Assign(a) => a.targets.iter().for_each(|t| collect_target_names(t, out)),
             Stmt::AnnAssign(a) if a.value.is_some() => collect_target_names(&a.target, out),
             Stmt::If(i) => {
@@ -960,15 +959,28 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
         if self.mutated {
             return;
         }
-        if let Expr::Call(call) = expr
-            && let Expr::Attribute(attr) = &*call.func
-            && has_word(INPLACE_MOD_MUT_METHODS, attr.attr.as_str())
-            && self.fn_depth > 0
-            && root_name(&attr.value)
-                .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
-        {
-            self.mutated = true;
-            return;
+        if let Expr::Call(call) = expr {
+            if let Expr::Attribute(attr) = &*call.func
+                && has_word(INPLACE_MOD_MUT_METHODS, attr.attr.as_str())
+                && self.fn_depth > 0
+                && root_name(&attr.value)
+                    .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+            {
+                self.mutated = true;
+                return;
+            }
+            if matches!(
+                call.func.as_ref(),
+                Expr::Name(n) if matches!(n.id.as_str(), "setattr" | "delattr")
+            ) && self.fn_depth > 0
+                && call.arguments.args.first().is_some_and(|arg| {
+                    root_name(arg)
+                        .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+                })
+            {
+                self.mutated = true;
+                return;
+            }
         }
         visitor::walk_expr(self, expr);
     }

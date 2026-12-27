@@ -178,8 +178,8 @@ fn dead_type_checking_lines(
     parsed: &heki_ast::ParsedModule,
     source: &str,
     line_idx: &LineIndex,
+    profile: heki_env::RuntimeProfile,
 ) -> FxHashSet<u32> {
-    let profile = heki_env::RuntimeProfile::from(heki_env::PythonVersion::PY315);
     let model = heki_semantic::analyze_module(parsed, source, profile);
     let mut lines = FxHashSet::default();
     for clause in model.dead_clauses(parsed) {
@@ -720,6 +720,7 @@ pub fn analyze_coverage_with_branches(
     }
     all_py.sort();
     all_py.dedup();
+    let runtime_profile = crate::semantic_hazards::resolve_target_runtime_profile(root, None);
     let mut analyzed: Vec<(FileCoverage, Option<FileBranchCoverage>)> = all_py
         .par_iter()
         .filter_map(|path| {
@@ -747,7 +748,7 @@ pub fn analyze_coverage_with_branches(
                 .map(|v| v.iter().copied().collect())
                 .unwrap_or_default();
 
-            let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx);
+            let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx, runtime_profile);
             let deferred_class_annotations = cfg.python_version.is_some_and(|v| v >= (3, 14))
                 && !has_future_annotations(parsed.suite());
             let mut ctx = StmtCollectCtx {

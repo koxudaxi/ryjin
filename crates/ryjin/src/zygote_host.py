@@ -11329,6 +11329,10 @@ def _build_session_and_plan(
             item_has_autouse_non_sess,
         ))
 
+    locked_rel_set: set[str] = {
+        _normalize_rel_posix(p, root_real)
+        for p in (stateful_order_locked_files or ())
+    }
     pinned_stateful_cls_keys = pinned_cls_keys_all & stateful_cls_keys_all
     for (
         idx,
@@ -11376,7 +11380,11 @@ def _build_session_and_plan(
         elif item_has_pkg:
             scope_key = ("pkg", str(it.path.parent))
             stateful_buckets.setdefault(scope_key, []).append(idx)
-        elif item_has_mod or _is_module_stateful(mod_parent, use_global_autouse):
+        elif (
+            item_has_mod
+            or _is_module_stateful(mod_parent, use_global_autouse)
+            or _normalize_rel_posix(path_str, root_real) in locked_rel_set
+        ):
             scope_key = ("mod", path_str)
             stateful_buckets.setdefault(scope_key, []).append(idx)
         elif item_has_cls or (cls_parent is not None and _is_class_stateful(cls_parent, use_global_autouse)):
@@ -11471,10 +11479,6 @@ def _build_session_and_plan(
     item_is_async: list[bool] = []
     item_nodeids: list[str] = []
     item_xgroups: list[str | None] = []
-    locked_rel_set: set[str] = {
-        _normalize_rel_posix(p, root_real)
-        for p in (stateful_order_locked_files or ())
-    }
     hermetic_async_set: frozenset[str] = _norm_hermetic_paths(hermetic_async_files)
     eff_async_io_conc = max(1, int(async_io_concurrency or 1))
     if shard_n > 1 or use_fine_lpt:

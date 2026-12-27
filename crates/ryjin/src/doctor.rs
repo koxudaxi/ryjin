@@ -4,9 +4,15 @@ use crate::affected::discover_all_project_python_files;
 use crate::cli::RunConfig;
 use crate::collector::collect_suite;
 use crate::pure_opt::audit_and_prune_test_files_with_ignores;
+use crate::semantic_hazards::{
+    ModuleHazardFlags, analyze_module_hazards, extract_fixture_def_meta,
+    resolve_target_runtime_profile,
+};
 use anyhow::Result;
-use heki_ast::raw_ast::{Expr, Stmt};
-use heki_ast::{parse_module, read_source};
+use heki_ast::raw_ast::visitor::{self, Visitor};
+use heki_ast::raw_ast::{Expr, Number, Stmt, StmtFunctionDef};
+use heki_ast::{LineIndex, parse_module, read_source};
+use heki_semantic::{ModuleIdentity, SemanticModel, analyze_module_as};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -26,73 +32,80 @@ pub struct DoctorReport {
     pub recommended_backend: String,
 }
 
-fn extract_imports(stmts: &[Stmt], out: &mut Vec<String>) {
-    for s in stmts {
-        match s {
-            Stmt::Import(im) => {
-                for a in &im.names {
-                    out.push(a.name.to_string());
-                    if let Some(top) = a.name.split('.').next() {
-                        out.push(top.to_string());
-                    }
-                }
-            }
-            Stmt::ImportFrom(im) => {
-                if im.level == 0
-                    && let Some(m) = &im.module
-                {
-                    out.push(m.to_string());
+fn collect_runtime_imports(sem: &SemanticModel) -> Vec<String> {
+    let mut out = Vec::new();
+    for imp in &sem.imports {
+        if imp.in_type_checking || sem.in_main_guard(imp.span.start) || imp.level > 0 {
+            continue;
+        }
+        let full = if imp.is_from {
+            match &imp.module {
+                Some(m) => {
+                    out.push(m.clone());
                     if let Some(top) = m.split('.').next() {
                         out.push(top.to_string());
                     }
+                    if imp.imported_name != "*" {
+                        Some(format!("{m}.{}", imp.imported_name))
+                    } else {
+                        None
+                    }
                 }
+                None => Some(imp.imported_name.clone()),
             }
-            Stmt::FunctionDef(f) => extract_imports(&f.body, out),
-            Stmt::ClassDef(c) => extract_imports(&c.body, out),
-            Stmt::If(i) => {
-                extract_imports(&i.body, out);
-                for cl in &i.elif_else_clauses {
-                    extract_imports(&cl.body, out);
-                }
+        } else {
+            imp.module
+                .clone()
+                .or_else(|| Some(imp.imported_name.clone()))
+        };
+        if let Some(f) = full {
+            if let Some(top) = f.split('.').next() {
+                out.push(top.to_string());
             }
-            Stmt::Try(t) => {
-                extract_imports(&t.body, out);
-                extract_imports(&t.orelse, out);
-                extract_imports(&t.finalbody, out);
-            }
-            Stmt::With(w) => extract_imports(&w.body, out),
-            _ => {}
+            out.push(f);
         }
+    }
+    out
+}
+
+fn is_fixed_port_int(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(n) => matches!(
+            &n.value,
+            Number::Int(i) if i.as_usize().is_some_and(|v| (1024..=65535).contains(&v))
+        ),
+        _ => false,
     }
 }
 
-fn has_global_mutation(stmts: &[Stmt]) -> bool {
+fn is_addr_tuple_with_fixed_port(expr: &Expr) -> bool {
+    match expr {
+        Expr::Tuple(t) => t.elts.len() >= 2 && is_fixed_port_int(&t.elts[1]),
+        Expr::List(l) => l.elts.len() >= 2 && is_fixed_port_int(&l.elts[1]),
+        _ => false,
+    }
+}
+
+fn callee_tail(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(n) => Some(n.id.as_str()),
+        Expr::Attribute(a) => Some(a.attr.as_str()),
+        _ => None,
+    }
+}
+
+fn has_fixed_port_session_fixture(stmts: &[Stmt], line_idx: &LineIndex) -> bool {
     for s in stmts {
         match s {
-            Stmt::Global(_) => return true,
-            Stmt::FunctionDef(f) if has_global_mutation(&f.body) => return true,
-            Stmt::ClassDef(c) if has_global_mutation(&c.body) => return true,
-            Stmt::If(i) => {
-                if has_global_mutation(&i.body)
-                    || i.elif_else_clauses
-                        .iter()
-                        .any(|cl| has_global_mutation(&cl.body))
+            Stmt::FunctionDef(f) => {
+                if let Some(meta) = extract_fixture_def_meta(f, line_idx)
+                    && meta.scope == "session"
+                    && stmt_slice_has_fixed_port(f)
                 {
                     return true;
                 }
             }
-            Stmt::For(f) if has_global_mutation(&f.body) || has_global_mutation(&f.orelse) => {
-                return true;
-            }
-            Stmt::While(w) if has_global_mutation(&w.body) || has_global_mutation(&w.orelse) => {
-                return true;
-            }
-            Stmt::With(w) if has_global_mutation(&w.body) => return true,
-            Stmt::Try(t)
-                if has_global_mutation(&t.body)
-                    || has_global_mutation(&t.orelse)
-                    || has_global_mutation(&t.finalbody) =>
-            {
+            Stmt::ClassDef(c) if has_fixed_port_session_fixture(&c.body, line_idx) => {
                 return true;
             }
             _ => {}
@@ -101,60 +114,60 @@ fn has_global_mutation(stmts: &[Stmt]) -> bool {
     false
 }
 
-fn has_fixed_port_session_fixture(stmts: &[Stmt], src: &str) -> bool {
-    for s in stmts {
-        if let Stmt::FunctionDef(f) = s {
-            let is_session_fixture = f.decorator_list.iter().any(|dec| {
-                if let Expr::Call(call) = &dec.expression {
-                    let is_fix = matches!(&*call.func, Expr::Name(n) if n.id.as_str() == "fixture")
-                        || matches!(&*call.func, Expr::Attribute(a) if a.attr.as_str() == "fixture");
-                    if !is_fix {
-                        return false;
-                    }
-                    call.arguments.keywords.iter().any(|kw| {
-                        kw.arg.as_ref().map(|a| a.as_str()) == Some("scope")
-                            && matches!(&kw.value, Expr::StringLiteral(sl) if sl.value.to_str() == "session")
-                    })
-                } else {
-                    false
-                }
-            });
-            if is_session_fixture && stmt_slice_has_fixed_port(src, f) {
-                return true;
+fn stmt_slice_has_fixed_port(f: &StmtFunctionDef) -> bool {
+    struct FixedPortVisitor {
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for FixedPortVisitor {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
             }
+            if let Expr::Call(call) = expr {
+                let has_port_kw =
+                    call.arguments.keywords.iter().any(|kw| {
+                        kw.arg.as_deref() == Some("port") && is_fixed_port_int(&kw.value)
+                    });
+                if has_port_kw {
+                    self.found = true;
+                    return;
+                }
+                if matches!(
+                    callee_tail(&call.func),
+                    Some(
+                        "bind"
+                            | "HTTPServer"
+                            | "ThreadingHTTPServer"
+                            | "TCPServer"
+                            | "ThreadingTCPServer"
+                            | "UDPServer"
+                            | "ThreadingUDPServer"
+                            | "WSGIServer"
+                    )
+                ) {
+                    let has_addr_tuple = call
+                        .arguments
+                        .args
+                        .first()
+                        .is_some_and(is_addr_tuple_with_fixed_port)
+                        || call.arguments.keywords.iter().any(|kw| {
+                            matches!(kw.arg.as_deref(), Some("server_address" | "address"))
+                                && is_addr_tuple_with_fixed_port(&kw.value)
+                        });
+                    if has_addr_tuple {
+                        self.found = true;
+                        return;
+                    }
+                }
+            }
+            visitor::walk_expr(self, expr);
         }
     }
-    false
-}
-
-fn stmt_slice_has_fixed_port(src: &str, f: &heki_ast::raw_ast::StmtFunctionDef) -> bool {
-    use heki_ast::Ranged;
-    let start = f.range().start().to_usize().min(src.len());
-    let end = f.range().end().to_usize().min(src.len());
-    let body = &src[start..end];
-    if !(body.contains(".bind(")
-        || body.contains("HTTPServer")
-        || body.contains("TCPServer")
-        || body.contains("port=")
-        || body.contains("uvicorn"))
-    {
-        return false;
-    }
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let j = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if let Ok(num) = body[j..i].parse::<u32>()
-                && (1024..=65535).contains(&num)
-            {
-                return true;
-            }
-        } else {
-            i += 1;
+    let mut v = FixedPortVisitor { found: false };
+    for stmt in &f.body {
+        v.visit_stmt(stmt);
+        if v.found {
+            return true;
         }
     }
     false
@@ -167,6 +180,7 @@ pub fn run_doctor(root: &Path) -> Result<DoctorReport> {
 pub fn run_doctor_with_python(root: &Path, python: Option<&Path>) -> Result<DoctorReport> {
     let files = discover_all_project_python_files(root);
     let single_phase_exts = crate::prefetch::find_single_phase_extensions(root, python);
+    let runtime_profile = resolve_target_runtime_profile(root, python);
     struct FileFinding {
         rel: String,
         is_test: bool,
@@ -191,24 +205,31 @@ pub fn run_doctor_with_python(root: &Path, python: Option<&Path>) -> Result<Doct
             let src = read_source(path).ok()?;
             let parsed = parse_module(&src).ok()?;
 
-            let mut imps = Vec::new();
-            extract_imports(parsed.suite(), &mut imps);
+            let stem = rel.strip_prefix("src/").unwrap_or(&rel);
+            let stem = stem.strip_suffix(".py").unwrap_or(stem);
+            let is_pkg = stem == "__init__" || stem.ends_with("/__init__");
+            let base = if is_pkg {
+                stem.strip_suffix("/__init__").unwrap_or("")
+            } else {
+                stem
+            };
+            let mod_name = base.replace('/', ".");
+            let mod_id = ModuleIdentity {
+                name: &mod_name,
+                is_package: is_pkg,
+                root_is_package: false,
+            };
+            let sem = analyze_module_as(&parsed, &src, runtime_profile, Some(mod_id));
+            let imps = collect_runtime_imports(&sem);
             let cext_mods = crate::prefetch::matches_single_phase_import(&imps, &single_phase_exts);
 
-            let mod_global = has_global_mutation(parsed.suite())
-                || src.contains("sys.modules[")
-                || src.contains("os.environ[");
+            let flags = analyze_module_hazards(&parsed, &src, &sem).flags;
+            let mod_global = flags.contains(ModuleHazardFlags::MUTATES_GLOBAL_STATE)
+                || flags.contains(ModuleHazardFlags::MUTATES_SYS_MODULES);
+            let os_global = flags.contains(ModuleHazardFlags::MUTATES_PROCESS_GLOBALS);
 
-            let os_global = src.contains("os.umask(")
-                || src.contains("os.chdir(")
-                || src.contains("monkeypatch.chdir(")
-                || src.contains("monkeypatch.setenv(")
-                || src.contains("monkeypatch.delenv(")
-                || src.contains("os.putenv(")
-                || src.contains("pytester")
-                || src.contains("testdir");
-
-            let fixed_port = has_fixed_port_session_fixture(parsed.suite(), &src);
+            let line_idx = LineIndex::from_source(&src);
+            let fixed_port = has_fixed_port_session_fixture(parsed.suite(), &line_idx);
             let zero_assert = is_test && !crate::pure_opt::stmt_contains_assert(parsed.suite());
 
             Some(FileFinding {
