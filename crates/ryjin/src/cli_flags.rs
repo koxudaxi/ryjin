@@ -336,6 +336,13 @@ pub fn try_parse_extended_flag(
             cfg.import_mode = Some(parse_import_mode(next_val(raw, i, arg)?)?);
             return Ok(ExtendedFlagResult::Matched);
         }
+        "--pyargs" => {
+            cfg.pyargs = true;
+            if !cfg.extra_cli_args.iter().any(|a| a == "--pyargs") {
+                cfg.extra_cli_args.push("--pyargs".to_string());
+            }
+            return Ok(ExtendedFlagResult::Matched);
+        }
         "--ignore-glob" => {
             cfg.ignore_globs.push(next_val(raw, i, arg)?.to_string());
             return Ok(ExtendedFlagResult::Matched);

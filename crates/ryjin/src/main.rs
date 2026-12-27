@@ -166,7 +166,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         raw_args,
     );
     if let Some(ref err) = settings.invalid_explicit_config {
-        anyhow::bail!("{err}");
+        return Err(cli::cli_addopts::pytest_usage_err(err));
     }
     let effective_inline_snapshot = cfg_eff
         .inline_snapshot
@@ -1145,13 +1145,11 @@ fn main() {
         }
     };
     if let Err(err) = run_main(cli) {
-        eprintln!("Error: {err:#}");
-        if err
-            .downcast_ref::<cli::cli_addopts::CliUsageError>()
-            .is_some()
-        {
+        if let Some(usage) = err.downcast_ref::<cli::cli_addopts::CliUsageError>() {
+            eprintln!("{}", cli::cli_addopts::format_usage_error(&usage.0));
             std::process::exit(4);
         }
+        eprintln!("Error: {err:#}");
         std::process::exit(3);
     }
 }

@@ -670,6 +670,10 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         t_wall,
     } = *params;
 
+    if cfg.pyargs {
+        return Ok(None);
+    }
+
     let ws_settings = pytest_config::resolve_active_settings(
         root,
         cfg.config_file.as_deref(),
@@ -678,7 +682,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
         raw_args,
     );
     if let Some(ref err) = ws_settings.invalid_explicit_config {
-        anyhow::bail!("{err}");
+        return Err(crate::cli::cli_addopts::pytest_usage_err(err));
     }
     let resolved_ws_cfg: Option<PathBuf> = cfg
         .config_file

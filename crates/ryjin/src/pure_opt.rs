@@ -607,7 +607,7 @@ fn extract_module_level_pytestmarks(stmts: &[Stmt]) -> FxHashSet<String> {
     marks
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PruneAuditSummary {
     pub elapsed_ms: f64,
     pub total_test_files: usize,

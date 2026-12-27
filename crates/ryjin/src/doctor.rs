@@ -778,19 +778,27 @@ fn load_duration_weights(root: &Path) -> BTreeMap<String, f64> {
 }
 
 pub fn build_plan_report(root: &Path, cfg: &RunConfig) -> Result<PlanReport> {
-    let audit = audit_and_prune_test_files_with_ignores(
-        root,
-        &cfg.paths,
-        &cfg.ignores,
-        cfg.keyword.as_deref(),
-        cfg.markexpr.as_deref(),
-    );
+    let audit = if cfg.pyargs {
+        crate::pure_opt::PruneAuditSummary::default()
+    } else {
+        audit_and_prune_test_files_with_ignores(
+            root,
+            &cfg.paths,
+            &cfg.ignores,
+            cfg.keyword.as_deref(),
+            cfg.markexpr.as_deref(),
+        )
+    };
     let path_bufs: Vec<std::path::PathBuf> = audit
         .surviving_test_files
         .iter()
         .map(std::path::PathBuf::from)
         .collect();
-    let collected = collect_suite(root, &path_bufs, cfg.keyword.as_deref())?;
+    let collected = if cfg.pyargs {
+        None
+    } else {
+        Some(collect_suite(root, &path_bufs, cfg.keyword.as_deref())?)
+    };
     let durations = load_duration_weights(root);
 
     let shard_count = cfg.shard.map(|(_, n)| n).unwrap_or(1).max(1);
@@ -799,9 +807,8 @@ pub fn build_plan_report(root: &Path, cfg: &RunConfig) -> Result<PlanReport> {
         .iter()
         .map(|rel| {
             let static_cases = collected
-                .files
-                .iter()
-                .find(|f| &f.rel_path == rel)
+                .as_ref()
+                .and_then(|c| c.files.iter().find(|f| &f.rel_path == rel))
                 .map(|f| f.tests.iter().map(|t| t.static_cases).sum::<usize>())
                 .unwrap_or(1)
                 .max(1) as f64;

@@ -8471,6 +8471,22 @@ def _teardown_session_safely(
             })
 
 
+def _is_pytest_usage_error(exc: BaseException) -> bool:
+    try:
+        import pytest
+        if isinstance(exc, pytest.UsageError):
+            return True
+    except Exception:
+        pass
+    try:
+        from _pytest.config import UsageError
+        if isinstance(exc, UsageError):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _build_session_and_plan(
     root: Path,
     targets: list[str],
@@ -8805,6 +8821,7 @@ def _build_session_and_plan(
     detector_plugin = _CollectionMonitor()
     cfg = None
     eff_dist: str | None = dist
+    _built_ok = False
     try:
         # Suppress pytest11 autoload only during config creation so child pytest runs stay unaffected.
         _prev_autoload = os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
@@ -8858,7 +8875,10 @@ def _build_session_and_plan(
 
         eff_mark = cfg.option.markexpr or ""
         eff_kw = cfg.option.keyword or ""
-        m_ast = ast.parse(eff_mark, mode="eval") if eff_mark else None
+        try:
+            m_ast = ast.parse(eff_mark, mode="eval") if eff_mark else None
+        except SyntaxError:
+            m_ast = None
 
         def _is_builtin_safe_hookimpl(impl: Any) -> bool:
             pname = impl.plugin_name or ""
@@ -9377,6 +9397,7 @@ def _build_session_and_plan(
 
         PyCollector._genfunctions = _symbolic_genfunctions
         cfg.hook.pytest_collection(session=sess)
+        _built_ok = True
     finally:
         builtins.open = orig_builtin_open  # type: ignore[assignment]
         io.open = orig_io_open  # type: ignore[assignment]
@@ -9391,6 +9412,17 @@ def _build_session_and_plan(
         if cfg is not None and detector_plugin is not None:
             try:
                 cfg.pluginmanager.unregister(detector_plugin)
+            except Exception:
+                pass
+        if not _built_ok and cfg is not None:
+            try:
+                _tr = cfg.pluginmanager.get_plugin("terminalreporter")
+                if _tr is not None:
+                    cfg.pluginmanager.unregister(_tr)
+            except Exception:
+                pass
+            try:
+                cfg._ensure_unconfigure()
             except Exception:
                 pass
         PyCollector._genfunctions = orig_genfunctions
@@ -11755,13 +11787,22 @@ else:
                 "collection_data_files": _col_data,
             }))
     except BaseException as _exc:
-        _ryjin_boot_q.put(json.dumps({
-            "wid": int(_ryjin_wid),
-            "ok": False,
-            "retain_unclosed": bool("time_machine" in sys.modules or "_time_machine" in sys.modules),
-            "exc_type": type(_exc).__name__,
-            "error": f"{_exc}\\n{traceback.format_exc()}",
-        }))
+        _retain_unclosed = bool("time_machine" in sys.modules or "_time_machine" in sys.modules)
+        if _zh._is_pytest_usage_error(_exc):
+            _ryjin_boot_q.put(json.dumps({
+                "wid": int(_ryjin_wid),
+                "ok": False,
+                "retain_unclosed": _retain_unclosed,
+                "usage_error": str(_exc),
+            }))
+        else:
+            _ryjin_boot_q.put(json.dumps({
+                "wid": int(_ryjin_wid),
+                "ok": False,
+                "retain_unclosed": _retain_unclosed,
+                "exc_type": type(_exc).__name__,
+                "error": f"{_exc}\\n{traceback.format_exc()}",
+            }))
 """
 
 _SUBINTERP_RUN_SNIPPET = """
@@ -12108,6 +12149,8 @@ class SubInterpreterPlanPool:
                 retain0 = bool(meta0.get("retain_unclosed", False))
                 for it in interps:
                     _discard_interp(it, retain0)
+                if "usage_error" in meta0:
+                    return None, {"ok": False, "usage_error": str(meta0["usage_error"])}, None
                 return None, None, f"{meta0.get('exc_type')}: {meta0.get('error')}"
             if meta0.get("collection_failed", False):
                 retain0 = bool(meta0.get("retain_unclosed", False))
@@ -12168,6 +12211,8 @@ class SubInterpreterPlanPool:
                     for wid_i, it in enumerate(interps):
                         _discard_interp(it, retain_by_wid.get(wid_i, False))
                     first_bad = bad_metas[0]
+                    if "usage_error" in first_bad:
+                        return None, {"ok": False, "usage_error": str(first_bad["usage_error"])}, None
                     return None, None, f"{first_bad.get('exc_type')}: {first_bad.get('error')}"
 
             boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 2)
@@ -16220,11 +16265,14 @@ def _serve_loop(
                                 cov_context=opts["cov_context"],
                             )
                             if col_err_resp is not None:
-                                if opts["llm"] and not opts["llm_full_tb"]:
-                                    rr = os.path.realpath(str(root))
-                                    for cf in col_err_resp.get("failures") or ():
-                                        cf["longrepr"] = _format_llm_longrepr_text(str(cf.get("longrepr") or ""), rr)
-                                res = col_err_resp
+                                if "usage_error" in col_err_resp:
+                                    res = {"ok": False, "usage_error": str(col_err_resp["usage_error"])}
+                                else:
+                                    if opts["llm"] and not opts["llm_full_tb"]:
+                                        rr = os.path.realpath(str(root))
+                                        for cf in col_err_resp.get("failures") or ():
+                                            cf["longrepr"] = _format_llm_longrepr_text(str(cf.get("longrepr") or ""), rr)
+                                    res = col_err_resp
                             elif pool is None:
                                 pep734_incompatible_keys.add(cache_key)
                                 fallback_reason = fb_err
@@ -16500,6 +16548,11 @@ def _serve_loop(
                         if fallback_reason:
                             res["fallback_reason"] = fallback_reason
 
+                    if res.get("ok") is False and "usage_error" in res:
+                        with send_lock:
+                            _send_msg(conn, {"ok": False, "usage_error": str(res["usage_error"])})
+                        last_idle_check = time.monotonic()
+                        continue
                     force_exit = bool(res.pop("_force_daemon_exit", False))
                     if plan_hit:
                         res["collect_ms"] = 0.0
@@ -16519,8 +16572,12 @@ def _serve_loop(
                         _start_bg_prewarm(*bg_prewarm_after_send)
                     last_idle_check = time.monotonic()
                 except Exception as exc:
-                    with send_lock:
-                        _send_msg(conn, {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"})
+                    if _is_pytest_usage_error(exc):
+                        with send_lock:
+                            _send_msg(conn, {"ok": False, "usage_error": str(exc)})
+                    else:
+                        with send_lock:
+                            _send_msg(conn, {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"})
             else:
                 _send_msg(conn, {"ok": False, "error": f"unknown cmd: {cmd}"})
 
@@ -16675,11 +16732,14 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 cov_context=opts["cov_context"],
             )
             if col_err_resp is not None:
-                if opts["llm"] and not opts["llm_full_tb"]:
-                    rr = os.path.realpath(str(root))
-                    for cf in col_err_resp.get("failures") or ():
-                        cf["longrepr"] = _format_llm_longrepr_text(str(cf.get("longrepr") or ""), rr)
-                res = col_err_resp
+                if "usage_error" in col_err_resp:
+                    res = {"ok": False, "usage_error": str(col_err_resp["usage_error"])}
+                else:
+                    if opts["llm"] and not opts["llm_full_tb"]:
+                        rr = os.path.realpath(str(root))
+                        for cf in col_err_resp.get("failures") or ():
+                            cf["longrepr"] = _format_llm_longrepr_text(str(cf.get("longrepr") or ""), rr)
+                    res = col_err_resp
             elif pool is not None:
                 res = pool.execute(
                     enable_cov=opts["enable_cov"],
@@ -16841,11 +16901,15 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
             if fallback_reason:
                 res["fallback_reason"] = fallback_reason
 
-        res.pop("_force_daemon_exit", None)
-        res["plan_cache_hit"] = False
-        res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        if not (res.get("ok") is False and "usage_error" in res):
+            res.pop("_force_daemon_exit", None)
+            res["plan_cache_hit"] = False
+            res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     except Exception as exc:
-        res = {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"}
+        if _is_pytest_usage_error(exc):
+            res = {"ok": False, "usage_error": str(exc)}
+        else:
+            res = {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"}
     finally:
         if cold_sz_mgr is not None:
             try:

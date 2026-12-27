@@ -164,6 +164,9 @@ pub fn run_watch_cycle(root: &Path, opts: &WatchOptions, changed: &[PathBuf]) ->
     let resp =
         daemon::send_rpc_with_restart(root, opts.python.as_deref(), &req, None, &mut |_| {})?;
     if !resp["ok"].as_bool().unwrap_or(false) {
+        if let Some(msg) = resp["usage_error"].as_str() {
+            return Err(crate::cli::cli_addopts::pytest_usage_err(msg));
+        }
         anyhow::bail!("ryjin watch worker error: {resp}");
     }
     let passed = resp["passed"].as_u64().unwrap_or(0);

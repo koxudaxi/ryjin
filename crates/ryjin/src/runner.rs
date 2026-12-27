@@ -12,7 +12,51 @@ use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn target_path_exists(root: &Path, target: &str) -> bool {
+    let file_part = target.split("::").next().unwrap_or(target);
+    let p = Path::new(file_part);
+    if p.is_absolute() {
+        p.exists()
+    } else {
+        root.join(p).exists()
+    }
+}
+
+fn resolve_pyargs_audit_targets(root: &Path, targets: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in targets {
+        let base = raw.split("::").next().unwrap_or(raw).trim();
+        if base.is_empty() {
+            continue;
+        }
+        let direct = if Path::new(base).is_absolute() {
+            PathBuf::from(base)
+        } else {
+            root.join(base)
+        };
+        if direct.exists() {
+            out.push(base.to_string());
+            continue;
+        }
+        if !base.contains('/') && !base.contains('\\') {
+            let rel_mod = base.replace('.', "/");
+            for cand in [
+                format!("{rel_mod}.py"),
+                rel_mod.clone(),
+                format!("src/{rel_mod}.py"),
+                format!("src/{rel_mod}"),
+            ] {
+                if root.join(&cand).exists() {
+                    out.push(cand);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
 
 pub fn resolve_effective_backend(backend: &str, subinterp_flag: bool) -> &'static str {
     if subinterp_flag || backend == "subinterp" {
@@ -267,7 +311,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             all_ignore_globs.push(igg.clone());
         }
     }
-    if input.eff_lf {
+    if input.eff_lf && !cfg.pyargs {
         match crate::pytest_config::plan_last_failed_scoped(
             input.root,
             input.lf_root,
@@ -294,38 +338,61 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             }
             lastfailed::LastFailedPlan::RunAll => {}
         }
+    } else if input.eff_lf && cfg.pyargs {
+        if input.prev_lastfailed.is_empty() && input.eff_lfnf == "none" {
+            return Ok(SuiteRunOutcome::DeselectedByLastFailed);
+        }
+        if !input.prev_lastfailed.is_empty() {
+            lf_nodeids = input.prev_lastfailed.iter().cloned().collect();
+            lf_active = true;
+        }
     } else if input.eff_ff {
         lf_nodeids = input.prev_lastfailed.iter().cloned().collect();
     }
 
-    let audit = pure_opt::audit_and_prune_test_files_scoped(
-        input.root,
-        &targets,
-        &all_ignores,
-        &all_ignore_globs,
-        cfg.keyword.as_deref(),
-        cfg.markexpr.as_deref(),
-        input.default_markexpr,
-        input.python_files,
-        input.testpaths,
-        input.norecursedirs_patterns,
-        input.doctest_modules,
-        input.allow_static_pruning,
-        targets_are_explicit,
-    );
-    if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
+    let has_missing_target = !cfg.pyargs
+        && !targets.is_empty()
+        && targets.iter().any(|t| !target_path_exists(input.root, t));
+    let allow_pruning = input.allow_static_pruning && !cfg.pyargs && !has_missing_target;
+    let pyargs_audit_targets;
+    let (audit_targets, audit_explicit) = if cfg.pyargs {
+        pyargs_audit_targets = resolve_pyargs_audit_targets(input.root, &targets);
+        (&pyargs_audit_targets[..], !pyargs_audit_targets.is_empty())
+    } else {
+        (&targets[..], targets_are_explicit)
+    };
+    let audit = if cfg.pyargs && audit_targets.is_empty() && !targets.is_empty() {
+        pure_opt::PruneAuditSummary::default()
+    } else {
+        pure_opt::audit_and_prune_test_files_scoped(
+            input.root,
+            audit_targets,
+            &all_ignores,
+            &all_ignore_globs,
+            cfg.keyword.as_deref(),
+            cfg.markexpr.as_deref(),
+            input.default_markexpr,
+            input.python_files,
+            input.testpaths,
+            input.norecursedirs_patterns,
+            input.doctest_modules,
+            allow_pruning,
+            audit_explicit,
+        )
+    };
+    if allow_pruning && audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
         return Ok(SuiteRunOutcome::PrunedAll {
             total_test_files: audit.total_test_files,
             pruned_by_kleene: audit.pruned_by_kleene,
         });
     }
     let (effective_workers, async_io_concurrency) = compute_io_worker_scaling(cfg, &audit, None);
-    let effective_targets = if audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty()
-    {
-        audit.surviving_test_files
-    } else {
-        targets
-    };
+    let effective_targets =
+        if allow_pruning && audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty() {
+            audit.surviving_test_files
+        } else {
+            targets
+        };
 
     let force_proc_isolation = audit.requires_process_isolation
         || crate::cli_flags::plugin_requires_process_isolation(&cfg.plugins)
@@ -529,6 +596,9 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     drop(_prefetch);
     let resp = resp_res?;
     if !resp["ok"].as_bool().unwrap_or(false) {
+        if let Some(msg) = resp["usage_error"].as_str() {
+            return Err(crate::cli::cli_addopts::pytest_usage_err(msg));
+        }
         bail!("{}: {resp}", input.error_context);
     }
     if !resp["timed_out"].as_bool().unwrap_or(false) {

@@ -24,6 +24,19 @@ pub fn usage_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(CliUsageError(msg.into()))
 }
 
+pub fn format_usage_error(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.starts_with("ERROR:") {
+        trimmed.to_string()
+    } else {
+        format!("ERROR: {trimmed}")
+    }
+}
+
+pub fn pytest_usage_err(msg: &str) -> anyhow::Error {
+    usage_err(format_usage_error(msg))
+}
+
 #[derive(Debug, Clone)]
 pub struct MergedRunArgs {
     pub merged_args: Vec<String>,

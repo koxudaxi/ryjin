@@ -102,6 +102,7 @@ pub struct RunConfig {
     pub log_cli_level: Option<String>,
     pub rootdir: Option<PathBuf>,
     pub extra_cli_args: Vec<String>,
+    pub pyargs: bool,
     pub requires_process_isolation: bool,
     pub affected: Vec<PathBuf>,
     pub affected_from_git: bool,
@@ -187,6 +188,7 @@ impl Default for RunConfig {
             log_cli_level: None,
             rootdir: None,
             extra_cli_args: Vec::new(),
+            pyargs: false,
             requires_process_isolation: false,
             affected: Vec::new(),
             affected_from_git: false,
@@ -1159,6 +1161,7 @@ pub fn print_run_help() {
                --basetemp <DIR>         Root temporary directory for pytest tmp_path\n\
            -c, --config-file <PATH>     Load pytest configuration from PATH\n\
                --import-mode <MODE>     prepend | append | importlib\n\
+               --pyargs                 Interpret positional arguments as Python package/module names\n\
                --disable-warnings       Disable warning summaries and reporting\n\
            -p <PLUGIN>                  Enable or disable (no:<PLUGIN>) pytest plugins\n\
            -o, --override-ini <K=V>     Override pytest ini option\n\
