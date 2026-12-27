@@ -13,10 +13,10 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-dark.svg">
-    <img alt="Benchmarks comparing ryjin and pytest -n auto --cov across pypa/packaging, pallets/click, and fastapi/fastapi" src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-light.svg" width="720">
+    <img alt="Benchmarks comparing ryjin and pytest -n auto --cov across pypa/packaging, pallets/click, fastapi/fastapi, and encode/django-rest-framework" src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-light.svg" width="720">
   </picture>
 </p>
-<p align="center"><i>Measuring parallel test execution with line coverage across <code>packaging</code>, <code>click</code>, and <code>fastapi</code> (<a href="https://ryjin.koxudaxi.dev/comparison/">methodology &amp; benchmarks</a>).</i></p>
+<p align="center"><i>Measuring parallel test execution with line coverage across <code>packaging</code>, <code>click</code>, <code>fastapi</code>, and <code>django-rest-framework</code> (<a href="https://ryjin.koxudaxi.dev/comparison/">methodology &amp; benchmarks</a>).</i></p>
 
 - ⚡️ **Fast parallel execution** with fixture-scope grouping, direct sync and function-scoped `asyncio` calls, and a warm daemon with clean background prewarming
 - 🐍 **Drop-in `pytest` & `unittest` compatibility** — unknown flags, `--pdb`, `-s`, and custom plugins pass straight through, with isolated daemons across parallel `git worktree` checkouts

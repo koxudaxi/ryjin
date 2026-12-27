@@ -43,6 +43,9 @@ class SuiteSpec:
     note: str = ""
     suite_meta_width: float = 131.3
     outcome_label: str = ""
+    extra_deps: tuple[str, ...] = ()
+    check_imports: tuple[str, ...] = ()
+    oracle_args: tuple[str, ...] | None = None
 
 
 SUITES: tuple[SuiteSpec, ...] = (
@@ -55,6 +58,8 @@ SUITES: tuple[SuiteSpec, ...] = (
         filter_args=("--ignore=tests/property",),
         pytest_extra=(),
         install_target=".",
+        extra_deps=("pretend", "tomli-w", "pip"),
+        check_imports=("pretend", "tomli_w"),
         oracle_enabled=True,
         default_axis_max=20,
         axis_step=4,
@@ -85,12 +90,76 @@ SUITES: tuple[SuiteSpec, ...] = (
         filter_args=(),
         pytest_extra=("--dist", "loadgroup"),
         install_target=".[all]",
+        extra_deps=(
+            "a2wsgi>=1.9.0,<=2.0.0",
+            "anyio[trio]>=4.1.0,<5.0.0",
+            "dirty-equals>=0.9.0",
+            "flask>=3.0.0,<4.0.0",
+            "httpx>=0.23.0,<1.0.0",
+            "httpx2>=2.0.0",
+            "inline-snapshot>=0.21.1",
+            "logfire>=5.1.0",
+            "opentelemetry-exporter-otlp-proto-http>=1.44.0",
+            "opentelemetry-instrumentation-fastapi>=0.65b0",
+            "opentelemetry-sdk>=1.44.0",
+            "pwdlib[argon2]>=0.2.1",
+            "pyjwt>=2.9.0",
+            "pytest>=9.0.0,<9.2",
+            "pytest-codspeed>=4.3.0",
+            "pytest-timeout>=2.4.0",
+            "pytest-xdist[psutil]>=3.0.2",
+            "python-slugify>=8.0.4",
+            "pyyaml>=5.3.1,<7.0.0",
+            "sentry-sdk>=2.70.0",
+            "sqlmodel>=0.0.31",
+            "strawberry-graphql>=0.200.0,<1.0.0",
+            "typer>=0.26.1",
+        ),
+        check_imports=(
+            "dirty_equals",
+            "inline_snapshot",
+            "pytest_codspeed",
+            "sqlmodel",
+            "strawberry",
+            "trio",
+        ),
         oracle_enabled=False,
         default_axis_max=16,
         axis_step=4,
         note="xdist --dist loadgroup",
         suite_meta_width=147.5,
         outcome_label="5,258 passed, 21 skipped · xdist --dist loadgroup",
+    ),
+    SuiteSpec(
+        key="drf",
+        slug="encode/django-rest-framework",
+        repo_url="https://github.com/encode/django-rest-framework.git",
+        commit="e95187f0ba209dc9fdd279276797a07be5c8ade2",
+        cov_target="rest_framework",
+        filter_args=("--no-migrations",),
+        pytest_extra=(),
+        install_target=".",
+        extra_deps=(
+            "dj-database-url>=3.1.0",
+            "django>=6.1,<6.2",
+            "django-filter",
+            "django-guardian>=2.4.0,<3.6",
+            "importlib-metadata<11.0",
+            "inflection==0.6.1",
+            "markdown>=3.3.7",
+            "pygments==2.21.*",
+            "pytest-django>=4.5.2,<5",
+            "pyyaml>=5.3.1,<6.1",
+            "requests",
+            "uritemplate",
+        ),
+        check_imports=("pytest_django", "rest_framework"),
+        oracle_args=(),
+        oracle_enabled=True,
+        default_axis_max=8,
+        axis_step=2,
+        suite_meta_width=242.0,
+        outcome_label="1,690 passed, 13 skipped",
     ),
 )
 
@@ -208,8 +277,13 @@ def ensure_suite(spec: SuiteSpec, work_dir: Path) -> tuple[Path, Path]:
         text=True,
         check=False,
     )
-    if head.returncode != 0 or head.stdout.strip() != spec.commit:
-        subprocess.run(["git", "-C", str(repo), "fetch", "origin", spec.commit], check=True)
+    if (
+        head.returncode != 0
+        or head.stdout.strip() != spec.commit
+        or not (repo / "pyproject.toml").is_file()
+    ):
+        if head.returncode != 0 or head.stdout.strip() != spec.commit:
+            subprocess.run(["git", "-C", str(repo), "fetch", "origin", spec.commit], check=True)
         subprocess.run(
             ["git", "-C", str(repo), "checkout", "--detach", spec.commit],
             check=True,
@@ -217,8 +291,9 @@ def ensure_suite(spec: SuiteSpec, work_dir: Path) -> tuple[Path, Path]:
 
     need_venv = not venv_py.is_file()
     if not need_venv:
+        required_imports = ("pytest", "xdist", "pytest_cov", "coverage", *spec.check_imports)
         chk = subprocess.run(
-            [str(venv_py), "-c", "import pytest, xdist, pytest_cov, coverage"],
+            [str(venv_py), "-c", f"import {', '.join(required_imports)}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -228,7 +303,7 @@ def ensure_suite(spec: SuiteSpec, work_dir: Path) -> tuple[Path, Path]:
         uv = shutil.which("uv")
         if not uv:
             raise SystemExit(f"uv is required to provision {venv_py}")
-        subprocess.run([uv, "venv", "--python", "3.14", str(repo / ".venv")], check=True)
+        subprocess.run([uv, "venv", "--clear", "--python", "3.14", str(repo / ".venv")], check=True)
         subprocess.run(
             [
                 uv,
@@ -242,6 +317,7 @@ def ensure_suite(spec: SuiteSpec, work_dir: Path) -> tuple[Path, Path]:
                 "pytest-xdist",
                 "pytest-cov",
                 "coverage",
+                *spec.extra_deps,
             ],
             cwd=repo,
             check=True,
@@ -313,7 +389,7 @@ def measure_suite(
                 str(py_bin),
                 "-n",
                 str(cores),
-                *spec.filter_args,
+                *(spec.filter_args if spec.oracle_args is None else spec.oracle_args),
                 "--ignore-addopts",
                 "tests",
             ],
@@ -594,9 +670,11 @@ def render_svg(data: dict[str, Any], theme_name: str) -> str:
 
     desc_text = desc_parts[0] + " " + "; ".join(desc_parts[1:]) + "."
     footer = f"Apple M6 ({cores} cores, -n auto) · Python {python_ver} · --cov-config=/dev/null · ryjin {ryjin_ver}"
+    svg_h = 90 + len(SUITES) * 166
+    footer_y = svg_h - 11
 
     return "\n".join([
-        '<svg xmlns="http://www.w3.org/2000/svg" width="720" height="588" viewBox="0 0 720 588" role="img" aria-labelledby="title desc">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="720" height="{svg_h}" viewBox="0 0 720 {svg_h}" role="img" aria-labelledby="title desc">',
         f'  <title id="title">ryjin vs pytest -n auto --cov benchmark with execution breakdown ({t["title_suffix"]})</title>',
         f'  <desc id="desc">{desc_text}</desc>',
         "  <defs>",
@@ -630,7 +708,7 @@ def render_svg(data: dict[str, Any], theme_name: str) -> str:
         "",
         *suite_blocks,
         "",
-        f'  <text x="16" y="577" class="footer">{html.escape(footer)}</text>',
+        f'  <text x="16" y="{footer_y}" class="footer">{html.escape(footer)}</text>',
         "</svg>",
         "",
     ])
@@ -647,7 +725,15 @@ def render_comparison_md(data: dict[str, Any]) -> str:
     suites_by_key = {s["key"]: s for s in data["suites"]}
 
     pkg_v = suites_by_key["packaging"]["versions"]
-    fa_v = suites_by_key["fastapi"]["versions"]
+    pytest_groups: dict[str, list[str]] = {}
+    for spec in SUITES:
+        pv = suites_by_key[spec.key]["versions"]["pytest"]
+        pytest_groups.setdefault(pv, []).append(f"`{spec.key}`")
+    pytest_detail = "; ".join(
+        f"`pytest {pv}` on "
+        + (names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}")
+        for pv, names in pytest_groups.items()
+    )
 
     cov_rows: list[str] = []
     oh_rows: list[str] = []
@@ -690,6 +776,14 @@ def render_comparison_md(data: dict[str, Any]) -> str:
     fa_ps = float(fa_cov["pytest_sysmon"])
     fa_pc = float(fa_cov["pytest_ctrace"])
     fa_share = (fa_pure / fa_rw) * 100.0
+    drf_cov = suites_by_key["drf"]["cov"]
+    drf_pure = float(drf_cov["pure_floor"])
+    drf_rw = float(drf_cov["ryjin_warm"])
+    drf_ps = float(drf_cov["pytest_sysmon"])
+    drf_pc = float(drf_cov["pytest_ctrace"])
+    drf_oh_rw = max(0.01, drf_rw - drf_pure)
+    drf_oh_ps = drf_ps - drf_pure
+    drf_oh_pc = drf_pc - drf_pure
     oh_low = math.floor(min(overhead_shares))
     oh_high = math.ceil(max(overhead_shares))
 
@@ -707,8 +801,7 @@ def render_comparison_md(data: dict[str, Any]) -> str:
         f"- **Python**: CPython `{python_ver}` (`{plat}`)",
         f"- **`ryjin`**: `{ryjin_ver}` (`target/dist/ryjin`)",
         f"- **Upstream tooling**: `pytest-xdist {pkg_v['xdist']}`, `pytest-cov {pkg_v['pytest_cov']}`, "
-        f"`coverage {pkg_v['coverage']}` (`pytest {pkg_v['pytest']}` on",
-        f"  `packaging` and `click`; `pytest {fa_v['pytest']}` on `fastapi`)",
+        f"`coverage {pkg_v['coverage']}` ({pytest_detail})",
         "- **Coverage mode**: Line-only coverage (`--cov-config=/dev/null` passed to both `ryjin` and `pytest-cov`)",
         "- **Filesystem warmup**: One untimed pass per tool runs before timing so OS page caches and bytecode are warm",
         f"- **Cold runs**: `.ryjin_cache`, `.pytest_cache`, and `.coverage` are deleted before every cold run; "
@@ -723,12 +816,13 @@ def render_comparison_md(data: dict[str, Any]) -> str:
         f"| `pypa/packaging` | `{SUITES[0].commit}` | `--ignore=tests/property` | `64,243 passed, 0 failed, 1 skipped` (`DIFFS = 0`) |",
         f"| `pallets/click` | `{SUITES[1].commit}` | `-m \"not stress\"` | `2,698 passed, 0 failed, 27 skipped` (`DIFFS = 0`) |",
         f"| `fastapi/fastapi` | `{SUITES[2].commit}` | `pytest-xdist` uses `--dist loadgroup` | `5,258 passed, 0 failed, 21 skipped` (`DIFFS = 0`) |",
+        f"| `encode/django-rest-framework` | `{SUITES[3].commit}` | `--no-migrations` | `1,690 passed, 0 failed, 13 skipped` (`DIFFS = 0`) |",
         "",
         "> Note on `fastapi/fastapi`: `pytest-xdist` required `--dist loadgroup` to avoid a parallel file",
         "> race in `tests/test_tutorial/test_static_files/test_tutorial001.py` (`static/sample.txt`) when",
         "> `addopts` was cleared.",
         "",
-        "## Three-suite results (`-n auto --cov`)",
+        "## Four-suite results (`-n auto --cov`)",
         "",
         "On Python 3.14+, `coverage.py` defaults to `COVERAGE_CORE=sysmon` (`sys.monitoring`). The",
         "`COVERAGE_CORE=ctrace` column is shown explicitly for comparison against the legacy C tracer.",
@@ -739,7 +833,7 @@ def render_comparison_md(data: dict[str, Any]) -> str:
         '<p align="center">',
         '  <picture>',
         '    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-dark.svg">',
-        '    <img alt="Benchmark comparing ryjin and pytest -n auto --cov across packaging, click, and fastapi" src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-light.svg" width="720">',
+        '    <img alt="Benchmark comparing ryjin and pytest -n auto --cov across packaging, click, fastapi, and django-rest-framework" src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/benchmark-light.svg" width="720">',
         '  </picture>',
         '</p>',
         "",
@@ -764,12 +858,15 @@ def render_comparison_md(data: dict[str, Any]) -> str:
         f"**{fa_share:.1f}%** of `ryjin`'s warm `--cov` runtime (`{fa_rw:.2f}s`) — FastAPI, Pydantic V2, Starlette ASGI, and",
         "Trio test work dominates, while `ryjin` cuts the remaining runner and coverage overhead from",
         f"`{fa_ps - fa_pure:.2f}s` (`sysmon`) / `{fa_pc - fa_pure:.2f}s` (`ctrace`) down to **`{fa_rw - fa_pure:.2f}s`** (**{fmt_mult(fa_ps - fa_pure, fa_rw - fa_pure)}** / **{fmt_mult(fa_pc - fa_pure, fa_rw - fa_pure)}** smaller).",
+        f"On `encode/django-rest-framework`, the `{drf_pure:.2f}s` pure-execution floor leaves **`{drf_oh_rw:.2f}s`** of",
+        f"warm runner and coverage overhead vs. `{drf_oh_ps:.2f}s` (`sysmon`) / `{drf_oh_pc:.2f}s` (`ctrace`)",
+        f"(**{fmt_mult(drf_oh_ps, drf_oh_rw)}** / **{fmt_mult(drf_oh_pc, drf_oh_rw)}** smaller).",
         "",
         f"| Suite | Pure test & fixture execution ({cores}-worker floor) | `ryjin --cov` (warm) overhead | `ryjin --cov` (cold) overhead | `pytest --cov` (`sysmon`) overhead | `pytest --cov` (`ctrace`) overhead | Warm overhead reduction (vs `sysmon` / `ctrace`) |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         *oh_rows,
         "",
-        "## Three-suite results without coverage (`-n auto`)",
+        "## Four-suite results without coverage (`-n auto`)",
         "",
         f"{rounds_label.capitalize()} wall-clock time measured on the same Apple M6 machine (`-n auto` = {cores} workers,",
         f"CPython `{python_ver}`, `-o addopts=`, no `--cov` flag). On `pallets/click`, `pytest` prints",
@@ -778,6 +875,37 @@ def render_comparison_md(data: dict[str, Any]) -> str:
         "| Suite | `ryjin` (cold) | `pytest -n auto` | Cold speedup | `ryjin` (warm) | Warm speedup |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
         *nocov_rows,
+        "",
+        "## Async I/O & enterprise database / ORM suites",
+        "",
+        "Verified on the same Apple M6 machine (`CPython 3.14.10`) using `scripts/diff_oracle.py` (`-n 4`,",
+        "`DIFFS = 0` across cold and warm runs) to validate real-world async networking, ASGI servers,",
+        "process-isolated DB fixtures, DDL column/schema migrations, and ORM transactions.",
+        "",
+        "| Suite | Commit | Workload | Tests | `pytest` (serial oracle) | `ryjin` cold (`-n 4`) | `ryjin` warm (`-n 4`) | Parity |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+        "| `agronholm/anyio` | `ba743cf` | AsyncIO / Trio networking, signals, TLS, subprocesses | 4,991 | 75.42s | 19.77s | **19.44s** | `DIFFS = 0` |",
+        "| `Kludex/starlette` | `a82d635` | ASGI streaming, WebSockets, forms, middleware | 1,449 | 5.50s | 2.55s | **1.90s** | `DIFFS = 0` |",
+        "| `encode/httpx` | `e347fb5` | HTTP/1.1 & HTTP/2 client, fixed-port Uvicorn session server | 1,418 | 3.17s | 2.54s | **1.78s** | `DIFFS = 0` |",
+        "| `Kludex/uvicorn` | `2a9369d` | ASGI server, TLS, reloads, conditional coverage (`100.0%`) | 1,461 | 24.51s | 28.02s | 27.91s | `DIFFS = 0` |",
+        "| `omnilib/aiosqlite` | `9b127ce` | `unittest.IsolatedAsyncioTestCase` SQLite (`--pyargs` & file) | 30 | 0.43s | 0.69s | 0.53s | `DIFFS = 0` |",
+        "| `tortoise/tortoise-orm` | `222aefa` | Async ORM joins, transactions, migrations (`aiosqlite`) | 2,553 | 7.67s | 3.22s | **2.05s** | `DIFFS = 0` |",
+        "| `sqlalchemy/alembic` | `a7db0e4` | Schema/column DDL migrations, `ALTER TABLE`, autogenerate | 2,219 | 6.13s | 3.31s | **2.61s** | `DIFFS = 0` |",
+        "| `encode/django-rest-framework` | `e95187f` | Django 6.1 ORM, `pytest-django` DB isolation, DRF `--cov` | 1,703 | 2.47s | 1.76s | **1.34s** | `DIFFS = 0` |",
+        "| `fastapi/sqlmodel` | `ce0f15b` | SQLAlchemy + Pydantic ORM columns, FastAPI CRUD `--cov` | 339 | 3.00s | 2.16s | **1.61s** | `DIFFS = 0` |",
+        "",
+        "Notes:",
+        "- On `encode/httpx`, `ryjin --cold -n auto` finishes in `3.52s` (`--cov=httpx` in `3.62s`) by pinning",
+        "  the fixed-port `uvicorn.config.Config` session server to Worker 0, whereas `pytest -n auto` hangs",
+        "  indefinitely on port collision.",
+        "- On `Kludex/uvicorn`, `ryjin --cold -n auto --cov=uvicorn` passes with native",
+        "  `coverage_conditional_plugin` support at `100.0%` coverage (`3,820/3,820` statements, exit `0`)",
+        "  in `18.13s`; `test_lame_duck` accounts for the long single-test tail at `-n 4`.",
+        "- On `encode/django-rest-framework` (`8,487` covered lines) and `fastapi/sqlmodel` (`1,856` covered",
+        "  lines), `diff_oracle.py -n 4 --cov` matches `coverage.py` line-for-line, including PEP 649",
+        "  deferred `__annotate__` handling on Python 3.14+.",
+        "- On `fastapi/sqlmodel`, full-repo `ryjin --cold -n 1` preserves pytest's alphabetical collection",
+        "  order (`docs_src/` before `tests/`) and passes all `357` tests.",
         "",
         "## Runner feature & compatibility matrix",
         "",
@@ -828,6 +956,14 @@ def render_comparison_md(data: dict[str, Any]) -> str:
         "COVERAGE_CORE=sysmon pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests",
         "COVERAGE_CORE=ctrace pytest -n auto --dist loadgroup --cov=fastapi --cov-config=/dev/null -o addopts= -q tests",
         "",
+        "# encode/django-rest-framework (with coverage)",
+        f"python3 scripts/diff_oracle.py --ryjin target/dist/ryjin --repo /path/to/django-rest-framework -n {cores} --no-migrations --ignore-addopts tests",
+        "ryjin --cold -n auto --cov=rest_framework --cov-config=/dev/null --no-migrations -o addopts= --no-progress tests",
+        "ryjin --warm -n auto --cov=rest_framework --cov-config=/dev/null --no-migrations -o addopts= --no-progress tests  # priming run (untimed)",
+        "ryjin --warm -n auto --cov=rest_framework --cov-config=/dev/null --no-migrations -o addopts= --no-progress tests  # warm timed run",
+        "COVERAGE_CORE=sysmon pytest -n auto --cov=rest_framework --cov-config=/dev/null --no-migrations -o addopts= -q tests",
+        "COVERAGE_CORE=ctrace pytest -n auto --cov=rest_framework --cov-config=/dev/null --no-migrations -o addopts= -q tests",
+        "",
         "# Without coverage (-n auto)",
         "# pypa/packaging",
         "ryjin --cold -n auto --ignore=tests/property -o addopts= --no-progress tests",
@@ -846,6 +982,12 @@ def render_comparison_md(data: dict[str, Any]) -> str:
         "RYJIN_BENCH_METRICS=1 ryjin --warm -n auto -o addopts= --no-progress tests  # priming run (untimed)",
         "RYJIN_BENCH_METRICS=1 ryjin --warm -n auto -o addopts= --no-progress tests  # warm timed run",
         "pytest -n auto --dist loadgroup -o addopts= -q tests",
+        "",
+        "# encode/django-rest-framework",
+        "ryjin --cold -n auto --no-migrations -o addopts= --no-progress tests",
+        "RYJIN_BENCH_METRICS=1 ryjin --warm -n auto --no-migrations -o addopts= --no-progress tests  # priming run (untimed)",
+        "RYJIN_BENCH_METRICS=1 ryjin --warm -n auto --no-migrations -o addopts= --no-progress tests  # warm timed run",
+        "pytest -n auto --no-migrations -o addopts= -q tests",
         "```",
         "",
     ])

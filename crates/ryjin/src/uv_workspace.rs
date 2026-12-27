@@ -504,6 +504,9 @@ fn merge_member_response(member_rel: &str, part: &Value, agg: &mut Value) {
     if col_err {
         agg["collection_error"] = json!(true);
     }
+    if part["runtestloop_handled"].as_bool().unwrap_or(false) {
+        agg["runtestloop_handled"] = json!(true);
+    }
 
     for key in ["report_header_lines", "terminal_summary_lines"] {
         if let Some(arr) = part[key].as_array()
@@ -1140,8 +1143,14 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             backends_seen.insert(b.to_string());
         }
         let m_failed = part["failed"].as_u64().unwrap_or(0) as usize;
+        let m_skipped_loop = part["runtestloop_handled"].as_bool().unwrap_or(false)
+            && part["executed"].as_u64().unwrap_or(0) == 0;
         accum_failed += m_failed;
-        if item.can_record_member_green && m_failed == 0 && !item.pending_green.is_empty() {
+        if item.can_record_member_green
+            && m_failed == 0
+            && !m_skipped_loop
+            && !item.pending_green.is_empty()
+        {
             pending_green.push((m.root.clone(), item.scope_key, item.pending_green));
         }
         merge_member_response(&m.rel_path, &part, &mut agg);

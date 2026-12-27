@@ -44,8 +44,19 @@ fn stmt_body_span(stmts: &[Stmt], line_idx: &LineIndex) -> Option<(u32, u32)> {
     Some((s, e.max(s)))
 }
 
+fn is_irrefutable_pattern(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::MatchAs(p) => match &p.pattern {
+            None => true,
+            Some(inner) => is_irrefutable_pattern(inner),
+        },
+        Pattern::MatchOr(p) => p.patterns.iter().any(is_irrefutable_pattern),
+        _ => false,
+    }
+}
+
 fn is_irrefutable_match_case(case: &heki_ast::raw_ast::MatchCase) -> bool {
-    case.guard.is_none() && matches!(&case.pattern, Pattern::MatchAs(p) if p.pattern.is_none())
+    case.guard.is_none() && is_irrefutable_pattern(&case.pattern)
 }
 
 struct BranchCtx<'a> {
@@ -423,40 +434,57 @@ impl BranchCtx<'_> {
                         continue;
                     }
                     let skip_match_br = self.no_branch(start_line, hdr_end);
-                    let mut targets = Vec::new();
-                    let mut has_wildcard = false;
-                    for case in &m.cases {
+                    for (ci, case) in m.cases.iter().enumerate() {
                         let cs = self.line_idx.line(case.range().start().to_u32());
                         let ce = self.line_idx.line(case.range().end().to_u32());
-                        if self.excluded(cs, self.hdr_end(case.body.first(), cs, ce)) {
+                        let ch = self.hdr_end(case.body.first(), cs, ce);
+                        if self.excluded(cs, ch) {
                             continue;
                         }
-                        if is_irrefutable_match_case(case) {
-                            has_wildcard = true;
-                        }
-                        if let Some((bs, be)) = stmt_body_span(&case.body, self.line_idx) {
-                            targets.push(BranchTarget::InRange {
+                        if !skip_match_br
+                            && !self.no_branch(cs, ch)
+                            && !is_irrefutable_match_case(case)
+                            && let Some((bs, be)) = stmt_body_span(&case.body, self.line_idx)
+                        {
+                            let mut targets = vec![BranchTarget::InRange {
                                 start_line: bs,
                                 end_line: be,
                                 expected_line: bs as i32,
-                            });
+                            }];
+                            if let Some(next_case) = m.cases.get(ci + 1) {
+                                let ncs = self.line_idx.line(next_case.range().start().to_u32());
+                                let nce = self.line_idx.line(next_case.range().end().to_u32());
+                                let nch = self.hdr_end(next_case.body.first(), ncs, nce);
+                                if !self.excluded(ncs, nch) {
+                                    let end = if is_irrefutable_match_case(next_case) {
+                                        stmt_body_span(&next_case.body, self.line_idx)
+                                            .map_or(nce, |(_, nbe)| nbe.max(nch))
+                                    } else {
+                                        nch.max(ncs)
+                                    };
+                                    targets.push(BranchTarget::InRange {
+                                        start_line: ncs,
+                                        end_line: end,
+                                        expected_line: ncs as i32,
+                                    });
+                                }
+                            } else {
+                                targets.push(BranchTarget::OutsideRange {
+                                    excl_start: bs,
+                                    excl_end: be,
+                                    expected_line: next_expected,
+                                });
+                            }
+                            if targets.len() >= 2 {
+                                self.out.push(DecisionPoint {
+                                    decision_line: cs,
+                                    from_start: cs,
+                                    from_end: ch,
+                                    targets,
+                                });
+                            }
                         }
                         self.collect(&case.body, next_expected);
-                    }
-                    if !skip_match_br && !has_wildcard && !targets.is_empty() {
-                        targets.push(BranchTarget::OutsideRange {
-                            excl_start: start_line,
-                            excl_end: end_line,
-                            expected_line: next_expected,
-                        });
-                    }
-                    if !skip_match_br && targets.len() >= 2 {
-                        self.out.push(DecisionPoint {
-                            decision_line: start_line,
-                            from_start: start_line,
-                            from_end: end_line,
-                            targets,
-                        });
                     }
                 }
                 _ => {}
@@ -553,12 +581,21 @@ pub fn evaluate_file_branches_with_dead_lines_and_partial(
                         BranchTarget::OutsideRange {
                             excl_start,
                             excl_end,
-                            ..
+                            expected_line,
                         } => {
                             let inside_header =
                                 to >= pt.from_start as i32 && to <= pt.from_end as i32;
                             !inside_header
-                                && (to < 0 || to < excl_start as i32 || to > excl_end as i32)
+                                && if expected_line < 0 {
+                                    if to < 0 {
+                                        to == expected_line
+                                            || (pt.from_start > 1 && (-to) < pt.from_start as i32)
+                                    } else {
+                                        to < excl_start as i32 || to > excl_end as i32
+                                    }
+                                } else {
+                                    to > 0 && (to < excl_start as i32 || to > excl_end as i32)
+                                }
                         }
                     }
             });

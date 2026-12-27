@@ -316,7 +316,19 @@ fn try_remap_capsule(
                     .as_ref()?;
                 let mut out = BTreeSet::new();
                 for &[a, b] in arcs {
-                    out.insert([rmap.map_arc_endpoint(a)?, rmap.map_arc_endpoint(b)?]);
+                    let is_module_exit = b == -1
+                        && a > 0
+                        && old_m.top_level_lines.binary_search(&(a as u32)).is_ok()
+                        && !old_m
+                            .symbols
+                            .values()
+                            .any(|s| s.first_lineno == 1 && (a as u32) <= s.end_lineno);
+                    let nb = if is_module_exit {
+                        -1
+                    } else {
+                        rmap.map_arc_endpoint(b)?
+                    };
+                    out.insert([rmap.map_arc_endpoint(a)?, nb]);
                 }
                 new_arcs.insert(mrel.clone(), out.into_iter().collect());
             }

@@ -94,6 +94,9 @@ _STARTUP_WARNING_FILTERS = list(warnings.filters)
 _SELF_DIR_REAL = os.path.realpath(os.path.dirname(os.path.realpath(__file__)))
 _BOOT_SITECUSTOMIZE_FILE = getattr(sys.modules.get("sitecustomize"), "__file__", None)
 _BOOT_USERCUSTOMIZE_FILE = getattr(sys.modules.get("usercustomize"), "__file__", None)
+_SAFE_INTERNAL_THREAD_NAMES = frozenset({"ryjin-sz-ctrl"})
+_UMASK_LOCK = threading.Lock()
+_LAST_KNOWN_UMASK: int | None = None
 _DEFAULT_STDIN_ENC = getattr(sys.__stdin__, "encoding", None) or "utf-8"
 _DEFAULT_STDIN_ERR = getattr(sys.__stdin__, "errors", None) or "surrogateescape"
 _DEFAULT_STDOUT_ENC = getattr(sys.__stdout__, "encoding", None) or "utf-8"
@@ -180,6 +183,97 @@ def _external_dirs_shadow_loaded(ext_dirs: list[str], loaded_mods: frozenset[str
             else:
                 continue
             if stem in loaded_mods:
+                return True
+    return False
+
+
+def _only_internal_threads() -> bool:
+    cur = threading.current_thread()
+    py_threads = threading.enumerate()
+    for th in py_threads:
+        if th is cur:
+            continue
+        if th.name not in _SAFE_INTERNAL_THREAD_NAMES:
+            return False
+    return _process_threads_count() <= len(py_threads)
+
+
+def _read_current_umask() -> int | None:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Umask:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1], 8)
+                    break
+    except OSError:
+        pass
+    # Non-Linux POSIX lacks a read-only umask query; only probe when no user threads can race.
+    if not _only_internal_threads():
+        return None
+    global _LAST_KNOWN_UMASK
+    with _UMASK_LOCK:
+        probe = 0o022 if _LAST_KNOWN_UMASK is None else _LAST_KNOWN_UMASK
+        cur = os.umask(probe)
+        if cur != probe:
+            os.umask(cur)
+        _LAST_KNOWN_UMASK = cur
+        return cur
+
+
+def _code_needs_direct_spawn(code_str: str, *, need_fresh_hash_seed: bool) -> bool:
+    check_ppid = "getppid" in code_str
+    check_hash = need_fresh_hash_seed and ("hash" in code_str)
+    if not check_ppid and not check_hash:
+        return False
+    import ast as _ast
+
+    try:
+        tree = _ast.parse(code_str)
+    except SyntaxError:
+        return False
+    for node in _ast.walk(tree):
+        if check_ppid:
+            if isinstance(node, _ast.Name) and node.id == "getppid":
+                return True
+            if isinstance(node, _ast.Attribute) and node.attr == "getppid":
+                return True
+            if isinstance(node, _ast.ImportFrom) and any(
+                alias.name == "getppid" for alias in node.names
+            ):
+                return True
+            if (
+                isinstance(node, _ast.Call)
+                and isinstance(node.func, _ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], _ast.Constant)
+                and node.args[1].value == "getppid"
+            ):
+                return True
+        if check_hash:
+            if isinstance(node, _ast.Name) and node.id == "hash":
+                return True
+            if (
+                isinstance(node, _ast.Attribute)
+                and node.attr == "hash"
+                and isinstance(node.value, _ast.Name)
+                and node.value.id in ("builtins", "__builtins__")
+            ):
+                return True
+            if isinstance(node, _ast.ImportFrom) and any(
+                alias.name == "hash" for alias in node.names
+            ):
+                return True
+            if (
+                isinstance(node, _ast.Call)
+                and isinstance(node.func, _ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], _ast.Constant)
+                and node.args[1].value == "hash"
+            ):
                 return True
     return False
 
@@ -310,6 +404,29 @@ def _has_open_inet_sockets() -> bool:
     return False
 
 
+_UNSAFE_PREWARM_REQUIRES = frozenset({"typeguard", "beartype", "pytest", "coverage"})
+
+
+def _dist_requires_unsafe_instrumentation(dist_name: str) -> bool:
+    """Skip speculative pre-imports of packages depending on runtime instrumentation libraries."""
+    try:
+        import importlib.metadata as _ilm
+
+        reqs = _ilm.requires(dist_name) or ()
+    except Exception:
+        return False
+    for req in reqs:
+        head, _, marker = req.partition(";")
+        if marker and "extra" in marker:
+            continue
+        dep = head.strip()
+        for sep in ("[", "<", ">", "=", "!", "~", " "):
+            dep = dep.split(sep, 1)[0].strip()
+        if dep.lower().replace("-", "_") in _UNSAFE_PREWARM_REQUIRES:
+            return True
+    return False
+
+
 def _discover_third_party_deps(root: Path) -> list[str]:
     pp = root / "pyproject.toml"
     if not pp.is_file():
@@ -327,7 +444,13 @@ def _discover_third_party_deps(root: Path) -> list[str]:
         for sep in ("[", "<", ">", "=", "!", "~", " "):
             head = head.split(sep, 1)[0].strip()
         norm = head.replace("-", "_")
-        if norm and norm.isidentifier() and norm not in _EXCLUDED_MODULE_PREFIXES:
+        if (
+            norm
+            and norm.isidentifier()
+            and norm not in _EXCLUDED_MODULE_PREFIXES
+            and norm.lower() not in _UNSAFE_PREWARM_REQUIRES
+            and not _dist_requires_unsafe_instrumentation(head)
+        ):
             mods.append(norm)
     seen: set[str] = set()
     out: list[str] = []
@@ -493,25 +616,25 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     rel_cache: dict[str, str] = {}
     off_cache: dict[int, dict[int, int]] = {}
     trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]] = {}
+    ml_cache: dict[str, dict[int, int]] = {}
     code_refs: list[Any] = []
     self_file = os.path.realpath(__file__)
 
     import dis as _dis
 
-    _for_ops = frozenset(_dis.opmap[n] for n in ("FOR_ITER", "SEND") if n in _dis.opmap)
     _jmp_ops = frozenset(
         _dis.opmap[n]
         for n in ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
         if n in _dis.opmap
     )
-    _plumb_ops = frozenset(
-        _dis.opmap[n]
-        for n in ("NOP", "NOT_TAKEN", "END_FOR", "POP_ITER", "END_ASYNC_FOR")
-        if n in _dis.opmap
-    )
     _ret_ops = frozenset(
         _dis.opmap[n]
         for n in ("RETURN_VALUE", "RETURN_CONST", "RETURN_GENERATOR")
+        if n in _dis.opmap
+    )
+    _raise_ops = frozenset(
+        _dis.opmap[n]
+        for n in ("RAISE_VARARGS", "RERAISE")
         if n in _dis.opmap
     )
     _j_ops = frozenset(_dis.hasjrel) | frozenset(_dis.hasjabs)
@@ -537,28 +660,125 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         code_refs.append(co)
         return im
 
+    def _get_ml(fn: str) -> dict[int, int]:
+        ml = ml_cache.get(fn)
+        if ml is not None:
+            return ml
+        ml = {}
+        if fn and not fn.startswith("<"):
+            try:
+                import ast as _ast
+
+                with open(fn, "rb") as _fh:
+                    raw = _fh.read()
+                tree = _ast.parse(raw, filename=fn)
+                lraw = raw.splitlines()
+                nl = len(lraw)
+
+                def _mr(s: int, e: int) -> None:
+                    if e > s:
+                        for ln in range(s, e + 1):
+                            ml[ln] = s
+
+                def _fsl(st: Any) -> int:
+                    ds = getattr(st, "decorator_list", None)
+                    return min(st.lineno, ds[0].lineno) if ds else st.lineno
+
+                def _he(s: int, ee: int, body: list[Any], lim: int | None = None) -> int:
+                    lm = (_fsl(body[0]) - 1) if body else (lim if lim is not None else ee)
+                    h = ee
+                    for ln in range(ee + 1, min(lm, nl) + 1):
+                        t = lraw[ln - 1].strip()
+                        if t and not t.startswith(b"#"):
+                            h = ln
+                    return max(s, h)
+
+                def _fkb(lno: int, kw: bytes, mlno: int) -> int:
+                    ln = lno
+                    while ln > mlno:
+                        t = lraw[ln - 1].lstrip()
+                        if t.startswith(kw) and (len(t) == len(kw) or t[len(kw) : len(kw) + 1] in (b" ", b"\t", b"(", b":")):
+                            return ln
+                        ln -= 1
+                    return lno
+
+                def _vis(stmts: list[Any]) -> None:
+                    for st in stmts:
+                        s = getattr(st, "lineno", None)
+                        e = getattr(st, "end_lineno", None)
+                        if s is None or e is None:
+                            continue
+                        if isinstance(st, _ast.If):
+                            _mr(s, _he(s, st.test.end_lineno or s, st.body))
+                            _vis(st.body)
+                            _vis(st.orelse)
+                        elif isinstance(st, (_ast.For, _ast.AsyncFor)):
+                            _mr(s, _he(s, max(st.target.end_lineno or s, st.iter.end_lineno or s), st.body))
+                            _vis(st.body)
+                            _vis(st.orelse)
+                        elif isinstance(st, _ast.While):
+                            _mr(s, _he(s, st.test.end_lineno or s, st.body))
+                            _vis(st.body)
+                            _vis(st.orelse)
+                        elif isinstance(st, (_ast.With, _ast.AsyncWith)):
+                            le = s
+                            for it in st.items:
+                                le = max(
+                                    le,
+                                    it.context_expr.end_lineno or s,
+                                    (it.optional_vars.end_lineno or s) if it.optional_vars else s,
+                                )
+                            _mr(s, _he(s, le, st.body))
+                            _vis(st.body)
+                        elif isinstance(st, _ast.Match):
+                            se = st.subject.end_lineno or s
+                            fc = (_fkb(st.cases[0].pattern.lineno, b"case", se) - 1) if st.cases else se
+                            _mr(s, _he(s, se, [], fc))
+                            pe = se
+                            for cs in st.cases:
+                                cl = _fkb(cs.pattern.lineno, b"case", pe)
+                                ce = max(cs.pattern.end_lineno or cl, (cs.guard.end_lineno or cl) if cs.guard else cl)
+                                _mr(cl, _he(cl, ce, cs.body))
+                                _vis(cs.body)
+                                if cs.body:
+                                    pe = cs.body[-1].end_lineno or ce
+                        elif isinstance(st, (_ast.Try, _ast.TryStar)):
+                            _vis(st.body)
+                            for h in st.handlers:
+                                _mr(h.lineno, _he(h.lineno, (h.type.end_lineno or h.lineno) if h.type else h.lineno, h.body))
+                                _vis(h.body)
+                            _vis(st.orelse)
+                            _vis(st.finalbody)
+                        elif isinstance(st, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                            for dc in st.decorator_list:
+                                _mr(dc.lineno, dc.end_lineno or dc.lineno)
+                            if st.body:
+                                _mr(s, _he(s, s, st.body))
+                            _vis(st.body)
+                        else:
+                            _mr(s, e)
+
+                _vis(tree.body)
+            except Exception:
+                ml = {}
+        ml_cache[fn] = ml
+        return ml
+
     def _resolve_arc(co: Any, src_off: int, dst_off: int) -> tuple[int, int] | None:
         omap = _o2l(co)
-        fl = omap.get(src_off)
-        tl = omap.get(dst_off)
-        if fl is None or tl is None:
+        raw_fl = omap.get(src_off)
+        if raw_fl is None:
             return None
+        ml = _get_ml(co.co_filename)
+        fl = ml.get(raw_fl, raw_fl)
+        raw_tl = omap.get(dst_off)
+        tl = ml.get(raw_tl, raw_tl) if raw_tl is not None else None
         im = _inst_map(co)
-        src_info = im.get(src_off)
         dst_info = im.get(dst_off)
         if dst_info is None:
-            return (fl, tl)
-        walk = False
-        if tl == fl:
-            if (
-                (src_info is not None and (src_info[0] in _for_ops or src_info[1] == dst_off))
-                or dst_info[0] in _jmp_ops
-                or dst_info[0] in _plumb_ops
-            ):
-                walk = True
-        elif dst_info[0] in _jmp_ops:
-            walk = True
-        if walk:
+            return (fl, tl) if (tl is not None and tl != fl) else None
+        if tl is None or tl == fl:
+            tl = None
             cur: int | None = dst_off
             seen: set[int] = set()
             while cur is not None and cur not in seen:
@@ -566,10 +786,12 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 info = im.get(cur)
                 if info is None:
                     break
-                l2 = omap.get(cur)
-                if l2 is not None and l2 != fl:
-                    tl = l2
-                    break
+                raw_l2 = omap.get(cur)
+                if raw_l2 is not None:
+                    l2 = ml.get(raw_l2, raw_l2)
+                    if l2 != fl:
+                        tl = l2
+                        break
                 op, jt, nxt = info
                 if op in _jmp_ops and jt is not None:
                     cur = jt
@@ -577,9 +799,11 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 if op in _ret_ops:
                     tl = -(co.co_firstlineno or 1)
                     break
-                if jt is not None:
+                if op in _raise_ops or jt is not None:
                     break
                 cur = nxt
+        if tl is None or tl == fl:
+            return None
         return (fl, tl)
 
     def _remap(real: str) -> str:
@@ -662,6 +886,25 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                     )
                     first_br: dict[tuple[int, int], int] = {}
 
+                    def _on_ret(code: Any, off: int, _retval: Any) -> Any:
+                        if code.co_name == "__annotate__":
+                            return disable
+                        rel = _to_rel(code.co_filename)
+                        if not rel:
+                            return disable
+                        om = off_cache.get(id(code))
+                        if om is not None:
+                            fl = om.get(off)
+                        else:
+                            fl = None
+                            for s, e, ln in code.co_lines():
+                                if s <= off < e:
+                                    fl = ln
+                                    break
+                        if fl is not None:
+                            branches.setdefault(rel, set()).add((fl, -(code.co_firstlineno or 1)))
+                        return disable
+
                     def _on_br(code: Any, src_off: int, dst_off: int) -> Any:
                         if code.co_name == "__annotate__":
                             return disable
@@ -682,6 +925,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                             return disable
                         return None
 
+                    mon.register_callback(tool_id, mon.events.PY_RETURN, _on_ret)
+                    mask |= mon.events.PY_RETURN
                     if has_split:
                         mon.register_callback(tool_id, mon.events.BRANCH_LEFT, _on_br)
                         mon.register_callback(tool_id, mon.events.BRANCH_RIGHT, _on_br)
@@ -818,6 +1063,9 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
         cwd = req.get("cwd")
         if cwd:
             os.chdir(str(cwd))
+        umask_val = req.get("umask")
+        if isinstance(umask_val, int) and umask_val >= 0:
+            os.umask(umask_val)
         rlim = req.get("rlimit_nofile")
         if isinstance(rlim, (list, tuple)) and len(rlim) == 2:
             try:
@@ -944,6 +1192,9 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             sys.argv = ["-c", *extra_args]
         else:
             sys.argv = [target, *extra_args]
+        orig_argv = req.get("orig_argv")
+        if isinstance(orig_argv, list) and hasattr(sys, "orig_argv"):
+            sys.orig_argv[:] = [str(a) for a in orig_argv]
 
         if not isolated and not ignore_env:
             import importlib.machinery as _machinery
@@ -1180,6 +1431,18 @@ def _server_main(
     pending_children: dict[int, socket.socket] = {}
     running = True
 
+    def _on_term_signal(_signum: int, _frame: Any) -> None:
+        nonlocal running
+        running = False
+
+    for _sig_name in ("SIGTERM", "SIGHUP"):
+        _sig = getattr(signal, _sig_name, None)
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _on_term_signal)
+            except (OSError, ValueError):
+                pass
+
     def _reap_all() -> None:
         while True:
             try:
@@ -1216,6 +1479,8 @@ def _server_main(
                         os.read(wake_r, 4096)
                     except OSError:
                         pass
+                    if not running:
+                        break
                     _reap_all()
                 elif kind == "accept":
                     try:
@@ -1325,6 +1590,82 @@ class _ForkServerProc:
                 pass
 
 
+_ACTIVE_SZ_MANAGERS: set[SubprocZygoteManager] = set()
+_SZ_SIG_INSTALLED = False
+_SZ_PREV_HANDLERS: dict[int, Any] = {}
+_SZ_IN_SIGNAL = False
+
+
+def _sz_reset_after_fork() -> None:
+    global _SZ_SIG_INSTALLED, _SZ_IN_SIGNAL
+    _ACTIVE_SZ_MANAGERS.clear()
+    _SZ_PREV_HANDLERS.clear()
+    _SZ_SIG_INSTALLED = False
+    _SZ_IN_SIGNAL = False
+
+
+if hasattr(os, "register_at_fork"):
+    try:
+        os.register_at_fork(after_in_child=_sz_reset_after_fork)
+    except Exception:
+        pass
+
+
+def _close_all_sz_managers_atexit() -> None:
+    my_pid = os.getpid()
+    for mgr in list(_ACTIVE_SZ_MANAGERS):
+        if mgr._owner_pid == my_pid:
+            try:
+                mgr.close()
+            except Exception:
+                pass
+
+
+atexit.register(_close_all_sz_managers_atexit)
+
+
+def _sz_signal_cleanup(signum: int, frame: Any) -> None:
+    global _SZ_IN_SIGNAL
+    if _SZ_IN_SIGNAL:
+        return
+    _SZ_IN_SIGNAL = True
+    my_pid = os.getpid()
+    for mgr in list(_ACTIVE_SZ_MANAGERS):
+        if mgr._owner_pid == my_pid:
+            try:
+                mgr.close_for_signal()
+            except Exception:
+                pass
+    prev = _SZ_PREV_HANDLERS.get(signum)
+    _SZ_IN_SIGNAL = False
+    if callable(prev):
+        prev(signum, frame)
+        return
+    if prev == signal.SIG_IGN:
+        return
+    os._exit(128 + int(signum))
+
+
+def _install_sz_signal_handlers() -> None:
+    global _SZ_SIG_INSTALLED
+    if _SZ_SIG_INSTALLED or os.name != "posix":
+        return
+    if threading.current_thread() is not threading.main_thread():
+        return
+    _SZ_SIG_INSTALLED = True
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            prev = signal.getsignal(sig)
+            if prev is not _sz_signal_cleanup:
+                _SZ_PREV_HANDLERS[int(sig)] = prev
+                signal.signal(sig, _sz_signal_cleanup)
+        except (OSError, ValueError):
+            pass
+
+
 class SubprocZygoteManager:
     def __init__(
         self,
@@ -1334,11 +1675,13 @@ class SubprocZygoteManager:
     ) -> None:
         self.root = root
         self.enabled = bool(enabled and _IS_POSIX_SUPPORTED)
+        self._owner_pid = os.getpid()
         self._prewarm_cexts: list[str] = [str(m).strip() for m in (prewarm_cexts or ()) if str(m).strip()]
         self._allow_project_scripts: bool = True
         self._project_layer_allow_scripts: bool | None = None
         self._dir: str | None = None
         self._layers: dict[str, _ForkServerProc] = {}
+        self._sock_seq: int = 0
         self._ctrl_sock_path: str | None = None
         self._ctrl_srv: socket.socket | None = None
         self._ctrl_stop = threading.Event()
@@ -1350,8 +1693,10 @@ class SubprocZygoteManager:
 
     def _ensure_dir(self) -> str:
         if self._dir is None or not os.path.isdir(self._dir):
-            self._dir = tempfile.mkdtemp(prefix="ryjin_sz_")
+            self._dir = tempfile.mkdtemp(prefix=f"ryjin_sz_{os.getpid()}_")
             os.chmod(self._dir, 0o700)
+            _ACTIVE_SZ_MANAGERS.add(self)
+            _install_sz_signal_handlers()
         return self._dir
 
     def _ensure_ctrl_sock(self) -> str | None:
@@ -1363,7 +1708,8 @@ class SubprocZygoteManager:
             d = self._ensure_dir()
         except OSError:
             return None
-        sock_path = os.path.join(d, f"ctrl_{os.getpid()}.sock")
+        # Keep AF_UNIX socket basenames short so macOS `sun_path` (104 bytes) never overflows.
+        sock_path = os.path.join(d, "c.sock")
         try:
             os.unlink(sock_path)
         except OSError:
@@ -1407,7 +1753,8 @@ class SubprocZygoteManager:
             False if base_layer in ("deps", "deps_hs0", "deps_e", "bare_e") else bool(allow_project_scripts)
         )
         d = self._ensure_dir()
-        sock_path = os.path.join(d, f"{layer}_{time.time_ns()}.sock")
+        self._sock_seq += 1
+        sock_path = os.path.join(d, f"s{self._sock_seq}.sock")
         life_r, life_w = os.pipe()
         os.set_inheritable(life_r, True)
         cmd = [sys.executable]
@@ -1578,7 +1925,54 @@ class SubprocZygoteManager:
                         proc.stop()
         return self.prepare_config()
 
+    def close_for_signal(self) -> None:
+        if os.getpid() != self._owner_pid:
+            return
+        self._ctrl_stop.set()
+        for proc in list(self._layers.values()):
+            if proc.life_w >= 0:
+                try:
+                    os.close(proc.life_w)
+                except OSError:
+                    pass
+                proc.life_w = -1
+            try:
+                proc.proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.proc.kill()
+            except Exception:
+                pass
+            for p in (proc.sock_path, f"{proc.sock_path}.mods"):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+        self._layers.clear()
+        srv = self._ctrl_srv
+        self._ctrl_srv = None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        cpath = self._ctrl_sock_path
+        self._ctrl_sock_path = None
+        if cpath:
+            try:
+                os.unlink(cpath)
+            except OSError:
+                pass
+        d = self._dir
+        self._dir = None
+        if d and os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+        _ACTIVE_SZ_MANAGERS.discard(self)
+
     def close(self) -> None:
+        if os.getpid() != self._owner_pid:
+            return
         self.stop_control_loop()
         with self._lock:
             for proc in self._layers.values():
@@ -1599,6 +1993,7 @@ class SubprocZygoteManager:
             if self._dir and os.path.isdir(self._dir):
                 shutil.rmtree(self._dir, ignore_errors=True)
                 self._dir = None
+        _ACTIVE_SZ_MANAGERS.discard(self)
 
 
 def _request_layer_sock(
@@ -1892,12 +2287,22 @@ class _ZygotePopen(_ORIG_POPEN):
                             eff_env.get("RYJIN_SUBPROC_COV", "0") == "1"
                             or bool(cfg.get("subproc_cov", False))
                         )
+                        need_fresh_hash_seed = (
+                            isolated
+                            or ignore_env
+                            or eff_env.get("PYTHONHASHSEED") in (None, "", "random")
+                        )
                         is_sys_modules_probe = (
                             not isolated
                             and mode == "c"
                             and _code_inspects_sys_modules(target)
                         )
-                        if is_sys_modules_probe and not (ignore_env and subproc_cov_active):
+                        if (
+                            mode == "c"
+                            and _code_needs_direct_spawn(
+                                target, need_fresh_hash_seed=need_fresh_hash_seed
+                            )
+                        ) or (is_sys_modules_probe and not (ignore_env and subproc_cov_active)):
                             parsed = None
                         else:
                             want_no_bc = bool(
@@ -1979,7 +2384,9 @@ class _ZygotePopen(_ORIG_POPEN):
                 "mode": mode,
                 "target": target,
                 "args": extra_args,
+                "orig_argv": [os.fsdecode(os.fspath(a)) for a in args],
                 "cwd": os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd(),
+                "umask": _read_current_umask(),
                 "root_dir": str(cfg.get("root") or ""),
                 "env": eff_env,
                 "layer": layer,

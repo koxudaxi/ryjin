@@ -162,7 +162,21 @@ fn test_hazard_flags_detect_env_and_sys_modules_mutations() {
         "import sys\ndef test_di():\n    sys.modules.__delitem__('m')\n",
         "import sys\ndef test_p():\n    sys.modules.pop('m', None)\n",
         "from sys import modules as mods\ndef test_a():\n    mods.setdefault('m', object())\n",
+        "import sys\ndef test_unbalanced(name):\n    sys.modules[name] = object()\n",
+        "import sys\ndef test_unpaired_pop(name):\n    sys.modules.pop(name, None)\n",
+        "import sys\ndef test_mismatched_keys(k1, k2):\n    sys.modules[k1] = object()\n    sys.modules.pop(k2, None)\n",
+        "import sys\ndef test_pop_before_write(k):\n    try:\n        pass\n    finally:\n        sys.modules.pop(k, None)\n    sys.modules[k] = object()\n",
+        "import sys\ndef test_lit_paired():\n    sys.modules['m'] = object()\n    sys.modules.pop('m', None)\n",
+        "import sys\nk = 'dyn'\nsys.modules[k] = object()\n",
     ] {
         assert_eq!(check(src), (false, true), "failed for:\n{src}");
+    }
+    // Balanced dynamic-key sys.modules writes with cleanup and finally-block dynamic pops stay splittable.
+    for src in [
+        "import sys\ndef test_balanced(name):\n    sys.modules[name] = object()\n    sys.modules.pop(name, None)\n",
+        "import sys\ndef test_nested_balanced(names):\n    def populate():\n        for n in names:\n            sys.modules[n] = object()\n    try:\n        populate()\n    finally:\n        for n in names:\n            sys.modules.pop(n, None)\n",
+        "import sys\ndef test_finally_cleanup(pkg):\n    try:\n        pass\n    finally:\n        sys.modules.pop(pkg, None)\n",
+    ] {
+        assert_eq!(check(src), (false, false), "failed for:\n{src}");
     }
 }
