@@ -608,15 +608,30 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 mon.register_callback(tool_id, mon.events.LINE, _on_line)
                 mask = mon.events.LINE
                 if subproc_branch:
-                    has_split = hasattr(mon.events, "BRANCH_LEFT") and hasattr(mon.events, "BRANCH_RIGHT")
+                    has_split = (
+                        os.environ.get("RYJIN_FORCE_LEGACY_BRANCH") != "1"
+                        and hasattr(mon.events, "BRANCH_LEFT")
+                        and hasattr(mon.events, "BRANCH_RIGHT")
+                    )
+                    first_br: dict[tuple[int, int], int] = {}
 
                     def _on_br(code: Any, src_off: int, dst_off: int) -> Any:
                         rel = _to_rel(code.co_filename)
-                        if rel:
-                            arc = _resolve_arc(code, src_off, dst_off)
-                            if arc is not None:
-                                branches.setdefault(rel, set()).add(arc)
-                        return disable if has_split else None
+                        if not rel:
+                            return disable
+                        arc = _resolve_arc(code, src_off, dst_off)
+                        if arc is not None:
+                            branches.setdefault(rel, set()).add(arc)
+                        if has_split:
+                            return disable
+                        key = (id(code), src_off)
+                        first = first_br.get(key)
+                        if first is None:
+                            first_br[key] = dst_off
+                            return None
+                        if first != dst_off:
+                            return disable
+                        return None
 
                     if has_split:
                         mon.register_callback(tool_id, mon.events.BRANCH_LEFT, _on_br)
