@@ -17826,7 +17826,9 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
             res.pop("_force_daemon_exit", None)
             res["plan_cache_hit"] = False
             res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-    except Exception as exc:
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:
         if _is_pytest_usage_error(exc):
             res = {"ok": False, "usage_error": str(exc)}
         else:

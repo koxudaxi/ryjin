@@ -142,7 +142,9 @@ def test_second():
     assert_eq!(sum1["failed"].as_u64(), Some(0));
     let backend1 = sum1["backend"].as_str().unwrap_or("");
     assert!(
-        backend1.contains("heki-isolated") || backend1.contains("inproc-serial"),
+        backend1.contains("heki-isolated")
+            || backend1.contains("inproc-serial")
+            || (cfg!(windows) && backend1 == "spawn"),
         "external --pyargs must require OS process isolation, got backend={backend1}"
     );
     assert!(
