@@ -203,7 +203,7 @@ def test_child_pytest_sees_clean_autoload_env(tmp_path):
     inner = tmp_path / "test_inner.py"
     inner.write_text("import os\ndef test_ok():\n    assert 'PYTEST_DISABLE_PLUGIN_AUTOLOAD' not in os.environ\n")
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", str(inner)],
+        [sys.executable, "-m", "pytest", "-q", "--basetemp", str(tmp_path / "bt"), str(inner)],
         capture_output=True,
         text=True,
     )

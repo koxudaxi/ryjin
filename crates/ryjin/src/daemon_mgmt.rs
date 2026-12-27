@@ -636,6 +636,11 @@ pub struct NativeRunOutputCtx<'a> {
 }
 
 pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
+    if c.resp["timed_out"].as_bool().unwrap_or(false)
+        && let Some(msg) = c.resp["timeout_stderr"].as_str().filter(|s| !s.is_empty())
+    {
+        eprintln!("{msg}");
+    }
     let probes = c.resp["probes"].as_array();
     if c.cfg.llm {
         if let Some(parr) = probes {

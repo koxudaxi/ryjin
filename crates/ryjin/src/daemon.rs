@@ -459,6 +459,27 @@ pub fn kill_pid(pid: u32) {
     }
 }
 
+fn terminate_child_gracefully(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let grace = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < grace {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    kill_pid(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn send_rpc_endpoint_streaming<F: FnMut(&Value)>(
     endpoint: &DaemonEndpoint,
     payload: &Value,
@@ -467,7 +488,7 @@ pub fn send_rpc_endpoint_streaming<F: FnMut(&Value)>(
 ) -> Result<Value> {
     let is_ctrl = matches!(payload["cmd"].as_str(), Some("status" | "stop"));
     let io_timeout = match timeout_sec {
-        Some(s) => Some(Duration::from_secs_f64((s + 2.0).max(0.5))),
+        Some(s) => Some(Duration::from_secs_f64((s + 3.0).max(1.0))),
         None if is_ctrl => Some(Duration::from_secs(5)),
         None => None,
     };
@@ -710,9 +731,16 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
     let stderr_path = run_dir.join("stderr.log");
 
     let result = (|| -> Result<Value> {
-        let stderr_file = std::fs::File::create(&stderr_path)?;
         let mut cmd = Command::new(&py);
         configure_python_child_env(&mut cmd, &py);
+        cmd.env("RYJIN_RUST_SUPERVISOR", "1");
+        #[cfg(unix)]
+        let stderr_cfg = {
+            cmd.env("RYJIN_COLD_LIFELINE", "1");
+            Stdio::inherit()
+        };
+        #[cfg(not(unix))]
+        let stderr_cfg = Stdio::from(std::fs::File::create(&stderr_path)?);
         let mut child = cmd
             .arg(&script)
             .arg("--cold")
@@ -724,13 +752,20 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
             } else {
                 Stdio::null()
             })
-            .stderr(Stdio::from(stderr_file))
+            .stderr(stderr_cfg)
             .spawn()
             .with_context(|| format!("failed to spawn cold runner with {}", py.display()))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
+        // Keep stdin open on Unix as a parent-death lifeline so the cold host detects
+        // external SIGTERM/SIGKILL on `ryjin`, reports in-flight tests, and cleans temp dirs.
+        let mut _stdin_lifeline = child.stdin.take();
+        if let Some(ref mut stdin) = _stdin_lifeline {
             stdin.write_all(&req_bytes)?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
         }
+        #[cfg(not(unix))]
+        drop(_stdin_lifeline);
 
         let status = if want_stream && let Some(stdout) = child.stdout.take() {
             let (tx, rx) = mpsc::channel::<Value>();
@@ -745,7 +780,7 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
                 }
             });
             let deadline = timeout_sec
-                .map(|secs| Instant::now() + Duration::from_secs_f64((secs + 0.5).max(0.2)));
+                .map(|secs| Instant::now() + Duration::from_secs_f64((secs + 3.0).max(1.0)));
             let st = loop {
                 while let Ok(ev) = rx.try_recv() {
                     on_progress(&ev);
@@ -756,9 +791,7 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
                 if let Some(dl) = deadline
                     && Instant::now() >= dl
                 {
-                    kill_pid(child.id());
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_gracefully(&mut child);
                     drop(rx);
                     return Ok(synthesize_timeout_response(timeout_sec.unwrap_or(0.0)));
                 }
@@ -783,15 +816,13 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
             }
             st
         } else if let Some(secs) = timeout_sec {
-            let deadline = Instant::now() + Duration::from_secs_f64((secs + 0.5).max(0.2));
+            let deadline = Instant::now() + Duration::from_secs_f64((secs + 3.0).max(1.0));
             loop {
                 if let Some(st) = child.try_wait()? {
                     break st;
                 }
                 if Instant::now() >= deadline {
-                    kill_pid(child.id());
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_gracefully(&mut child);
                     return Ok(synthesize_timeout_response(secs));
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -811,6 +842,9 @@ pub fn run_cold_once_streaming<F: FnMut(&Value)>(
             &stderr_buf[..]
         };
         let stderr_str = String::from_utf8_lossy(tail);
+        if stderr_str.is_empty() {
+            bail!("Cold runner exited with status {status} without response");
+        }
         bail!("Cold runner exited with status {status} without response: {stderr_str}");
     })();
     let _ = std::fs::remove_dir_all(&run_dir);
@@ -851,6 +885,7 @@ pub fn ensure_daemon_with_timeout(
 
     let mut cmd = Command::new(&py);
     configure_python_child_env(&mut cmd, &py);
+    cmd.env("RYJIN_RUST_SUPERVISOR", "1");
     #[cfg(windows)]
     let launcher_exits_early = {
         // Use Python's `subprocess.Popen(..., close_fds=True)` so the background daemon never
@@ -942,6 +977,7 @@ pub fn run_passthrough_pytest(
     let py = resolve_python(root, python);
     let mut cmd = Command::new(&py);
     configure_python_child_env(&mut cmd, &py);
+    cmd.env("RYJIN_RUST_SUPERVISOR", "1");
     cmd.current_dir(root)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())

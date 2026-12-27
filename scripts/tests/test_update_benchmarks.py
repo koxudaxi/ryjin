@@ -96,6 +96,27 @@ def _sample_data() -> dict:
                     "pytest": 11.50,
                 },
             },
+            {
+                "key": "drf",
+                "slug": "encode/django-rest-framework",
+                "commit": ub.SUITES[3].commit,
+                "oracle_ok": True,
+                "versions": versions,
+                "rounds_cov": 5,
+                "rounds_nocov": 5,
+                "cov": {
+                    "pure_floor": 0.90,
+                    "ryjin_warm": 1.35,
+                    "ryjin_cold": 1.85,
+                    "pytest_sysmon": 2.90,
+                    "pytest_ctrace": 3.80,
+                },
+                "nocov": {
+                    "ryjin_warm": 1.25,
+                    "ryjin_cold": 1.65,
+                    "pytest": 2.50,
+                },
+            },
         ],
     }
 
@@ -112,15 +133,21 @@ def test_from_json_renders_valid_svgs_and_comparison_doc(tmp_path: Path) -> None
         svg_text = svg_path.read_text(encoding="utf-8")
         root = ET.fromstring(svg_text)
         assert root.tag.endswith("svg")
+        assert 'height="754"' in svg_text
+        assert "encode/django-rest-framework" in svg_text
         assert "median of 5 runs" in svg_text
         assert "ryjin 0.4.0" in svg_text
         assert "2.25s" in svg_text
         assert "(1.00s + 1.25s)" in svg_text
         assert "(5.80s + 0.70s)" in svg_text
+        assert "(0.90s + 0.45s)" in svg_text
 
     comp = (tmp_path / "docs" / "comparison.md").read_text(encoding="utf-8")
     assert "**`ryjin`**: `0.4.0`" in comp
+    assert "## Four-suite results" in comp
+    assert "## Async I/O & enterprise database / ORM suites" in comp
     assert "| `pypa/packaging` | 4.50s | 11.20s | 17.50s |" in comp
     assert "| `fastapi/fastapi` | 5.80s | **0.70s** | 1.00s |" in comp
+    assert "| `encode/django-rest-framework` | 1.85s | 2.90s | 3.80s |" in comp
     assert "python3 scripts/update_benchmarks.py --ryjin target/dist/ryjin" in comp
     assert "| Capability | `ryjin 0.4.0` |" in comp
