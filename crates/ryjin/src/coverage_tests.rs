@@ -123,7 +123,7 @@ fn pep649_python314_skips_valueless_class_annotations_unless_future_enabled() {
     std::fs::create_dir_all(dir.join("pkg")).unwrap();
     std::fs::write(
         dir.join("pkg").join("deferred.py"),
-        "class Model:\n    a: int\n    b: int = 1\n    if True:\n        c: str\n",
+        "class Model:\n    a: int\n    b: int = 1\n    if True:\n        c: str\n    probe().field: int\n",
     )
     .unwrap();
     std::fs::write(
@@ -151,7 +151,7 @@ fn pep649_python314_skips_valueless_class_annotations_unless_future_enabled() {
         .iter()
         .find(|f| f.rel_path == "pkg/deferred.py")
         .unwrap();
-    assert_eq!(deferred314.executable_lines, vec![1, 3, 4, 5]);
+    assert_eq!(deferred314.executable_lines, vec![1, 3, 4, 5, 6]);
     let future314 = rep314
         .summary
         .files
@@ -178,7 +178,7 @@ fn pep649_python314_skips_valueless_class_annotations_unless_future_enabled() {
         .iter()
         .find(|f| f.rel_path == "pkg/deferred.py")
         .unwrap();
-    assert_eq!(deferred313.executable_lines, vec![1, 2, 3, 4, 5]);
+    assert_eq!(deferred313.executable_lines, vec![1, 2, 3, 4, 5, 6]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

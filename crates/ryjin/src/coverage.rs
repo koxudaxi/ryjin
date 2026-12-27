@@ -308,7 +308,10 @@ impl StmtCollectCtx<'_> {
 
             match stmt {
                 Stmt::AnnAssign(ann)
-                    if in_class_body && self.deferred_class_annotations && ann.value.is_none() =>
+                    if in_class_body
+                        && self.deferred_class_annotations
+                        && ann.value.is_none()
+                        && ann.simple =>
                 {
                     // On Python 3.14+ without `from __future__ import annotations`, valueless
                     // class-body annotations compile exclusively into `__annotate__` and are not

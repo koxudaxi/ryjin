@@ -24,8 +24,14 @@ fn target_path_exists(root: &Path, target: &str) -> bool {
     }
 }
 
-fn resolve_pyargs_audit_targets(root: &Path, targets: &[String]) -> Vec<String> {
+pub(crate) fn resolve_pyargs_audit_targets(root: &Path, targets: &[String]) -> (Vec<String>, bool) {
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let is_under_root = |p: &Path| {
+        p.canonicalize()
+            .is_ok_and(|canon| canon.starts_with(&root_canon))
+    };
     let mut out = Vec::new();
+    let mut has_external = false;
     for raw in targets {
         let base = raw.split("::").next().unwrap_or(raw).trim();
         if base.is_empty() {
@@ -37,9 +43,14 @@ fn resolve_pyargs_audit_targets(root: &Path, targets: &[String]) -> Vec<String> 
             root.join(base)
         };
         if direct.exists() {
-            out.push(base.to_string());
+            if is_under_root(&direct) {
+                out.push(base.to_string());
+            } else {
+                has_external = true;
+            }
             continue;
         }
+        let mut resolved_local = false;
         if !base.contains('/') && !base.contains('\\') {
             let rel_mod = base.replace('.', "/");
             for cand in [
@@ -48,14 +59,25 @@ fn resolve_pyargs_audit_targets(root: &Path, targets: &[String]) -> Vec<String> 
                 format!("src/{rel_mod}.py"),
                 format!("src/{rel_mod}"),
             ] {
-                if root.join(&cand).exists() {
-                    out.push(cand);
+                let cand_path = root.join(&cand);
+                if cand_path.exists() {
+                    if is_under_root(&cand_path) {
+                        out.push(cand);
+                        resolved_local = true;
+                    }
                     break;
                 }
             }
         }
+        if !resolved_local {
+            has_external = true;
+        }
     }
-    out
+    (out, has_external)
+}
+
+pub(crate) fn has_external_pyargs_targets(root: &Path, targets: &[String]) -> bool {
+    resolve_pyargs_audit_targets(root, targets).1
 }
 
 pub fn resolve_effective_backend(backend: &str, subinterp_flag: bool) -> &'static str {
@@ -354,9 +376,12 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         && !targets.is_empty()
         && targets.iter().any(|t| !target_path_exists(input.root, t));
     let allow_pruning = input.allow_static_pruning && !cfg.pyargs && !has_missing_target;
-    let pyargs_audit_targets;
+    let (pyargs_audit_targets, has_external_pyargs_target) = if cfg.pyargs {
+        resolve_pyargs_audit_targets(input.root, &targets)
+    } else {
+        (Vec::new(), false)
+    };
     let (audit_targets, audit_explicit) = if cfg.pyargs {
-        pyargs_audit_targets = resolve_pyargs_audit_targets(input.root, &targets);
         (&pyargs_audit_targets[..], !pyargs_audit_targets.is_empty())
     } else {
         (&targets[..], targets_are_explicit)
@@ -395,6 +420,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         };
 
     let force_proc_isolation = audit.requires_process_isolation
+        || has_external_pyargs_target
         || crate::cli_flags::plugin_requires_process_isolation(&cfg.plugins)
         || cfg.requires_process_isolation;
     let dispatched_backend = if input.effective_backend == "auto" && force_proc_isolation {
@@ -565,7 +591,8 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["no_subproc_zygote"] = json!(no_subproc_zygote);
     req_payload["replay_record"] = json!(input.replay_record);
     req_payload["idle_ttl_sec"] = json!(cfg.daemon_ttl_sec);
-    let run_cold = daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
+    let run_cold =
+        has_external_pyargs_target || daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
     let starting_daemon = !run_cold && !daemon::endpoint_for(input.root, py_override).exists();
     if run_cold {
         prefetch::unlink_subsecond_stale_pycs(input.root);
