@@ -5,6 +5,8 @@ use crate::semantic_hazards::{extract_fixture_def_meta, resolve_target_runtime_p
 use heki_ast::raw_ast::{Expr, Number, Stmt, StmtFunctionDef, UnaryOp, visitor};
 use heki_ast::{LineIndex, ParsedModule, Ranged, parse_module, read_source};
 use heki_env::RuntimeProfile;
+use heki_env::project_layout::{detect_project_source_roots, module_of_path, resolve_module_paths};
+use heki_env::pytest_settings::Disk;
 use heki_semantic::{
     GuardKind, ModuleIdentity, SemanticModel, analyze_module_as, resolve_relative_module,
 };
@@ -242,7 +244,14 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
             return;
         }
         match stmt {
-            Stmt::Global(_) | Stmt::Nonlocal(_) => self.4 |= F_NH,
+            Stmt::Global(_) => self.4 |= F_NH,
+            Stmt::Nonlocal(nl) => {
+                let escapes = self
+                    .3
+                    .as_ref()
+                    .is_none_or(|locs| nl.names.iter().any(|id| !locs.contains(id.as_str())));
+                self.4 |= bit(escapes, F_NH);
+            }
             Stmt::Import(im) => im.names.iter().for_each(|al| {
                 let n = al.name.as_str();
                 if matches!(n, "os" | "sys" | "signal" | "importlib") {
@@ -263,7 +272,9 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
             }
             Stmt::FunctionDef(f) => {
                 let saved_al = self.2.clone();
-                let saved_locs = self.3.replace(collect_bound_locals(f));
+                let mut next_locs = self.3.clone().unwrap_or_default();
+                next_locs.extend(collect_bound_locals(f));
+                let saved_locs = self.3.replace(next_locs);
                 visitor::walk_stmt(self, stmt);
                 self.2 = saved_al;
                 self.3 = saved_locs;
@@ -369,10 +380,10 @@ fn classify_import(level: u32, is_from: bool, module: Option<&str>, name: &str) 
 
 fn resolve_repo_targets(
     root: &Path,
+    source_roots: &[String],
     (imp_rel, imp_mod, is_pkg): (&str, &str, bool),
     (level, is_from, module, name): (u32, bool, Option<&str>, &str),
 ) -> Vec<String> {
-    let imp_dir = (level == 0).then(|| Path::new(imp_rel).parent()).flatten();
     let base = if level > 0 {
         resolve_relative_module(imp_mod, is_pkg, level, module, false)
     } else {
@@ -394,34 +405,15 @@ fn resolve_repo_targets(
     {
         cands.push(full);
     }
+    let importer_opt = (level == 0).then_some(imp_rel);
     let mut out = Vec::new();
-    let dirs = [Some(Path::new("")), Some(Path::new("src")), imp_dir];
     for c in cands {
-        let parts: Vec<&str> = c.split('.').filter(|s| !s.is_empty()).collect();
-        let before = out.len();
-        for (i, pref) in dirs.into_iter().enumerate() {
-            let Some(pref) = pref else { continue };
-            if parts.is_empty() || (i == 2 && (pref.as_os_str().is_empty() || out.len() > before)) {
-                continue;
-            }
-            let mut rel_p = pref.to_path_buf();
-            for (idx, part) in parts.iter().enumerate() {
-                if has_word(".venv venv .git node_modules site-packages", part) {
-                    break;
-                }
-                rel_p.push(part);
-                let abs = root.join(&rel_p);
-                let rel = rel_p.to_string_lossy().replace('\\', "/");
-                if abs.join("__init__.py").is_file() {
-                    out.push(format!("{rel}/__init__.py"));
-                }
-                if idx + 1 == parts.len() && abs.with_extension("py").is_file() {
-                    out.push(format!("{rel}.py"));
-                }
+        for p in resolve_module_paths(root, &c, source_roots, importer_opt, true, &Disk) {
+            if p != imp_rel && !out.contains(&p) {
+                out.push(p);
             }
         }
     }
-    out.retain(|t| t != imp_rel);
     out
 }
 
@@ -485,6 +477,7 @@ fn is_test_tree_module(rel: &str, test_dirs: &FxHashSet<String>) -> bool {
 
 struct Analyzer<'a> {
     root: &'a Path,
+    source_roots: Vec<String>,
     runtime_profile: RuntimeProfile,
     next_id: usize,
     test_dirs: FxHashSet<String>,
@@ -497,15 +490,17 @@ impl<'a> Analyzer<'a> {
         let src = read_source(&self.root.join(rel)).ok()?;
         let parsed = parse_module(&src).ok()?;
         let line_idx = LineIndex::from_source(&src);
-        let stem = rel.strip_prefix("src/").unwrap_or(rel);
-        let stem = stem.strip_suffix(".py").unwrap_or(stem);
-        let is_pkg = stem == "__init__" || stem.ends_with("/__init__");
-        let base = if is_pkg {
-            stem.strip_suffix("/__init__").unwrap_or("")
-        } else {
-            stem
-        };
-        let mod_name = base.replace('/', ".");
+        let (mod_name, is_pkg) = module_of_path(rel, &self.source_roots).unwrap_or_else(|| {
+            let stem = rel.strip_prefix("src/").unwrap_or(rel);
+            let stem = stem.strip_suffix(".py").unwrap_or(stem);
+            let pkg = stem == "__init__" || stem.ends_with("/__init__");
+            let base = if pkg {
+                stem.strip_suffix("/__init__").unwrap_or("")
+            } else {
+                stem
+            };
+            (base.replace('/', "."), pkg)
+        });
         let id = ModuleIdentity {
             name: &mod_name,
             is_package: is_pkg,
@@ -528,8 +523,12 @@ impl<'a> Analyzer<'a> {
                     i.imported_name.as_str(),
                 );
                 let fl = classify_import(lv, fr, md, nm);
-                let tgts =
-                    resolve_repo_targets(self.root, (rel, &mod_name, is_pkg), (lv, fr, md, nm));
+                let tgts = resolve_repo_targets(
+                    self.root,
+                    &self.source_roots,
+                    (rel, &mod_name, is_pkg),
+                    (lv, fr, md, nm),
+                );
                 imps.push((i.span.start, fl, tgts));
             }
         }
@@ -746,6 +745,7 @@ pub fn classify_surviving_test_files(
         .collect();
     let mut az = Analyzer {
         root,
+        source_roots: detect_project_source_roots(root),
         runtime_profile: resolve_target_runtime_profile(root, None),
         next_id: 0,
         test_dirs,
@@ -844,6 +844,32 @@ fn collect_top_level_mod_vars(stmts: &[Stmt], out: &mut FxHashSet<String>) {
             Stmt::ClassDef(c) => {
                 out.insert(c.name.to_string());
             }
+            Stmt::Import(im) => {
+                for alias in &im.names {
+                    let top = alias.name.split('.').next().unwrap_or("");
+                    if !matches!(top, "sys" | "os") {
+                        let bound = alias.asname.as_ref().map_or(top, |a| a.as_str());
+                        if !bound.is_empty() {
+                            out.insert(bound.to_string());
+                        }
+                    }
+                }
+            }
+            Stmt::ImportFrom(im) => {
+                let top_mod = im
+                    .module
+                    .as_deref()
+                    .and_then(|m| m.split('.').next())
+                    .unwrap_or("");
+                if im.level > 0 || !matches!(top_mod, "sys" | "os") {
+                    for alias in &im.names {
+                        if alias.name.as_str() != "*" {
+                            let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                            out.insert(bound.to_string());
+                        }
+                    }
+                }
+            }
             Stmt::Assign(a) => a.targets.iter().for_each(|t| collect_target_names(t, out)),
             Stmt::AnnAssign(a) if a.value.is_some() => collect_target_names(&a.target, out),
             Stmt::If(i) => {
@@ -877,6 +903,7 @@ fn collect_top_level_mod_vars(stmts: &[Stmt], out: &mut FxHashSet<String>) {
 struct ModStateMutVisitor {
     mod_vars: FxHashSet<String>,
     locals: FxHashSet<String>,
+    fn_imports: FxHashSet<String>,
     fn_depth: usize,
     mutated: bool,
 }
@@ -886,8 +913,10 @@ impl ModStateMutVisitor {
         match expr {
             Expr::Subscript(_) | Expr::Attribute(_) => {
                 self.fn_depth > 0
-                    && root_name(expr)
-                        .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+                    && root_name(expr).is_some_and(|n| {
+                        self.fn_imports.contains(n)
+                            || (self.mod_vars.contains(n) && !self.locals.contains(n))
+                    })
             }
             Expr::Tuple(t) => t.elts.iter().any(|e| self.is_mutated_mod_target(e)),
             Expr::List(l) => l.elts.iter().any(|e| self.is_mutated_mod_target(e)),
@@ -911,6 +940,7 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
                     }
                 }
                 let saved_locals = self.locals.clone();
+                let saved_imports = self.fn_imports.clone();
                 let saved_depth = self.fn_depth;
                 self.locals.extend(collect_bound_locals(f));
                 self.fn_depth += 1;
@@ -921,7 +951,34 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
                     }
                 }
                 self.locals = saved_locals;
+                self.fn_imports = saved_imports;
                 self.fn_depth = saved_depth;
+            }
+            Stmt::Import(im) if self.fn_depth > 0 => {
+                for alias in &im.names {
+                    let top = alias.name.split('.').next().unwrap_or("");
+                    if !matches!(top, "sys" | "os") {
+                        let bound = alias.asname.as_ref().map_or(top, |a| a.as_str());
+                        if !bound.is_empty() {
+                            self.fn_imports.insert(bound.to_string());
+                        }
+                    }
+                }
+            }
+            Stmt::ImportFrom(im) if self.fn_depth > 0 => {
+                let top_mod = im
+                    .module
+                    .as_deref()
+                    .and_then(|m| m.split('.').next())
+                    .unwrap_or("");
+                if im.level > 0 || !matches!(top_mod, "sys" | "os") {
+                    for alias in &im.names {
+                        if alias.name.as_str() != "*" {
+                            let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                            self.fn_imports.insert(bound.to_string());
+                        }
+                    }
+                }
             }
             Stmt::Assign(a) => {
                 if a.targets.iter().any(|t| self.is_mutated_mod_target(t)) {
@@ -963,8 +1020,10 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
             if let Expr::Attribute(attr) = &*call.func
                 && has_word(INPLACE_MOD_MUT_METHODS, attr.attr.as_str())
                 && self.fn_depth > 0
-                && root_name(&attr.value)
-                    .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+                && root_name(&attr.value).is_some_and(|n| {
+                    self.fn_imports.contains(n)
+                        || (self.mod_vars.contains(n) && !self.locals.contains(n))
+                })
             {
                 self.mutated = true;
                 return;
@@ -974,8 +1033,10 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
                 Expr::Name(n) if matches!(n.id.as_str(), "setattr" | "delattr")
             ) && self.fn_depth > 0
                 && call.arguments.args.first().is_some_and(|arg| {
-                    root_name(arg)
-                        .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+                    root_name(arg).is_some_and(|n| {
+                        self.fn_imports.contains(n)
+                            || (self.mod_vars.contains(n) && !self.locals.contains(n))
+                    })
                 })
             {
                 self.mutated = true;
@@ -991,12 +1052,10 @@ pub(crate) fn suite_mutates_module_vars(stmts: &[Stmt]) -> bool {
     collect_top_level_mod_vars(stmts, &mut mod_vars);
     mod_vars.remove("pytestmark");
     mod_vars.remove("__all__");
-    if mod_vars.is_empty() {
-        return false;
-    }
     let mut v = ModStateMutVisitor {
         mod_vars,
         locals: FxHashSet::default(),
+        fn_imports: FxHashSet::default(),
         fn_depth: 0,
         mutated: false,
     };

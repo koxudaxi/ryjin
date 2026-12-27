@@ -220,24 +220,21 @@ pub fn extract_fixture_def_meta(
                 let mut name = f.name.to_string();
                 let mut scope = "function".to_string();
                 let mut autouse = false;
-                for kw in &call.arguments.keywords {
-                    match (kw.arg.as_deref(), &kw.value) {
-                        (Some("name"), Expr::StringLiteral(s)) => {
-                            let n = s.value.to_str().trim();
-                            if !n.is_empty() {
-                                name = n.to_string();
-                            }
-                        }
-                        (Some("scope"), Expr::StringLiteral(s)) => {
-                            scope = s.value.to_str().to_string();
-                        }
-                        (Some("autouse"), Expr::BooleanLiteral(b)) => {
-                            autouse = b.value;
-                        }
-                        (Some("autouse"), _) => {
-                            autouse = true;
-                        }
-                        _ => {}
+                if let Some(Expr::StringLiteral(s)) = call.arguments.find_argument_value("scope", 0)
+                {
+                    scope = s.value.to_str().to_string();
+                }
+                if let Some(autouse_expr) = call.arguments.find_argument_value("autouse", 2) {
+                    autouse = match autouse_expr {
+                        Expr::BooleanLiteral(b) => b.value,
+                        _ => true,
+                    };
+                }
+                if let Some(Expr::StringLiteral(s)) = call.arguments.find_argument_value("name", 4)
+                {
+                    let n = s.value.to_str().trim();
+                    if !n.is_empty() {
+                        name = n.to_string();
                     }
                 }
                 Some((name, scope, autouse))
@@ -247,7 +244,7 @@ pub fn extract_fixture_def_meta(
         if let Some((name, scope, autouse)) = meta {
             let mut requested = BTreeSet::new();
             let ps = &f.parameters;
-            for p in ps.args.iter().chain(&ps.kwonlyargs) {
+            for p in ps.posonlyargs.iter().chain(&ps.args).chain(&ps.kwonlyargs) {
                 let pname = p.parameter.name.as_str();
                 if p.default.is_none() && pname != "self" && pname != "cls" {
                     requested.insert(pname.to_string());
@@ -281,7 +278,7 @@ fn collect_fn_fixture_requests(
     all_decs.extend(f.decorator_list.iter().cloned());
     let non_indirect = collect_non_indirect_parametrize_args(&all_decs);
     let ps = &f.parameters;
-    for p in ps.args.iter().chain(&ps.kwonlyargs) {
+    for p in ps.posonlyargs.iter().chain(&ps.args).chain(&ps.kwonlyargs) {
         let pname = p.parameter.name.as_str();
         if p.default.is_none()
             && !(is_method && matches!(pname, "self" | "cls"))
@@ -341,6 +338,16 @@ fn has_dynamic_fixture_decorator(f: &StmtFunctionDef) -> bool {
         {
             if let Some(pos0) = call.arguments.args.first()
                 && !matches!(pos0, Expr::StringLiteral(_))
+            {
+                return true;
+            }
+            if let Some(pos2) = call.arguments.args.get(2)
+                && !matches!(pos2, Expr::BooleanLiteral(_))
+            {
+                return true;
+            }
+            if let Some(pos4) = call.arguments.args.get(4)
+                && !matches!(pos4, Expr::StringLiteral(_))
             {
                 return true;
             }

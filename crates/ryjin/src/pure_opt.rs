@@ -3,8 +3,12 @@
 //! and semantic AST early cutoff.
 
 use crate::collector::read_norecursedirs;
-use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt};
-use heki_ast::{parse_module, read_source};
+use heki_ast::raw_ast::visitor::{self, Visitor};
+use heki_ast::raw_ast::{Expr, Stmt};
+use heki_ast::{LineIndex, parse_module, read_source};
+use heki_semantic::{
+    PytestConventions, PytestFilterExpr, PytestModule, ThreeValued, analyze_module,
+};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -255,43 +259,58 @@ pub fn read_pyproject_default_markexpr(root: &Path) -> Option<String> {
 // Zero-assert AST scan and module-level `pytestmark` extraction.
 
 pub fn stmt_contains_assert(stmts: &[Stmt]) -> bool {
+    struct AssertFinder {
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for AssertFinder {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found {
+                return;
+            }
+            if matches!(stmt, Stmt::Assert(_)) {
+                self.found = true;
+                return;
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Call(call) = expr {
+                let is_assert_call = match &*call.func {
+                    Expr::Attribute(attr) => {
+                        let method = attr.attr.as_str();
+                        match &*attr.value {
+                            Expr::Name(n) if n.id.as_str() == "self" => {
+                                method.starts_with("assert") || method.starts_with("fail")
+                            }
+                            Expr::Name(n) if n.id.as_str() == "pytest" => {
+                                matches!(method, "raises" | "warns" | "deprecated_call" | "fail")
+                            }
+                            _ => false,
+                        }
+                    }
+                    Expr::Name(n) => {
+                        matches!(n.id.as_str(), "raises" | "warns" | "deprecated_call")
+                    }
+                    _ => false,
+                };
+                if is_assert_call {
+                    self.found = true;
+                    return;
+                }
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+
+    let mut finder = AssertFinder { found: false };
     for s in stmts {
-        match s {
-            Stmt::Assert(_) => return true,
-            Stmt::FunctionDef(f) if stmt_contains_assert(&f.body) => return true,
-            Stmt::ClassDef(c) if stmt_contains_assert(&c.body) => return true,
-            Stmt::If(i) => {
-                if stmt_contains_assert(&i.body)
-                    || i.elif_else_clauses
-                        .iter()
-                        .any(|c| stmt_contains_assert(&c.body))
-                {
-                    return true;
-                }
-            }
-            Stmt::For(f) if stmt_contains_assert(&f.body) || stmt_contains_assert(&f.orelse) => {
-                return true;
-            }
-            Stmt::While(w) if stmt_contains_assert(&w.body) || stmt_contains_assert(&w.orelse) => {
-                return true;
-            }
-            Stmt::With(w) if stmt_contains_assert(&w.body) => return true,
-            Stmt::Try(t) => {
-                if stmt_contains_assert(&t.body)
-                    || stmt_contains_assert(&t.orelse)
-                    || stmt_contains_assert(&t.finalbody)
-                    || t.handlers.iter().any(|h| {
-                        let ExceptHandler::ExceptHandler(eh) = h;
-                        stmt_contains_assert(&eh.body)
-                    })
-                {
-                    return true;
-                }
-            }
-            Stmt::Match(m) if m.cases.iter().any(|c| stmt_contains_assert(&c.body)) => {
-                return true;
-            }
-            _ => {}
+        finder.visit_stmt(s);
+        if finder.found {
+            return true;
         }
     }
     false
@@ -303,48 +322,6 @@ mod hazards;
 #[cfg(test)]
 use hazards::classify_hazard_flags;
 use hazards::classify_hazard_flags_with_profile;
-
-fn collect_mark_names_from_expr(expr: &Expr, out: &mut FxHashSet<String>) {
-    match expr {
-        Expr::Attribute(attr) => {
-            if let Expr::Attribute(inner) = &*attr.value
-                && inner.attr.as_str() == "mark"
-            {
-                out.insert(attr.attr.to_string());
-            }
-        }
-        Expr::Call(call) => {
-            collect_mark_names_from_expr(&call.func, out);
-        }
-        Expr::List(lst) => {
-            for elt in &lst.elts {
-                collect_mark_names_from_expr(elt, out);
-            }
-        }
-        Expr::Tuple(tup) => {
-            for elt in &tup.elts {
-                collect_mark_names_from_expr(elt, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_module_level_pytestmarks(stmts: &[Stmt]) -> FxHashSet<String> {
-    let mut marks = FxHashSet::default();
-    for st in stmts {
-        if let Stmt::Assign(assign) = st {
-            let is_pytestmark = assign
-                .targets
-                .iter()
-                .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "pytestmark"));
-            if is_pytestmark {
-                collect_mark_names_from_expr(&assign.value, &mut marks);
-            }
-        }
-    }
-    marks
-}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PruneAuditSummary {
@@ -455,8 +432,8 @@ pub fn audit_and_prune_test_files_scoped(
     let effective_mark = markexpr
         .map(ToOwned::to_owned)
         .or_else(|| default_markexpr.map(ToOwned::to_owned));
-    let kw_expr = keyword.and_then(parse_filter_expr);
-    let mk_expr = effective_mark.as_deref().and_then(parse_filter_expr);
+    let kw_expr = keyword.and_then(PytestFilterExpr::parse);
+    let mk_expr = effective_mark.as_deref().and_then(PytestFilterExpr::parse);
 
     let search_roots: Vec<PathBuf> = if targets.is_empty() {
         if let Some(tps) = testpaths.filter(|v| !v.is_empty()) {
@@ -607,7 +584,7 @@ pub fn audit_and_prune_test_files_scoped(
         is_test: bool,
         is_conftest: bool,
         has_collection_hook: bool,
-        keep_test: bool,
+        pytest_mod: Option<PytestModule>,
         zero_assert: bool,
         stateful_order_locked: bool,
         proc_global_hazard: bool,
@@ -621,6 +598,15 @@ pub fn audit_and_prune_test_files_scoped(
         Some(pats) => pats.to_vec(),
         None => crate::lastfailed::read_active_python_files(root)
             .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
+    };
+    let pytest_settings = heki_env::pytest_settings::resolve_pytest_settings(root, None);
+    let conventions = PytestConventions {
+        python_classes: pytest_settings
+            .python_classes()
+            .unwrap_or_else(|| vec!["Test".to_string()]),
+        python_functions: pytest_settings
+            .python_functions()
+            .unwrap_or_else(|| vec!["test".to_string()]),
     };
     let runtime_profile = crate::semantic_hazards::resolve_target_runtime_profile(root, None);
     let audits: Vec<FileAudit> = all_py
@@ -656,77 +642,43 @@ pub fn audit_and_prune_test_files_scoped(
                     || (doctest_modules && fname != "setup.py" && fname != "__main__.py"));
             let src = read_source(path).ok()?;
             let parsed = parse_module(&src).ok();
+            let should_classify = is_test || is_conftest;
+            let pytest_mod = if should_classify {
+                parsed.as_ref().map(|m| {
+                    let line_idx = LineIndex::from_source(&src);
+                    let sem = analyze_module(m, &src, runtime_profile);
+                    sem.pytest_module_with(m, &line_idx, &conventions)
+                })
+            } else {
+                None
+            };
             let has_collection_hook = is_conftest
-                && (src.contains("pytest_collection_modifyitems")
-                    || src.contains("pytest_generate_tests")
-                    || src.contains("pytest_collect_file"));
+                && pytest_mod.as_ref().map_or_else(
+                    || {
+                        src.contains("pytest_collection_modifyitems")
+                            || src.contains("pytest_generate_tests")
+                            || src.contains("pytest_collect_file")
+                    },
+                    |pm| {
+                        pm.has_dynamic_collection
+                            || pm.hooks.iter().any(|h| {
+                                matches!(
+                                    h.as_str(),
+                                    "pytest_collection_modifyitems"
+                                        | "pytest_generate_tests"
+                                        | "pytest_collect_file"
+                                )
+                            })
+                    },
+                );
 
-            let zero_assert = parsed
-                .as_ref()
-                .is_some_and(|m| !stmt_contains_assert(m.suite()));
-
-            let mut keep_test = is_test;
-
-            // Never prune explicit `::node_id` selections or when plugins/doctests can alter items.
-            if allow_static_pruning && !has_explicit_node_ids && !doctest_modules {
-                // Static `-m` file-level pruning via module `pytestmark`.
-                if keep_test
-                    && let Some(ref mke) = mk_expr
-                    && let Some(ref m) = parsed
-                {
-                    let mod_marks = extract_module_level_pytestmarks(m.suite());
-                    if !mod_marks.is_empty() {
-                        let kv = mke.eval3(&|atom| {
-                            if mod_marks.contains(atom) {
-                                KBool::True
-                            } else {
-                                KBool::Unknown
-                            }
-                        });
-                        if kv == KBool::False {
-                            keep_test = false;
-                        }
-                    }
-                }
-
-                // Static `-k` pruning stays `Unknown` whenever parametrized or dynamic IDs could match.
-                if keep_test && let Some(ref kwe) = kw_expr {
-                    let rel_lower = rel.to_ascii_lowercase();
-                    let src_lower = src.to_ascii_lowercase();
-                    let has_dynamic_gen = src.contains("pytest_generate_tests")
-                        || src.contains("add_marker")
-                        || src.contains("pytest_collection_modifyitems");
-                    let has_parametrize = src.contains("parametrize");
-                    let kv = kwe.eval3(&|atom| {
-                        let a_low = atom.to_ascii_lowercase();
-                        if rel_lower.contains(&a_low) {
-                            KBool::True
-                        } else if has_dynamic_gen || src_lower.contains(&a_low) {
-                            KBool::Unknown
-                        } else if let Some((prefix, _)) = a_low.split_once('[') {
-                            if (!prefix.is_empty()
-                                && (rel_lower.contains(prefix) || src_lower.contains(prefix)))
-                                || has_parametrize
-                            {
-                                KBool::Unknown
-                            } else {
-                                KBool::False
-                            }
-                        } else if has_parametrize {
-                            KBool::Unknown
-                        } else {
-                            KBool::False
-                        }
-                    });
-                    if kv == KBool::False {
-                        keep_test = false;
-                    }
-                }
-            }
+            let zero_assert = parsed.as_ref().is_some_and(|m| {
+                !pytest_mod.as_ref().is_some_and(|pm| pm.has_assertion)
+                    && !stmt_contains_assert(m.suite())
+            });
 
             // Compute hazard and feature flags for all test and conftest files so files
             // retained via `conftest_alters_collection` still receive accurate classification.
-            let should_classify = is_test || is_conftest;
             let (proc_global_hazard, stateful_order_locked) = if should_classify {
                 classify_hazard_flags_with_profile(&src, parsed.as_ref(), runtime_profile)
             } else {
@@ -739,8 +691,12 @@ pub fn audit_and_prune_test_files_scoped(
                 });
             let uses_inline_snapshot = should_classify
                 && (src.contains("inline_snapshot") || src.contains("inline-snapshot"));
-            let has_async_tests =
-                should_classify && (src.contains("async def ") || src.contains("anyio"));
+            let has_async_tests = should_classify
+                && (pytest_mod
+                    .as_ref()
+                    .is_some_and(|pm| pm.tests.iter().any(|t| t.is_async))
+                    || src.contains("async def ")
+                    || src.contains("anyio"));
             let uses_hypothesis = should_classify && src.contains("hypothesis");
 
             Some(FileAudit {
@@ -748,7 +704,7 @@ pub fn audit_and_prune_test_files_scoped(
                 is_test,
                 is_conftest,
                 has_collection_hook,
-                keep_test,
+                pytest_mod,
                 zero_assert,
                 stateful_order_locked,
                 proc_global_hazard,
@@ -763,6 +719,10 @@ pub fn audit_and_prune_test_files_scoped(
     let conftest_alters_collection = audits
         .iter()
         .any(|a| a.is_conftest && a.has_collection_hook);
+    let can_prune = allow_static_pruning
+        && !has_explicit_node_ids
+        && !doctest_modules
+        && !conftest_alters_collection;
     let mut total_test_files = 0usize;
     let mut surviving_test_files = Vec::new();
     let mut zero_assert_files = Vec::new();
@@ -776,7 +736,24 @@ pub fn audit_and_prune_test_files_scoped(
         FxHashMap::default();
 
     for a in audits {
-        let active = a.is_conftest || (a.is_test && (a.keep_test || conftest_alters_collection));
+        let mut keep_test = a.is_test;
+        if keep_test
+            && can_prune
+            && let Some(ref pm) = a.pytest_mod
+        {
+            if let Some(ref mke) = mk_expr
+                && pm.eval_mark_expr(mke, true) == ThreeValued::False
+            {
+                keep_test = false;
+            }
+            if keep_test
+                && let Some(ref kwe) = kw_expr
+                && pm.eval_keyword_expr(&a.rel, kwe) == ThreeValued::False
+            {
+                keep_test = false;
+            }
+        }
+        let active = a.is_conftest || (a.is_test && keep_test);
         if active {
             if a.zero_assert && !has_explicit_node_ids {
                 zero_assert_files.push(a.rel.clone());
@@ -802,7 +779,7 @@ pub fn audit_and_prune_test_files_scoped(
         }
         if a.is_test {
             total_test_files += 1;
-            if a.keep_test || conftest_alters_collection || has_explicit_node_ids {
+            if keep_test || has_explicit_node_ids {
                 existing_file_flags.insert(
                     a.rel.clone(),
                     crate::io_lanes::ExistingFileFlags {
@@ -812,7 +789,7 @@ pub fn audit_and_prune_test_files_scoped(
                     },
                 );
             }
-            if a.keep_test || conftest_alters_collection {
+            if keep_test {
                 surviving_test_files.push(a.rel);
             }
         }

@@ -23,6 +23,7 @@ use anyhow::Result;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use heki_ast::{LineIndex, parse_module, read_source};
 use heki_env::RuntimeProfile;
+use heki_env::project_layout::{detect_project_source_roots, module_of_path};
 use heki_semantic::{ModuleIdentity, analyze_module_as};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
@@ -538,6 +539,8 @@ struct DepGraphCache {
     norecursedirs: Vec<String>,
     #[serde(default)]
     doctest_modules: bool,
+    #[serde(default)]
+    source_roots: Vec<String>,
     nodes: Vec<ModuleNode>,
 }
 
@@ -603,6 +606,7 @@ pub fn compute_affected_tests_scoped(
     };
     let tp_owned: Option<Vec<String>> = testpaths.filter(|v| !v.is_empty()).map(|v| v.to_vec());
     let profile = resolve_target_runtime_profile(root, None);
+    let source_roots = detect_project_source_roots(root);
     let test_files = effective_test_files(root, Some(&py_pats), tp_owned.as_deref());
 
     let changed_rel_set: FxHashSet<String> = changed_paths
@@ -619,6 +623,7 @@ pub fn compute_affected_tests_scoped(
                 && c.testpaths == tp_owned
                 && c.norecursedirs == norec_key
                 && c.doctest_modules == doctest_modules
+                && c.source_roots == source_roots
         })
         .map(|c| {
             c.nodes
@@ -650,6 +655,7 @@ pub fn compute_affected_tests_scoped(
                 mtime_ns,
                 size,
                 profile,
+                &source_roots,
                 &test_files,
                 tp_owned.as_deref(),
                 doctest_modules,
@@ -688,6 +694,7 @@ pub fn compute_affected_tests_scoped(
             testpaths: tp_owned.clone(),
             norecursedirs: norec_key,
             doctest_modules,
+            source_roots: source_roots.clone(),
             nodes: nodes.clone(),
         }) {
             let _ = std::fs::write(&cache_path, encoded);
@@ -702,6 +709,11 @@ pub fn compute_affected_tests_scoped(
     for (idx, node) in nodes.iter().enumerate() {
         mod_to_idx.insert(node.module_name.clone(), idx);
         path_to_idx.insert(node.rel_path.clone(), idx);
+    }
+    for (idx, node) in nodes.iter().enumerate() {
+        for alias in crate::prefetch::all_module_names_for_rel_path(&node.rel_path, &source_roots) {
+            mod_to_idx.entry(alias).or_insert(idx);
+        }
     }
 
     let mut queue = VecDeque::new();
@@ -966,11 +978,13 @@ fn parse_module_node(
     mtime_ns: u128,
     size: u64,
     profile: RuntimeProfile,
+    source_roots: &[String],
     test_files: &heki_env::pytest_settings::TestFiles,
     testpaths: Option<&[String]>,
     doctest_modules: bool,
 ) -> Result<ModuleNode> {
-    let (module_name, is_package) = module_name_from_rel_path(&rel_path);
+    let (module_name, is_package) = module_of_path(&rel_path, source_roots)
+        .unwrap_or_else(|| module_name_from_rel_path(&rel_path));
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_conftest = file_name == "conftest.py";
     let is_test_file = !is_conftest

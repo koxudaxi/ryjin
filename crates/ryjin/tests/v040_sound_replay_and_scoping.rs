@@ -624,6 +624,7 @@ def test_unrelated():
     v3_repo.write(
         ".ryjin_cache/dep_graph_v3.json",
         r#"{
+  "source_roots": [],
   "nodes": [
     {
       "module_name": "tests.test_cached",

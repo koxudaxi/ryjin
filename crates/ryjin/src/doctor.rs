@@ -12,6 +12,7 @@ use anyhow::Result;
 use heki_ast::raw_ast::visitor::{self, Visitor};
 use heki_ast::raw_ast::{Expr, Number, Stmt, StmtFunctionDef};
 use heki_ast::{LineIndex, parse_module, read_source};
+use heki_env::project_layout::{detect_project_source_roots, module_of_path};
 use heki_semantic::{ModuleIdentity, SemanticModel, analyze_module_as};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -179,6 +180,7 @@ pub fn run_doctor(root: &Path) -> Result<DoctorReport> {
 
 pub fn run_doctor_with_python(root: &Path, python: Option<&Path>) -> Result<DoctorReport> {
     let files = discover_all_project_python_files(root);
+    let source_roots = detect_project_source_roots(root);
     let single_phase_exts = crate::prefetch::find_single_phase_extensions(root, python);
     let runtime_profile = resolve_target_runtime_profile(root, python);
     struct FileFinding {
@@ -205,15 +207,17 @@ pub fn run_doctor_with_python(root: &Path, python: Option<&Path>) -> Result<Doct
             let src = read_source(path).ok()?;
             let parsed = parse_module(&src).ok()?;
 
-            let stem = rel.strip_prefix("src/").unwrap_or(&rel);
-            let stem = stem.strip_suffix(".py").unwrap_or(stem);
-            let is_pkg = stem == "__init__" || stem.ends_with("/__init__");
-            let base = if is_pkg {
-                stem.strip_suffix("/__init__").unwrap_or("")
-            } else {
-                stem
-            };
-            let mod_name = base.replace('/', ".");
+            let (mod_name, is_pkg) = module_of_path(&rel, &source_roots).unwrap_or_else(|| {
+                let stem = rel.strip_prefix("src/").unwrap_or(&rel);
+                let stem = stem.strip_suffix(".py").unwrap_or(stem);
+                let pkg = stem == "__init__" || stem.ends_with("/__init__");
+                let base = if pkg {
+                    stem.strip_suffix("/__init__").unwrap_or("")
+                } else {
+                    stem
+                };
+                (base.replace('/', "."), pkg)
+            });
             let mod_id = ModuleIdentity {
                 name: &mod_name,
                 is_package: is_pkg,
@@ -225,12 +229,20 @@ pub fn run_doctor_with_python(root: &Path, python: Option<&Path>) -> Result<Doct
 
             let flags = analyze_module_hazards(&parsed, &src, &sem).flags;
             let mod_global = flags.contains(ModuleHazardFlags::MUTATES_GLOBAL_STATE)
-                || flags.contains(ModuleHazardFlags::MUTATES_SYS_MODULES);
+                || flags.contains(ModuleHazardFlags::MUTATES_SYS_MODULES)
+                || crate::io_lanes::suite_mutates_module_vars(parsed.suite());
             let os_global = flags.contains(ModuleHazardFlags::MUTATES_PROCESS_GLOBALS);
 
             let line_idx = LineIndex::from_source(&src);
-            let fixed_port = has_fixed_port_session_fixture(parsed.suite(), &line_idx);
-            let zero_assert = is_test && !crate::pure_opt::stmt_contains_assert(parsed.suite());
+            let pm = sem.pytest_module(&parsed, &line_idx);
+            let fixed_port = has_fixed_port_session_fixture(parsed.suite(), &line_idx)
+                || pm
+                    .fixtures
+                    .iter()
+                    .any(|fx| fx.scope == "session" && fx.fixed_ports.iter().any(|&p| p >= 1024));
+            let zero_assert = is_test
+                && !pm.has_assertion
+                && !crate::pure_opt::stmt_contains_assert(parsed.suite());
 
             Some(FileFinding {
                 rel,

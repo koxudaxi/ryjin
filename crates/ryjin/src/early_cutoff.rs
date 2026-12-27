@@ -4,7 +4,7 @@ use crate::semantic_hazards::{
     ModuleHazardFlags, analyze_module_hazards, resolve_target_runtime_profile,
 };
 use anyhow::Result;
-use heki_ast::{parse_module, read_source};
+use heki_ast::{LineIndex, parse_module, read_source};
 use heki_env::{PythonVersion, RuntimeProfile};
 use heki_semantic::{analyze_module, semantic_fingerprint};
 use rustc_hash::FxHashMap;
@@ -22,9 +22,14 @@ pub fn semantic_hash_source_with_profile(
     }
     let parsed = parse_module(src).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let model = analyze_module(&parsed, src, profile);
+    let line_idx = LineIndex::from_source(src);
     if analyze_module_hazards(&parsed, src, &model)
         .flags
         .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC)
+        || model
+            .module_hazards(&parsed, &line_idx)
+            .module
+            .may(heki_semantic::ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC)
     {
         return Ok(blake3::hash(src.as_bytes()).to_hex().to_string());
     }

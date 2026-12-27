@@ -33,18 +33,23 @@ pub(crate) fn extract_load_hints(
     let mut hints: Vec<CachedLoadHint> = model
         .load_hints(parsed)
         .into_iter()
-        .map(|h: LoadHint| {
+        .filter_map(|h: LoadHint| {
             let (kind, (is_prefix, text)) = match h.kind {
                 LoadKind::Import => (CachedLoadKind::Import, split_hint_text(h.text)),
                 LoadKind::Open | LoadKind::Path => (CachedLoadKind::File, split_hint_text(h.text)),
                 LoadKind::Resource => (CachedLoadKind::Resource, split_hint_text(h.text)),
+                LoadKind::PathFromFile => {
+                    (CachedLoadKind::FileRelativePath, split_hint_text(h.text))
+                }
+                LoadKind::PatchTarget => (CachedLoadKind::PatchTarget, split_hint_text(h.text)),
+                _ => return None,
             };
-            CachedLoadHint {
+            Some(CachedLoadHint {
                 kind,
                 is_prefix,
                 text,
                 anchor: h.anchor,
-            }
+            })
         })
         .collect();
 
