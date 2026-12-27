@@ -199,7 +199,7 @@ fn dead_type_checking_lines(
     lines
 }
 
-fn has_future_annotations(suite: &[Stmt]) -> bool {
+pub(crate) fn has_future_annotations(suite: &[Stmt]) -> bool {
     for stmt in suite {
         match stmt {
             Stmt::Expr(e) if matches!(&*e.value, Expr::StringLiteral(_)) => continue,
@@ -292,6 +292,7 @@ struct StmtCollectCtx<'a> {
     overload_modules: &'a FxHashSet<&'a str>,
     covered_hit_lines: &'a FxHashSet<u32>,
     deferred_class_annotations: bool,
+    parenthesized_ann_elided: bool,
     out_stmts: Vec<u32>,
     out_hits: FxHashSet<u32>,
     out_excluded: Vec<u32>,
@@ -362,9 +363,9 @@ impl StmtCollectCtx<'_> {
             if let Stmt::AnnAssign(a) = stmt
                 && a.value.is_none()
                 && a.target.is_name_expr()
-                && (!a.simple || in_function)
+                && (in_function || (!a.simple && self.parenthesized_ann_elided))
             {
-                // Valueless `(x): T` in any scope and PEP 526 local `x: T` emit zero bytecode.
+                // Local valueless annotations and deferred/Python 3.14+ `(x): T` emit zero bytecode.
                 continue;
             }
             let start_line = self.line_idx.line(stmt.range().start().to_u32());
@@ -882,8 +883,10 @@ pub fn build_direct_cov_file_entries(
             let hit_set: FxHashSet<u32> = raw_lines.iter().copied().collect();
             let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx, runtime_profile);
             let (overload_names, overload_modules) = imported_overload_symbols(parsed.suite());
-            let deferred_class_annotations = cfg.python_version.is_some_and(|v| v >= (3, 14))
-                && !has_future_annotations(parsed.suite());
+            let future_ann = has_future_annotations(parsed.suite());
+            let py314_plus = cfg.python_version.is_some_and(|v| v >= (3, 14));
+            let deferred_class_annotations = py314_plus && !future_ann;
+            let parenthesized_ann_elided = future_ann || py314_plus;
             let mut ctx = StmtCollectCtx {
                 parsed: &parsed,
                 line_idx: &line_idx,
@@ -893,6 +896,7 @@ pub fn build_direct_cov_file_entries(
                 overload_modules: &overload_modules,
                 covered_hit_lines: &hit_set,
                 deferred_class_annotations,
+                parenthesized_ann_elided,
                 out_stmts: Vec::new(),
                 out_hits: FxHashSet::default(),
                 out_excluded: Vec::new(),
@@ -949,8 +953,10 @@ pub fn analyze_coverage_with_branches(
 
             let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx, runtime_profile);
             let (overload_names, overload_modules) = imported_overload_symbols(parsed.suite());
-            let deferred_class_annotations = cfg.python_version.is_some_and(|v| v >= (3, 14))
-                && !has_future_annotations(parsed.suite());
+            let future_ann = has_future_annotations(parsed.suite());
+            let py314_plus = cfg.python_version.is_some_and(|v| v >= (3, 14));
+            let deferred_class_annotations = py314_plus && !future_ann;
+            let parenthesized_ann_elided = future_ann || py314_plus;
             let mut ctx = StmtCollectCtx {
                 parsed: &parsed,
                 line_idx: &line_idx,
@@ -960,6 +966,7 @@ pub fn analyze_coverage_with_branches(
                 overload_modules: &overload_modules,
                 covered_hit_lines: &hit_set,
                 deferred_class_annotations,
+                parenthesized_ann_elided,
                 out_stmts: Vec::new(),
                 out_hits: FxHashSet::default(),
                 out_excluded: Vec::new(),
@@ -1001,6 +1008,7 @@ pub fn analyze_coverage_with_branches(
                     &exclude_table,
                     ptable,
                     &dead_tc_lines,
+                    parenthesized_ann_elided,
                     arcs,
                 )
             });

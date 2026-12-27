@@ -476,3 +476,125 @@ fn affected_and_custom_opts_resolve_maturin_and_pytest_pythonpath_layouts() {
         Some(cli_custom_opts::CustomOptArity::OneValue)
     );
 }
+
+#[test]
+fn parenthesized_annotations_respect_python_version_and_future_annotations() {
+    let repo = TempRepo::new("paren_ann");
+    repo.write(
+        "mod_eager.py",
+        "\
+flag = False
+(m): int
+class Box:
+    (c): int
+if flag:
+    (b): int
+def f():
+    (loc): int
+    return 1
+",
+    );
+    repo.write(
+        "mod_future.py",
+        "\
+from __future__ import annotations
+flag = False
+(m): int
+class Box:
+    (c): int
+if flag:
+    (b): int
+def f():
+    (loc): int
+    return 1
+",
+    );
+
+    let cfg_py313 = cov_config::ResolvedCovConfig {
+        sources: vec!["mod_eager.py".to_string(), "mod_future.py".to_string()],
+        branch_enabled: true,
+        python_version: Some((3, 13)),
+        ..Default::default()
+    };
+    let rep_313 = coverage::analyze_coverage_with_branches(
+        &repo.path,
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+        &cfg_py313,
+        &FxHashSet::default(),
+    );
+    let eager_313 = rep_313
+        .summary
+        .files
+        .iter()
+        .find(|f| f.rel_path == "mod_eager.py")
+        .unwrap();
+    for line in [2u32, 4, 6] {
+        assert!(
+            eager_313.executable_lines.contains(&line),
+            "Python 3.13 eager `(x): T` line {line} must be executable: {eager_313:?}"
+        );
+    }
+    assert!(
+        !eager_313.executable_lines.contains(&8),
+        "function-local `(loc): int` must stay non-executable: {eager_313:?}"
+    );
+    let eager_313_br = rep_313.file_branches.get("mod_eager.py").unwrap();
+    assert_eq!(eager_313_br.total_branches, 2);
+    assert_eq!(eager_313_br.missing_branches, vec![(5, 6), (5, 7)]);
+
+    let future_313 = rep_313
+        .summary
+        .files
+        .iter()
+        .find(|f| f.rel_path == "mod_future.py")
+        .unwrap();
+    for line in [3u32, 5, 7, 9] {
+        assert!(
+            !future_313.executable_lines.contains(&line),
+            "future-annotated `(x): T` line {line} must be elided: {future_313:?}"
+        );
+    }
+    assert_eq!(
+        rep_313
+            .file_branches
+            .get("mod_future.py")
+            .unwrap()
+            .total_branches,
+        0
+    );
+
+    let cfg_py314 = cov_config::ResolvedCovConfig {
+        sources: vec!["mod_eager.py".to_string()],
+        branch_enabled: true,
+        python_version: Some((3, 14)),
+        ..Default::default()
+    };
+    let rep_314 = coverage::analyze_coverage_with_branches(
+        &repo.path,
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+        &cfg_py314,
+        &FxHashSet::default(),
+    );
+    let eager_314 = rep_314
+        .summary
+        .files
+        .iter()
+        .find(|f| f.rel_path == "mod_eager.py")
+        .unwrap();
+    for line in [2u32, 4, 6, 8] {
+        assert!(
+            !eager_314.executable_lines.contains(&line),
+            "Python 3.14+ `(x): T` line {line} must be elided: {eager_314:?}"
+        );
+    }
+    assert_eq!(
+        rep_314
+            .file_branches
+            .get("mod_eager.py")
+            .unwrap()
+            .total_branches,
+        0
+    );
+}

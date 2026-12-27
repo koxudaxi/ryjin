@@ -49,31 +49,6 @@ fn is_constant_bool(expr: &Expr) -> Option<bool> {
     }
 }
 
-fn emits_no_bytecode_in_any_scope(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Global(_) | Stmt::Nonlocal(_) => true,
-        Stmt::AnnAssign(ann) => ann.value.is_none() && !ann.simple && ann.target.is_name_expr(),
-        _ => false,
-    }
-}
-
-fn stmt_body_span(stmts: &[Stmt], line_idx: &LineIndex) -> Option<(u32, u32)> {
-    let first = stmts.iter().find(|s| !emits_no_bytecode_in_any_scope(s))?;
-    let last = stmts
-        .iter()
-        .rev()
-        .find(|s| !emits_no_bytecode_in_any_scope(s))?;
-    let s = line_idx.line(first.range().start().to_u32());
-    let end_off = last
-        .range()
-        .end()
-        .to_u32()
-        .saturating_sub(1)
-        .max(last.range().start().to_u32());
-    let e = line_idx.line(end_off);
-    Some((s, e.max(s)))
-}
-
 fn is_irrefutable_pattern(pattern: &Pattern) -> bool {
     match pattern {
         Pattern::MatchAs(p) => match &p.pattern {
@@ -95,10 +70,38 @@ struct BranchCtx<'a> {
     exclude_table: &'a LineExcludeTable,
     no_branch_table: &'a LineExcludeTable,
     dead_tc_lines: &'a FxHashSet<u32>,
+    parenthesized_ann_elided: bool,
+    in_function: bool,
     out: Vec<DecisionPoint>,
 }
 
 impl BranchCtx<'_> {
+    fn emits_no_bytecode(&self, stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Global(_) | Stmt::Nonlocal(_) => true,
+            Stmt::AnnAssign(ann) => {
+                ann.value.is_none()
+                    && ann.target.is_name_expr()
+                    && (self.in_function || (!ann.simple && self.parenthesized_ann_elided))
+            }
+            _ => false,
+        }
+    }
+
+    fn body_span(&self, stmts: &[Stmt]) -> Option<(u32, u32)> {
+        let first = stmts.iter().find(|s| !self.emits_no_bytecode(s))?;
+        let last = stmts.iter().rev().find(|s| !self.emits_no_bytecode(s))?;
+        let s = self.line_idx.line(first.range().start().to_u32());
+        let end_off = last
+            .range()
+            .end()
+            .to_u32()
+            .saturating_sub(1)
+            .max(last.range().start().to_u32());
+        let e = self.line_idx.line(end_off);
+        Some((s, e.max(s)))
+    }
+
     fn excluded(&self, s: u32, e: u32) -> bool {
         (!self.dead_tc_lines.is_empty() && (s..=e).all(|ln| self.dead_tc_lines.contains(&ln)))
             || self.exclude_table.is_range_excluded(s, e)
@@ -141,7 +144,7 @@ impl BranchCtx<'_> {
     }
 
     fn stmt_entry_target(&self, stmt: &Stmt) -> Option<i32> {
-        if emits_no_bytecode_in_any_scope(stmt) {
+        if self.emits_no_bytecode(stmt) {
             return None;
         }
         let start_line = self.line_idx.line(stmt.range().start().to_u32());
@@ -162,7 +165,7 @@ impl BranchCtx<'_> {
                     if cl.test.is_some() {
                         return Some(cs as i32);
                     }
-                    if let Some((es, _)) = stmt_body_span(&cl.body, self.line_idx) {
+                    if let Some((es, _)) = self.body_span(&cl.body) {
                         return Some(es as i32);
                     }
                 }
@@ -277,7 +280,7 @@ impl BranchCtx<'_> {
         }
         let (fs, fe, exp) = if clause.test.is_some() {
             (cs, ch.max(cs), cs as i32)
-        } else if let Some((es, ee)) = stmt_body_span(&clause.body, self.line_idx) {
+        } else if let Some((es, ee)) = self.body_span(&clause.body) {
             (cs.min(es), ee, es as i32)
         } else {
             (cs, ce, cs as i32)
@@ -297,7 +300,7 @@ impl BranchCtx<'_> {
         next_clause: Option<&heki_ast::raw_ast::ElifElseClause>,
         next_expected: i32,
     ) {
-        let Some((bs, be)) = stmt_body_span(body, self.line_idx) else {
+        let Some((bs, be)) = self.body_span(body) else {
             return;
         };
         let mut targets = vec![BranchTarget::InRange {
@@ -334,10 +337,10 @@ impl BranchCtx<'_> {
         orelse: &[Stmt],
         next_expected: i32,
     ) {
-        let Some((bs, be)) = stmt_body_span(body, self.line_idx) else {
+        let Some((bs, be)) = self.body_span(body) else {
             return;
         };
-        let exit_target = if let Some((os, oe)) = stmt_body_span(orelse, self.line_idx) {
+        let exit_target = if let Some((os, oe)) = self.body_span(orelse) {
             BranchTarget::InRange {
                 start_line: os,
                 end_line: oe,
@@ -368,7 +371,7 @@ impl BranchCtx<'_> {
     fn collect(&mut self, stmts: &[Stmt], enclosing_fallthrough: i32) {
         let next_targets = self.suite_next_targets(stmts, enclosing_fallthrough);
         for (idx, stmt) in stmts.iter().enumerate() {
-            if emits_no_bytecode_in_any_scope(stmt) {
+            if self.emits_no_bytecode(stmt) {
                 continue;
             }
             let start_line = self.line_idx.line(stmt.range().start().to_u32());
@@ -391,7 +394,10 @@ impl BranchCtx<'_> {
                         .unwrap_or(start_line);
                     let (_, he) = self.node_hdr_lines(stmt, f.body.first(), start_line, end_line);
                     if !self.excluded(dec, he) {
+                        let prev_in_fn = self.in_function;
+                        self.in_function = true;
                         self.collect(&f.body, -(dec as i32));
+                        self.in_function = prev_in_fn;
                     }
                 }
                 Stmt::ClassDef(c) => {
@@ -406,7 +412,10 @@ impl BranchCtx<'_> {
                         .unwrap_or(start_line);
                     let (_, he) = self.node_hdr_lines(stmt, c.body.first(), start_line, end_line);
                     if !self.excluded(dec, he) {
+                        let prev_in_fn = self.in_function;
+                        self.in_function = false;
                         self.collect(&c.body, -(dec as i32));
+                        self.in_function = prev_in_fn;
                     }
                 }
                 Stmt::If(i) => {
@@ -555,7 +564,7 @@ impl BranchCtx<'_> {
                         if !skip_match_br
                             && !self.no_branch(cs, ch)
                             && !is_irrefutable_match_case(case)
-                            && let Some((bs, be)) = stmt_body_span(&case.body, self.line_idx)
+                            && let Some((bs, be)) = self.body_span(&case.body)
                         {
                             let mut targets = vec![BranchTarget::InRange {
                                 start_line: bs,
@@ -573,7 +582,7 @@ impl BranchCtx<'_> {
                                 );
                                 if !self.excluded(ncs, nch) {
                                     let end = if is_irrefutable_match_case(next_case) {
-                                        stmt_body_span(&next_case.body, self.line_idx)
+                                        self.body_span(&next_case.body)
                                             .map_or(nce, |(_, nbe)| nbe.max(nch))
                                     } else {
                                         nch.max(ncs)
@@ -683,6 +692,7 @@ pub fn evaluate_parsed_file_branches_with_tables(
     exclude_table: &LineExcludeTable,
     no_branch_table: &LineExcludeTable,
     dead_tc_lines: &FxHashSet<u32>,
+    parenthesized_ann_elided: bool,
     observed_arcs: &[(u32, i32)],
 ) -> FileBranchCoverage {
     evaluate_branches_inner(
@@ -693,6 +703,7 @@ pub fn evaluate_parsed_file_branches_with_tables(
         exclude_table,
         no_branch_table,
         dead_tc_lines,
+        parenthesized_ann_elided,
         observed_arcs,
     )
 }
@@ -707,6 +718,7 @@ pub fn evaluate_file_branches_with_tables(
     dead_tc_lines: &FxHashSet<u32>,
     observed_arcs: &[(u32, i32)],
 ) -> FileBranchCoverage {
+    let parenthesized_ann_elided = crate::coverage::has_future_annotations(stmts);
     evaluate_branches_inner(
         rel_path,
         None,
@@ -715,6 +727,7 @@ pub fn evaluate_file_branches_with_tables(
         exclude_table,
         no_branch_table,
         dead_tc_lines,
+        parenthesized_ann_elided,
         observed_arcs,
     )
 }
@@ -728,6 +741,7 @@ fn evaluate_branches_inner(
     exclude_table: &LineExcludeTable,
     no_branch_table: &LineExcludeTable,
     dead_tc_lines: &FxHashSet<u32>,
+    parenthesized_ann_elided: bool,
     observed_arcs: &[(u32, i32)],
 ) -> FileBranchCoverage {
     let mut ctx = BranchCtx {
@@ -736,6 +750,8 @@ fn evaluate_branches_inner(
         exclude_table,
         no_branch_table,
         dead_tc_lines,
+        parenthesized_ann_elided,
+        in_function: false,
         out: Vec::new(),
     };
     ctx.collect(stmts, -1);
