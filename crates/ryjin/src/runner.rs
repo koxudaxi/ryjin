@@ -66,6 +66,9 @@ pub fn compute_io_worker_scaling(
     if total_io == 0 {
         return (base_cores, 1);
     }
+    if audit.classified_test_count > 0 && total_io.saturating_mul(2) < audit.classified_test_count {
+        return (base_cores, async_io_concurrency);
+    }
     let mem_cap = if let Some(mib) = avail_mem_mib_override {
         ((mib.saturating_sub(512)) / 96).max(1) as usize
     } else {

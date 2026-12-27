@@ -341,6 +341,74 @@ def test_sync_wait():
 }
 
 #[test]
+fn cpu_library_with_subprocess_and_minor_io_keeps_base_worker_count() {
+    let repo = TempRepo::new("cpu_lib_io_guard");
+    repo.write(
+        "src/pkg/__init__.py",
+        "from pkg.tags import platform_tags\n",
+    );
+    repo.write(
+        "src/pkg/tags.py",
+        r#"
+import ssl
+import subprocess
+import urllib.request
+
+def platform_tags():
+    return ("py3", "none", "any", bool(ssl and subprocess and urllib.request))
+"#,
+    );
+    let mut cpu_tests = String::from("from pkg.tags import platform_tags\n\n");
+    for i in 0..20 {
+        cpu_tests.push_str(&format!(
+            "def test_cpu_{i}():\n    assert platform_tags()[0] == 'py3'\n\n"
+        ));
+    }
+    repo.write("tests/test_cpu.py", &cpu_tests);
+    repo.write(
+        "tests/test_cli.py",
+        r#"
+import subprocess
+import sys
+
+def test_cli_one():
+    assert subprocess.run([sys.executable, "-c", "pass"]).returncode == 0
+
+def test_cli_two():
+    assert subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True).returncode == 0
+"#,
+    );
+
+    let cfg = RunConfig {
+        workers: 4,
+        workers_auto: true,
+        ..RunConfig::default()
+    };
+    let audit = audit_and_prune_test_files(&repo.path, &[], None, None);
+    assert_eq!(audit.sync_io_test_count, 0, "{audit:?}");
+    assert_eq!(audit.async_io_test_count, 0, "{audit:?}");
+    assert_eq!(
+        compute_io_worker_scaling(&cfg, &audit, Some(4096)),
+        (4, 1),
+        "{audit:?}"
+    );
+
+    // One genuine sleep test out of 23 total tests must not oversubscribe workers.
+    repo.write(
+        "tests/test_one_sleep.py",
+        "import time\n\ndef test_sleep():\n    time.sleep(0.05)\n",
+    );
+    let audit2 = audit_and_prune_test_files(&repo.path, &[], None, None);
+    assert_eq!(audit2.sync_io_test_count, 1, "{audit2:?}");
+    assert!(audit2.classified_test_count >= 23, "{audit2:?}");
+    assert_eq!(
+        compute_io_worker_scaling(&cfg, &audit2, Some(4096)),
+        (4, 1),
+        "{audit2:?}"
+    );
+}
+
+#[test]
 fn concurrent_async_batch_isolates_contextvars_and_guards_modes() {
     let repo = TempRepo::new("async_batch");
     if !repo.has_module("anyio") {

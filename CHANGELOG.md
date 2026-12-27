@@ -4,6 +4,49 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - Unreleased
+
+### Added
+
+- Native `covdefaults` plugin support, `coverage.py` v7 SQLite `.coverage` data-file output
+  (`COVERAGE_FILE` / `data_file` / `--cov-append`), and full branch/line parity across
+  reloaded modules, duplicate code objects, loop exits, and chained exclusions.
+- POSIX subprocess fork-server (`--no-subproc-zygote` opt-out) accelerating child Python CLI
+  invocations across custom `PYTHONPATH` entries, `sitecustomize.py`, `-E`, `PYTHONHASHSEED=0`,
+  `PYTHONWARNINGS`, and `PYTHONDONTWRITEBYTECODE`.
+- Capsule-level hermetic test and branch-coverage replay cache (`--replay-cache`) with line and
+  exit-arc bijection across comment and `if TYPE_CHECKING:` edits plus bytecode invalidation for
+  changed first-party modules and `conftest.py` files.
+- Static I/O lane scaling (`-n auto` memory-capped worker scaling for predominantly I/O-bound
+  suites and shared-event-loop `asyncio.Semaphore(8)` batching with isolated `contextvars.Context`
+  for hermetic async I/O tests) and pre-fork third-party C-extension prewarming on `--cold` runs.
+- Expanded direct-call fast path supporting `monkeypatch`, sync and async `yield` function
+  fixtures, `autouse=True` function fixtures, `@pytest.mark.usefixtures`, explicit
+  `pytest-timeout` compatibility (refreshing custom timer hook detection after collection), and
+  symbolic `@pytest.mark.parametrize` `ids=` (sequences and single-invocation callables) plus
+  `pytest.param(..., id=...)`.
+
+### Changed
+
+- Consumed `heki_ast`, `heki_env` (`default-features = false`), and `heki_semantic` directly from
+  the `heki` `v0.40.0` git tag in place of vendored crates, unifying pytest config, `[pytest11]`
+  plugin, `[tool.uv.workspace]`, and C-extension resolution.
+- Distributed non-autouse `scope="session"` fixtures across parallel workers (pinning only
+  fixed-port server session fixtures to Worker 0) and improved cold duration-weighted LPT
+  scheduling for `xdist_group` and subprocess-heavy suites.
+- Claimed `sys.monitoring.COVERAGE_ID` (tool ID `1`) instead of tool ID `4` for `--cov`, disabled
+  redundant in-process `PY_START` callbacks once bound, and saturated two-way legacy `BRANCH`
+  callbacks with `sys.monitoring.DISABLE` on Python 3.12 and 3.13.
+
+### Fixed
+
+- Prevented warm daemon `KeyError` crashes after editing namespace packages (`__file__ is None`),
+  stopped leaking `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` into child `pytest` processes, avoided
+  redacting `PWD` paths as secrets, and added a zero-overhead JUnit XML fast path.
+- Restored `-n 0` (`--workers=0`, `--numprocesses 0`) serial worker compatibility and unlinked
+  ambiguous sub-second timestamp-based `.pyc` files on `--cold` runs and daemon spawns/restarts
+  while preserving PEP 552 hash-based bytecode.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
