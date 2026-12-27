@@ -230,6 +230,7 @@ fn sanitize_passthrough_plugin_args(
     let mut stripped_xdist = false;
     let mut stripped_cov = false;
     let mut cov_fail_under_unverified = false;
+    let mut seen_cov_source = false;
     let mut i = 0usize;
 
     while i < raw_args.len() {
@@ -266,6 +267,24 @@ fn sanitize_passthrough_plugin_args(
             if !has_pytest_cov {
                 if arg == "--cov-fail-under" || arg.starts_with("--cov-fail-under=") {
                     cov_fail_under_unverified = true;
+                }
+                if arg == "--cov" {
+                    stripped_cov = true;
+                    if crate::cli_flags::cov_next_token_is_source(raw_args, i, seen_cov_source) {
+                        seen_cov_source = true;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if let Some(v) = arg.strip_prefix("--cov=") {
+                    stripped_cov = true;
+                    if !v.is_empty() {
+                        seen_cov_source = true;
+                    }
+                    i += 1;
+                    continue;
                 }
                 if is_cov_flag_with_val(arg) {
                     stripped_cov = true;
@@ -896,5 +915,45 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
         eprintln!(
             "ryjin: hint: parallel run failed on an unverified repo; try `ryjin -n 1` or `ryjin doctor` to diagnose isolation issues."
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_passthrough_strips_space_separated_cov_sources_without_dropping_targets() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let dcg = sanitize_passthrough_plugin_args(
+            &s(&[
+                "--cov",
+                "datamodel_code_generator",
+                "--cov",
+                "tests",
+                "--cov",
+                "scripts.ci_coverage",
+                "--cov",
+                "scripts.select_ci_test_shard",
+                "tests/test_a.py",
+            ]),
+            true,
+            false,
+        );
+        assert!(dcg.stripped_cov);
+        assert_eq!(dcg.args, vec!["tests/test_a.py"]);
+
+        let bare = sanitize_passthrough_plugin_args(&s(&["--cov", "tests/"]), true, false);
+        assert!(bare.stripped_cov);
+        assert_eq!(bare.args, vec!["tests/"]);
+
+        let eq_then_tests = sanitize_passthrough_plugin_args(
+            &s(&["--cov=pkg", "--cov", "tests", "-q"]),
+            true,
+            false,
+        );
+        assert!(eq_then_tests.stripped_cov);
+        assert_eq!(eq_then_tests.args, vec!["-q"]);
     }
 }

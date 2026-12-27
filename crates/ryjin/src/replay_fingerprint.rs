@@ -15,6 +15,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[path = "replay_env.rs"]
+mod replay_env;
+use replay_env::collect_env_access;
+pub use replay_env::{
+    EnvAccess, capture_volatile_replay_env, is_collection_sensitive, normalize_rel_path,
+    validate_and_collect_test_parts, volatile_env_fresh,
+};
+
 pub const SKIP_DIRS: &[&str] = &[
     ".git",
     ".venv",
@@ -54,6 +62,8 @@ pub struct ModuleFp {
     pub module_init_fp: String,
     #[serde(default)]
     pub uses_unmocked_nondeterminism: bool,
+    #[serde(default)]
+    pub env_access: EnvAccess,
 }
 
 pub struct ModuleLineRemap {
@@ -360,6 +370,7 @@ pub fn fingerprint_module_source_with_profile(src: &str, profile: RuntimeProfile
             symbols: BTreeMap::new(),
             module_init_fp: file_hash,
             uses_unmocked_nondeterminism: false,
+            env_access: EnvAccess::All,
         };
     };
     let model = analyze_module(&parsed, src, profile);
@@ -367,6 +378,7 @@ pub fn fingerprint_module_source_with_profile(src: &str, profile: RuntimeProfile
     let unsafe_ast_shift = hazards
         .flags
         .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
+    let env_access = collect_env_access(parsed.suite(), unsafe_ast_shift);
     let uses_unmocked_nondeterminism = hazards
         .flags
         .contains(ModuleHazardFlags::USES_NON_DETERMINISTIC_CALLS)
@@ -450,6 +462,7 @@ pub fn fingerprint_module_source_with_profile(src: &str, profile: RuntimeProfile
         symbols: scan.symbols,
         module_init_fp: hazards.module_init_fp,
         uses_unmocked_nondeterminism,
+        env_access,
     }
 }
 
@@ -513,6 +526,8 @@ pub fn hash_config_files(root: &Path, explicit_cfg: Option<&Path>) -> BTreeMap<S
         "tox.ini",
         "setup.cfg",
         ".coveragerc",
+        "ruff.toml",
+        ".ruff.toml",
     ] {
         let p = root.join(name);
         if let Ok(bytes) = std::fs::read(&p) {
@@ -532,6 +547,67 @@ pub fn hash_config_files(root: &Path, explicit_cfg: Option<&Path>) -> BTreeMap<S
             );
         }
     }
+    out
+}
+
+/// Return true for volatile shell or CI runner environment variables that should
+/// not bust the replay scope key across invocations or shards.
+pub fn is_volatile_replay_env_key(k: &str) -> bool {
+    matches!(
+        k,
+        "_" | "SHLVL"
+            | "PWD"
+            | "OLDPWD"
+            | "RYJIN_RPC_TOKEN"
+            | "COVERAGE_FILE"
+            | "PYTEST_CURRENT_TEST"
+            | "TERM"
+            | "COLUMNS"
+            | "LINES"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "CI"
+    ) || k.starts_with("GITHUB_")
+        || k.starts_with("RUNNER_")
+        || k.starts_with("ACTIONS_")
+        || k.starts_with("CI_")
+}
+
+/// Read opt-in `[tool.ryjin.replay].allow_pure_binaries` from `pyproject.toml`,
+/// normalized to sorted, deduplicated lowercase executable basenames.
+pub fn read_replay_allow_pure_binaries(root: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(root.join("pyproject.toml")) else {
+        return Vec::new();
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = doc
+        .get("tool")
+        .and_then(|v| v.get("ryjin"))
+        .and_then(|v| v.get("replay"))
+        .and_then(|v| v.get("allow_pure_binaries"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = arr
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .map(|s| {
+            let trimmed = s.trim();
+            trimmed
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(trimmed)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -738,4 +814,130 @@ pub fn build_line_remap(old: &ModuleFp, new: &ModuleFp) -> Option<ModuleLineRema
         uniform_spans,
         changed_old_lines,
     })
+}
+
+const BLAKE2B_IV: [u64; 8] = [
+    0x6a09_e667_f3bc_c908,
+    0xbb67_ae85_84ca_a73b,
+    0x3c6e_f372_fe94_f82b,
+    0xa54f_f53a_5f1d_36f1,
+    0x510e_527f_ade6_82d1,
+    0x9b05_688c_2b3e_6c1f,
+    0x1f83_d9ab_fb41_bd6b,
+    0x5be0_cd19_137e_2179,
+];
+
+const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+fn blake2b_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+    v[d] = (v[d] ^ v[a]).rotate_right(32);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(24);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(63);
+}
+
+fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
+    let mut m = [0u64; 16];
+    for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
+        m[i] = u64::from_le_bytes(*chunk);
+    }
+    let mut v = [0u64; 16];
+    v[..8].copy_from_slice(h);
+    v[8..].copy_from_slice(&BLAKE2B_IV);
+    v[12] ^= t as u64;
+    v[13] ^= (t >> 64) as u64;
+    if last {
+        v[14] = !v[14];
+    }
+    for r in 0..12 {
+        let s = &BLAKE2B_SIGMA[r % 10];
+        blake2b_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        blake2b_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        blake2b_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        blake2b_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        blake2b_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        blake2b_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        blake2b_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        blake2b_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    for i in 0..8 {
+        h[i] ^= v[i] ^ v[i + 8];
+    }
+}
+
+/// Compute unkeyed BLAKE2b-256 (32-byte digest) lowercase hex string.
+pub fn blake2b_256_hex(data: &[u8]) -> String {
+    let mut h = BLAKE2B_IV;
+    h[0] ^= 0x0101_0020;
+    let mut offset = 0usize;
+    while offset + 128 < data.len() {
+        let mut block = [0u8; 128];
+        block.copy_from_slice(&data[offset..offset + 128]);
+        offset += 128;
+        blake2b_compress(&mut h, &block, offset as u128, false);
+    }
+    let mut last_block = [0u8; 128];
+    let rem = &data[offset..];
+    last_block[..rem.len()].copy_from_slice(rem);
+    blake2b_compress(&mut h, &last_block, data.len() as u128, true);
+    let mut out = String::with_capacity(64);
+    for word in &h[..4] {
+        for b in word.to_le_bytes() {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+    }
+    out
+}
+
+pub fn verify_data_digest(bytes: &[u8], expected: &str) -> bool {
+    if let Some(hex) = expected.strip_prefix("blake3:") {
+        blake3::hash(bytes).to_hex().as_str() == hex
+    } else if let Some(hex) = expected.strip_prefix("blake2b:") {
+        blake2b_256_hex(bytes) == hex
+    } else if expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        blake3::hash(bytes).to_hex().as_str() == expected
+    } else {
+        false
+    }
+}
+
+pub fn strip_test_part_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--test-part" {
+            i += if i + 1 < args.len() { 2 } else { 1 };
+            continue;
+        }
+        if arg.starts_with("--test-part=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+pub fn has_test_shard_flag(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .any(|t| t == "--test-shard" || t.starts_with("--test-shard="))
 }

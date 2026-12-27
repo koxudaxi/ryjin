@@ -718,7 +718,13 @@ pub fn parse_run_args_merged_with_config(
                 cfg.cold = true;
                 cfg.warm = false;
             }
-            "--cov" => cfg.cov = true,
+            "--cov" => {
+                cfg.cov = true;
+                if crate::cli_flags::cov_next_token_is_source(raw, i, !cfg.cov_sources.is_empty()) {
+                    i += 1;
+                    cfg.cov_sources.push(raw[i].clone());
+                }
+            }
             "--no-cov" => {
                 cfg.cov = false;
                 cfg.cov_sources.clear();

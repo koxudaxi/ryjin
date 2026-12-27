@@ -14,8 +14,10 @@ use std::path::{Path, PathBuf};
 pub mod fingerprint;
 
 pub use fingerprint::{
-    ModuleFp, ModuleLineRemap, SymbolFp, build_line_remap, fingerprint_module_source,
-    fingerprint_module_source_with_profile,
+    EnvAccess, ModuleFp, ModuleLineRemap, SymbolFp, blake2b_256_hex, build_line_remap,
+    capture_volatile_replay_env, fingerprint_module_source, fingerprint_module_source_with_profile,
+    is_collection_sensitive, is_volatile_replay_env_key, normalize_rel_path,
+    read_replay_allow_pure_binaries, validate_and_collect_test_parts,
 };
 
 const CACHE_FILE: &str = "replay_v1.json";
@@ -26,6 +28,13 @@ pub fn env_replay_enabled() -> bool {
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         )
+    })
+}
+
+pub fn inline_snapshot_is_readonly_or_none(mode: Option<&str>) -> bool {
+    mode.is_none_or(|m| {
+        m.split(',')
+            .all(|p| p.trim().is_empty() || p.trim() == "disable")
     })
 }
 
@@ -43,16 +52,23 @@ pub fn is_replay_enabled(cfg: &RunConfig) -> bool {
         && cfg.randomly_seed.is_none()
         && cfg.shard.is_none()
         && cfg.reruns == 0
-        && cfg.inline_snapshot.is_none()
+        && inline_snapshot_is_readonly_or_none(cfg.inline_snapshot.as_deref())
         && cfg.maxfail.is_none()
-        && !cfg.paths.iter().any(|p| p.contains("::"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataReadEntry {
     pub rel_path: String,
     pub size: u64,
-    pub mtime_ns: u128,
+    pub mtime_ns: i128,
+    pub blake3: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsedBinaryEntry {
+    pub path: String,
+    pub size: u64,
+    pub mtime_ns: i128,
     pub blake3: String,
 }
 
@@ -68,6 +84,12 @@ pub struct CapsuleRecord {
     pub touched_symbols: Vec<(String, String)>,
     pub touched_modules: Vec<String>,
     pub data_reads: Vec<DataReadEntry>,
+    #[serde(default)]
+    pub used_binaries: Vec<UsedBinaryEntry>,
+    #[serde(default)]
+    pub volatile_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub has_volatile_env: bool,
     pub cov_lines: BTreeMap<String, Vec<u32>>,
     pub branch_arcs: BTreeMap<String, Vec<[i64; 2]>>,
     pub dyn_reach: BTreeMap<String, Vec<String>>,
@@ -102,6 +124,8 @@ pub struct ReplayPlan {
     pub current_fps: BTreeMap<String, ModuleFp>,
     pub collection_symbols: Vec<(String, String)>,
     pub dirty_test_files: Vec<String>,
+    pub partial_files: BTreeSet<String>,
+    dirty_whole_files: Vec<String>,
     pub replayed_capsules: Vec<CapsuleRecord>,
     pub replay_hits: usize,
     pub replay_misses: usize,
@@ -144,7 +168,9 @@ pub fn compute_scope_key(
     cov_sources: &[String],
     cov_paths: &[Vec<String>],
     emit_test_cases: bool,
-    targets: &[String],
+    effective_inline_snapshot: Option<&str>,
+    allow_pure_binaries: &[String],
+    selection_targets: Option<&[String]>,
 ) -> String {
     let mut h = blake3::Hasher::new();
     for s in [
@@ -167,22 +193,35 @@ pub fn compute_scope_key(
         cfg.keyword.as_deref().unwrap_or(""),
         cfg.markexpr.as_deref().unwrap_or(""),
         cfg.import_mode.as_deref().unwrap_or(""),
+        effective_inline_snapshot.unwrap_or(""),
     ] {
         h.update(s.as_bytes());
         h.update(b"\0");
     }
     let mut sorted_cov = cov_sources.to_vec();
     sorted_cov.sort();
+    let eff_extra = if selection_targets.is_some() {
+        cfg.extra_cli_args.clone()
+    } else {
+        fingerprint::strip_test_part_args(&cfg.extra_cli_args)
+    };
+    let mut sorted_bins = allow_pure_binaries.to_vec();
+    sorted_bins.sort();
+    sorted_bins.dedup();
+    let sel_vec: Vec<String> = selection_targets
+        .map(<[String]>::to_vec)
+        .unwrap_or_default();
     for list in [
         &sorted_cov,
         &cfg.ignores,
         &cfg.ignore_globs,
         &cfg.deselect,
-        &cfg.extra_cli_args,
+        &eff_extra,
         &cfg.plugins,
         &cfg.override_ini,
         &cfg.warnings,
-        &targets.to_vec(),
+        &sorted_bins,
+        &sel_vec,
     ] {
         h.update(&(list.len() as u32).to_le_bytes());
         for item in list {
@@ -198,12 +237,7 @@ pub fn compute_scope_key(
         }
     }
     let mut env_pairs: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                "_" | "SHLVL" | "PWD" | "OLDPWD" | "RYJIN_RPC_TOKEN"
-            )
-        })
+        .filter(|(k, _)| !fingerprint::is_volatile_replay_env_key(k))
         .collect();
     env_pairs.sort();
     h.update(&(env_pairs.len() as u32).to_le_bytes());
@@ -216,130 +250,30 @@ pub fn compute_scope_key(
     h.finalize().to_hex()[..24].to_string()
 }
 
-const BLAKE2B_IV: [u64; 8] = [
-    0x6a09_e667_f3bc_c908,
-    0xbb67_ae85_84ca_a73b,
-    0x3c6e_f372_fe94_f82b,
-    0xa54f_f53a_5f1d_36f1,
-    0x510e_527f_ade6_82d1,
-    0x9b05_688c_2b3e_6c1f,
-    0x1f83_d9ab_fb41_bd6b,
-    0x5be0_cd19_137e_2179,
-];
-
-const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
-    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
-    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
-    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
-    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
-    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
-    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
-    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
-    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-];
-
-fn blake2b_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
-    v[d] = (v[d] ^ v[a]).rotate_right(32);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(24);
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
-    v[d] = (v[d] ^ v[a]).rotate_right(16);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(63);
-}
-
-fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
-    let mut m = [0u64; 16];
-    for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
-        m[i] = u64::from_le_bytes(*chunk);
+fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        })
+        .unwrap_or(0);
+    if meta.len() == size && mtime == mtime_ns {
+        return true;
     }
-    let mut v = [0u64; 16];
-    v[..8].copy_from_slice(h);
-    v[8..].copy_from_slice(&BLAKE2B_IV);
-    v[12] ^= t as u64;
-    v[13] ^= (t >> 64) as u64;
-    if last {
-        v[14] = !v[14];
-    }
-    for r in 0..12 {
-        let s = &BLAKE2B_SIGMA[r % 10];
-        blake2b_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-        blake2b_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-        blake2b_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-        blake2b_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-        blake2b_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-        blake2b_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-        blake2b_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-        blake2b_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-    }
-    for i in 0..8 {
-        h[i] ^= v[i] ^ v[i + 8];
-    }
-}
-
-/// Compute unkeyed BLAKE2b-256 (32-byte digest) lowercase hex string.
-pub fn blake2b_256_hex(data: &[u8]) -> String {
-    let mut h = BLAKE2B_IV;
-    h[0] ^= 0x0101_0020;
-    let mut offset = 0usize;
-    while offset + 128 < data.len() {
-        let mut block = [0u8; 128];
-        block.copy_from_slice(&data[offset..offset + 128]);
-        offset += 128;
-        blake2b_compress(&mut h, &block, offset as u128, false);
-    }
-    let mut last_block = [0u8; 128];
-    let rem = &data[offset..];
-    last_block[..rem.len()].copy_from_slice(rem);
-    blake2b_compress(&mut h, &last_block, data.len() as u128, true);
-    let mut out = String::with_capacity(64);
-    for word in &h[..4] {
-        for b in word.to_le_bytes() {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-    }
-    out
-}
-
-fn verify_data_digest(bytes: &[u8], expected: &str) -> bool {
-    if let Some(hex) = expected.strip_prefix("blake3:") {
-        blake3::hash(bytes).to_hex().as_str() == hex
-    } else if let Some(hex) = expected.strip_prefix("blake2b:") {
-        blake2b_256_hex(bytes) == hex
-    } else if expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        blake3::hash(bytes).to_hex().as_str() == expected
-    } else {
-        false
-    }
+    std::fs::read(p)
+        .ok()
+        .is_some_and(|bytes| fingerprint::verify_data_digest(&bytes, digest))
 }
 
 pub fn data_reads_fresh(root: &Path, reads: &[DataReadEntry]) -> bool {
-    for entry in reads {
-        let p = root.join(&entry.rel_path);
-        let Ok(meta) = std::fs::metadata(&p) else {
-            return false;
-        };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        if meta.len() == entry.size && mtime == entry.mtime_ns {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&p) else {
-            return false;
-        };
-        if !verify_data_digest(&bytes, &entry.blake3) {
-            return false;
-        }
-    }
-    true
+    reads
+        .iter()
+        .all(|e| file_entry_fresh(&root.join(&e.rel_path), e.size, e.mtime_ns, &e.blake3))
 }
 
 fn conftest_semantically_equal(
@@ -386,15 +320,46 @@ fn conftest_semantically_equal(
     true
 }
 
+pub fn used_binaries_fresh(entries: &[UsedBinaryEntry], allowed_basenames: &[String]) -> bool {
+    entries.iter().all(|entry| {
+        let base = entry
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&entry.path)
+            .trim()
+            .to_ascii_lowercase();
+        let base_no_exe = base.strip_suffix(".exe").unwrap_or(&base);
+        !base.is_empty()
+            && allowed_basenames
+                .iter()
+                .any(|a| a == &base || a == base_no_exe)
+            && file_entry_fresh(
+                Path::new(&entry.path),
+                entry.size,
+                entry.mtime_ns,
+                &entry.blake3,
+            )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_remap_capsule(
     root: &Path,
     cap: &CapsuleRecord,
     old_fps: &BTreeMap<String, ModuleFp>,
     new_fps: &BTreeMap<String, ModuleFp>,
+    conftest_rels: &BTreeMap<String, String>,
+    current_volatile_env: &BTreeMap<String, String>,
     run_cov: bool,
     run_cov_branch: bool,
+    allow_pure_binaries: &[String],
 ) -> Option<CapsuleRecord> {
     if !cap.hermetic || cap.failed > 0 {
+        return None;
+    }
+    if !fingerprint::volatile_env_fresh(cap, old_fps, new_fps, conftest_rels, current_volatile_env)
+    {
         return None;
     }
     let test_new = new_fps.get(&cap.test_file)?;
@@ -405,7 +370,9 @@ fn try_remap_capsule(
     {
         return None;
     }
-    if !data_reads_fresh(root, &cap.data_reads) {
+    if !data_reads_fresh(root, &cap.data_reads)
+        || !used_binaries_fresh(&cap.used_binaries, allow_pure_binaries)
+    {
         return None;
     }
     for mrel in &cap.touched_modules {
@@ -503,9 +470,14 @@ fn empty_plan(
     config_hashes: BTreeMap<String, String>,
     conftest_hashes: BTreeMap<String, String>,
     current_fps: BTreeMap<String, ModuleFp>,
-    candidates: &[String],
+    whole_candidates: &[String],
+    live_partial_targets: &[String],
+    partial_files: BTreeSet<String>,
     store: ReplayStore,
 ) -> ReplayPlan {
+    let mut dirty_test_files = whole_candidates.to_vec();
+    dirty_test_files.extend(live_partial_targets.iter().cloned());
+    let replay_misses = dirty_test_files.len();
     ReplayPlan {
         scope_key,
         run_cov,
@@ -514,26 +486,62 @@ fn empty_plan(
         conftest_hashes,
         current_fps,
         collection_symbols: Vec::new(),
-        dirty_test_files: candidates.to_vec(),
+        dirty_test_files,
+        partial_files,
+        dirty_whole_files: whole_candidates.to_vec(),
         replayed_capsules: Vec::new(),
         replay_hits: 0,
-        replay_misses: candidates.len(),
+        replay_misses,
         all_capsules_prev: BTreeMap::new(),
         store,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_replay_plan(
     root: &Path,
     scope_key: String,
     explicit_cfg: Option<&Path>,
-    candidates: &[String],
+    whole_candidates: &[String],
+    live_partial_targets: &[String],
+    partial_files: BTreeSet<String>,
+    allow_pure_binaries: &[String],
     run_cov: bool,
     run_cov_branch: bool,
 ) -> ReplayPlan {
+    let (current_fps, conftest_hashes) = fingerprint::scan_repo_module_fps(root);
+    prepare_replay_plan_with_fps(
+        root,
+        scope_key,
+        explicit_cfg,
+        whole_candidates,
+        live_partial_targets,
+        partial_files,
+        allow_pure_binaries,
+        run_cov,
+        run_cov_branch,
+        current_fps,
+        conftest_hashes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_replay_plan_with_fps(
+    root: &Path,
+    scope_key: String,
+    explicit_cfg: Option<&Path>,
+    whole_candidates: &[String],
+    live_partial_targets: &[String],
+    partial_files: BTreeSet<String>,
+    allow_pure_binaries: &[String],
+    run_cov: bool,
+    run_cov_branch: bool,
+    current_fps: BTreeMap<String, ModuleFp>,
+    conftest_hashes: BTreeMap<String, String>,
+) -> ReplayPlan {
     let store = load_store(root);
     let config_hashes = fingerprint::hash_config_files(root, explicit_cfg);
-    let (current_fps, conftest_hashes) = fingerprint::scan_repo_module_fps(root);
+    let current_volatile_env = capture_volatile_replay_env();
     let mut changed_set: BTreeSet<PathBuf> = BTreeSet::new();
     for scope in store.scopes.values() {
         for (rel, fp) in &current_fps {
@@ -559,59 +567,37 @@ pub fn prepare_replay_plan(
         let changed_paths: Vec<PathBuf> = changed_set.into_iter().collect();
         crate::affected::unlink_stale_pycs_for_paths(root, &changed_paths);
     }
-    let Some(scope) = store.scopes.get(&scope_key) else {
-        return empty_plan(
-            scope_key,
-            run_cov,
-            run_cov_branch,
-            config_hashes,
-            conftest_hashes,
-            current_fps,
-            candidates,
-            store,
-        );
-    };
-    if scope.config_hashes != config_hashes
-        || !conftest_semantically_equal(
-            &scope.conftest_hashes,
-            &conftest_hashes,
-            &scope.module_fps,
-            &current_fps,
-        )
-    {
-        return empty_plan(
-            scope_key,
-            run_cov,
-            run_cov_branch,
-            config_hashes,
-            conftest_hashes,
-            current_fps,
-            candidates,
-            store,
-        );
-    }
-    let collection_dirty = scope.collection_symbols.iter().any(|(mrel, qn)| {
-        let (Some(old_m), Some(new_m)) = (scope.module_fps.get(mrel), current_fps.get(mrel)) else {
-            return true;
-        };
-        if old_m.file_hash == new_m.file_hash {
-            return false;
-        }
-        if old_m.unsafe_ast_shift
-            || new_m.unsafe_ast_shift
-            || old_m.top_level_fp != new_m.top_level_fp
-        {
-            return true;
-        }
-        if qn == "<module>" {
-            return false;
-        }
-        match (old_m.symbols.get(qn), new_m.symbols.get(qn)) {
-            (Some(o), Some(n)) => o.body_fp != n.body_fp,
-            _ => true,
-        }
+    let scope_usable = store.scopes.get(&scope_key).is_some_and(|scope| {
+        scope.config_hashes == config_hashes
+            && conftest_semantically_equal(
+                &scope.conftest_hashes,
+                &conftest_hashes,
+                &scope.module_fps,
+                &current_fps,
+            )
+            && !scope.collection_symbols.iter().any(|(mrel, qn)| {
+                let (Some(old_m), Some(new_m)) =
+                    (scope.module_fps.get(mrel), current_fps.get(mrel))
+                else {
+                    return true;
+                };
+                if old_m.file_hash == new_m.file_hash {
+                    return false;
+                }
+                if old_m.unsafe_ast_shift
+                    || new_m.unsafe_ast_shift
+                    || old_m.top_level_fp != new_m.top_level_fp
+                {
+                    return true;
+                }
+                qn != "<module>"
+                    && match (old_m.symbols.get(qn), new_m.symbols.get(qn)) {
+                        (Some(o), Some(n)) => o.body_fp != n.body_fp,
+                        _ => true,
+                    }
+            })
     });
-    if collection_dirty {
+    if !scope_usable {
         return empty_plan(
             scope_key,
             run_cov,
@@ -619,31 +605,60 @@ pub fn prepare_replay_plan(
             config_hashes,
             conftest_hashes,
             current_fps,
-            candidates,
+            whole_candidates,
+            live_partial_targets,
+            partial_files,
             store,
         );
     }
+    let scope = &store.scopes[&scope_key];
 
-    let mut dirty = Vec::new();
+    let whole_set: BTreeSet<&str> = whole_candidates.iter().map(String::as_str).collect();
+    let mut dirty_whole = Vec::new();
     let mut replayed = Vec::new();
-    for tf in candidates {
+    for tf in whole_candidates {
         if let Some(cap) = scope.capsules.get(tf)
             && let Some(remapped) = try_remap_capsule(
                 root,
                 cap,
                 &scope.module_fps,
                 &current_fps,
+                &conftest_hashes,
+                &current_volatile_env,
                 run_cov,
                 run_cov_branch,
+                allow_pure_binaries,
             )
         {
             replayed.push(remapped);
         } else {
-            dirty.push(tf.clone());
+            dirty_whole.push(tf.clone());
         }
     }
+    // Preserve untouched shard/partial-file capsules only when still valid for `current_fps`.
+    let mut preserved_prev = BTreeMap::new();
+    for (tf, cap) in &scope.capsules {
+        if whole_set.contains(tf.as_str()) {
+            continue;
+        }
+        if let Some(remapped) = try_remap_capsule(
+            root,
+            cap,
+            &scope.module_fps,
+            &current_fps,
+            &conftest_hashes,
+            &current_volatile_env,
+            run_cov,
+            run_cov_branch,
+            allow_pure_binaries,
+        ) {
+            preserved_prev.insert(tf.clone(), remapped);
+        }
+    }
+    let mut dirty_test_files = dirty_whole.clone();
+    dirty_test_files.extend(live_partial_targets.iter().cloned());
     let replay_hits = replayed.len();
-    let replay_misses = dirty.len();
+    let replay_misses = dirty_test_files.len();
     ReplayPlan {
         scope_key,
         run_cov,
@@ -652,11 +667,13 @@ pub fn prepare_replay_plan(
         conftest_hashes,
         current_fps,
         collection_symbols: scope.collection_symbols.clone(),
-        dirty_test_files: dirty,
+        dirty_test_files,
+        partial_files,
+        dirty_whole_files: dirty_whole,
         replayed_capsules: replayed,
         replay_hits,
         replay_misses,
-        all_capsules_prev: scope.capsules.clone(),
+        all_capsules_prev: preserved_prev,
         store,
     }
 }
@@ -822,10 +839,92 @@ pub fn synthesize_full_replay_response(plan: &ReplayPlan) -> Value {
     resp
 }
 
+fn merge_sorted_vec<T: Ord>(a: Vec<T>, b: Vec<T>) -> Vec<T> {
+    a.into_iter()
+        .chain(b)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn merge_sorted_map<T: Ord>(
+    a: BTreeMap<String, Vec<T>>,
+    b: BTreeMap<String, Vec<T>>,
+) -> BTreeMap<String, Vec<T>> {
+    let mut sets: BTreeMap<String, BTreeSet<T>> = BTreeMap::new();
+    for (k, v) in a.into_iter().chain(b) {
+        sets.entry(k).or_default().extend(v);
+    }
+    sets.into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
+}
+
+pub fn merge_capsule_chunks(a: CapsuleRecord, b: CapsuleRecord) -> CapsuleRecord {
+    let mut hermetic = a.hermetic && b.hermetic;
+    let mut reads_map: BTreeMap<String, DataReadEntry> = BTreeMap::new();
+    for entry in a.data_reads.into_iter().chain(b.data_reads) {
+        if let Some(prev) = reads_map.get(&entry.rel_path) {
+            if prev.blake3 != entry.blake3 {
+                hermetic = false;
+            }
+        } else {
+            reads_map.insert(entry.rel_path.clone(), entry);
+        }
+    }
+    let mut bins_map: BTreeMap<String, UsedBinaryEntry> = BTreeMap::new();
+    for entry in a.used_binaries.into_iter().chain(b.used_binaries) {
+        if let Some(prev) = bins_map.get(&entry.path) {
+            if prev.blake3 != entry.blake3 {
+                hermetic = false;
+            }
+        } else {
+            bins_map.insert(entry.path.clone(), entry);
+        }
+    }
+    let (volatile_env, has_volatile_env) = match (a.has_volatile_env, b.has_volatile_env) {
+        (true, true) if a.volatile_env == b.volatile_env => (a.volatile_env, true),
+        (true, true) => {
+            hermetic = false;
+            (BTreeMap::new(), false)
+        }
+        (true, false) => (a.volatile_env, true),
+        (false, true) => (b.volatile_env, true),
+        (false, false) => (BTreeMap::new(), false),
+    };
+    let mut test_cases = a.test_cases;
+    test_cases.extend(b.test_cases);
+    let mut phase_durations = a.phase_durations;
+    phase_durations.extend(b.phase_durations);
+    CapsuleRecord {
+        test_file: a.test_file,
+        passed: a.passed + b.passed,
+        failed: a.failed + b.failed,
+        skipped: a.skipped + b.skipped,
+        reruns: a.reruns + b.reruns,
+        flaky: a.flaky + b.flaky,
+        hermetic,
+        touched_symbols: merge_sorted_vec(a.touched_symbols, b.touched_symbols),
+        touched_modules: merge_sorted_vec(a.touched_modules, b.touched_modules),
+        data_reads: reads_map.into_values().collect(),
+        used_binaries: bins_map.into_values().collect(),
+        volatile_env,
+        has_volatile_env,
+        cov_lines: merge_sorted_map(a.cov_lines, b.cov_lines),
+        branch_arcs: merge_sorted_map(a.branch_arcs, b.branch_arcs),
+        dyn_reach: merge_sorted_map(a.dyn_reach, b.dyn_reach),
+        test_cases,
+        cleared_lastfailed: merge_sorted_vec(a.cleared_lastfailed, b.cleared_lastfailed),
+        phase_durations,
+        duration_ms: a.duration_ms + b.duration_ms,
+        collected_test_files: merge_sorted_vec(a.collected_test_files, b.collected_test_files),
+    }
+}
+
 pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &mut Value) {
     let mut new_capsules = plan.all_capsules_prev;
     new_capsules.retain(|tf, _| plan.current_fps.contains_key(tf));
-    for dt in &plan.dirty_test_files {
+    for dt in &plan.dirty_whole_files {
         new_capsules.remove(dt);
     }
     for rc in &plan.replayed_capsules {
@@ -845,11 +944,46 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
             }
         }
     }
-    if let Some(caps_val) = resp.get("replay_capsules").and_then(Value::as_array) {
-        for cv in caps_val {
-            if let Ok(cap) = serde_json::from_value::<CapsuleRecord>(cv.clone()) {
-                new_capsules.insert(cap.test_file.clone(), cap);
+    let dirty_whole_set: BTreeSet<&str> =
+        plan.dirty_whole_files.iter().map(String::as_str).collect();
+    let current_volatile_env = capture_volatile_replay_env();
+    let mut decode_failed = false;
+    let mut incoming_by_file: BTreeMap<String, CapsuleRecord> = BTreeMap::new();
+    match resp.get("replay_capsules") {
+        Some(v) if !v.is_null() => match v.as_array() {
+            Some(caps_val) => {
+                for cv in caps_val {
+                    let Ok(mut cap) = serde_json::from_value::<CapsuleRecord>(cv.clone()) else {
+                        decode_failed = true;
+                        break;
+                    };
+                    if plan.partial_files.contains(&cap.test_file)
+                        || !dirty_whole_set.contains(cap.test_file.as_str())
+                    {
+                        continue;
+                    }
+                    if !cap.has_volatile_env {
+                        cap.volatile_env = current_volatile_env.clone();
+                        cap.has_volatile_env = true;
+                    }
+                    match incoming_by_file.entry(cap.test_file.clone()) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(cap);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            let prev = std::mem::take(e.get_mut());
+                            *e.get_mut() = merge_capsule_chunks(prev, cap);
+                        }
+                    }
+                }
             }
+            None => decode_failed = true,
+        },
+        _ => {}
+    }
+    if !decode_failed {
+        for (tf, cap) in incoming_by_file {
+            new_capsules.insert(tf, cap);
         }
     }
     if !plan.replayed_capsules.is_empty() {
@@ -863,8 +997,11 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
     resp["replay_hits"] = json!(plan.replay_hits);
     resp["replay_misses"] = json!(plan.replay_misses);
     resp["replay_full_hit"] = json!(false);
-    if resp["timed_out"].as_bool().unwrap_or(false)
+    if decode_failed
+        || resp["timed_out"].as_bool().unwrap_or(false)
         || resp["collection_error"].as_bool().unwrap_or(false)
+        || resp["maxfail_reached"].as_bool().unwrap_or(false)
+        || !resp.get("session_exit_code").is_none_or(Value::is_null)
     {
         return;
     }
@@ -894,14 +1031,42 @@ pub fn maybe_prepare_replay_plan(
     cov_paths: &[Vec<String>],
     emit_test_cases: bool,
     active_py_files: &[String],
+    effective_inline_snapshot: Option<&str>,
 ) -> Option<ReplayPlan> {
-    if cfg.pyargs || !is_replay_enabled(cfg) || settings.doctest_active {
+    if cfg.pyargs
+        || !is_replay_enabled(cfg)
+        || !inline_snapshot_is_readonly_or_none(effective_inline_snapshot)
+        || settings.doctest_active
+        || fingerprint::has_test_shard_flag(&cfg.extra_cli_args)
+        || fingerprint::has_test_shard_flag(&settings.addopts_tokens)
+    {
         return None;
     }
-    let target_paths: Vec<PathBuf> = targets.iter().map(PathBuf::from).collect();
+
+    let mut partial_files = BTreeSet::new();
+    let mut non_node_targets = Vec::new();
+    let mut node_targets = Vec::new();
+    for t in targets {
+        if t.contains("::") {
+            if let Some(file_part) = t.split("::").next()
+                && let Some(norm) = normalize_rel_path(root, file_part)
+            {
+                partial_files.insert(norm);
+            }
+            node_targets.push(t.clone());
+        } else {
+            non_node_targets.push(PathBuf::from(t));
+        }
+    }
+    if !targets.is_empty() && non_node_targets.is_empty() {
+        return None;
+    }
+    validate_and_collect_test_parts(root, &cfg.extra_cli_args, &mut partial_files)?;
+    validate_and_collect_test_parts(root, &settings.addopts_tokens, &mut partial_files)?;
+
     let discovered = crate::collector::discover_candidate_files_with_config(
         root,
-        &target_paths,
+        &non_node_targets,
         Some(active_py_files),
         settings.testpaths.as_deref(),
     );
@@ -926,10 +1091,36 @@ pub fn maybe_prepare_replay_plan(
     }
     candidates.sort();
     candidates.dedup();
-    if candidates.is_empty() {
+
+    let mut whole_candidates = Vec::new();
+    let mut live_partial_targets = Vec::new();
+    let mut covered_partial_files = BTreeSet::new();
+    for c in candidates {
+        if partial_files.contains(&c) {
+            covered_partial_files.insert(c.clone());
+            live_partial_targets.push(c);
+        } else {
+            whole_candidates.push(c);
+        }
+    }
+    // Keep explicit `file.py::node` targets only when their file was not already selected whole.
+    for t in node_targets {
+        let covered = t
+            .split("::")
+            .next()
+            .and_then(|f| normalize_rel_path(root, f))
+            .is_some_and(|n| covered_partial_files.contains(&n));
+        if !covered {
+            live_partial_targets.push(t);
+        }
+    }
+    if whole_candidates.is_empty() {
         return None;
     }
+    let allow_pure_binaries = fingerprint::read_replay_allow_pure_binaries(root);
     let dist_fp = crate::prefetch::compute_dist_info_fingerprint(root, cfg.python.as_deref());
+    let (current_fps, conftest_hashes) = fingerprint::scan_repo_module_fps(root);
+    let selection_targets = is_collection_sensitive(settings, &current_fps).then_some(targets);
     let scope_key = compute_scope_key(
         cfg,
         settings,
@@ -938,15 +1129,22 @@ pub fn maybe_prepare_replay_plan(
         cov_sources,
         cov_paths,
         emit_test_cases,
-        targets,
+        effective_inline_snapshot,
+        &allow_pure_binaries,
+        selection_targets,
     );
-    Some(prepare_replay_plan(
+    Some(prepare_replay_plan_with_fps(
         root,
         scope_key,
         cfg.config_file.as_deref(),
-        &candidates,
+        &whole_candidates,
+        &live_partial_targets,
+        partial_files,
+        &allow_pure_binaries,
         cfg.cov,
         cfg.cov_branch,
+        current_fps,
+        conftest_hashes,
     ))
 }
 

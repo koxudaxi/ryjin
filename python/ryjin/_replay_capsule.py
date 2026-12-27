@@ -11,10 +11,12 @@ import builtins
 import hashlib
 import io
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import types
+from collections.abc import Sequence
 from typing import Any, Callable
 
 try:
@@ -62,6 +64,34 @@ def _hash_bytes(data: bytes) -> str:
     return f"blake2b:{hashlib.blake2b(data, digest_size=32).hexdigest()}"
 
 
+_BINARY_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_PURE_BIN_SUBCOMMANDS = frozenset({"format", "check", "version"})
+_PURE_BIN_SCALAR_VALUE_FLAGS = frozenset({
+    "-l",
+    "--line-length",
+    "-t",
+    "--target-version",
+    "--select",
+    "--extend-select",
+    "--ignore",
+    "--extend-ignore",
+    "--fixable",
+    "--unfixable",
+    "--profile",
+    "--color",
+    "--output-format",
+    "--range",
+    "--tab-width",
+    "--indent-width",
+    "--quote-style",
+    "--line-ending",
+    "--encoding",
+    "-m",
+    "--multi-line",
+})
+_PURE_BIN_PATH_WRITE_FLAGS = frozenset({"-o", "--output-file", "--cache-dir"})
+
+
 class CapsuleReplayRecorder:
     """Captures execution dependencies and coverage for one test-file capsule."""
 
@@ -77,6 +107,7 @@ class CapsuleReplayRecorder:
         import_branches: dict[str, set[tuple[int, int]]] | None = None,
         global_collection_symbols: set[tuple[str, str]] | None = None,
         classify_fn: Callable[[str | None], tuple[bool, bool, str]] | None = None,
+        allow_pure_binaries: Sequence[str] = (),
     ) -> None:
         self.root_real = _resolve_real_with_tail(root_real)
         self.root_prefix = self.root_real if self.root_real.endswith(os.sep) else self.root_real + os.sep
@@ -96,11 +127,21 @@ class CapsuleReplayRecorder:
         self.import_branches = import_branches or {}
         self.global_collection_symbols = global_collection_symbols
         self._classify = classify_fn
+        allowed_bins: set[str] = set()
+        for raw_bin in allow_pure_binaries or ():
+            if isinstance(raw_bin, str):
+                base = os.path.basename(raw_bin.strip()).lower()
+                if base:
+                    allowed_bins.add(base)
+                    if os.name == "nt" and base.endswith(".exe"):
+                        allowed_bins.add(base[:-4])
+        self.allow_pure_binaries: frozenset[str] = frozenset(allowed_bins)
         self.touched_symbols: set[tuple[str, str]] = set()
         self.touched_modules: set[str] = {test_file}
         self.cap_cov: dict[str, set[int]] = {}
         self.cap_branches: dict[str, set[tuple[int, int]]] = {}
         self.data_reads: dict[str, dict[str, Any]] = {}
+        self.used_binaries: dict[str, dict[str, Any]] = {}
         self.hermetic = True
         self._orig_builtin_open: Any = None
         self._orig_io_open: Any = None
@@ -112,6 +153,7 @@ class CapsuleReplayRecorder:
         self._saved_code_hits: Any = None
         self._saved_code_arcs: Any = None
         self._saved_bound_code_ids: Any = None
+        self._saved_legacy_first_dst: Any = None
         self._saved_observer: Any = None
 
     def _is_inside_writable_temp(self, real: str) -> bool:
@@ -119,9 +161,278 @@ class CapsuleReplayRecorder:
         if self.basetemp_cmp and self.basetemp_pre_cmp:
             if real_cmp == self.basetemp_cmp or real_cmp.startswith(self.basetemp_pre_cmp):
                 return True
+        if not real_cmp.startswith(self.root_prefix_cmp):
+            return False
         rel = real[len(self.root_prefix) :].replace("\\", "/")
         parts = rel.split("/")
         return any(p in (".ryjin_cache", ".pytest_cache", "__pycache__") for p in parts)
+
+    def _bin_name_allowed(self, name: str) -> bool:
+        low = os.path.basename(name).lower()
+        if not low:
+            return False
+        if low in self.allow_pure_binaries:
+            return True
+        if os.name == "nt" and low.endswith(".exe") and low[:-4] in self.allow_pure_binaries:
+            return True
+        return False
+
+    def _audit_allowed_popen(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+        if not self.allow_pure_binaries or kwargs.get("shell") or len(args) > 2:
+            return False
+        raw_args = kwargs["args"] if "args" in kwargs else (args[0] if args else None)
+        if not isinstance(raw_args, (list, tuple)) or not raw_args:
+            return False
+        argv_strs: list[str] = []
+        for tok in raw_args:
+            if not isinstance(tok, (str, bytes, os.PathLike)):
+                return False
+            try:
+                argv_strs.append(os.fsdecode(tok))
+            except Exception:
+                return False
+        if not argv_strs[0] or not self._bin_name_allowed(argv_strs[0]):
+            return False
+
+        exec_kw = kwargs.get("executable")
+        if exec_kw is not None:
+            if not isinstance(exec_kw, (str, bytes, os.PathLike)):
+                return False
+            try:
+                exe_raw = os.fsdecode(exec_kw)
+            except Exception:
+                return False
+            if not exe_raw or not self._bin_name_allowed(exe_raw):
+                return False
+        else:
+            exe_raw = argv_strs[0]
+
+        cwd_kw = kwargs.get("cwd")
+        cwd_base: str | None = None
+        if cwd_kw is not None:
+            if not isinstance(cwd_kw, (str, bytes, os.PathLike)):
+                return False
+            try:
+                cwd_base = _resolve_real_with_tail(os.fsdecode(cwd_kw))
+            except Exception:
+                return False
+
+        def _resolve_arg_path(path_str: str) -> str:
+            if cwd_base is not None and not os.path.isabs(path_str):
+                return _resolve_real_with_tail(os.path.join(cwd_base, path_str))
+            return _resolve_real_with_tail(path_str)
+
+        search_path: str | None = None
+        env_kw = kwargs.get("env")
+        if isinstance(env_kw, dict):
+            raw_path = env_kw.get("PATH")
+            if raw_path is None and os.name == "nt":
+                for ek, ev in env_kw.items():
+                    if isinstance(ek, str) and ek.upper() == "PATH":
+                        raw_path = ev
+                        break
+            if raw_path is not None:
+                try:
+                    search_path = os.fsdecode(raw_path)
+                except Exception:
+                    return False
+
+        has_sep = os.sep in exe_raw or (bool(os.altsep) and os.altsep in exe_raw)
+        if has_sep:
+            exe_cand = _resolve_arg_path(exe_raw)
+            if not os.path.isfile(exe_cand):
+                return False
+        else:
+            found = shutil.which(exe_raw, path=search_path)
+            if not found:
+                return False
+            exe_cand = _resolve_real_with_tail(found)
+        exe_real = _resolve_real_with_tail(exe_cand)
+        if not self._bin_name_allowed(exe_real):
+            return False
+
+        open_fn = self._orig_builtin_open or builtins.open
+
+        def _looks_like_disallowed_path(val: str) -> bool:
+            if not val:
+                return False
+            if (
+                os.sep in val
+                or (bool(os.altsep) and os.altsep in val)
+                or "/" in val
+                or "\\" in val
+                or val in (".", "..")
+            ):
+                return not self._is_inside_writable_temp(_resolve_arg_path(val))
+            real_v = _resolve_arg_path(val)
+            if _path_cmp_key(real_v).startswith(self.root_prefix_cmp) and os.path.lexists(real_v):
+                return not self._is_inside_writable_temp(real_v)
+            return False
+
+        def _audit_config_path(cfg_raw: str) -> bool:
+            if not cfg_raw:
+                return False
+            cfg_real = _resolve_arg_path(cfg_raw)
+            try:
+                st_cfg = os.stat(cfg_real)
+            except OSError:
+                return False
+            if not stat.S_ISREG(st_cfg.st_mode):
+                return False
+            if _path_cmp_key(cfg_real).startswith(self.root_prefix_cmp):
+                prev_h = self.hermetic
+                self._inspect_open(cfg_real, "r")
+                if not self.hermetic and prev_h:
+                    return False
+                if not self._is_inside_writable_temp(cfg_real):
+                    rel_cfg = cfg_real[len(self.root_prefix) :].replace("\\", "/")
+                    if rel_cfg not in self.data_reads:
+                        return False
+            else:
+                return False
+            return True
+
+        def _audit_stdin_filename(fname_raw: str) -> bool:
+            if not fname_raw:
+                return True
+            target_real = _resolve_arg_path(fname_raw)
+            if not _path_cmp_key(target_real).startswith(self.root_prefix_cmp):
+                if self._is_inside_writable_temp(target_real):
+                    return True
+                return False
+            cur = os.path.dirname(target_real)
+            while True:
+                cur_cmp = _path_cmp_key(cur)
+                if cur_cmp == _path_cmp_key(self.root_real) or not cur_cmp.startswith(self.root_prefix_cmp):
+                    break
+                for cfg_name in ("ruff.toml", ".ruff.toml", "pyproject.toml"):
+                    cand = os.path.join(cur, cfg_name)
+                    if os.path.isfile(cand):
+                        prev_h = self.hermetic
+                        self._inspect_open(cand, "r")
+                        if not self.hermetic and prev_h:
+                            return False
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+            return True
+
+        rest = argv_strs[1:]
+        has_stdin_dash = "-" in rest
+        has_writable_temp_target = False
+        needs_explicit_target = False
+        is_info_query = False
+        after_ddash = False
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if after_ddash:
+                if tok != "-":
+                    if not self._is_inside_writable_temp(_resolve_arg_path(tok)):
+                        return False
+                    has_writable_temp_target = True
+                i += 1
+                continue
+            if tok == "--":
+                after_ddash = True
+                i += 1
+                continue
+            if tok == "-":
+                i += 1
+                continue
+            if i == 0 and tok in _PURE_BIN_SUBCOMMANDS:
+                if tok in ("format", "check"):
+                    needs_explicit_target = True
+                else:
+                    is_info_query = True
+                i += 1
+                continue
+            if tok in ("--version", "-V", "--help", "-h"):
+                is_info_query = True
+                i += 1
+                continue
+            if tok == "--stdin-filename":
+                if not has_stdin_dash or i + 1 >= len(rest):
+                    return False
+                if not _audit_stdin_filename(rest[i + 1]):
+                    return False
+                i += 2
+                continue
+            if tok.startswith("--stdin-filename="):
+                if not has_stdin_dash:
+                    return False
+                if not _audit_stdin_filename(tok.split("=", 1)[1]):
+                    return False
+                i += 1
+                continue
+            if tok == "--config":
+                if i + 1 >= len(rest) or not _audit_config_path(rest[i + 1]):
+                    return False
+                i += 2
+                continue
+            if tok.startswith("--config="):
+                if not _audit_config_path(tok.split("=", 1)[1]):
+                    return False
+                i += 1
+                continue
+            if tok.startswith("-"):
+                if "=" in tok:
+                    flag_name, flag_val = tok.split("=", 1)
+                    if flag_name in _PURE_BIN_PATH_WRITE_FLAGS:
+                        if not self._is_inside_writable_temp(_resolve_arg_path(flag_val)):
+                            return False
+                    elif _looks_like_disallowed_path(flag_val):
+                        return False
+                    i += 1
+                    continue
+                if tok.startswith("-o") and not tok.startswith("--") and len(tok) > 2:
+                    if not self._is_inside_writable_temp(_resolve_arg_path(tok[2:])):
+                        return False
+                    i += 1
+                    continue
+                if tok in _PURE_BIN_PATH_WRITE_FLAGS:
+                    if i + 1 >= len(rest) or not self._is_inside_writable_temp(_resolve_arg_path(rest[i + 1])):
+                        return False
+                    i += 2
+                    continue
+                if tok in _PURE_BIN_SCALAR_VALUE_FLAGS:
+                    if i + 1 >= len(rest) or _looks_like_disallowed_path(rest[i + 1]):
+                        return False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if not self._is_inside_writable_temp(_resolve_arg_path(tok)):
+                return False
+            has_writable_temp_target = True
+            i += 1
+
+        if needs_explicit_target and not is_info_query and not has_stdin_dash and not has_writable_temp_target:
+            return False
+
+        try:
+            st = os.stat(exe_real)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            size = int(st.st_size)
+            mtime_ns = int(st.st_mtime_ns)
+            cache_key = (exe_real, size, mtime_ns)
+            digest = _BINARY_HASH_CACHE.get(cache_key)
+            if digest is None:
+                with open_fn(exe_real, "rb") as fh:
+                    digest = _hash_bytes(fh.read())
+                _BINARY_HASH_CACHE[cache_key] = digest
+        except OSError:
+            return False
+
+        self.used_binaries[exe_real] = {
+            "path": exe_real,
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "blake3": digest,
+        }
+        return True
 
     def _inspect_open(self, file_arg: Any, mode: Any) -> None:
         if not isinstance(file_arg, (str, bytes, os.PathLike)):
@@ -154,7 +465,8 @@ class CapsuleReplayRecorder:
             if not stat.S_ISREG(st.st_mode):
                 self.hermetic = False
                 return
-            with self._orig_builtin_open(raw, "rb") as f:
+            open_fn = self._orig_builtin_open or builtins.open
+            with open_fn(raw, "rb") as f:
                 digest = _hash_bytes(f.read())
             self.data_reads[rel] = {
                 "rel_path": rel,
@@ -221,7 +533,8 @@ class CapsuleReplayRecorder:
 
         class _HermeticGuardPopen(orig_popen):  # type: ignore[misc,valid-type]
             def __init__(self, *args: Any, **kwargs: Any) -> None:
-                rec_self.hermetic = False
+                if not rec_self._audit_allowed_popen(args, kwargs):
+                    rec_self.hermetic = False
                 super().__init__(*args, **kwargs)
 
         def _wrap_system(cmd: Any) -> int:
@@ -237,6 +550,7 @@ class CapsuleReplayRecorder:
             self._saved_code_hits = self.cov_ctrl._code_hit_sets
             self._saved_code_arcs = self.cov_ctrl._code_arc_sets
             self._saved_bound_code_ids = self.cov_ctrl._bound_code_ids
+            self._saved_legacy_first_dst = getattr(self.cov_ctrl, "_legacy_first_dst", None)
             self._saved_observer = getattr(self.cov_ctrl, "_replay_observer", None)
             if self.enable_cov:
                 self.cov_ctrl.cov_hits = self.cap_cov
@@ -244,6 +558,8 @@ class CapsuleReplayRecorder:
                 self.cov_ctrl._code_hit_sets = {}
                 self.cov_ctrl._code_arc_sets = {}
                 self.cov_ctrl._bound_code_ids = set()
+                if self._saved_legacy_first_dst is not None:
+                    self.cov_ctrl._legacy_first_dst = {}
             self.cov_ctrl._replay_observer = self._on_code_start
             mon = getattr(self.cov_ctrl, "_mon", None)
             if mon is not None:
@@ -282,6 +598,8 @@ class CapsuleReplayRecorder:
                 self.cov_ctrl._code_hit_sets = self._saved_code_hits
                 self.cov_ctrl._code_arc_sets = self._saved_code_arcs
                 self.cov_ctrl._bound_code_ids = self._saved_bound_code_ids
+                if self._saved_legacy_first_dst is not None:
+                    self.cov_ctrl._legacy_first_dst = self._saved_legacy_first_dst
 
     def build_record(
         self,
@@ -321,6 +639,7 @@ class CapsuleReplayRecorder:
             "touched_symbols": sorted([a, b] for (a, b) in self.touched_symbols),
             "touched_modules": sorted(self.touched_modules),
             "data_reads": [self.data_reads[k] for k in sorted(self.data_reads)],
+            "used_binaries": [self.used_binaries[k] for k in sorted(self.used_binaries)],
             "cov_lines": {k: sorted(v) for k, v in sorted(cov_out.items()) if v},
             "branch_arcs": {
                 k: [[a, b] for (a, b) in sorted(v)] for k, v in sorted(br_out.items()) if v

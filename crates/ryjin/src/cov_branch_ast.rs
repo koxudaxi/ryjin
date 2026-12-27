@@ -1,10 +1,11 @@
 //! AST-based branch decision-point discovery and arc evaluation for Python files.
 
-use super::{ExcludeMatcher, default_partial_branch_patterns, range_is_excluded};
+use super::{ExcludeMatcher, LineExcludeTable, default_partial_branch_patterns};
 use heki_ast::raw_ast::{ExceptHandler, Expr, Pattern, Stmt};
 use heki_ast::{LineIndex, Ranged};
 use rustc_hash::FxHashSet;
 use serde::Serialize;
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FileBranchCoverage {
@@ -61,9 +62,8 @@ fn is_irrefutable_match_case(case: &heki_ast::raw_ast::MatchCase) -> bool {
 
 struct BranchCtx<'a> {
     line_idx: &'a LineIndex,
-    source: &'a str,
-    matcher: &'a ExcludeMatcher,
-    no_branch_matcher: &'a ExcludeMatcher,
+    exclude_table: &'a LineExcludeTable,
+    no_branch_table: &'a LineExcludeTable,
     dead_tc_lines: &'a FxHashSet<u32>,
     out: Vec<DecisionPoint>,
 }
@@ -71,11 +71,11 @@ struct BranchCtx<'a> {
 impl BranchCtx<'_> {
     fn excluded(&self, s: u32, e: u32) -> bool {
         (!self.dead_tc_lines.is_empty() && (s..=e).all(|ln| self.dead_tc_lines.contains(&ln)))
-            || range_is_excluded(self.line_idx, self.source, s, e, self.matcher)
+            || self.exclude_table.is_range_excluded(s, e)
     }
 
     fn no_branch(&self, s: u32, e: u32) -> bool {
-        range_is_excluded(self.line_idx, self.source, s, e, self.no_branch_matcher)
+        self.no_branch_table.is_range_excluded(s, e)
     }
 
     fn hdr_end(&self, first: Option<&Stmt>, start: u32, end: u32) -> u32 {
@@ -546,18 +546,49 @@ pub fn evaluate_file_branches_with_dead_lines_and_partial(
     dead_tc_lines: &FxHashSet<u32>,
     observed_arcs: &[(u32, i32)],
 ) -> FileBranchCoverage {
+    let exclude_table = LineExcludeTable::build(line_idx, source, matcher);
+    let no_branch_table = LineExcludeTable::build(line_idx, source, no_branch_matcher);
+    evaluate_file_branches_with_tables(
+        rel_path,
+        stmts,
+        line_idx,
+        &exclude_table,
+        &no_branch_table,
+        dead_tc_lines,
+        observed_arcs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_file_branches_with_tables(
+    rel_path: String,
+    stmts: &[Stmt],
+    line_idx: &LineIndex,
+    exclude_table: &LineExcludeTable,
+    no_branch_table: &LineExcludeTable,
+    dead_tc_lines: &FxHashSet<u32>,
+    observed_arcs: &[(u32, i32)],
+) -> FileBranchCoverage {
     let mut ctx = BranchCtx {
         line_idx,
-        source,
-        matcher,
-        no_branch_matcher,
+        exclude_table,
+        no_branch_table,
         dead_tc_lines,
         out: Vec::new(),
     };
     ctx.collect(stmts, -1);
     let points = ctx.out;
 
-    let arc_set: FxHashSet<(u32, i32)> = observed_arcs.iter().copied().collect();
+    let sorted_arcs: Cow<'_, [(u32, i32)]> = if observed_arcs.is_sorted() {
+        Cow::Borrowed(observed_arcs)
+    } else {
+        let mut v = observed_arcs.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        Cow::Owned(v)
+    };
+    let arcs = sorted_arcs.as_ref();
+
     let mut total_branches = 0usize;
     let mut covered_branches = 0usize;
     let mut partial_branches = 0usize;
@@ -568,36 +599,39 @@ pub fn evaluate_file_branches_with_dead_lines_and_partial(
         let mut pt_covered = 0usize;
         let pt_total = pt.targets.len();
         total_branches += pt_total;
+
+        let start_idx = arcs.partition_point(|&(from, _)| from < pt.from_start);
+        let mut end_idx = start_idx;
+        while end_idx < arcs.len() && arcs[end_idx].0 <= pt.from_end {
+            end_idx += 1;
+        }
+        let window = &arcs[start_idx..end_idx];
+
         for target in &pt.targets {
-            let hit = arc_set.iter().any(|&(from, to)| {
-                from >= pt.from_start
-                    && from <= pt.from_end
-                    && match *target {
-                        BranchTarget::InRange {
-                            start_line,
-                            end_line,
-                            ..
-                        } => to >= start_line as i32 && to <= end_line as i32,
-                        BranchTarget::OutsideRange {
-                            excl_start,
-                            excl_end,
-                            expected_line,
-                        } => {
-                            let inside_header =
-                                to >= pt.from_start as i32 && to <= pt.from_end as i32;
-                            !inside_header
-                                && if expected_line < 0 {
-                                    if to < 0 {
-                                        to == expected_line
-                                            || (pt.from_start > 1 && (-to) < pt.from_start as i32)
-                                    } else {
-                                        to < excl_start as i32 || to > excl_end as i32
-                                    }
-                                } else {
-                                    to > 0 && (to < excl_start as i32 || to > excl_end as i32)
-                                }
+            let hit = window.iter().any(|&(_, to)| match *target {
+                BranchTarget::InRange {
+                    start_line,
+                    end_line,
+                    ..
+                } => to >= start_line as i32 && to <= end_line as i32,
+                BranchTarget::OutsideRange {
+                    excl_start,
+                    excl_end,
+                    expected_line,
+                } => {
+                    let inside_header = to >= pt.from_start as i32 && to <= pt.from_end as i32;
+                    !inside_header
+                        && if expected_line < 0 {
+                            if to < 0 {
+                                to == expected_line
+                                    || (pt.from_start > 1 && (-to) < pt.from_start as i32)
+                            } else {
+                                to < excl_start as i32 || to > excl_end as i32
+                            }
+                        } else {
+                            to > 0 && (to < excl_start as i32 || to > excl_end as i32)
                         }
-                    }
+                }
             });
             let expected = match *target {
                 BranchTarget::InRange { expected_line, .. }

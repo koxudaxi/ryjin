@@ -61,8 +61,78 @@ impl ExcludeMatcher {
         self.patterns.is_empty()
     }
 
+    pub fn is_excluded_with_scratch(&self, line: &str, scratch: &mut RegexScratch) -> bool {
+        self.patterns
+            .iter()
+            .any(|re| re.is_match_with_scratch(line, scratch))
+    }
+
     pub fn is_excluded(&self, line: &str) -> bool {
-        self.patterns.iter().any(|re| re.is_match(line))
+        let mut scratch = RegexScratch::new();
+        self.is_excluded_with_scratch(line, &mut scratch)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RegexScratch {
+    chars: Vec<char>,
+    curr: Vec<usize>,
+    next: Vec<usize>,
+    seen: Vec<usize>,
+    stack: Vec<usize>,
+    epoch: usize,
+}
+
+impl RegexScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LineExcludeTable {
+    prefix_counts: Vec<u32>,
+    max_line: u32,
+}
+
+impl LineExcludeTable {
+    pub fn build(line_idx: &LineIndex, source: &str, matcher: &ExcludeMatcher) -> Self {
+        if matcher.is_empty() {
+            return Self {
+                prefix_counts: Vec::new(),
+                max_line: 0,
+            };
+        }
+        let max_line = line_idx.line(u32::try_from(source.len()).unwrap_or(u32::MAX));
+        let mut prefix_counts = Vec::with_capacity(max_line as usize + 1);
+        prefix_counts.push(0);
+        let mut scratch = RegexScratch::new();
+        let mut count = 0u32;
+        for ln in 1..=max_line {
+            if line_idx
+                .line_text(source, ln)
+                .is_some_and(|t| matcher.is_excluded_with_scratch(t, &mut scratch))
+            {
+                count += 1;
+            }
+            prefix_counts.push(count);
+        }
+        Self {
+            prefix_counts,
+            max_line,
+        }
+    }
+
+    pub fn is_range_excluded(&self, start_line: u32, end_line: u32) -> bool {
+        if self.max_line == 0 {
+            return false;
+        }
+        let lo = start_line.max(1);
+        let hi = end_line.min(self.max_line);
+        if lo > hi {
+            return false;
+        }
+        self.prefix_counts[hi as usize] > self.prefix_counts[(lo - 1) as usize]
     }
 }
 
@@ -485,8 +555,178 @@ enum Inst {
 }
 
 #[derive(Debug, Clone)]
+struct RequiredLiteral {
+    bytes: Vec<u8>,
+    case_insensitive: bool,
+}
+
+impl RequiredLiteral {
+    fn contained_in(&self, haystack: &[u8]) -> bool {
+        let needle = self.bytes.as_slice();
+        let n = needle.len();
+        if n == 0 {
+            return true;
+        }
+        if haystack.len() < n {
+            return false;
+        }
+        let last_start = haystack.len() - n;
+        if self.case_insensitive {
+            let first = needle[0];
+            let first_upper = first.to_ascii_uppercase();
+            let mut i = 0;
+            while i <= last_start {
+                let b = haystack[i];
+                if (b == first || b == first_upper)
+                    && haystack[i..i + n].eq_ignore_ascii_case(needle)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        } else {
+            let first = needle[0];
+            let mut i = 0;
+            while i <= last_start {
+                if haystack[i] == first && &haystack[i..i + n] == needle {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+    }
+}
+
+fn update_best_literal(best: &mut Option<RequiredLiteral>, cand: RequiredLiteral) {
+    if cand.bytes.is_empty() {
+        return;
+    }
+    let replace = match best {
+        None => true,
+        Some(cur) => {
+            cand.bytes.len() > cur.bytes.len()
+                || (cand.bytes.len() == cur.bytes.len()
+                    && !cand.case_insensitive
+                    && cur.case_insensitive)
+        }
+    };
+    if replace {
+        *best = Some(cand);
+    }
+}
+
+fn flush_literal_run(
+    cur_bytes: &mut Vec<u8>,
+    cur_ci: &mut Option<bool>,
+    best: &mut Option<RequiredLiteral>,
+) {
+    if !cur_bytes.is_empty()
+        && let Some(case_insensitive) = cur_ci.take()
+    {
+        update_best_literal(
+            best,
+            RequiredLiteral {
+                bytes: std::mem::take(cur_bytes),
+                case_insensitive,
+            },
+        );
+    } else {
+        cur_bytes.clear();
+        *cur_ci = None;
+    }
+}
+
+fn extract_from_concat(
+    items: &[Ast],
+    cur_bytes: &mut Vec<u8>,
+    cur_ci: &mut Option<bool>,
+    best: &mut Option<RequiredLiteral>,
+) {
+    for item in items {
+        match item {
+            Ast::Char(CharMatcher::Atom {
+                atom: CharAtom::Lit(c),
+                case_insensitive,
+            }) if c.is_ascii() => {
+                let b = *c as u8;
+                match *cur_ci {
+                    None => {
+                        *cur_ci = Some(*case_insensitive);
+                        cur_bytes.push(if *case_insensitive {
+                            b.to_ascii_lowercase()
+                        } else {
+                            b
+                        });
+                    }
+                    Some(ci) if ci == *case_insensitive => {
+                        cur_bytes.push(if ci { b.to_ascii_lowercase() } else { b });
+                    }
+                    Some(_) => {
+                        // Mixing case-sensitive and case-insensitive adjacent literals stays a
+                        // sound necessary condition when normalized to ASCII case-insensitive.
+                        for prev in cur_bytes.iter_mut() {
+                            prev.make_ascii_lowercase();
+                        }
+                        *cur_ci = Some(true);
+                        cur_bytes.push(b.to_ascii_lowercase());
+                    }
+                }
+            }
+            Ast::Empty => {}
+            Ast::Concat(sub) => {
+                extract_from_concat(sub, cur_bytes, cur_ci, best);
+            }
+            other => {
+                flush_literal_run(cur_bytes, cur_ci, best);
+                if let Some(cand) = extract_required_literal(other) {
+                    update_best_literal(best, cand);
+                }
+            }
+        }
+    }
+}
+
+fn extract_required_literal(ast: &Ast) -> Option<RequiredLiteral> {
+    match ast {
+        Ast::Char(CharMatcher::Atom {
+            atom: CharAtom::Lit(c),
+            case_insensitive,
+        }) if c.is_ascii() => {
+            let b = *c as u8;
+            Some(RequiredLiteral {
+                bytes: vec![if *case_insensitive {
+                    b.to_ascii_lowercase()
+                } else {
+                    b
+                }],
+                case_insensitive: *case_insensitive,
+            })
+        }
+        Ast::Concat(items) => {
+            let mut cur_bytes = Vec::new();
+            let mut cur_ci = None;
+            let mut best = None;
+            extract_from_concat(items, &mut cur_bytes, &mut cur_ci, &mut best);
+            flush_literal_run(&mut cur_bytes, &mut cur_ci, &mut best);
+            best
+        }
+        Ast::Repeat { inner, min, .. } if *min >= 1 => extract_required_literal(inner),
+        Ast::Empty
+        | Ast::AnchorStart
+        | Ast::AnchorEnd
+        | Ast::WordBoundary(_)
+        | Ast::Char(_)
+        | Ast::Alt(_)
+        | Ast::Repeat { .. } => None,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CompiledRegex {
     insts: Vec<Inst>,
+    required_literal: Option<RequiredLiteral>,
 }
 
 const MAX_REPEAT_UNROLL: usize = 64;
@@ -498,56 +738,92 @@ impl CompiledRegex {
         if parser.pos != parser.chars.len() {
             return None;
         }
+        let required_literal = extract_required_literal(&ast);
         let mut insts = Vec::new();
         emit_ast(&ast, &mut insts)?;
         insts.push(Inst::Match);
-        Some(Self { insts })
+        Some(Self {
+            insts,
+            required_literal,
+        })
     }
 
-    pub fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
+    pub fn is_match_with_scratch(&self, text: &str, scratch: &mut RegexScratch) -> bool {
+        if let Some(ref req) = self.required_literal
+            && !req.contained_in(text.as_bytes())
+        {
+            return false;
+        }
+        scratch.chars.clear();
+        scratch.chars.extend(text.chars());
         let n_insts = self.insts.len();
-        let mut curr = Vec::with_capacity(n_insts);
-        let mut next = Vec::with_capacity(n_insts);
-        let mut seen = vec![0usize; n_insts];
-        let mut epoch = 0usize;
+        if scratch.seen.len() < n_insts {
+            scratch.seen.resize(n_insts, 0);
+        }
+        scratch.curr.clear();
+        scratch.next.clear();
 
-        for pos in 0..=chars.len() {
-            epoch += 1;
-            add_state(&self.insts, 0, &chars, pos, &mut seen, epoch, &mut curr);
+        for pos in 0..=scratch.chars.len() {
+            let epoch = next_epoch(scratch);
+            add_state(
+                &self.insts,
+                0,
+                &scratch.chars,
+                pos,
+                &mut scratch.seen,
+                epoch,
+                &mut scratch.stack,
+                &mut scratch.curr,
+            );
             let mut idx = 0;
-            while idx < curr.len() {
-                let pc = curr[idx];
+            while idx < scratch.curr.len() {
+                let pc = scratch.curr[idx];
                 idx += 1;
                 if matches!(self.insts[pc], Inst::Match) {
                     return true;
                 }
-                if pos < chars.len()
+                if pos < scratch.chars.len()
                     && let Inst::Char(ref matcher) = self.insts[pc]
-                    && matcher.matches(chars[pos])
+                    && matcher.matches(scratch.chars[pos])
                 {
-                    next.push(pc + 1);
+                    scratch.next.push(pc + 1);
                 }
             }
-            curr.clear();
-            if pos < chars.len() {
-                epoch += 1;
-                for &pc in &next {
+            scratch.curr.clear();
+            if pos < scratch.chars.len() {
+                let epoch = next_epoch(scratch);
+                for &pc in &scratch.next {
                     add_state(
                         &self.insts,
                         pc,
-                        &chars,
+                        &scratch.chars,
                         pos + 1,
-                        &mut seen,
+                        &mut scratch.seen,
                         epoch,
-                        &mut curr,
+                        &mut scratch.stack,
+                        &mut scratch.curr,
                     );
                 }
-                next.clear();
+                scratch.next.clear();
             }
         }
         false
     }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        let mut scratch = RegexScratch::new();
+        self.is_match_with_scratch(text, &mut scratch)
+    }
+}
+
+#[inline]
+fn next_epoch(scratch: &mut RegexScratch) -> usize {
+    if scratch.epoch == usize::MAX {
+        scratch.seen.fill(0);
+        scratch.epoch = 0;
+    }
+    scratch.epoch += 1;
+    scratch.epoch
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -560,6 +836,7 @@ fn at_word_boundary(chars: &[char], pos: usize) -> bool {
     left != right
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_state(
     insts: &[Inst],
     start_pc: usize,
@@ -567,9 +844,11 @@ fn add_state(
     pos: usize,
     seen: &mut [usize],
     epoch: usize,
+    stack: &mut Vec<usize>,
     out: &mut Vec<usize>,
 ) {
-    let mut stack = vec![start_pc];
+    stack.clear();
+    stack.push(start_pc);
     while let Some(pc) = stack.pop() {
         if pc >= insts.len() || seen[pc] == epoch {
             continue;
@@ -666,6 +945,7 @@ fn emit_ast(ast: &Ast, out: &mut Vec<Inst>) -> Option<()> {
     Some(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn range_is_excluded(
     line_idx: &LineIndex,
     source: &str,
@@ -676,10 +956,11 @@ pub(crate) fn range_is_excluded(
     if matcher.is_empty() {
         return false;
     }
+    let mut scratch = RegexScratch::new();
     (start_line..=end_line).any(|ln| {
         line_idx
             .line_text(source, ln)
-            .is_some_and(|t| matcher.is_excluded(t))
+            .is_some_and(|t| matcher.is_excluded_with_scratch(t, &mut scratch))
     })
 }
 
