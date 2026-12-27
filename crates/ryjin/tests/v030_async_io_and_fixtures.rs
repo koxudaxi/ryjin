@@ -1742,6 +1742,10 @@ fn subproc_zygote_bypasses_non_isolated_sys_modules_startup_probes() {
         "import importlib.metadata\nVAL = 42\ndef main():\n    return importlib.metadata\n",
     );
     repo.write(
+        "src/child_mod.py",
+        "def hit():\n    x = 1 + 2\n    return x\n",
+    );
+    repo.write(
         "tests/test_probes.py",
         r#"
 import json
@@ -1768,6 +1772,24 @@ def test_non_isolated_sys_modules_probe_bypasses_fork_server():
     assert getattr(p, "_zygote_mode", False) is False
     assert json.loads(out) == {"meta": False, "pkg": False}
 
+def test_alias_spellings_of_sys_modules_probe_bypass_fork_server():
+    for code in (
+        "import json; from sys import modules; print(json.dumps({'pkg': 'mypkg' in modules, 'meta': 'importlib.metadata' in modules}))",
+        "import json, sys as s; print(json.dumps({'pkg': 'mypkg' in s.modules, 'meta': 'importlib.metadata' in s.modules}))",
+        "import json, sys; m = getattr(sys, 'modules'); print(json.dumps({'pkg': 'mypkg' in m, 'meta': 'importlib.metadata' in m}))",
+    ):
+        p = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=ENV,
+        )
+        out, err = p.communicate()
+        assert p.returncode == 0, err
+        assert getattr(p, "_zygote_mode", False) is False
+        assert json.loads(out) == {"meta": False, "pkg": False}
+
 def test_isolated_sys_modules_probe_stays_on_fork_server():
     p = subprocess.Popen(
         [sys.executable, "-I", "-c", "import sys; print('mypkg' in sys.modules)"],
@@ -1793,14 +1815,35 @@ def test_ordinary_non_isolated_command_uses_fork_server():
     assert p.returncode == 0, err
     assert getattr(p, "_zygote_mode", False) is True
     assert out.strip() == "42"
+
+def test_dash_e_sys_modules_probe_preserves_coverage():
+    p = subprocess.Popen(
+        [
+            sys.executable,
+            "-E",
+            "-c",
+            "import sys; sys.path.insert(0, 'src'); import child_mod; assert child_mod.hit() == 3; print('mypkg' in sys.modules)",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=ENV,
+    )
+    out, err = p.communicate()
+    assert p.returncode == 0, err
+    assert out.strip() == "False"
 "#,
     );
+    let cov_json = repo.path.join("cov.json");
     let out = repo.run_ryjin(&[
         "--cold",
         "--python",
         &repo.python,
         "-n",
         "1",
+        "--cov=child_mod",
+        "--cov-report",
+        &format!("json:{}", cov_json.display()),
         "--llm",
         "tests/test_probes.py",
     ]);
@@ -1811,6 +1854,81 @@ def test_ordinary_non_isolated_command_uses_fork_server():
         String::from_utf8_lossy(&out.stderr)
     );
     let sum = parse_llm_summary(&String::from_utf8_lossy(&out.stdout));
-    assert_eq!(sum["passed"], 3);
+    assert_eq!(sum["passed"], 5);
+    assert_eq!(sum["failed"], 0);
+    let cov_data: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cov_json).unwrap()).unwrap();
+    let child_key = cov_data["files"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .find(|k| k.ends_with("child_mod.py"))
+        .expect("child_mod.py must appear in coverage JSON");
+    let executed = cov_data["files"][child_key]["executed_lines"]
+        .as_array()
+        .unwrap();
+    assert!(
+        executed.iter().any(|v| v.as_i64() == Some(2)),
+        "expected line 2 of child_mod.py to be covered under -E: {executed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_state_preserved_across_collection_and_fork() {
+    let repo = TempRepo::new("gc_soundness");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"gcpkg\"\nversion = \"0.1.0\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    repo.write(
+        "tests/test_gc.py",
+        r#"
+import gc
+import weakref
+
+class Node:
+    pass
+
+IMPORT_GC_ENABLED = gc.isenabled()
+PRE_FORK_NODE = Node()
+
+def test_gc_enabled_and_unfrozen():
+    assert IMPORT_GC_ENABLED is True
+    assert gc.isenabled() is True
+    assert gc.get_freeze_count() == 0
+    assert any(obj is PRE_FORK_NODE for obj in gc.get_objects())
+
+def test_cycle_with_pre_fork_object_is_collected():
+    global PRE_FORK_NODE
+    holder = Node()
+    PRE_FORK_NODE.other = holder
+    holder.other = PRE_FORK_NODE
+    collected = []
+    ref = weakref.ref(holder, lambda _: collected.append(True))
+    PRE_FORK_NODE = None
+    del holder
+    gc.collect()
+    assert ref() is None
+    assert collected == [True]
+"#,
+    );
+    let out = repo.run_ryjin(&[
+        "--cold",
+        "--python",
+        &repo.python,
+        "-n",
+        "2",
+        "--llm",
+        "tests/test_gc.py",
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sum = parse_llm_summary(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(sum["passed"], 2);
     assert_eq!(sum["failed"], 0);
 }
