@@ -530,3 +530,97 @@ def test_other_worker_pass():
     assert_eq!(summary["passed"].as_u64(), Some(2), "{summary}");
     assert_eq!(summary["failed"].as_u64(), Some(0), "{summary}");
 }
+
+#[cfg(unix)]
+#[test]
+fn subprocess_zygote_honors_pythonunbuffered_env_and_flag_semantics() {
+    let repo = TempRepo::new("pythonunbuffered");
+    repo.write(
+        "tests/test_unbuffered.py",
+        r#"
+import os
+import select
+import subprocess
+import sys
+import pytest
+
+
+@pytest.mark.parametrize(
+    ("flags", "env_override", "expect_unbuf"),
+    [
+        (["-u"], {"PYTHONUNBUFFERED": ""}, True),
+        ([], {"PYTHONUNBUFFERED": "1"}, True),
+        (["-u", "-E"], {"PYTHONUNBUFFERED": ""}, True),
+        (["-u", "-I"], {"PYTHONUNBUFFERED": ""}, True),
+        (["-E"], {"PYTHONUNBUFFERED": "1"}, False),
+        (["-I"], {"PYTHONUNBUFFERED": "1"}, False),
+        ([], {"PYTHONUNBUFFERED": ""}, False),
+    ],
+)
+def test_unbuffered_mode_matches_cpython(flags, env_override, expect_unbuf):
+    env = {**os.environ, **env_override}
+    code = (
+        "import sys; "
+        "print(f'{type(sys.stdout.buffer).__name__}:{sys.stdout.line_buffering}:{sys.stdout.write_through}')"
+    )
+    res = subprocess.run(
+        [sys.executable, *flags, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    buf_name, line_buf, write_through = res.stdout.strip().split(":")
+    if expect_unbuf:
+        assert (buf_name, line_buf, write_through) == ("FileIO", "False", "True")
+    else:
+        assert (buf_name, write_through) == ("BufferedWriter", "False")
+
+
+@pytest.mark.parametrize(
+    ("flags", "env_override"),
+    [
+        (["-u"], {}),
+        ([], {"PYTHONUNBUFFERED": "1"}),
+    ],
+    ids=["flag", "env"],
+)
+def test_line_and_partial_output_arrive_while_child_runs(flags, env_override):
+    env = {**os.environ, **env_override}
+    code = "import sys, time; print('Watching ...'); sys.stdout.write('ready'); time.sleep(4)"
+    proc = subprocess.Popen(
+        [sys.executable, *flags, "-c", code],
+        stdout=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        assert proc.stdout is not None
+        ready = select.select([proc.stdout], [], [], 2.5)[0]
+        assert ready, "nothing arrived while child kept running"
+        chunk = os.read(proc.stdout.fileno(), 128)
+        assert b"Watching ..." in chunk
+    finally:
+        proc.kill()
+        proc.communicate()
+"#,
+    );
+
+    let rj = repo.run_ryjin(&[
+        "--cold",
+        "--python",
+        &repo.python,
+        "-n",
+        "1",
+        "--llm",
+        "tests/test_unbuffered.py",
+    ]);
+    let rj_out = String::from_utf8_lossy(&rj.stdout);
+    let rj_err = String::from_utf8_lossy(&rj.stderr);
+    assert!(
+        rj.status.success(),
+        "PYTHONUNBUFFERED regression test failed:\nstdout:\n{rj_out}\nstderr:\n{rj_err}"
+    );
+    let summary = parse_llm_summary(&rj_out);
+    assert_eq!(summary["passed"].as_u64(), Some(9), "{summary}");
+    assert_eq!(summary["failed"].as_u64(), Some(0), "{summary}");
+}

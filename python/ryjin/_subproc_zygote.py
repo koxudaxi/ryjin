@@ -13,6 +13,7 @@ import atexit
 import gc
 import importlib
 import importlib.util
+import io
 import json
 import os
 import random
@@ -82,6 +83,7 @@ _SERVER_BOOT_STRIP_ENV = frozenset({
     "PYTHONPATH",
     "PYTHONWARNINGS",
     "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED",
     "RYJIN_COV_BOOT_DIR",
 })
 _INTERNAL_ENV_KEYS = (
@@ -876,7 +878,10 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             warnings._processoptions(wopts)
 
         # Rebind stdio to fresh wrappers preserving interpreter defaults unless PYTHONIOENCODING overrides.
-        unbuf = bool(req.get("unbuffered", False))
+        unbuf = bool(
+            req.get("unbuffered", False)
+            or ((not isolated and not ignore_env) and bool(os.environ.get("PYTHONUNBUFFERED", "")))
+        )
         io_enc_raw = "" if ignore_env else os.environ.get("PYTHONIOENCODING", "")
         if ":" in io_enc_raw:
             io_enc, io_err = io_enc_raw.split(":", 1)
@@ -894,22 +899,41 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             out_enc, out_err = _DEFAULT_STDOUT_ENC, _DEFAULT_STDOUT_ERR
             err_enc, err_err = _DEFAULT_STDERR_ENC, "backslashreplace"
         sys.stdin = open(0, "r", closefd=False, encoding=in_enc, errors=in_err)
-        sys.stdout = open(
-            1,
-            "w",
-            buffering=(1 if (unbuf or os.isatty(1)) else -1),
-            closefd=False,
-            encoding=out_enc,
-            errors=out_err,
-        )
-        sys.stderr = open(
-            2,
-            "w",
-            buffering=1,
-            closefd=False,
-            encoding=err_enc,
-            errors=err_err,
-        )
+        if unbuf:
+            sys.stdout = io.TextIOWrapper(
+                io.FileIO(1, "w", closefd=False),
+                encoding=out_enc,
+                errors=out_err,
+                line_buffering=False,
+                write_through=True,
+            )
+            sys.stderr = io.TextIOWrapper(
+                io.FileIO(2, "w", closefd=False),
+                encoding=err_enc,
+                errors=err_err,
+                line_buffering=False,
+                write_through=True,
+            )
+        else:
+            sys.stdout = open(
+                1,
+                "w",
+                buffering=(1 if os.isatty(1) else -1),
+                closefd=False,
+                encoding=out_enc,
+                errors=out_err,
+            )
+            sys.stderr = open(
+                2,
+                "w",
+                buffering=1,
+                closefd=False,
+                encoding=err_enc,
+                errors=err_err,
+            )
+        sys.__stdin__ = sys.stdin
+        sys.__stdout__ = sys.stdout
+        sys.__stderr__ = sys.stderr
 
         flush_cov = _install_grandchild_coverage(req)
 

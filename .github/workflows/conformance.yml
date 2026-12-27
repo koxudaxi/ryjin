@@ -16,6 +16,10 @@ on:
           - click
           - dirty-equals
           - httpx
+          - starlette
+          - aiosqlite
+          - sqlmodel
+          - django-rest-framework
   schedule:
     - cron: "17 4 * * 1"
 
@@ -32,7 +36,7 @@ jobs:
           SUITE: ${{ inputs.suite }}
         run: |
           case "$SUITE" in
-            ""|all|iniconfig|tomli|pluggy|packaging|click|dirty-equals|httpx)
+            ""|all|iniconfig|tomli|pluggy|packaging|click|dirty-equals|httpx|starlette|aiosqlite|sqlmodel|django-rest-framework)
               ;;
             *)
               echo "Unknown conformance suite: $SUITE" >&2
@@ -97,6 +101,26 @@ jobs:
             rev: e347fb5e93b91f7cf63a575f595f33db8d90fe20
             target: tests
             extras: pytest anyio trio trustme uvicorn chardet h2 socksio brotli zstandard
+          - name: starlette
+            repo: https://github.com/Kludex/starlette.git
+            rev: a82d6354056b4a4e6454d95868677077b7fbb60d
+            target: tests
+            extras: pytest anyio trio blockbuster "httpx2[zstd]" itsdangerous jinja2 opentelemetry-api opentelemetry-sdk python-multipart pyyaml httpx importlib-metadata
+          - name: aiosqlite
+            repo: https://github.com/omnilib/aiosqlite.git
+            rev: 9b127cecc7de843bf4f343b6da63b641866533fb
+            target: aiosqlite/tests/smoke.py
+            extras: pytest
+          - name: sqlmodel
+            repo: https://github.com/fastapi/sqlmodel.git
+            rev: ce0f15b0f0490f7d438baae4a5896de72c4b39a4
+            target: tests
+            extras: pytest dirty-equals fastapi httpx aiosqlite greenlet
+          - name: django-rest-framework
+            repo: https://github.com/encode/django-rest-framework.git
+            rev: e95187f0ba209dc9fdd279276797a07be5c8ade2
+            target: tests
+            extras: pytest pytest-django django pyyaml markdown pygments requests django-filter uritemplate inflection
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == matrix.name
