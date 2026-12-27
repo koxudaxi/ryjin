@@ -98,7 +98,7 @@ _DEFAULT_STDOUT_ERR = getattr(sys.__stdout__, "errors", None) or "surrogateescap
 _DEFAULT_STDERR_ENC = getattr(sys.__stderr__, "encoding", None) or "utf-8"
 _SERVER_INJECTED_SYS_PATH: set[str] = set()
 _LAYER_MODS_CACHE: dict[str, frozenset[str]] = {}
-_VALID_BASE_LAYERS = ("isolated", "project", "deps", "deps_hs0", "deps_e")
+_VALID_BASE_LAYERS = ("isolated", "project", "deps", "deps_hs0", "deps_e", "bare_e")
 
 
 def _split_layer(layer: str) -> tuple[str, bool]:
@@ -178,6 +178,48 @@ def _external_dirs_shadow_loaded(ext_dirs: list[str], loaded_mods: frozenset[str
                 continue
             if stem in loaded_mods:
                 return True
+    return False
+
+
+def _code_inspects_sys_modules(code_str: str) -> bool:
+    if "modules" not in code_str:
+        return False
+    if "sys.modules" in code_str:
+        return True
+    import ast as _ast
+
+    try:
+        tree = _ast.parse(code_str)
+    except SyntaxError:
+        return False
+    sys_names = {"sys"}
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Import):
+            for alias in node.names:
+                if alias.name == "sys" and alias.asname:
+                    sys_names.add(alias.asname)
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.ImportFrom) and node.module == "sys":
+            if any(alias.name == "modules" for alias in node.names):
+                return True
+        elif (
+            isinstance(node, _ast.Attribute)
+            and node.attr == "modules"
+            and isinstance(node.value, _ast.Name)
+            and node.value.id in sys_names
+        ):
+            return True
+        elif (
+            isinstance(node, _ast.Call)
+            and isinstance(node.func, _ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], _ast.Name)
+            and node.args[0].id in sys_names
+            and isinstance(node.args[1], _ast.Constant)
+            and node.args[1].value == "modules"
+        ):
+            return True
     return False
 
 _ACTIVE_CONFIG: dict[str, Any] | None = None
@@ -1002,12 +1044,16 @@ def _server_main(
     sys.path[:] = [e for e in sys.path if not e or os.path.realpath(e) != _SELF_DIR_REAL]
     base_layer, _no_bc = _split_layer(layer)
     isolated = base_layer == "isolated"
+    bare_e = base_layer == "bare_e"
     deps_only = base_layer in ("deps", "deps_hs0", "deps_e")
     if isolated:
         if _process_threads_count() != 1:
             return 2
         if any(m in sys.modules for m in _FORBIDDEN_ISO_MODULES):
             return 3
+    elif bare_e:
+        if _process_threads_count() != 1 or _has_open_inet_sockets():
+            return 4
     elif deps_only:
         root_real = os.path.realpath(root_dir)
         root_pre = root_real if root_real.endswith(os.sep) else root_real + os.sep
@@ -1033,9 +1079,6 @@ def _server_main(
                 pass
         if _process_threads_count() != 1 or _has_open_inet_sockets():
             return 4
-        gc.collect()
-        if hasattr(gc, "freeze"):
-            gc.freeze()
     else:
         root = Path(root_dir)
         if allow_project_scripts:
@@ -1067,9 +1110,6 @@ def _server_main(
                 pass
         if _process_threads_count() != 1 or _has_open_inet_sockets():
             return 4
-        gc.collect()
-        if hasattr(gc, "freeze"):
-            gc.freeze()
 
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
@@ -1335,7 +1375,7 @@ class SubprocZygoteManager:
             return None
         base_layer, no_bc = _split_layer(layer)
         eff_allow_scripts = (
-            False if base_layer in ("deps", "deps_hs0", "deps_e") else bool(allow_project_scripts)
+            False if base_layer in ("deps", "deps_hs0", "deps_e", "bare_e") else bool(allow_project_scripts)
         )
         d = self._ensure_dir()
         sock_path = os.path.join(d, f"{layer}_{time.time_ns()}.sock")
@@ -1344,7 +1384,7 @@ class SubprocZygoteManager:
         cmd = [sys.executable]
         if base_layer == "isolated":
             cmd.append("-I")
-        elif base_layer == "deps_e":
+        elif base_layer in ("deps_e", "bare_e"):
             cmd.append("-E")
         if no_bc:
             cmd.append("-B")
@@ -1395,7 +1435,7 @@ class SubprocZygoteManager:
         base_layer, _no_bc = _split_layer(layer)
         if base_layer not in _VALID_BASE_LAYERS:
             return None
-        if base_layer in ("deps", "deps_hs0", "deps_e"):
+        if base_layer in ("deps", "deps_hs0", "deps_e", "bare_e"):
             eff_allow_scripts = False
         else:
             eff_allow_scripts = (
@@ -1757,35 +1797,43 @@ class _ZygotePopen(_ORIG_POPEN):
                             eff_env.get("RYJIN_SUBPROC_COV", "0") == "1"
                             or bool(cfg.get("subproc_cov", False))
                         )
-                        want_no_bc = bool(
-                            dont_write_bytecode
-                            or ((not isolated and not ignore_env) and eff_env.get("PYTHONDONTWRITEBYTECODE"))
+                        is_sys_modules_probe = (
+                            not isolated
+                            and mode == "c"
+                            and _code_inspects_sys_modules(target)
                         )
-                        if isolated:
-                            base_layer = "isolated"
-                        elif ignore_env:
-                            base_layer = "deps_e"
-                        elif (
-                            eff_env.get("PYTHONHASHSEED") == "0"
-                            and sens.get("PYTHONHASHSEED") != "0"
-                        ):
-                            base_layer = "deps_hs0"
-                        elif subproc_cov_active or has_external_pythonpath:
-                            base_layer = "deps"
-                        else:
-                            base_layer = "project"
-                        layer = f"{base_layer}_b" if want_no_bc else base_layer
-                        use_sock = _request_layer_sock(
-                            ctrl_sock,
-                            layer,
-                            allow_project_scripts=(base_layer == "project"),
-                        )
-                        if not use_sock or (
-                            external_pp_dirs
-                            and _external_dirs_shadow_loaded(external_pp_dirs, _get_layer_loaded_mods(use_sock))
-                        ):
+                        if is_sys_modules_probe and not (ignore_env and subproc_cov_active):
                             parsed = None
-                            use_sock = None
+                        else:
+                            want_no_bc = bool(
+                                dont_write_bytecode
+                                or ((not isolated and not ignore_env) and eff_env.get("PYTHONDONTWRITEBYTECODE"))
+                            )
+                            if isolated:
+                                base_layer = "isolated"
+                            elif is_sys_modules_probe and ignore_env:
+                                base_layer = "bare_e"
+                            elif ignore_env:
+                                base_layer = "deps_e"
+                            elif (
+                                eff_env.get("PYTHONHASHSEED") == "0"
+                                and sens.get("PYTHONHASHSEED") != "0"
+                            ):
+                                base_layer = "deps_hs0"
+                            else:
+                                base_layer = "deps"
+                            layer = f"{base_layer}_b" if want_no_bc else base_layer
+                            use_sock = _request_layer_sock(
+                                ctrl_sock,
+                                layer,
+                                allow_project_scripts=False,
+                            )
+                            if not use_sock or (
+                                external_pp_dirs
+                                and _external_dirs_shadow_loaded(external_pp_dirs, _get_layer_loaded_mods(use_sock))
+                            ):
+                                parsed = None
+                                use_sock = None
 
         if parsed is None or use_sock is None:
             super().__init__(

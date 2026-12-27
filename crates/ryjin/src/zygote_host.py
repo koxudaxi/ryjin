@@ -8800,7 +8800,6 @@ def _build_session_and_plan(
     builtins.open = _tracked_open  # type: ignore[assignment]
     io.open = _tracked_open  # type: ignore[assignment]
 
-    gc.disable()
     orig_genfunctions = PyCollector._genfunctions
     orig_py_collect_file = _py_mod.pytest_collect_file
     detector_plugin = _CollectionMonitor()
@@ -9396,7 +9395,6 @@ def _build_session_and_plan(
                 pass
         PyCollector._genfunctions = orig_genfunctions
         _py_mod.pytest_collect_file = orig_py_collect_file
-        gc.enable()
 
     collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 2)
 
@@ -12397,6 +12395,7 @@ class SubInterpreterPlanPool:
         )
         merged_dyn_reach: dict[str, set[str]] = {}
         merged_durations: dict[str, float] = {}
+        max_worker_exec_ms = 0.0
         all_probes: list[dict[str, Any]] = []
         all_snapshot_updates: list[dict[str, Any]] = []
         all_test_cases: list[dict[str, Any]] = []
@@ -12524,7 +12523,11 @@ class SubInterpreterPlanPool:
                         merged_branches.setdefault(fn, set()).update(arcs)
                     for mod_rel, tset in (part.get("dyn_reach") or {}).items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
-                    for frel, ms in (part.get("file_durations_ms") or {}).items():
+                    fdurs = part.get("file_durations_ms") or {}
+                    w_exec_ms = sum(float(ms) for ms in fdurs.values())
+                    if w_exec_ms > max_worker_exec_ms:
+                        max_worker_exec_ms = w_exec_ms
+                    for frel, ms in fdurs.items():
                         merged_durations[frel] = merged_durations.get(frel, 0.0) + float(ms)
                     all_probes.extend(part.get("probes") or ())
                     all_snapshot_updates.extend(part.get("snapshot_updates") or ())
@@ -12615,6 +12618,16 @@ class SubInterpreterPlanPool:
         dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
         probes_out = _finalize_probes(all_probes, max_hits)
         durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
+        if os.environ.get("RYJIN_BENCH_METRICS") == "1":
+            try:
+                bm_dir = Path(self.root_real) / ".ryjin_cache"
+                bm_dir.mkdir(parents=True, exist_ok=True)
+                (bm_dir / "bench_metrics.json").write_text(
+                    json.dumps({"max_worker_exec_ms": round(max_worker_exec_ms, 2)}),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
         exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
         maxfail_reached = any_maxfail or (eff_maxfail > 0 and len(all_failures) >= eff_maxfail)
         return {
@@ -13040,6 +13053,7 @@ def _execute_plan_spawned(
     )
     merged_dyn_reach: dict[str, set[str]] = {}
     merged_durations: dict[str, float] = {}
+    max_worker_exec_ms = 0.0
     all_probes: list[dict[str, Any]] = []
     all_snapshot_updates: list[dict[str, Any]] = []
     all_test_cases: list[dict[str, Any]] = []
@@ -13149,7 +13163,11 @@ def _execute_plan_spawned(
                         merged_branches.setdefault(fn, set()).update(arcs)
                     for mod_rel, tset in (part.get("dyn_reach") or {}).items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
-                    for frel, ms in (part.get("file_durations_ms") or {}).items():
+                    fdurs = part.get("file_durations_ms") or {}
+                    w_exec_ms = sum(float(ms) for ms in fdurs.values())
+                    if w_exec_ms > max_worker_exec_ms:
+                        max_worker_exec_ms = w_exec_ms
+                    for frel, ms in fdurs.items():
                         merged_durations[frel] = merged_durations.get(frel, 0.0) + float(ms)
                     all_probes.extend(part.get("probes") or ())
                     all_snapshot_updates.extend(part.get("snapshot_updates") or ())
@@ -13189,6 +13207,16 @@ def _execute_plan_spawned(
     dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
     probes_out = _finalize_probes(all_probes, max_hits)
     durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
+    if os.environ.get("RYJIN_BENCH_METRICS") == "1":
+        try:
+            bm_dir = Path(root_real) / ".ryjin_cache"
+            bm_dir.mkdir(parents=True, exist_ok=True)
+            (bm_dir / "bench_metrics.json").write_text(
+                json.dumps({"max_worker_exec_ms": round(max_worker_exec_ms, 2)}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
     maxfail_reached = (
         any_maxfail
@@ -14022,6 +14050,7 @@ def _execute_plan_forked(
     )
     merged_dyn_reach: dict[str, set[str]] = {}
     merged_durations: dict[str, float] = {}
+    max_worker_exec_ms = 0.0
     all_probes: list[dict[str, Any]] = []
     all_snapshot_updates: list[dict[str, Any]] = []
     all_test_cases: list[dict[str, Any]] = []
@@ -14036,13 +14065,6 @@ def _execute_plan_forked(
 
     try:
         with spool_env:
-            if not plan.get("_gc_frozen", False):
-                gc.collect()
-                # Do NOT call gc.freeze() when Hypothesis tests, active threads, or open inet sockets exist.
-                if not plan["has_hypothesis"] and _process_threads_count() == 1 and not _has_open_inet_sockets():
-                    gc.freeze()
-                plan["_gc_frozen"] = True
-
             if emit_progress is not None:
                 prog_r_fd, prog_w_fd = os.pipe()
 
@@ -14970,6 +14992,9 @@ def _execute_plan_forked(
                         merged_branches.setdefault(fn, set()).update(arcs)
                     for mod_rel, tset in dr.items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
+                    w_exec_ms = sum(float(ms) for ms in fdurs.values())
+                    if w_exec_ms > max_worker_exec_ms:
+                        max_worker_exec_ms = w_exec_ms
                     for frel, ms in fdurs.items():
                         merged_durations[frel] = merged_durations.get(frel, 0.0) + float(ms)
                     all_probes.extend(cprobes)
@@ -15030,6 +15055,16 @@ def _execute_plan_forked(
     dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
     probes_out = _finalize_probes(all_probes, max_hits)
     durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
+    if os.environ.get("RYJIN_BENCH_METRICS") == "1":
+        try:
+            bm_dir = Path(root_real) / ".ryjin_cache"
+            bm_dir.mkdir(parents=True, exist_ok=True)
+            (bm_dir / "bench_metrics.json").write_text(
+                json.dumps({"max_worker_exec_ms": round(max_worker_exec_ms, 2)}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
     maxfail_reached = any_maxfail or shm_aborted or (eff_maxfail > 0 and len(all_failures) >= eff_maxfail)
     report_header_lines = _collect_report_header_lines(cfg, root_real)

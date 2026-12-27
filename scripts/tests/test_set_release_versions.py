@@ -28,6 +28,7 @@ def _copy_checkout(tmp_path: Path) -> Path:
         "crates/ryjin/Cargo.toml",
         "pyproject.toml",
         "Cargo.lock",
+        "uv.lock",
         "python/ryjin/__init__.py",
         "CHANGELOG.md",
     ):
@@ -49,8 +50,13 @@ def test_updates_ryjin_manifests_and_preserves_heki_crates(tmp_path: Path, capsy
             assert pkg["version"] == "0.39.0"
         elif pkg["name"] == "ryjin" and "source" not in pkg:
             assert pkg["version"] == "99.0.0"
+    uv_lock = tomllib.loads((checkout / "uv.lock").read_text(encoding="utf-8"))
+    assert [pkg["version"] for pkg in uv_lock["package"] if pkg["name"] == "ryjin"] == ["99.0.0"]
     assert (checkout / "CHANGELOG.md").read_text(encoding="utf-8") == before_changelog
-    assert "wrote Cargo.toml, Cargo.toml, pyproject.toml, Cargo.lock, __init__.py." in capsys.readouterr().out
+    assert (
+        "wrote Cargo.toml, Cargo.toml, pyproject.toml, Cargo.lock, uv.lock, __init__.py."
+        in capsys.readouterr().out
+    )
 
 
 def test_dates_changelog_and_is_idempotent(tmp_path: Path, capsys) -> None:
