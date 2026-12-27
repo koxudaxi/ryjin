@@ -5,6 +5,7 @@ Updated files:
 - `crates/ryjin/Cargo.toml`
 - `pyproject.toml`
 - `Cargo.lock`
+- `uv.lock` (when present)
 - `python/ryjin/__init__.py`
 - `CHANGELOG.md` (when `--changelog YYYY-MM-DD` is provided)
 
@@ -38,6 +39,10 @@ VERSION_LINE = re.compile(r'^version = "(?P<value>[^"]*)"$', re.MULTILINE)
 PYTHON_VERSION_RE = re.compile(r'^(__version__\s*=\s*")(?P<value>[^"]+)(")', re.MULTILINE)
 CARGO_LOCK_RYJIN_RE = re.compile(
     r'^\[\[package\]\]\nname = "ryjin"\nversion = "(?P<value>[^"]*)"\n(?!source = )',
+    re.MULTILINE,
+)
+UV_LOCK_RYJIN_RE = re.compile(
+    r'^\[\[package\]\]\nname = "ryjin"\nversion = "(?P<value>[^"]*)"\nsource = \{ virtual = "\." \}$',
     re.MULTILINE,
 )
 
@@ -105,6 +110,13 @@ def manifest_versions(root: Path = ROOT) -> dict[str, str]:
         fail("Cargo.lock: package `ryjin` entry not found")
     versions["Cargo.lock"] = lock_match.group("value")
 
+    uv_lock_p = root / "uv.lock"
+    if uv_lock_p.is_file():
+        uv_match = UV_LOCK_RYJIN_RE.search(uv_lock_p.read_text(encoding="utf-8"))
+        if uv_match is None:
+            fail("uv.lock: package `ryjin` entry not found")
+        versions["uv.lock"] = uv_match.group("value")
+
     if not init_p.is_file():
         fail("python/ryjin/__init__.py not found")
     py_match = PYTHON_VERSION_RE.search(init_p.read_text(encoding="utf-8"))
@@ -151,6 +163,10 @@ def update_pyproject_toml(text: str, version: str) -> str:
 
 def update_cargo_lock(text: str, version: str) -> str:
     return replace_value(text, CARGO_LOCK_RYJIN_RE, version, "Cargo.lock `ryjin`")
+
+
+def update_uv_lock(text: str, version: str) -> str:
+    return replace_value(text, UV_LOCK_RYJIN_RE, version, "uv.lock `ryjin`")
 
 
 def update_python_init(text: str, version: str) -> str:
@@ -226,6 +242,7 @@ def check_written(
     lock_text: str,
     init_text: str,
     version: str,
+    uv_lock_text: str | None = None,
 ) -> None:
     declared: dict[str, str] = {
         "Cargo.toml": tomllib.loads(ws_cargo_text)["workspace"]["package"]["version"],
@@ -236,6 +253,11 @@ def check_written(
     if lock_match is None:
         fail("Cargo.lock: package `ryjin` entry missing after update")
     declared["Cargo.lock"] = lock_match.group("value")
+    if uv_lock_text is not None:
+        uv_match = UV_LOCK_RYJIN_RE.search(uv_lock_text)
+        if uv_match is None:
+            fail("uv.lock: package `ryjin` entry missing after update")
+        declared["uv.lock"] = uv_match.group("value")
     py_match = PYTHON_VERSION_RE.search(init_text)
     if py_match is None:
         fail("python/ryjin/__init__.py: `__version__` missing after update")
@@ -251,6 +273,7 @@ def release_files(root: Path, version: str, changelog_date: str | None) -> dict[
     cargo_p = root / "crates" / "ryjin" / "Cargo.toml"
     pyproj_p = root / "pyproject.toml"
     lock_p = root / "Cargo.lock"
+    uv_lock_p = root / "uv.lock"
     init_p = root / "python" / "ryjin" / "__init__.py"
     chg_p = root / "CHANGELOG.md"
 
@@ -258,16 +281,31 @@ def release_files(root: Path, version: str, changelog_date: str | None) -> dict[
     new_cargo = update_ryjin_crate_toml(cargo_p.read_text(encoding="utf-8"), version)
     new_pyproj = update_pyproject_toml(pyproj_p.read_text(encoding="utf-8"), version)
     new_lock = update_cargo_lock(lock_p.read_text(encoding="utf-8"), version)
+    new_uv_lock = (
+        update_uv_lock(uv_lock_p.read_text(encoding="utf-8"), version)
+        if uv_lock_p.is_file()
+        else None
+    )
     new_init = update_python_init(init_p.read_text(encoding="utf-8"), version)
-    check_written(new_ws_cargo, new_cargo, new_pyproj, new_lock, new_init, version)
+    check_written(
+        new_ws_cargo,
+        new_cargo,
+        new_pyproj,
+        new_lock,
+        new_init,
+        version,
+        uv_lock_text=new_uv_lock,
+    )
 
     written: dict[Path, str] = {
         ws_cargo_p: new_ws_cargo,
         cargo_p: new_cargo,
         pyproj_p: new_pyproj,
         lock_p: new_lock,
-        init_p: new_init,
     }
+    if new_uv_lock is not None:
+        written[uv_lock_p] = new_uv_lock
+    written[init_p] = new_init
     if changelog_date is not None:
         repository = tomllib.loads(new_cargo)["package"]["repository"].rstrip("/")
         changelog = chg_p.read_text(encoding="utf-8")

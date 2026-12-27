@@ -1728,3 +1728,89 @@ def test_bytes_cwd_on_fork_server(tmp_path):
     assert_eq!(sum["passed"], 6);
     assert_eq!(sum["failed"], 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn subproc_zygote_bypasses_non_isolated_sys_modules_startup_probes() {
+    let repo = TempRepo::new("sz_sys_modules_probe");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"mypkg\"\nversion = \"0.1.0\"\nscripts.mypkg = \"mypkg:main\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo.write(
+        "src/mypkg/__init__.py",
+        "import importlib.metadata\nVAL = 42\ndef main():\n    return importlib.metadata\n",
+    );
+    repo.write(
+        "tests/test_probes.py",
+        r#"
+import json
+import os
+import subprocess
+import sys
+
+ENV = {**os.environ, "PYTHONPATH": "src"}
+
+def test_non_isolated_sys_modules_probe_bypasses_fork_server():
+    p = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import json, sys; print(json.dumps({'pkg': 'mypkg' in sys.modules, 'meta': 'importlib.metadata' in sys.modules}))",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=ENV,
+    )
+    out, err = p.communicate()
+    assert p.returncode == 0, err
+    assert getattr(p, "_zygote_mode", False) is False
+    assert json.loads(out) == {"meta": False, "pkg": False}
+
+def test_isolated_sys_modules_probe_stays_on_fork_server():
+    p = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import sys; print('mypkg' in sys.modules)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=ENV,
+    )
+    out, err = p.communicate()
+    assert p.returncode == 0, err
+    assert getattr(p, "_zygote_mode", False) is True
+    assert out.strip() == "False"
+
+def test_ordinary_non_isolated_command_uses_fork_server():
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import mypkg; print(mypkg.VAL)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=ENV,
+    )
+    out, err = p.communicate()
+    assert p.returncode == 0, err
+    assert getattr(p, "_zygote_mode", False) is True
+    assert out.strip() == "42"
+"#,
+    );
+    let out = repo.run_ryjin(&[
+        "--cold",
+        "--python",
+        &repo.python,
+        "-n",
+        "1",
+        "--llm",
+        "tests/test_probes.py",
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sum = parse_llm_summary(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(sum["passed"], 3);
+    assert_eq!(sum["failed"], 0);
+}

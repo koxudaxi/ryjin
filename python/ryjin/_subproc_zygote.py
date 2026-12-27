@@ -1612,6 +1612,10 @@ def _parse_python_command(
         elif tok == "-c":
             if idx + 1 >= len(tokens):
                 return None
+            code_str = tokens[idx + 1]
+            # Non-isolated `-c` startup probes inspect `sys.modules`; run them in a fresh interpreter.
+            if not isolated and "sys.modules" in code_str:
+                return None
             return (
                 isolated,
                 ignore_env,
@@ -1619,7 +1623,7 @@ def _parse_python_command(
                 dont_write_bytecode,
                 warnopts,
                 "c",
-                tokens[idx + 1],
+                code_str,
                 tokens[idx + 2 :],
             )
         elif tok == "-m":
