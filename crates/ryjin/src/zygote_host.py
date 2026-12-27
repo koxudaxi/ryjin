@@ -979,6 +979,7 @@ class _ScopedCoverageController:
         self.replay_record = bool(replay_record)
         self._replay_observer: Any = None
         self.py_start_calls = 0
+        self.branch_cb_calls: int = 0
         self.item_hit_project = item_hit_project
         self.active_test_rel = active_test_rel
         self.cov_hits = cov_hits
@@ -994,6 +995,7 @@ class _ScopedCoverageController:
         self._bound_code_refs: list[types.CodeType] = []
         self._code_hit_sets: dict[int, set[int]] = {}
         self._code_arc_sets: dict[int, set[tuple[int, int]]] = {}
+        self._legacy_first_dst: dict[tuple[int, int], int] = {}
         self._off_to_line_cache: dict[int, dict[int, int]] = {}
         self._branch_trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]] = {}
         self._cls_cache_full: dict[str, tuple[bool, bool, bool, str]] = {}
@@ -1292,7 +1294,13 @@ class _ScopedCoverageController:
         disable = mon.DISABLE
         line_ev = mon.events.LINE
         cov_branch = self.cov_branch
-        has_split_branch = cov_branch and hasattr(mon.events, "BRANCH_LEFT") and hasattr(mon.events, "BRANCH_RIGHT")
+        force_legacy_branch = os.environ.get("RYJIN_FORCE_LEGACY_BRANCH") == "1"
+        has_split_branch = (
+            cov_branch
+            and (not force_legacy_branch)
+            and hasattr(mon.events, "BRANCH_LEFT")
+            and hasattr(mon.events, "BRANCH_RIGHT")
+        )
         self._used_branch_split = has_split_branch
         local_mask = line_ev
         if cov_branch:
@@ -1302,6 +1310,7 @@ class _ScopedCoverageController:
                 local_mask |= mon.events.BRANCH
         off_cache = self._off_to_line_cache
         trail_cache = self._branch_trail_cache
+        legacy_first_dst = self._legacy_first_dst
         dyn_reach = self.dyn_reach
         track_dyn_reach = self.track_dyn_reach
         item_hit_project = self.item_hit_project
@@ -1394,12 +1403,22 @@ class _ScopedCoverageController:
             return disable
 
         def _on_branch_legacy(code: types.CodeType, src_off: int, dst_off: int) -> Any:
-            a = self._code_arc_sets.get(id(code))
-            if a is not None:
-                arc = _resolve_branch_arc(code, src_off, dst_off, off_cache, trail_cache)
-                if arc is not None:
-                    a.add(arc)
-            # On Python 3.12-3.13, `BRANCH` covers both directions so returning `DISABLE` would mask the other side.
+            self.branch_cb_calls += 1
+            cid = id(code)
+            a = self._code_arc_sets.get(cid)
+            if a is None:
+                return disable
+            arc = _resolve_branch_arc(code, src_off, dst_off, off_cache, trail_cache)
+            if arc is not None:
+                a.add(arc)
+            # On Python 3.12-3.13, `BRANCH` covers both directions, so only disable after two distinct destinations.
+            key = (cid, src_off)
+            first = legacy_first_dst.get(key)
+            if first is None:
+                legacy_first_dst[key] = dst_off
+                return None
+            if first != dst_off:
+                return disable
             return None
 
         try:
@@ -1453,6 +1472,7 @@ class _ScopedCoverageController:
         self._bound_code_refs.clear()
         self._code_hit_sets.clear()
         self._code_arc_sets.clear()
+        self._legacy_first_dst.clear()
         self._off_to_line_cache.clear()
         self._branch_trail_cache.clear()
         try:
@@ -2459,7 +2479,12 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                 _mon.register_callback(_tool_id, _mon.events.LINE, _on_line)
                 _ev_mask = _mon.events.LINE
                 if _subproc_branch:
-                    _has_split = hasattr(_mon.events, "BRANCH_LEFT") and hasattr(_mon.events, "BRANCH_RIGHT")
+                    _has_split = (
+                        os.environ.get("RYJIN_FORCE_LEGACY_BRANCH") != "1"
+                        and hasattr(_mon.events, "BRANCH_LEFT")
+                        and hasattr(_mon.events, "BRANCH_RIGHT")
+                    )
+                    _first_br = {}
                     def _inst_map(co):
                         cid = id(co)
                         im = _trail_cache.get(cid)
@@ -2485,48 +2510,58 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
 
                     def _on_br(code, src_off, dst_off):
                         rel = _to_rel(code.co_filename)
-                        if rel:
-                            m = _o2l(code)
-                            fl = m.get(src_off)
-                            tl = m.get(dst_off)
-                            if fl is not None and tl is not None:
-                                im = _inst_map(code)
-                                s_info = im.get(src_off)
-                                d_info = im.get(dst_off)
-                                if d_info is not None:
-                                    walk = (
-                                        (
-                                            (s_info is not None and (s_info[0] in _for_ops or s_info[1] == dst_off))
-                                            or d_info[0] in _jmp_ops
-                                            or d_info[0] in _plumb_ops
-                                        )
-                                        if tl == fl
-                                        else (d_info[0] in _jmp_ops)
+                        if not rel:
+                            return _disable
+                        m = _o2l(code)
+                        fl = m.get(src_off)
+                        tl = m.get(dst_off)
+                        if fl is not None and tl is not None:
+                            im = _inst_map(code)
+                            s_info = im.get(src_off)
+                            d_info = im.get(dst_off)
+                            if d_info is not None:
+                                walk = (
+                                    (
+                                        (s_info is not None and (s_info[0] in _for_ops or s_info[1] == dst_off))
+                                        or d_info[0] in _jmp_ops
+                                        or d_info[0] in _plumb_ops
                                     )
-                                    if walk:
-                                        cur = dst_off
-                                        seen = set()
-                                        while cur is not None and cur not in seen:
-                                            seen.add(cur)
-                                            info = im.get(cur)
-                                            if info is None:
-                                                break
-                                            l2 = m.get(cur)
-                                            if l2 is not None and l2 != fl:
-                                                tl = l2
-                                                break
-                                            op, jt, nxt = info
-                                            if op in _jmp_ops and jt is not None:
-                                                cur = jt
-                                                continue
-                                            if op in _ret_ops:
-                                                tl = -(code.co_firstlineno or 1)
-                                                break
-                                            if jt is not None:
-                                                break
-                                            cur = nxt
-                                _branches.setdefault(rel, set()).add((fl, tl))
-                        return _disable if _has_split else None
+                                    if tl == fl
+                                    else (d_info[0] in _jmp_ops)
+                                )
+                                if walk:
+                                    cur = dst_off
+                                    seen = set()
+                                    while cur is not None and cur not in seen:
+                                        seen.add(cur)
+                                        info = im.get(cur)
+                                        if info is None:
+                                            break
+                                        l2 = m.get(cur)
+                                        if l2 is not None and l2 != fl:
+                                            tl = l2
+                                            break
+                                        op, jt, nxt = info
+                                        if op in _jmp_ops and jt is not None:
+                                            cur = jt
+                                            continue
+                                        if op in _ret_ops:
+                                            tl = -(code.co_firstlineno or 1)
+                                            break
+                                        if jt is not None:
+                                            break
+                                        cur = nxt
+                            _branches.setdefault(rel, set()).add((fl, tl))
+                        if _has_split:
+                            return _disable
+                        key = (id(code), src_off)
+                        first = _first_br.get(key)
+                        if first is None:
+                            _first_br[key] = dst_off
+                            return None
+                        if first != dst_off:
+                            return _disable
+                        return None
 
                     if _has_split:
                         _mon.register_callback(_tool_id, _mon.events.BRANCH_LEFT, _on_br)
@@ -6332,6 +6367,27 @@ def _has_active_pytest_timeout(cfg: Any) -> bool:
     return False
 
 
+def _has_blocking_pytest_timeout_feature(cfg: Any) -> bool:
+    for hname in ("pytest_timeout_set_timer", "pytest_timeout_cancel_timer"):
+        hook = getattr(cfg.hook, hname, None)
+        if hook is None:
+            continue
+        for impl in hook.get_hookimpls():
+            if (getattr(impl.function, "__module__", "") or "") != "pytest_timeout":
+                return True
+    if _is_positive_or_invalid_timeout(os.environ.get("PYTEST_SESSION_TIMEOUT")):
+        return True
+    opt = getattr(cfg, "option", None)
+    if _is_positive_or_invalid_timeout(getattr(opt, "session_timeout", None)):
+        return True
+    try:
+        if _is_positive_or_invalid_timeout(cfg.getini("session_timeout")):
+            return True
+    except (ValueError, KeyError):
+        pass
+    return False
+
+
 _BUILTIN_AUTOUSE_OK = frozenset()
 _PYTEST_ASYNCIO_NON_FN_RUNNERS = frozenset({
     "_class_scoped_runner",
@@ -8916,6 +8972,7 @@ def _build_session_and_plan(
             return False
 
         pytest_timeout_active = _has_active_pytest_timeout(cfg)
+        pytest_timeout_blocking = _has_blocking_pytest_timeout_feature(cfg)
 
         def has_any_direct_blocking_hook(hname: str) -> bool:
             for impl in getattr(cfg.hook, hname).get_hookimpls():
@@ -8936,7 +8993,7 @@ def _build_session_and_plan(
                 if (
                     hname in ("pytest_runtest_protocol", "pytest_runtest_call")
                     and fmod == "pytest_timeout"
-                    and not pytest_timeout_active
+                    and not pytest_timeout_blocking
                 ):
                     continue
                 if (
@@ -8975,6 +9032,7 @@ def _build_session_and_plan(
         can_vectorize = (
             pre_collect_direct_ok
             and allow_symbolic_groups
+            and not pytest_timeout_active
             and not mutating_inline_snapshot
             and not snapshot_update
             and not (syrupy_loaded and snapshot_warn_unused)
@@ -9064,12 +9122,26 @@ def _build_session_and_plan(
             bail_out = False
             for pm in p_marks:
                 if (
-                    pm.kwargs.get("indirect")
-                    or pm.kwargs.get("scope")
-                    or pm.kwargs.get("ids") is not None
-                    or len(pm.args) < 2
-                    or len(pm.args) >= 3
+                    len(pm.args) < 2
+                    or len(pm.args) > 5
+                    or any(k not in ("indirect", "ids", "scope") for k in pm.kwargs)
                 ):
+                    bail_out = True
+                    break
+                has_pos_indirect = len(pm.args) >= 3
+                has_pos_ids = len(pm.args) >= 4
+                has_pos_scope = len(pm.args) >= 5
+                if (
+                    (has_pos_indirect and "indirect" in pm.kwargs)
+                    or (has_pos_ids and "ids" in pm.kwargs)
+                    or (has_pos_scope and "scope" in pm.kwargs)
+                ):
+                    bail_out = True
+                    break
+                eff_indirect = pm.args[2] if has_pos_indirect else pm.kwargs.get("indirect", False)
+                eff_ids = pm.args[3] if has_pos_ids else pm.kwargs.get("ids", None)
+                eff_scope = pm.args[4] if has_pos_scope else pm.kwargs.get("scope", None)
+                if eff_indirect or eff_scope:
                     bail_out = True
                     break
                 raw_an, raw_av = pm.args[0], pm.args[1]
@@ -9083,92 +9155,96 @@ def _build_session_and_plan(
                     break
                 seen_args.update(an_tuple)
                 is_multi = len(an_tuple) > 1
-                try:
-                    av_list = raw_av if isinstance(raw_av, (list, tuple)) else list(raw_av)
-                except Exception:
+                # Avoid consuming lazy generators or iterators before bail-out checks complete.
+                if not isinstance(raw_av, (list, tuple, range)):
+                    bail_out = True
+                    break
+                av_list = list(raw_av) if isinstance(raw_av, range) else raw_av
+
+                if eff_ids is None:
+                    idfn_val: Any = None
+                    ids_val: list[Any] | None = None
+                elif callable(eff_ids):
+                    idfn_val = eff_ids
+                    ids_val = None
+                elif isinstance(eff_ids, (list, tuple)):
+                    idfn_val = None
+                    ids_val = list(eff_ids)
+                else:
                     bail_out = True
                     break
 
-                if not any(isinstance(v, ParameterSet) for v in av_list):
-                    clean_vals = list(av_list)
-                else:
-                    clean_vals = []
-                    all_psets: list[Any] = []
-                    kept_indices: list[int] = []
-                    for idx_v, v in enumerate(av_list):
-                        if isinstance(v, ParameterSet):
-                            if len(v.values) != len(an_tuple):
+                clean_vals: list[Any] = []
+                all_psets: list[Any] = []
+                kept_indices: list[int] = []
+                for idx_v, v in enumerate(av_list):
+                    if isinstance(v, ParameterSet):
+                        if len(v.values) != len(an_tuple):
+                            bail_out = True
+                            break
+                        if v.id is not None and not isinstance(v.id, str):
+                            bail_out = True
+                            break
+                        # Preserve duplicate-ID numbering across mark-pruned items.
+                        all_psets.append(ParameterSet(values=tuple(v.values), marks=(), id=v.id))
+                        if v.marks:
+                            pm_names = {mk.name for mk in v.marks if hasattr(mk, "name")}
+                            if (
+                                m_ast is not None
+                                and _eval_kleene_mark(m_ast, fn_marks | pm_names, allow_unknown=False) is False
+                            ):
+                                continue
+                            bail_out = True
+                            break
+                        clean_vals.append(v.values if is_multi else v.values[0])
+                        kept_indices.append(idx_v)
+                    else:
+                        if is_multi:
+                            try:
+                                tup_v = tuple(v)
+                            except TypeError:
                                 bail_out = True
                                 break
-                            all_psets.append(ParameterSet(values=tuple(v.values), marks=(), id=None))
-                            if v.marks or v.id is not None:
-                                pm_names = {mk.name for mk in v.marks if hasattr(mk, "name")}
-                                if (
-                                    v.id is None
-                                    and m_ast is not None
-                                    and _eval_kleene_mark(m_ast, fn_marks | pm_names, allow_unknown=False) is False
-                                ):
-                                    continue
+                            if len(tup_v) != len(an_tuple):
                                 bail_out = True
                                 break
-                            clean_vals.append(v.values if is_multi else v.values[0])
-                            kept_indices.append(idx_v)
                         else:
-                            if is_multi:
-                                try:
-                                    tup_v = tuple(v)
-                                except TypeError:
-                                    bail_out = True
-                                    break
-                                if len(tup_v) != len(an_tuple):
-                                    bail_out = True
-                                    break
-                            else:
-                                tup_v = (v,)
-                            all_psets.append(ParameterSet(values=tup_v, marks=(), id=None))
-                            clean_vals.append(v)
-                            kept_indices.append(idx_v)
-                    if bail_out:
+                            tup_v = (v,)
+                        all_psets.append(ParameterSet(values=tup_v, marks=(), id=None))
+                        clean_vals.append(v)
+                        kept_indices.append(idx_v)
+                if bail_out:
+                    break
+                if ids_val is not None:
+                    if (len(ids_val) != len(all_psets) and len(ids_val) != 0) or any(
+                        type(x).__name__ == "_HiddenParam" for x in ids_val
+                    ):
+                        bail_out = True
                         break
-                    if not clean_vals:
-                        return iter(())
-                    im_kwargs: dict[str, Any] = {
-                        "argnames": an_tuple,
-                        "parametersets": all_psets,
-                        "idfn": None,
-                        "ids": None,
-                        "config": cfg,
-                        "nodeid": f"{self.nodeid}::{name}",
-                    }
-                    if _sym_im_has_func_name:
-                        im_kwargs["func_name"] = name
-                    im = _SymIdMaker(**im_kwargs)
-                    all_ids = im.make_unique_parameterset_ids()
-                    axes_names.append(an_tuple)
-                    axes_vals.append(clean_vals)
-                    axes_ids.append(tuple(str(all_ids[i]) for i in kept_indices))
-                    axis_multi.append(is_multi)
-                    continue
-                if not clean_vals:
-                    return iter(())
-                psets = [
-                    ParameterSet(values=(tuple(v) if is_multi else (v,)), marks=(), id=None)
-                    for v in clean_vals
-                ]
-                im_kwargs = {
+                im_kwargs: dict[str, Any] = {
                     "argnames": an_tuple,
-                    "parametersets": psets,
-                    "idfn": None,
-                    "ids": None,
+                    "parametersets": all_psets,
+                    "idfn": idfn_val,
+                    "ids": ids_val,
                     "config": cfg,
                     "nodeid": f"{self.nodeid}::{name}",
                 }
                 if _sym_im_has_func_name:
                     im_kwargs["func_name"] = name
-                im = _SymIdMaker(**im_kwargs)
+                try:
+                    im = _SymIdMaker(**im_kwargs)
+                    all_ids = im.make_unique_parameterset_ids()
+                except BaseException:
+                    bail_out = True
+                    break
+                if not all(isinstance(x, str) for x in all_ids):
+                    bail_out = True
+                    break
+                if not clean_vals:
+                    return iter(())
                 axes_names.append(an_tuple)
                 axes_vals.append(clean_vals)
-                axes_ids.append(tuple(str(x) for x in im.make_unique_parameterset_ids()))
+                axes_ids.append(tuple(all_ids[i] for i in kept_indices))
                 axis_multi.append(is_multi)
 
             if bail_out:
@@ -10438,6 +10514,10 @@ def _make_native_timeout_plugin(cfg: Any) -> Any:
 
         @_pt.hookimpl(hookwrapper=True, tryfirst=True)
         def pytest_runtest_protocol(self, item: Any) -> Any:
+            pm = getattr(cfg, "pluginmanager", None)
+            if pm is not None and (pm.hasplugin("timeout") or pm.hasplugin("pytest_timeout")):
+                yield
+                return
             t_sec, t_method, t_fo = _resolve_item_timeout(item, cfg)
             if t_sec is None or t_sec <= 0.0 or t_fo:
                 yield
@@ -10513,6 +10593,10 @@ def _make_native_timeout_plugin(cfg: Any) -> Any:
 
         @_pt.hookimpl(hookwrapper=True, tryfirst=True)
         def pytest_runtest_call(self, item: Any) -> Any:
+            pm = getattr(cfg, "pluginmanager", None)
+            if pm is not None and (pm.hasplugin("timeout") or pm.hasplugin("pytest_timeout")):
+                yield
+                return
             t_sec, t_method, t_fo = _resolve_item_timeout(item, cfg)
             if t_sec is None or t_sec <= 0.0 or not t_fo:
                 yield
