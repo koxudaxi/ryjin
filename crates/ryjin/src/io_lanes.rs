@@ -16,9 +16,9 @@ const F_MOCK: u8 = 2;
 const F_NH: u8 = 4;
 
 const REAL_IO_MODS: &str = "httpx aiohttp urllib3 requests socket ssl playwright selenium \
-    websockets grpc asyncpg psycopg psycopg2 aiomysql aiosqlite redis motor boto3 aioboto3 subprocess";
+    websockets grpc asyncpg psycopg psycopg2 aiomysql aiosqlite redis motor boto3 aioboto3";
 const REAL_IO_CALLS: &str = "open_connection open_unix_connection start_server start_unix_server \
-    create_subprocess_exec create_subprocess_shell urlopen socketpair";
+    urlopen socketpair";
 const MOCK_NAMES: &str = "ASGITransport WSGITransport MockTransport respx pytest_httpx httpx_mock responses aioresponses";
 const MUT_METHODS: &str = "update pop setdefault clear popitem __setitem__ __delitem__ __ior__ \
     append insert extend remove reverse sort";
@@ -52,6 +52,7 @@ fn sym_flags(sym: &str) -> u8 {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IoLaneSummary {
+    pub classified_test_count: usize,
     pub async_io_test_count: usize,
     pub sync_io_test_count: usize,
     pub non_hermetic_async_io_test_count: usize,
@@ -464,9 +465,22 @@ fn fn_parts(
     (sc.4, repos, deps)
 }
 
+fn is_test_tree_module(rel: &str, test_dirs: &FxHashSet<String>) -> bool {
+    rel == "conftest.py"
+        || rel.ends_with("/conftest.py")
+        || rel.starts_with("tests/")
+        || rel.starts_with("test/")
+        || rel.contains("/tests/")
+        || rel.contains("/test/")
+        || test_dirs
+            .iter()
+            .any(|d| rel.starts_with(d) && rel.as_bytes().get(d.len()) == Some(&b'/'))
+}
+
 struct Analyzer<'a> {
     root: &'a Path,
     next_id: usize,
+    test_dirs: FxHashSet<String>,
     helpers: FxHashMap<String, (u8, Vec<String>)>,
     conftests: FxHashMap<String, Slots>,
 }
@@ -536,10 +550,16 @@ impl<'a> Analyzer<'a> {
                         res.1.extend(tgts);
                     }
                 }
-                self.helpers.insert(rel, res.clone());
+                self.helpers.insert(rel.clone(), res.clone());
                 res
             });
-            flags |= fl;
+            // Keep mock and non-hermetic flags transitive across all repo modules while
+            // scoping F_IO propagation to test trees so library imports never mark CPU tests as I/O.
+            flags |= if is_test_tree_module(&rel, &self.test_dirs) {
+                fl
+            } else {
+                fl & !F_IO
+            };
             q.extend(nexts.into_iter().filter(|n| seen.insert(n.clone())));
         }
         flags
@@ -702,9 +722,25 @@ pub fn classify_surviving_test_files(
     let mut summary = IoLaneSummary::default();
     let mut seen = FxHashSet::default();
     let mut vis = FxHashSet::default();
+    let test_dirs: FxHashSet<String> = surviving_test_files
+        .iter()
+        .filter_map(|raw| {
+            let fp = Path::new(raw.split("::").next().unwrap_or(raw));
+            let rel = fp
+                .strip_prefix(root)
+                .unwrap_or(fp)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel = rel.trim_start_matches("./");
+            let parent = Path::new(rel).parent()?;
+            let s = parent.to_string_lossy().replace('\\', "/");
+            (!s.is_empty() && s != ".").then_some(s)
+        })
+        .collect();
     let mut az = Analyzer {
         root,
         next_id: 0,
+        test_dirs,
         helpers: FxHashMap::default(),
         conftests: FxHashMap::default(),
     };
@@ -723,6 +759,7 @@ pub fn classify_surviving_test_files(
         if tests.is_empty() {
             continue;
         }
+        summary.classified_test_count += tests.len();
         let mut all_slots = Vec::new();
         for d in Path::new(&rel)
             .parent()

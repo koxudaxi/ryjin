@@ -17,7 +17,7 @@ All notable changes to ryjin are documented here. The format follows
 - Capsule-level hermetic test and branch-coverage replay cache (`--replay-cache`) with line and
   exit-arc bijection across comment and `if TYPE_CHECKING:` edits plus bytecode invalidation for
   changed first-party modules and `conftest.py` files.
-- Static I/O lane scaling (`-n auto` memory-capped worker scaling for sync/non-hermetic I/O
+- Static I/O lane scaling (`-n auto` memory-capped worker scaling for predominantly I/O-bound
   suites and shared-event-loop `asyncio.Semaphore(8)` batching with isolated `contextvars.Context`
   for hermetic async I/O tests) and pre-fork third-party C-extension prewarming on `--cold` runs.
 - Expanded direct-call fast path supporting `monkeypatch`, sync and async `yield` function
