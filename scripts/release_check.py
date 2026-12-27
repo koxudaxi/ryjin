@@ -28,6 +28,7 @@ import set_release_versions
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_HEKI_GIT = "https://github.com/koxudaxi/heki"
 EXPECTED_HEKI_TAG = "v0.40.0"
+EXPECTED_HEKI_REV = "4ad82e7ed5a488e658bc653612fbe22e454d5864"
 RUFF_CRATES = ("ruff_python_parser", "ruff_python_ast", "ruff_text_size")
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
 TEXT_SKIP_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2", ".pdf"})
@@ -150,9 +151,13 @@ def check_metadata(root: Path, expected: str | None) -> None:
         if (root / "crates" / crate_name).exists():
             errors.append(f"crates/{crate_name} must not be vendored; consume from git tag")
         dep = ws_deps.get(crate_name, {})
-        if not isinstance(dep, dict) or dep.get("git") != EXPECTED_HEKI_GIT or dep.get("tag") != EXPECTED_HEKI_TAG:
+        valid_pin = isinstance(dep, dict) and dep.get("git") == EXPECTED_HEKI_GIT and (
+            dep.get("tag") == EXPECTED_HEKI_TAG or dep.get("rev") == EXPECTED_HEKI_REV
+        )
+        if not valid_pin:
             errors.append(
-                f"workspace.dependencies.{crate_name} must pin git={EXPECTED_HEKI_GIT!r} tag={EXPECTED_HEKI_TAG!r}, found {dep!r}"
+                f"workspace.dependencies.{crate_name} must pin git={EXPECTED_HEKI_GIT!r} "
+                f"tag={EXPECTED_HEKI_TAG!r} or rev={EXPECTED_HEKI_REV!r}, found {dep!r}"
             )
     heki_env_dep = ws_deps.get("heki_env", {})
     if isinstance(heki_env_dep, dict) and heki_env_dep.get("default-features") is not False:

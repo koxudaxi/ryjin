@@ -1,14 +1,14 @@
 //! Two-stage semantic AST fingerprinting and statement-bijection line/arc remapping
-//! for `--replay-cache`, built on `heki_semantic::semantic_fingerprint`.
+//! for `--replay-cache`, built on `heki_semantic::module_fingerprints`.
 
 use crate::semantic_hazards::{
     ModuleHazardFlags, NON_DETERMINISTIC_CALLS, analyze_module_hazards,
     resolve_target_runtime_profile,
 };
-use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt, StmtClassDef, StmtFunctionDef};
-use heki_ast::{LineIndex, ParsedModule, Ranged, parse_module, read_source};
+use heki_ast::raw_ast::{Expr, Stmt};
+use heki_ast::{LineIndex, parse_module, read_source};
 use heki_env::{PythonVersion, RuntimeProfile};
-use heki_semantic::{GuardKind, SemanticModel, analyze_module, semantic_fingerprint};
+use heki_semantic::{SemanticModel, analyze_module, module_fingerprints};
 use ignore::WalkBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -101,258 +101,15 @@ impl ModuleLineRemap {
     }
 }
 
-fn start_line(line_idx: &LineIndex, node: &impl Ranged) -> u32 {
-    line_idx.line(u32::from(node.range().start()))
-}
-
-fn end_line(line_idx: &LineIndex, node: &impl Ranged) -> u32 {
-    let s = u32::from(node.range().start());
-    let e = u32::from(node.range().end()).saturating_sub(1).max(s);
-    line_idx.line(e)
-}
-
-fn dead_type_checking_lines(
-    parsed: &ParsedModule,
-    model: &SemanticModel,
-    line_idx: &LineIndex,
-) -> FxHashSet<u32> {
-    let mut lines = FxHashSet::default();
-    for clause in model.dead_clauses(parsed) {
-        if clause.kind != GuardKind::TypeChecking {
-            continue;
-        }
-        let s = line_idx.line(clause.span.start);
-        let e = line_idx.line(clause.span.end.saturating_sub(1).max(clause.span.start));
-        for ln in s..=e {
-            lines.insert(ln);
-        }
-    }
-    lines
-}
-
-fn is_docstring_stmt(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::StringLiteral(_)))
-}
-
-fn find_def_keyword_line(line_idx: &LineIndex, src: &str, start_ln: u32, end_ln: u32) -> u32 {
-    for ln in start_ln..=end_ln {
+fn raw_lines_hash(line_idx: &LineIndex, src: &str, first_line: u32, end_line: u32) -> String {
+    let mut h = blake3::Hasher::new();
+    for ln in first_line..=end_line.max(first_line) {
         if let Some(txt) = line_idx.line_text(src, ln) {
-            let t = txt.trim_start();
-            if t.starts_with("def ") || t.starts_with("async def ") {
-                return ln;
-            }
+            h.update(txt.as_bytes());
         }
+        h.update(b"\n");
     }
-    start_ln
-}
-
-fn collect_live_stmt_lines(
-    stmts: &[Stmt],
-    is_block_top: bool,
-    line_idx: &LineIndex,
-    src: &str,
-    dead_tc: &FxHashSet<u32>,
-    out: &mut Vec<u32>,
-) {
-    for (idx, stmt) in stmts.iter().enumerate() {
-        let ln = start_line(line_idx, stmt);
-        if dead_tc.contains(&ln) || (is_block_top && idx == 0 && is_docstring_stmt(stmt)) {
-            continue;
-        }
-        match stmt {
-            Stmt::FunctionDef(f) => {
-                for dec in &f.decorator_list {
-                    let dl = start_line(line_idx, dec);
-                    if !dead_tc.contains(&dl) {
-                        out.push(dl);
-                    }
-                }
-                let def_end = end_line(line_idx, f);
-                out.push(find_def_keyword_line(line_idx, src, ln, def_end));
-                collect_live_stmt_lines(&f.body, true, line_idx, src, dead_tc, out);
-            }
-            Stmt::ClassDef(c) => {
-                for dec in &c.decorator_list {
-                    let dl = start_line(line_idx, dec);
-                    if !dead_tc.contains(&dl) {
-                        out.push(dl);
-                    }
-                }
-                out.push(ln);
-                collect_live_stmt_lines(&c.body, true, line_idx, src, dead_tc, out);
-            }
-            Stmt::If(s) => {
-                out.push(ln);
-                collect_live_stmt_lines(&s.body, false, line_idx, src, dead_tc, out);
-                for cl in &s.elif_else_clauses {
-                    let cln = start_line(line_idx, cl);
-                    if !dead_tc.contains(&cln) {
-                        out.push(cln);
-                        collect_live_stmt_lines(&cl.body, false, line_idx, src, dead_tc, out);
-                    }
-                }
-            }
-            Stmt::For(s) => {
-                out.push(ln);
-                collect_live_stmt_lines(&s.body, false, line_idx, src, dead_tc, out);
-                collect_live_stmt_lines(&s.orelse, false, line_idx, src, dead_tc, out);
-            }
-            Stmt::While(s) => {
-                out.push(ln);
-                collect_live_stmt_lines(&s.body, false, line_idx, src, dead_tc, out);
-                collect_live_stmt_lines(&s.orelse, false, line_idx, src, dead_tc, out);
-            }
-            Stmt::With(s) => {
-                out.push(ln);
-                collect_live_stmt_lines(&s.body, false, line_idx, src, dead_tc, out);
-            }
-            Stmt::Try(s) => {
-                out.push(ln);
-                collect_live_stmt_lines(&s.body, false, line_idx, src, dead_tc, out);
-                for h in &s.handlers {
-                    let ExceptHandler::ExceptHandler(eh) = h;
-                    out.push(start_line(line_idx, eh));
-                    collect_live_stmt_lines(&eh.body, false, line_idx, src, dead_tc, out);
-                }
-                collect_live_stmt_lines(&s.orelse, false, line_idx, src, dead_tc, out);
-                collect_live_stmt_lines(&s.finalbody, false, line_idx, src, dead_tc, out);
-            }
-            _ => out.push(ln),
-        }
-    }
-}
-
-fn dedent_source(slice: &str) -> String {
-    let min_indent = slice
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.bytes().take_while(|b| *b == b' ' || *b == b'\t').count())
-        .min()
-        .unwrap_or(0);
-    let mut out = String::with_capacity(slice.len());
-    for line in slice.lines() {
-        if line.len() >= min_indent
-            && line
-                .bytes()
-                .take(min_indent)
-                .all(|b| b == b' ' || b == b'\t')
-        {
-            out.push_str(&line[min_indent..]);
-        } else {
-            out.push_str(line.trim_start());
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn hash_semantic_snippet(src: &str, raw_fallback: bool, profile: RuntimeProfile) -> String {
-    if raw_fallback {
-        return blake3::hash(src.as_bytes()).to_hex().to_string();
-    }
-    let Ok(parsed) = parse_module(src) else {
-        return blake3::hash(src.as_bytes()).to_hex().to_string();
-    };
-    let model = analyze_module(&parsed, src, profile);
-    semantic_fingerprint(&parsed, src, &model)
-        .to_hex()
-        .to_string()
-}
-
-struct SymbolScanCtx<'a> {
-    src: &'a str,
-    line_idx: &'a LineIndex,
-    dead_tc: &'a FxHashSet<u32>,
-    profile: RuntimeProfile,
-    raw_fallback: bool,
-    symbols: BTreeMap<String, SymbolFp>,
-    dup_found: bool,
-    stub_ranges: Vec<(usize, usize, String)>,
-}
-
-impl SymbolScanCtx<'_> {
-    fn record_fn(&mut self, qualname: String, f: &StmtFunctionDef) {
-        if self.symbols.contains_key(&qualname) {
-            self.dup_found = true;
-            return;
-        }
-        let start_off = usize::from(f.range().start());
-        let end_off = usize::from(f.range().end());
-        let def_start_ln = start_line(self.line_idx, f);
-        let def_end_ln = end_line(self.line_idx, f);
-        let first_lineno = find_def_keyword_line(self.line_idx, self.src, def_start_ln, def_end_ln);
-        let snippet = dedent_source(&self.src[start_off..end_off.min(self.src.len())]);
-        let body_fp = hash_semantic_snippet(&snippet, self.raw_fallback, self.profile);
-
-        let mut live_stmt_lines = Vec::new();
-        collect_live_stmt_lines(
-            &f.body,
-            true,
-            self.line_idx,
-            self.src,
-            self.dead_tc,
-            &mut live_stmt_lines,
-        );
-        live_stmt_lines.sort_unstable();
-        live_stmt_lines.dedup();
-
-        self.symbols.insert(
-            qualname.clone(),
-            SymbolFp {
-                body_fp,
-                first_lineno,
-                end_lineno: def_end_ln,
-                live_stmt_lines,
-            },
-        );
-        if let (Some(first_stmt), Some(last_stmt)) = (f.body.first(), f.body.last()) {
-            let b_start = usize::from(first_stmt.range().start());
-            let b_end = usize::from(last_stmt.range().end());
-            if b_start < b_end && b_end <= self.src.len() {
-                self.stub_ranges
-                    .push((b_start, b_end, format!("pass  # {qualname}")));
-            }
-        }
-    }
-
-    fn collect_class(&mut self, prefix: &str, c: &StmtClassDef, top_level_lines: &mut Vec<u32>) {
-        for stmt in &c.body {
-            match stmt {
-                Stmt::FunctionDef(f) => {
-                    for dec in &f.decorator_list {
-                        let dl = start_line(self.line_idx, dec);
-                        if !self.dead_tc.contains(&dl) {
-                            top_level_lines.push(dl);
-                        }
-                    }
-                    let def_start_ln = start_line(self.line_idx, f);
-                    let def_end_ln = end_line(self.line_idx, f);
-                    top_level_lines.push(find_def_keyword_line(
-                        self.line_idx,
-                        self.src,
-                        def_start_ln,
-                        def_end_ln,
-                    ));
-                    self.record_fn(format!("{prefix}.{}", f.name.as_str()), f);
-                }
-                Stmt::ClassDef(inner) => {
-                    for dec in &inner.decorator_list {
-                        let dl = start_line(self.line_idx, dec);
-                        if !self.dead_tc.contains(&dl) {
-                            top_level_lines.push(dl);
-                        }
-                    }
-                    top_level_lines.push(start_line(self.line_idx, inner));
-                    self.collect_class(
-                        &format!("{prefix}.{}", inner.name.as_str()),
-                        inner,
-                        top_level_lines,
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
+    h.finalize().to_hex().to_string()
 }
 
 pub fn fingerprint_module_source(src: &str) -> ModuleFp {
@@ -373,93 +130,82 @@ pub fn fingerprint_module_source_with_profile(src: &str, profile: RuntimeProfile
             env_access: EnvAccess::All,
         };
     };
+    let line_idx = LineIndex::from_source(src);
     let model = analyze_module(&parsed, src, profile);
     let hazards = analyze_module_hazards(&parsed, src, &model);
-    let unsafe_ast_shift = hazards
+    let mod_hazards = model.module_hazards(&parsed, &line_idx);
+    let introspects = hazards
         .flags
-        .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
-    let env_access = collect_env_access(parsed.suite(), unsafe_ast_shift);
+        .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC)
+        || mod_hazards.introspection.any();
+    let env_access = collect_env_access(parsed.suite(), introspects);
     let uses_unmocked_nondeterminism = hazards
         .flags
         .contains(ModuleHazardFlags::USES_NON_DETERMINISTIC_CALLS)
         && has_unmocked_nondeterminism_in_scopes(parsed.suite(), &model);
-    let line_idx = LineIndex::from_source(src);
-    let dead_tc = dead_type_checking_lines(&parsed, &model, &line_idx);
-    let mut scan = SymbolScanCtx {
-        src,
-        line_idx: &line_idx,
-        dead_tc: &dead_tc,
-        profile,
-        raw_fallback: unsafe_ast_shift,
-        symbols: BTreeMap::new(),
-        dup_found: false,
-        stub_ranges: Vec::new(),
-    };
-    let mut top_level_lines = Vec::new();
 
-    for (idx, stmt) in parsed.suite().iter().enumerate() {
-        let ln = start_line(&line_idx, stmt);
-        if dead_tc.contains(&ln) || (idx == 0 && is_docstring_stmt(stmt)) {
-            continue;
-        }
-        match stmt {
-            Stmt::FunctionDef(f) => {
-                for dec in &f.decorator_list {
-                    let dl = start_line(&line_idx, dec);
-                    if !dead_tc.contains(&dl) {
-                        top_level_lines.push(dl);
-                    }
-                }
-                let def_end = end_line(&line_idx, f);
-                top_level_lines.push(find_def_keyword_line(&line_idx, src, ln, def_end));
-                scan.record_fn(f.name.as_str().to_string(), f);
-            }
-            Stmt::ClassDef(c) => {
-                for dec in &c.decorator_list {
-                    let dl = start_line(&line_idx, dec);
-                    if !dead_tc.contains(&dl) {
-                        top_level_lines.push(dl);
-                    }
-                }
-                top_level_lines.push(ln);
-                scan.collect_class(c.name.as_str(), c, &mut top_level_lines);
-            }
-            _ => collect_live_stmt_lines(
-                std::slice::from_ref(stmt),
-                false,
-                &line_idx,
-                src,
-                &dead_tc,
-                &mut top_level_lines,
-            ),
+    let mfps = module_fingerprints(&parsed, src, &model, &line_idx, profile);
+    let mut non_ov_counts: FxHashMap<&str, u32> = FxHashMap::default();
+    for fp in &mfps.functions {
+        if !fp.is_overload {
+            *non_ov_counts.entry(fp.qualname.as_str()).or_insert(0) += 1;
         }
     }
-    top_level_lines.sort_unstable();
-    top_level_lines.dedup();
+    let dup_non_overload = non_ov_counts.values().any(|&c| c > 1);
+    let unsafe_ast_shift = introspects || dup_non_overload;
 
-    let mut skeleton = String::with_capacity(src.len());
-    scan.stub_ranges.sort_by_key(|(s, _, _)| *s);
-    let mut cursor = 0usize;
-    for (s, e, rep) in scan.stub_ranges {
-        if s >= cursor && e <= src.len() {
-            skeleton.push_str(&src[cursor..s]);
-            skeleton.push_str(&rep);
-            cursor = e;
-        }
+    let mut overload_ordinals: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut non_ov_ordinals: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut symbols = BTreeMap::new();
+    for fp in &mfps.functions {
+        let key = if fp.is_overload {
+            let ord = overload_ordinals.entry(fp.qualname.as_str()).or_insert(0);
+            let cur = *ord;
+            *ord += 1;
+            format!("{}@overload#{cur}", fp.qualname)
+        } else if non_ov_counts
+            .get(fp.qualname.as_str())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            let ord = non_ov_ordinals.entry(fp.qualname.as_str()).or_insert(0);
+            let cur = *ord;
+            *ord += 1;
+            format!("{}#{cur}", fp.qualname)
+        } else {
+            fp.qualname.clone()
+        };
+        let body_fp = if unsafe_ast_shift {
+            raw_lines_hash(&line_idx, src, fp.first_line, fp.end_line)
+        } else {
+            let mut h = blake3::Hasher::new();
+            h.update(fp.signature.as_bytes());
+            h.update(fp.body.as_bytes());
+            h.finalize().to_hex().to_string()
+        };
+        symbols.insert(
+            key,
+            SymbolFp {
+                body_fp,
+                first_lineno: fp.first_line,
+                end_lineno: fp.end_line,
+                live_stmt_lines: fp.executable_lines.clone(),
+            },
+        );
     }
-    skeleton.push_str(&src[cursor..]);
 
-    let top_level_fp = if unsafe_ast_shift || scan.dup_found {
+    let top_level_fp = if unsafe_ast_shift {
         file_hash.clone()
     } else {
-        hash_semantic_snippet(&skeleton, false, profile)
+        mfps.top_level.to_hex().to_string()
     };
     ModuleFp {
         file_hash,
         top_level_fp,
-        top_level_lines,
-        unsafe_ast_shift: unsafe_ast_shift || scan.dup_found,
-        symbols: scan.symbols,
+        top_level_lines: mfps.top_level_lines,
+        unsafe_ast_shift,
+        symbols,
         module_init_fp: hazards.module_init_fp,
         uses_unmocked_nondeterminism,
         env_access,
@@ -781,11 +527,14 @@ pub fn build_line_remap(old: &ModuleFp, new: &ModuleFp) -> Option<ModuleLineRema
             changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
             continue;
         };
-        first_map.insert(osym.first_lineno, nsym.first_lineno);
+        let is_overload_stub = qn.contains("@overload#");
+        if !is_overload_stub {
+            first_map.insert(osym.first_lineno, nsym.first_lineno);
+        }
         if osym.body_fp == nsym.body_fp && osym.live_stmt_lines.len() == nsym.live_stmt_lines.len()
         {
             let mut uniform_delta: Option<i64> = None;
-            let mut is_uniform = !osym.live_stmt_lines.is_empty();
+            let mut is_uniform = !is_overload_stub && !osym.live_stmt_lines.is_empty();
             for (&ol, &nl) in osym.live_stmt_lines.iter().zip(nsym.live_stmt_lines.iter()) {
                 line_map.insert(ol, nl);
                 let d = nl as i64 - ol as i64;

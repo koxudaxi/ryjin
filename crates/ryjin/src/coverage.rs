@@ -2,10 +2,13 @@
 //! plus dynamic subprocess reachability persistence (`.ryjin_cache/dyn_reach_v1.json`).
 
 use crate::affected::discover_all_project_python_files;
-use crate::cov_exclude::{ExcludeMatcher, LineExcludeTable, evaluate_file_branches_with_tables};
+use crate::cov_exclude::{
+    ExcludeMatcher, LineExcludeTable, evaluate_parsed_file_branches_with_tables,
+};
 use anyhow::Result;
-use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt};
+use heki_ast::raw_ast::{ExceptHandler, Expr, Number, Stmt, UnaryOp};
 use heki_ast::{LineIndex, Ranged, parse_module, read_source};
+use heki_env::project_layout::detect_project_source_roots;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -214,12 +217,79 @@ fn has_future_annotations(suite: &[Stmt]) -> bool {
     false
 }
 
+fn imported_overload_symbols(suite: &[Stmt]) -> (FxHashSet<&str>, FxHashSet<&str>) {
+    let mut direct = FxHashSet::default();
+    let mut modules = FxHashSet::default();
+    let is_typing_mod = |m: &str| matches!(m, "typing" | "typing_extensions");
+    for stmt in suite {
+        match stmt {
+            Stmt::ImportFrom(imp)
+                if imp.level == 0 && imp.module.as_deref().is_some_and(is_typing_mod) =>
+            {
+                for alias in &imp.names {
+                    if alias.name.as_str() == "overload" {
+                        direct.insert(alias.asname.as_ref().unwrap_or(&alias.name).as_str());
+                    }
+                }
+            }
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    if is_typing_mod(alias.name.as_str()) {
+                        modules.insert(alias.asname.as_ref().unwrap_or(&alias.name).as_str());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (direct, modules)
+}
+
+fn is_overload_decorator(expr: &Expr, direct: &FxHashSet<&str>, modules: &FxHashSet<&str>) -> bool {
+    match expr {
+        Expr::Name(n) => direct.contains(n.id.as_str()),
+        Expr::Attribute(a) if a.attr.as_str() == "overload" => {
+            matches!(&*a.value, Expr::Name(n) if modules.contains(n.id.as_str()))
+        }
+        _ => false,
+    }
+}
+
+fn is_overload_stub_body(body: &[Stmt]) -> bool {
+    let rest = match body.first() {
+        Some(Stmt::Expr(e)) if matches!(&*e.value, Expr::StringLiteral(_)) => &body[1..],
+        _ => body,
+    };
+    !rest.is_empty()
+        && rest.iter().all(|stmt| match stmt {
+            Stmt::Pass(_) => true,
+            Stmt::Expr(e) => e.value.is_ellipsis_literal_expr(),
+            _ => false,
+        })
+}
+
+fn is_constant_false_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::BooleanLiteral(b) => !b.value,
+        Expr::NumberLiteral(n) => matches!(&n.value, Number::Int(i) if i.as_u64() == Some(0)),
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => match &*u.operand {
+            Expr::BooleanLiteral(b) => b.value,
+            Expr::NumberLiteral(n) => {
+                matches!(&n.value, Number::Int(i) if i.as_u64().is_some_and(|v| v != 0))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 struct StmtCollectCtx<'a> {
     parsed: &'a heki_ast::ParsedModule,
     line_idx: &'a LineIndex,
-    source: &'a str,
     exclude_table: &'a LineExcludeTable,
     dead_tc_lines: &'a FxHashSet<u32>,
+    overload_names: &'a FxHashSet<&'a str>,
+    overload_modules: &'a FxHashSet<&'a str>,
     covered_hit_lines: &'a FxHashSet<u32>,
     deferred_class_annotations: bool,
     out_stmts: Vec<u32>,
@@ -227,21 +297,10 @@ struct StmtCollectCtx<'a> {
     out_excluded: Vec<u32>,
 }
 
-fn find_def_keyword_line(line_idx: &LineIndex, source: &str, after_line: u32, h_end: u32) -> u32 {
-    for ln in (after_line + 1)..=h_end {
-        if let Some(txt) = line_idx.line_text(source, ln) {
-            let trimmed = txt.trim_start();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                return ln;
-            }
-        }
-    }
-    h_end
-}
-
 impl StmtCollectCtx<'_> {
     fn record_decorated_header(
         &mut self,
+        stmt: &Stmt,
         decorators: &[heki_ast::raw_ast::Decorator],
         start_line: u32,
         h_start: u32,
@@ -252,15 +311,16 @@ impl StmtCollectCtx<'_> {
             self.record(start_line, h_start, h_end, in_excluded);
             return;
         }
-        let mut last_de = start_line;
         for dec in decorators {
             let ds = self.line_idx.line(dec.range().start().to_u32());
             let de = self.line_idx.line(dec.range().end().to_u32());
-            last_de = last_de.max(de);
             let dec_excl = in_excluded || self.excluded(ds, de);
             self.record(ds, ds, de, dec_excl);
         }
-        let kw_line = find_def_keyword_line(self.line_idx, self.source, last_de, h_end);
+        let kw_line = self
+            .parsed
+            .definition_keyword_line(stmt, self.line_idx)
+            .unwrap_or(h_end);
         self.record(kw_line, kw_line, h_end, in_excluded);
     }
 
@@ -296,12 +356,15 @@ impl StmtCollectCtx<'_> {
             {
                 continue;
             }
-            // PEP 526: a bare value-less local annotation (`x: T`) inside a function emits no bytecode.
-            if in_function
-                && let Stmt::AnnAssign(a) = stmt
+            if matches!(stmt, Stmt::Global(_) | Stmt::Nonlocal(_)) {
+                continue;
+            }
+            if let Stmt::AnnAssign(a) = stmt
                 && a.value.is_none()
-                && a.simple
+                && a.target.is_name_expr()
+                && (!a.simple || in_function)
             {
+                // Valueless `(x): T` in any scope and PEP 526 local `x: T` emit zero bytecode.
                 continue;
             }
             let start_line = self.line_idx.line(stmt.range().start().to_u32());
@@ -324,15 +387,25 @@ impl StmtCollectCtx<'_> {
                         .parsed
                         .clause_header_lines(stmt, self.line_idx)
                         .unwrap_or((start_line, start_line));
+                    let is_overload = f.decorator_list.iter().any(|d| {
+                        is_overload_decorator(
+                            &d.expression,
+                            self.overload_names,
+                            self.overload_modules,
+                        )
+                    });
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record_decorated_header(
+                        stmt,
                         &f.decorator_list,
                         start_line,
                         h_start,
                         h_end,
                         blk_excl,
                     );
-                    self.collect(&f.body, true, blk_excl, false, true);
+                    if !(!blk_excl && is_overload && is_overload_stub_body(&f.body)) {
+                        self.collect(&f.body, true, blk_excl, false, true);
+                    }
                 }
                 Stmt::ClassDef(c) => {
                     let (h_start, h_end) = self
@@ -341,6 +414,7 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record_decorated_header(
+                        stmt,
                         &c.decorator_list,
                         start_line,
                         h_start,
@@ -356,7 +430,9 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let if_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, if_excl);
-                    self.collect(&i.body, false, if_excl, false, in_function);
+                    if if_excl || !is_constant_false_expr(&i.test) {
+                        self.collect(&i.body, false, if_excl, false, in_function);
+                    }
                     for clause in &i.elif_else_clauses {
                         let (cl_start, cl_hdr_end) = self
                             .parsed
@@ -371,7 +447,9 @@ impl StmtCollectCtx<'_> {
                         if clause.test.is_some() {
                             self.record(cl_start, cl_start, cl_hdr_end, cl_excl);
                         }
-                        self.collect(&clause.body, false, cl_excl, false, in_function);
+                        if cl_excl || !clause.test.as_ref().is_some_and(is_constant_false_expr) {
+                            self.collect(&clause.body, false, cl_excl, false, in_function);
+                        }
                     }
                 }
                 Stmt::For(f) => {
@@ -501,9 +579,19 @@ fn is_explicit_test_cov_source(norm: &str, collected_test_files: &FxHashSet<Stri
     false
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_source_file_in_scope(
     rel: &str,
     cov_sources: &[String],
+    collected_test_files: &FxHashSet<String>,
+) -> bool {
+    is_source_file_in_scope_with_roots(rel, cov_sources, &[], collected_test_files)
+}
+
+fn is_source_file_in_scope_with_roots(
+    rel: &str,
+    cov_sources: &[String],
+    source_roots: &[String],
     collected_test_files: &FxHashSet<String>,
 ) -> bool {
     let is_test = is_test_rel_path(rel, collected_test_files);
@@ -525,6 +613,13 @@ fn is_source_file_in_scope(
             || rel.starts_with(&format!("src/{mod_path}/"))
             || rel == format!("{mod_path}.py")
             || rel.starts_with(&format!("{mod_path}/"))
+            || source_roots.iter().any(|sr| {
+                let clean = sr.trim_matches('/');
+                !clean.is_empty()
+                    && clean != "."
+                    && (rel == format!("{clean}/{mod_path}.py")
+                        || rel.starts_with(&format!("{clean}/{mod_path}/")))
+            })
     })
 }
 
@@ -532,6 +627,7 @@ fn resolve_cov_source_paths(root: &Path, cov_sources: &[String]) -> Option<Vec<P
     if cov_sources.is_empty() {
         return None;
     }
+    let detected_roots = detect_project_source_roots(root);
     let mut roots = Vec::new();
     for src in cov_sources {
         let norm = src.trim_end_matches('/').replace('\\', "/");
@@ -539,13 +635,20 @@ fn resolve_cov_source_paths(root: &Path, cov_sources: &[String]) -> Option<Vec<P
             return None;
         }
         let mod_path = norm.replace('.', "/");
-        let candidates = [
+        let mut candidates = vec![
             root.join(&norm),
             root.join(format!("{mod_path}.py")),
             root.join(&mod_path),
             root.join("src").join(format!("{mod_path}.py")),
             root.join("src").join(&mod_path),
         ];
+        for sr in &detected_roots {
+            let clean = sr.trim_matches('/');
+            if !clean.is_empty() && clean != "." && clean != "src" {
+                candidates.push(root.join(clean).join(format!("{mod_path}.py")));
+                candidates.push(root.join(clean).join(&mod_path));
+            }
+        }
         let mut matched = false;
         for cand in candidates {
             if cand.exists() {
@@ -717,6 +820,7 @@ pub fn discover_in_scope_cov_rel_paths(
             all_py.push(p);
         }
     }
+    let source_roots = detect_project_source_roots(root);
     let mut rels: Vec<String> = all_py
         .into_iter()
         .filter_map(|path| {
@@ -725,15 +829,18 @@ pub fn discover_in_scope_cov_rel_paths(
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if is_source_file_in_scope(&rel, &cfg.sources, collected_test_files)
-                && crate::cov_config::matches_cov_file_filters(
-                    root,
-                    &rel,
-                    &cfg.omit,
-                    run_inc,
-                    &cfg.report_include,
-                )
-            {
+            if is_source_file_in_scope_with_roots(
+                &rel,
+                &cfg.sources,
+                &source_roots,
+                collected_test_files,
+            ) && crate::cov_config::matches_cov_file_filters(
+                root,
+                &rel,
+                &cfg.omit,
+                run_inc,
+                &cfg.report_include,
+            ) {
                 Some(rel)
             } else {
                 None
@@ -774,14 +881,16 @@ pub fn build_direct_cov_file_entries(
             let exclude_table = LineExcludeTable::build(&line_idx, &src, &matcher);
             let hit_set: FxHashSet<u32> = raw_lines.iter().copied().collect();
             let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx, runtime_profile);
+            let (overload_names, overload_modules) = imported_overload_symbols(parsed.suite());
             let deferred_class_annotations = cfg.python_version.is_some_and(|v| v >= (3, 14))
                 && !has_future_annotations(parsed.suite());
             let mut ctx = StmtCollectCtx {
                 parsed: &parsed,
                 line_idx: &line_idx,
-                source: &src,
                 exclude_table: &exclude_table,
                 dead_tc_lines: &dead_tc_lines,
+                overload_names: &overload_names,
+                overload_modules: &overload_modules,
                 covered_hit_lines: &hit_set,
                 deferred_class_annotations,
                 out_stmts: Vec::new(),
@@ -839,14 +948,16 @@ pub fn analyze_coverage_with_branches(
                 .unwrap_or_default();
 
             let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx, runtime_profile);
+            let (overload_names, overload_modules) = imported_overload_symbols(parsed.suite());
             let deferred_class_annotations = cfg.python_version.is_some_and(|v| v >= (3, 14))
                 && !has_future_annotations(parsed.suite());
             let mut ctx = StmtCollectCtx {
                 parsed: &parsed,
                 line_idx: &line_idx,
-                source: &src,
                 exclude_table: &exclude_table,
                 dead_tc_lines: &dead_tc_lines,
+                overload_names: &overload_names,
+                overload_modules: &overload_modules,
                 covered_hit_lines: &hit_set,
                 deferred_class_annotations,
                 out_stmts: Vec::new(),
@@ -883,9 +994,9 @@ pub fn analyze_coverage_with_branches(
 
             let branch_cov = partial_table.as_ref().map(|ptable| {
                 let arcs = raw_branch_arcs.get(rel).map(Vec::as_slice).unwrap_or(&[]);
-                evaluate_file_branches_with_tables(
+                evaluate_parsed_file_branches_with_tables(
                     rel.clone(),
-                    parsed.suite(),
+                    &parsed,
                     &line_idx,
                     &exclude_table,
                     ptable,

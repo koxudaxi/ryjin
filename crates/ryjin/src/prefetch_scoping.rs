@@ -1,10 +1,13 @@
 //! Target-scoped forward import closure, typed dependency-graph snapshot loading,
 //! and fan-in ranked third-party C-extension prewarm selection.
 
-use crate::semantic_hazards::{analyze_module_hazards, resolve_target_runtime_profile};
+use crate::semantic_hazards::{
+    analyze_module_hazards, resolve_target_python_version, resolve_target_runtime_profile,
+};
 use heki_ast::{parse_module, read_source};
-use heki_env::RuntimeProfile;
-use heki_env::environment::{dist_info_fingerprint, native_extensions};
+use heki_env::environment::{PythonBuild, dist_info_fingerprint, native_extensions_for};
+use heki_env::project_layout::{detect_project_source_roots, module_of_path};
+use heki_env::{PythonVersion, RuntimeProfile};
 use heki_semantic::{ModuleIdentity, analyze_module_as, resolve_relative_module};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -112,11 +115,17 @@ fn module_name_from_rel_path(rel_path: &str) -> (String, bool) {
     }
 }
 
-fn parse_dep_node(root: &Path, rel_path: &str, profile: RuntimeProfile) -> Option<DepGraphNode> {
+fn parse_dep_node(
+    root: &Path,
+    rel_path: &str,
+    source_roots: &[String],
+    profile: RuntimeProfile,
+) -> Option<DepGraphNode> {
     let abs = root.join(rel_path);
     let source = read_source(&abs).ok()?;
     let parsed = parse_module(&source).ok()?;
-    let (module_name, is_package) = module_name_from_rel_path(rel_path);
+    let (module_name, is_package) = module_of_path(rel_path, source_roots)
+        .unwrap_or_else(|| module_name_from_rel_path(rel_path));
     let is_conftest =
         Path::new(rel_path).file_name().and_then(|n| n.to_str()) == Some("conftest.py");
     let identity = ModuleIdentity {
@@ -165,11 +174,15 @@ fn is_valid_prewarm_ident(name: &str) -> bool {
 
 pub(crate) fn collect_first_party_top_names(root: &Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for (idx, base) in [root.to_path_buf(), root.join("src")]
-        .into_iter()
-        .enumerate()
-    {
-        let is_src_dir = idx == 1;
+    let detected = detect_project_source_roots(root);
+    let mut bases = vec![(root.to_path_buf(), false), (root.join("src"), true)];
+    for sr in detected {
+        let clean = sr.trim_matches('/');
+        if !clean.is_empty() && clean != "." && clean != "src" {
+            bases.push((root.join(clean), true));
+        }
+    }
+    for (base, is_src_dir) in bases {
         let Ok(rd) = std::fs::read_dir(&base) else {
             continue;
         };
@@ -231,6 +244,16 @@ pub(crate) fn extract_cov_source_top_names(
         }
         if let Some(rest) = s.strip_prefix("src/") {
             s = rest.to_string();
+        } else {
+            for sr in detect_project_source_roots(root) {
+                let prefix = format!("{}/", sr.trim_matches('/'));
+                if prefix != "./"
+                    && let Some(rest) = s.strip_prefix(&prefix)
+                {
+                    s = rest.to_string();
+                    break;
+                }
+            }
         }
         let s = s.trim_end_matches('/').trim_end_matches(".py");
         if s.is_empty() || s == "." {
@@ -413,6 +436,7 @@ pub fn collect_target_scoped_external_imports(
     extra_plugin_mods: &[String],
 ) -> BTreeMap<String, usize> {
     let profile = resolve_target_runtime_profile(root, python);
+    let source_roots = detect_project_source_roots(root);
     let all_py = crate::affected::discover_all_project_python_files(root);
     let mut known_rels: FxHashSet<String> = FxHashSet::default();
     let mut mod_to_rels: FxHashMap<String, Vec<String>> = FxHashMap::default();
@@ -422,7 +446,8 @@ pub fn collect_target_scoped_external_imports(
             .unwrap_or(p)
             .to_string_lossy()
             .replace('\\', "/");
-        let (mod_name, _) = module_name_from_rel_path(&rel);
+        let (mod_name, _) =
+            module_of_path(&rel, &source_roots).unwrap_or_else(|| module_name_from_rel_path(&rel));
         known_rels.insert(rel.clone());
         if !mod_name.is_empty() {
             mod_to_rels.entry(mod_name).or_default().push(rel);
@@ -556,7 +581,7 @@ pub fn collect_target_scoped_external_imports(
                 cached_nodes
                     .get(rel)
                     .cloned()
-                    .or_else(|| parse_dep_node(root, rel, profile))
+                    .or_else(|| parse_dep_node(root, rel, &source_roots, profile))
             })
             .collect();
         for node in &nodes {
@@ -581,7 +606,7 @@ pub fn collect_target_scoped_external_imports(
     while let Some(rel) = queue.pop_front() {
         let node = match cached_nodes.get(&rel) {
             Some(cached) => cached.clone(),
-            None => match parse_dep_node(root, &rel, profile) {
+            None => match parse_dep_node(root, &rel, &source_roots, profile) {
                 Some(parsed) => parsed,
                 None => continue,
             },
@@ -647,10 +672,11 @@ fn cached_native_ext_tops(root: &Path, python: Option<&Path>) -> BTreeSet<String
     if roots.is_empty() {
         return BTreeSet::new();
     }
+    let py_ver = resolve_target_python_version(root, python);
     let fp = dist_info_fingerprint(&roots).to_hex().to_string();
     let root_key: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
-    let cache_key = (fp, root_key);
-    type TopsCache = Mutex<Option<((String, Vec<PathBuf>), BTreeSet<String>)>>;
+    let cache_key = (fp, root_key, py_ver);
+    type TopsCache = Mutex<Option<((String, Vec<PathBuf>, PythonVersion), BTreeSet<String>)>>;
     static CACHE: OnceLock<TopsCache> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock()
@@ -659,7 +685,11 @@ fn cached_native_ext_tops(root: &Path, python: Option<&Path>) -> BTreeSet<String
     {
         return cached.clone();
     }
-    let tops: BTreeSet<String> = native_extensions(&roots)
+    let build = PythonBuild {
+        version: py_ver,
+        free_threaded: None,
+    };
+    let tops: BTreeSet<String> = native_extensions_for(&roots, build)
         .into_iter()
         .filter_map(|ext| {
             ext.module

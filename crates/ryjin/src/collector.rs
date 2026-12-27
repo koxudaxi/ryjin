@@ -6,17 +6,16 @@
 //! `parametrize` expressions so only those files trigger lazy worker collection.
 
 use crate::semantic_hazards::{
-    ModuleHazardFlags, analyze_module_hazards, extract_fixture_def_meta,
-    resolve_target_runtime_profile,
+    ModuleHazardFlags, analyze_module_hazards, resolve_target_runtime_profile,
 };
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use heki_ast::raw_ast::{Decorator, Expr, Stmt, StmtClassDef, StmtFunctionDef};
-use heki_ast::{LineIndex, Ranged, parse_module, read_source};
+use heki_ast::{LineIndex, parse_module, read_source};
 use heki_env::RuntimeProfile;
-use heki_semantic::analyze_module;
+use heki_semantic::{PytestConventions, analyze_module};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -313,10 +312,19 @@ pub fn collect_suite_with_config(
     let t0 = Instant::now();
     let files = discover_candidate_files_with_config(root, targets, python_files, testpaths);
     let profile = resolve_target_runtime_profile(root, None);
+    let pytest_settings = heki_env::pytest_settings::resolve_pytest_settings(root, None);
+    let conventions = PytestConventions {
+        python_classes: pytest_settings
+            .python_classes()
+            .unwrap_or_else(|| vec!["Test".to_string()]),
+        python_functions: pytest_settings
+            .python_functions()
+            .unwrap_or_else(|| vec!["test".to_string()]),
+    };
 
     let mut parsed_files: Vec<FileCollection> = files
         .par_iter()
-        .filter_map(|path| analyze_test_file(root, path, keyword, profile).ok())
+        .filter_map(|path| analyze_test_file(root, path, keyword, profile, &conventions).ok())
         .filter(|fc| fc.is_conftest || !fc.tests.is_empty() || keyword.is_none())
         .collect();
 
@@ -371,6 +379,7 @@ fn analyze_test_file(
     path: &Path,
     keyword: Option<&str>,
     profile: RuntimeProfile,
+    conventions: &PytestConventions,
 ) -> Result<FileCollection> {
     let source = read_source(path)?;
     let line_idx = LineIndex::from_source(&source);
@@ -395,12 +404,11 @@ fn analyze_test_file(
         }
     };
 
-    let mut tests = Vec::new();
-    let mut fixtures = Vec::new();
-    let mut has_dynamic_hook = false;
-
     let sem = analyze_module(&parsed, &source, profile);
     let hazards = analyze_module_hazards(&parsed, &source, &sem);
+    let mod_hazards = sem.module_hazards(&parsed, &line_idx);
+    let pm = sem.pytest_module_with(&parsed, &line_idx, conventions);
+
     let mut file_mutates_globals = hazards
         .flags
         .contains(ModuleHazardFlags::MUTATES_PROCESS_GLOBALS)
@@ -409,55 +417,65 @@ fn analyze_test_file(
             .contains(ModuleHazardFlags::MUTATES_SYS_MODULES)
         || hazards
             .flags
-            .contains(ModuleHazardFlags::MUTATES_GLOBAL_STATE);
+            .contains(ModuleHazardFlags::MUTATES_GLOBAL_STATE)
+        || mod_hazards.requires_declaration_order();
 
-    for stmt in parsed.suite() {
-        match stmt {
-            Stmt::FunctionDef(f) => {
-                let fname = f.name.as_str();
-                if fname == "pytest_generate_tests" || fname == "pytest_collection_modifyitems" {
-                    has_dynamic_hook = true;
-                }
-                if let Some(meta) = extract_fixture_def_meta(f, &line_idx) {
-                    if meta.autouse && STATEFUL_FIXTURES.contains(&meta.name.as_str()) {
-                        file_mutates_globals = true;
-                    }
-                    fixtures.push(DiscoveredFixture {
-                        name: meta.name,
-                        scope: meta.scope,
-                        autouse: meta.autouse,
-                        line: meta.line,
-                    });
-                } else if !is_conftest && fname.starts_with("test_") {
-                    let node_id = format!("{rel_path}::{fname}");
-                    if keyword.is_none_or(|kw| node_id.contains(kw)) {
-                        let t =
-                            build_discovered_test(node_id, f, &line_idx, file_mutates_globals, &[]);
-                        tests.push(t);
-                    }
-                }
-            }
-            Stmt::ClassDef(cls) if !is_conftest && cls.name.as_str().starts_with("Test") => {
-                if !class_has_init(cls) {
-                    collect_class_tests(
-                        &rel_path,
-                        cls.name.as_str(),
-                        cls,
-                        &cls.decorator_list,
-                        &line_idx,
-                        file_mutates_globals,
-                        keyword,
-                        &mut tests,
-                    );
-                }
-            }
-            Stmt::For(_) | Stmt::While(_) if !is_conftest => {
-                has_dynamic_hook = true;
-            }
-            _ => {}
+    let mut fn_stateful_by_def_line: FxHashMap<u32, bool> = FxHashMap::default();
+    for fh in &mod_hazards.functions {
+        if fh.is_stateful() {
+            fn_stateful_by_def_line.insert(fh.def_line, true);
         }
     }
 
+    let mut fixtures = Vec::with_capacity(pm.fixtures.len());
+    for fx in pm.fixtures {
+        if fx.autouse && STATEFUL_FIXTURES.contains(&fx.name.as_str()) {
+            file_mutates_globals = true;
+        }
+        fixtures.push(DiscoveredFixture {
+            name: fx.name,
+            scope: fx.scope,
+            autouse: fx.autouse,
+            line: fx.first_line,
+        });
+    }
+
+    let mut tests = Vec::new();
+    if !is_conftest {
+        for item in pm.tests {
+            let node_id = format!("{rel_path}::{}", item.node_path);
+            if keyword.is_some_and(|kw| !node_id.contains(kw)) {
+                continue;
+            }
+            let tier = if item.has_dynamic_parametrize {
+                CollectionTier::DynamicLazy
+            } else {
+                CollectionTier::StaticExact
+            };
+            let uses_stateful_fixture = item
+                .fixtures
+                .iter()
+                .any(|fx| STATEFUL_FIXTURES.contains(&fx.as_str()));
+            let fn_is_stateful = fn_stateful_by_def_line
+                .get(&item.def_line)
+                .copied()
+                .unwrap_or(false);
+            let isolation = if file_mutates_globals || uses_stateful_fixture || fn_is_stateful {
+                IsolationTier::ForkIsolated
+            } else {
+                IsolationTier::ThreadSafe
+            };
+            tests.push(DiscoveredTest {
+                node_id,
+                line: item.first_line,
+                static_cases: item.static_cases.max(1),
+                tier,
+                isolation,
+            });
+        }
+    }
+
+    let has_dynamic_hook = pm.has_dynamic_collection;
     let file_tier =
         if has_dynamic_hook || tests.iter().any(|t| t.tier == CollectionTier::DynamicLazy) {
             CollectionTier::DynamicLazy
@@ -483,143 +501,4 @@ fn analyze_test_file(
         tests,
         fixtures,
     })
-}
-
-fn class_has_init(cls: &StmtClassDef) -> bool {
-    cls.body.iter().any(|stmt| {
-        matches!(stmt, Stmt::FunctionDef(f) if f.name.as_str() == "__init__" || f.name.as_str() == "__new__")
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_class_tests(
-    rel_path: &str,
-    qual_class: &str,
-    cls: &StmtClassDef,
-    inherited_decorators: &[Decorator],
-    line_idx: &LineIndex,
-    file_mutates_globals: bool,
-    keyword: Option<&str>,
-    out: &mut Vec<DiscoveredTest>,
-) {
-    for stmt in &cls.body {
-        match stmt {
-            Stmt::FunctionDef(f) if f.name.as_str().starts_with("test_") => {
-                let node_id = format!("{rel_path}::{qual_class}::{}", f.name.as_str());
-                if keyword.is_none_or(|kw| node_id.contains(kw)) {
-                    let t = build_discovered_test(
-                        node_id,
-                        f,
-                        line_idx,
-                        file_mutates_globals,
-                        inherited_decorators,
-                    );
-                    out.push(t);
-                }
-            }
-            Stmt::ClassDef(nested)
-                if nested.name.as_str().starts_with("Test") && !class_has_init(nested) =>
-            {
-                let mut combined = inherited_decorators.to_vec();
-                combined.extend(nested.decorator_list.iter().cloned());
-                let nested_qual = format!("{qual_class}::{}", nested.name.as_str());
-                collect_class_tests(
-                    rel_path,
-                    &nested_qual,
-                    nested,
-                    &combined,
-                    line_idx,
-                    file_mutates_globals,
-                    keyword,
-                    out,
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-fn build_discovered_test(
-    node_id: String,
-    f: &StmtFunctionDef,
-    line_idx: &LineIndex,
-    file_mutates_globals: bool,
-    class_decorators: &[Decorator],
-) -> DiscoveredTest {
-    let line = line_idx.line(f.range().start().to_u32());
-    let mut total_cases = 1usize;
-    let mut tier = CollectionTier::StaticExact;
-
-    for dec in class_decorators.iter().chain(f.decorator_list.iter()) {
-        if let Some((count_opt, is_dyn)) = inspect_parametrize(&dec.expression) {
-            if is_dyn {
-                tier = CollectionTier::DynamicLazy;
-            }
-            if let Some(c) = count_opt {
-                total_cases = total_cases.saturating_mul(c.max(1));
-            }
-        }
-    }
-
-    let uses_stateful_fixture = f.parameters.args.iter().any(|arg| {
-        let pname = arg.parameter.name.as_str();
-        STATEFUL_FIXTURES.contains(&pname)
-    }) || f.parameters.kwonlyargs.iter().any(|arg| {
-        let pname = arg.parameter.name.as_str();
-        STATEFUL_FIXTURES.contains(&pname)
-    });
-
-    let body_has_global = f.body.iter().any(|s| matches!(s, Stmt::Global(_)));
-
-    let isolation = if file_mutates_globals || uses_stateful_fixture || body_has_global {
-        IsolationTier::ForkIsolated
-    } else {
-        IsolationTier::ThreadSafe
-    };
-
-    DiscoveredTest {
-        node_id,
-        line,
-        static_cases: total_cases,
-        tier,
-        isolation,
-    }
-}
-
-/// Inspect a decorator expression to see if it is `@pytest.mark.parametrize(argnames, argvalues, ...)`.
-fn inspect_parametrize(expr: &Expr) -> Option<(Option<usize>, bool)> {
-    let Expr::Call(call) = expr else {
-        return None;
-    };
-    if !callee_ends_with(&call.func, "parametrize") {
-        return None;
-    }
-    let argvalues = call.arguments.args.get(1).or_else(|| {
-        call.arguments
-            .keywords
-            .iter()
-            .find(|kw| kw.arg.as_ref().map(|i| i.as_str()) == Some("argvalues"))
-            .map(|kw| &kw.value)
-    })?;
-
-    match argvalues {
-        Expr::List(l) => {
-            let has_star = l.elts.iter().any(|e| matches!(e, Expr::Starred(_)));
-            Some((Some(l.elts.len()), has_star))
-        }
-        Expr::Tuple(t) => {
-            let has_star = t.elts.iter().any(|e| matches!(e, Expr::Starred(_)));
-            Some((Some(t.elts.len()), has_star))
-        }
-        Expr::Set(s) => Some((Some(s.elts.len()), false)),
-        _ => Some((None, true)),
-    }
-}
-
-fn callee_ends_with(func: &Expr, target: &str) -> bool {
-    match func {
-        Expr::Name(n) => n.id.as_str() == target,
-        Expr::Attribute(attr) => attr.attr.as_str() == target,
-        _ => false,
-    }
 }

@@ -1,10 +1,11 @@
 //! Best-effort background OS page-cache prefetch for cold runs and daemon startups.
 
-use crate::semantic_hazards::resolve_target_runtime_profile;
+use crate::semantic_hazards::{resolve_target_python_version, resolve_target_runtime_profile};
 use heki_ast::{parse_module, read_source};
+use heki_env::PythonVersion;
 use heki_env::environment::{
-    Choices, LibraryTypesConfig, ModuleInit, NativeExtension, Process, Root, Selection,
-    dist_info_fingerprint, native_extensions, select,
+    Choices, LibraryTypesConfig, ModuleInit, NativeExtension, Process, PythonBuild, Root,
+    Selection, dist_info_fingerprint, native_extensions_for, select,
 };
 use heki_env::pytest_plugins::{loaded_pytest_plugins, pytest_entry_points};
 use heki_semantic::analyze_module_as;
@@ -549,7 +550,8 @@ pub fn compute_dist_info_fingerprint(root: &Path, python: Option<&Path>) -> Opti
     Some(dist_info_fingerprint(&roots).to_hex().to_string())
 }
 
-/// Return confirmed `ModuleInit::SinglePhase` native extensions in the resolved environment.
+/// Return confirmed `ModuleInit::SinglePhase` native extensions in the resolved environment
+/// matching the target interpreter's `PythonBuild`.
 /// Note: `ModuleInit::MultiPhase` is NOT proof of sub-interpreter safety; only use `SinglePhase`
 /// as an early negative filter alongside runtime fallbacks and denylists.
 pub fn find_single_phase_extensions(root: &Path, python: Option<&Path>) -> Vec<NativeExtension> {
@@ -557,10 +559,11 @@ pub fn find_single_phase_extensions(root: &Path, python: Option<&Path>) -> Vec<N
     if roots.is_empty() {
         return Vec::new();
     }
+    let py_ver = resolve_target_python_version(root, python);
     let fp = dist_info_fingerprint(&roots).to_hex().to_string();
     let root_key: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
-    let cache_key = (fp, root_key);
-    type ExtCache = Mutex<Option<((String, Vec<PathBuf>), Vec<NativeExtension>)>>;
+    let cache_key = (fp, root_key, py_ver);
+    type ExtCache = Mutex<Option<((String, Vec<PathBuf>, PythonVersion), Vec<NativeExtension>)>>;
     static CACHE: OnceLock<ExtCache> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock()
@@ -569,7 +572,11 @@ pub fn find_single_phase_extensions(root: &Path, python: Option<&Path>) -> Vec<N
     {
         return cached.clone();
     }
-    let single_phase: Vec<NativeExtension> = native_extensions(&roots)
+    let build = PythonBuild {
+        version: py_ver,
+        free_threaded: None,
+    };
+    let single_phase: Vec<NativeExtension> = native_extensions_for(&roots, build)
         .into_iter()
         .filter(|ext| ext.init == ModuleInit::SinglePhase)
         .collect();

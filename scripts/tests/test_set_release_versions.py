@@ -39,6 +39,12 @@ def _copy_checkout(tmp_path: Path) -> Path:
 def test_updates_ryjin_manifests_and_preserves_heki_crates(tmp_path: Path, capsys) -> None:
     checkout = _copy_checkout(tmp_path)
     before_changelog = (checkout / "CHANGELOG.md").read_text(encoding="utf-8")
+    before_lock = tomllib.loads((checkout / "Cargo.lock").read_text(encoding="utf-8"))
+    orig_heki = {
+        pkg["name"]: pkg["version"]
+        for pkg in before_lock["package"]
+        if pkg["name"].startswith("heki_")
+    }
 
     assert release.main(["99.0.0", "--root", str(checkout)]) == 0
 
@@ -47,7 +53,8 @@ def test_updates_ryjin_manifests_and_preserves_heki_crates(tmp_path: Path, capsy
     lock = tomllib.loads((checkout / "Cargo.lock").read_text(encoding="utf-8"))
     for pkg in lock["package"]:
         if pkg["name"].startswith("heki_"):
-            assert pkg["version"] == "0.39.0"
+            assert pkg["version"] == orig_heki[pkg["name"]]
+            assert pkg["version"] != "99.0.0"
         elif pkg["name"] == "ryjin" and "source" not in pkg:
             assert pkg["version"] == "99.0.0"
     uv_lock = tomllib.loads((checkout / "uv.lock").read_text(encoding="utf-8"))

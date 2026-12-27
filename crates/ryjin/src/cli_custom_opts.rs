@@ -4,6 +4,8 @@
 
 use heki_ast::raw_ast::{Expr, Stmt};
 use heki_ast::{parse_module, read_source};
+use heki_env::project_layout::{detect_project_source_roots, resolve_module_paths};
+use heki_env::pytest_settings::Disk;
 use ignore::WalkBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
@@ -179,6 +181,15 @@ pub fn discover_custom_pytest_options(
     root: &Path,
     explicit_cfg: Option<&Path>,
 ) -> CustomPytestOptions {
+    let settings = heki_env::pytest_settings::resolve_pytest_settings(root, explicit_cfg);
+    let allow_namespaces = settings.consider_namespace_packages().unwrap_or(true);
+    let mut source_roots = detect_project_source_roots(root);
+    for entry in settings.pythonpath() {
+        let clean = entry.trim().trim_matches('/').to_string();
+        if !clean.is_empty() && clean != "." && !source_roots.contains(&clean) {
+            source_roots.push(clean);
+        }
+    }
     let norecurse = build_norecurse_set(root, explicit_cfg);
     let mut queue: Vec<PathBuf> = Vec::new();
     let mut walker = WalkBuilder::new(root);
@@ -218,8 +229,19 @@ pub fn discover_custom_pytest_options(
         let plugin_refs = extract_pytest_plugins(parsed.suite());
         scan_stmts_for_addoption(parsed.suite(), &mut out.opts);
         let parent = path.parent().unwrap_or(root);
+        let imp_rel = path
+            .strip_prefix(root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
         for mod_name in plugin_refs {
-            if let Some(mod_path) = resolve_local_plugin_module(root, parent, &mod_name) {
+            if let Some(mod_path) = resolve_local_plugin_module(
+                root,
+                parent,
+                imp_rel.as_deref(),
+                &source_roots,
+                allow_namespaces,
+                &mod_name,
+            ) {
                 queue.push(mod_path);
             }
         }
@@ -230,11 +252,30 @@ pub fn discover_custom_pytest_options(
 fn resolve_local_plugin_module(
     root: &Path,
     conftest_dir: &Path,
+    importer_rel: Option<&str>,
+    source_roots: &[String],
+    allow_namespaces: bool,
     mod_name: &str,
 ) -> Option<PathBuf> {
     let trimmed = mod_name.trim();
     if trimmed.is_empty() || trimmed.starts_with('.') {
         return None;
+    }
+    if let Some(rel) = resolve_module_paths(
+        root,
+        trimmed,
+        source_roots,
+        importer_rel,
+        allow_namespaces,
+        &Disk,
+    )
+    .into_iter()
+    .last()
+    {
+        let resolved = root.join(rel);
+        if resolved.is_file() {
+            return Some(resolved);
+        }
     }
     let rel_parts: Vec<&str> = trimmed.split('.').collect();
     for base in [conftest_dir, root, &root.join("src"), &root.join("tests")] {

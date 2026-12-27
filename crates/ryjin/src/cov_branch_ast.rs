@@ -1,7 +1,7 @@
 //! AST-based branch decision-point discovery and arc evaluation for Python files.
 
 use super::{ExcludeMatcher, LineExcludeTable, default_partial_branch_patterns};
-use heki_ast::raw_ast::{ExceptHandler, Expr, Pattern, Stmt};
+use heki_ast::raw_ast::{ExceptHandler, Expr, Number, Pattern, Stmt, UnaryOp};
 use heki_ast::{LineIndex, Ranged};
 use rustc_hash::FxHashSet;
 use serde::Serialize;
@@ -37,11 +37,40 @@ struct DecisionPoint {
     targets: Vec<BranchTarget>,
 }
 
+fn is_constant_bool(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::BooleanLiteral(b) => Some(b.value),
+        Expr::NumberLiteral(n) => match &n.value {
+            Number::Int(i) => i.as_u64().map(|v| v != 0),
+            _ => None,
+        },
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => is_constant_bool(&u.operand).map(|b| !b),
+        _ => None,
+    }
+}
+
+fn emits_no_bytecode_in_any_scope(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Global(_) | Stmt::Nonlocal(_) => true,
+        Stmt::AnnAssign(ann) => ann.value.is_none() && !ann.simple && ann.target.is_name_expr(),
+        _ => false,
+    }
+}
+
 fn stmt_body_span(stmts: &[Stmt], line_idx: &LineIndex) -> Option<(u32, u32)> {
-    let first = stmts.first()?;
-    let last = stmts.last()?;
+    let first = stmts.iter().find(|s| !emits_no_bytecode_in_any_scope(s))?;
+    let last = stmts
+        .iter()
+        .rev()
+        .find(|s| !emits_no_bytecode_in_any_scope(s))?;
     let s = line_idx.line(first.range().start().to_u32());
-    let e = line_idx.line(last.range().end().to_u32());
+    let end_off = last
+        .range()
+        .end()
+        .to_u32()
+        .saturating_sub(1)
+        .max(last.range().start().to_u32());
+    let e = line_idx.line(end_off);
     Some((s, e.max(s)))
 }
 
@@ -61,6 +90,7 @@ fn is_irrefutable_match_case(case: &heki_ast::raw_ast::MatchCase) -> bool {
 }
 
 struct BranchCtx<'a> {
+    parsed: Option<&'a heki_ast::ParsedModule>,
     line_idx: &'a LineIndex,
     exclude_table: &'a LineExcludeTable,
     no_branch_table: &'a LineExcludeTable,
@@ -89,94 +119,104 @@ impl BranchCtx<'_> {
             .max(start)
     }
 
-    fn next_stmt_target(&self, rest: &[Stmt], fallback: i32) -> i32 {
-        for stmt in rest {
-            let start_line = self.line_idx.line(stmt.range().start().to_u32());
-            let end_line = self.line_idx.line(stmt.range().end().to_u32());
-            match stmt {
-                Stmt::If(i) => {
-                    let hdr_end = self.hdr_end(i.body.first(), start_line, end_line);
-                    if !self.excluded(start_line, hdr_end) {
-                        return start_line as i32;
+    fn node_hdr_lines<'n>(
+        &self,
+        node: impl Into<heki_ast::raw_ast::AnyNodeRef<'n>>,
+        first_body: Option<&Stmt>,
+        start: u32,
+        end: u32,
+    ) -> (u32, u32) {
+        if let Some(p) = self.parsed
+            && let Some((hs, he)) = p.clause_header_lines(node, self.line_idx)
+        {
+            return (hs, he.max(hs));
+        }
+        (start, self.hdr_end(first_body, start, end))
+    }
+
+    fn else_hdr_excluded(&self, stmt: &Stmt) -> bool {
+        self.parsed
+            .and_then(|p| p.else_header_lines(stmt, self.line_idx))
+            .is_some_and(|(es, ee)| self.excluded(es, ee))
+    }
+
+    fn stmt_entry_target(&self, stmt: &Stmt) -> Option<i32> {
+        if emits_no_bytecode_in_any_scope(stmt) {
+            return None;
+        }
+        let start_line = self.line_idx.line(stmt.range().start().to_u32());
+        let end_line = self.line_idx.line(stmt.range().end().to_u32());
+        match stmt {
+            Stmt::If(i) => {
+                let (hs, hdr_end) = self.node_hdr_lines(stmt, i.body.first(), start_line, end_line);
+                if !self.excluded(hs, hdr_end) {
+                    return Some(start_line as i32);
+                }
+                for cl in &i.elif_else_clauses {
+                    let cs = self.line_idx.line(cl.range().start().to_u32());
+                    let ce = self.line_idx.line(cl.range().end().to_u32());
+                    let (_, ch) = self.node_hdr_lines(cl, cl.body.first(), cs, ce);
+                    if self.excluded(cs, ch) {
+                        continue;
                     }
-                    for cl in &i.elif_else_clauses {
-                        let cs = self.line_idx.line(cl.range().start().to_u32());
-                        let ce = self.line_idx.line(cl.range().end().to_u32());
-                        let ch = self.hdr_end(cl.body.first(), cs, ce);
-                        if self.excluded(cs, ch) {
-                            continue;
-                        }
-                        if cl.test.is_some() {
-                            return cs as i32;
-                        }
-                        if let Some((es, _)) = stmt_body_span(&cl.body, self.line_idx) {
-                            return es as i32;
-                        }
+                    if cl.test.is_some() {
+                        return Some(cs as i32);
+                    }
+                    if let Some((es, _)) = stmt_body_span(&cl.body, self.line_idx) {
+                        return Some(es as i32);
                     }
                 }
-                Stmt::FunctionDef(f) => {
-                    let dec = f
-                        .decorator_list
-                        .first()
-                        .map(|d| {
-                            self.line_idx
-                                .line(d.range().start().to_u32())
-                                .min(start_line)
-                        })
-                        .unwrap_or(start_line);
-                    if !self.excluded(dec, self.hdr_end(f.body.first(), start_line, end_line)) {
-                        return dec as i32;
-                    }
-                }
-                Stmt::ClassDef(c) => {
-                    let dec = c
-                        .decorator_list
-                        .first()
-                        .map(|d| {
-                            self.line_idx
-                                .line(d.range().start().to_u32())
-                                .min(start_line)
-                        })
-                        .unwrap_or(start_line);
-                    if !self.excluded(dec, self.hdr_end(c.body.first(), start_line, end_line)) {
-                        return dec as i32;
-                    }
-                }
-                Stmt::For(f) => {
-                    if !self.excluded(
-                        start_line,
-                        self.hdr_end(f.body.first(), start_line, end_line),
-                    ) {
-                        return start_line as i32;
-                    }
-                }
-                Stmt::While(w) => {
-                    if !self.excluded(
-                        start_line,
-                        self.hdr_end(w.body.first(), start_line, end_line),
-                    ) {
-                        return start_line as i32;
-                    }
-                }
-                Stmt::With(w) => {
-                    if !self.excluded(
-                        start_line,
-                        self.hdr_end(w.body.first(), start_line, end_line),
-                    ) {
-                        return start_line as i32;
-                    }
-                }
-                Stmt::Try(t) => {
-                    if !self.excluded(
-                        start_line,
-                        self.hdr_end(t.body.first(), start_line, end_line),
-                    ) {
-                        return start_line as i32;
-                    }
-                }
-                Stmt::Match(m) => {
-                    let hdr_end = m
-                        .cases
+                None
+            }
+            Stmt::FunctionDef(f) => {
+                let dec = f
+                    .decorator_list
+                    .first()
+                    .map(|d| {
+                        self.line_idx
+                            .line(d.range().start().to_u32())
+                            .min(start_line)
+                    })
+                    .unwrap_or(start_line);
+                let (_, he) = self.node_hdr_lines(stmt, f.body.first(), start_line, end_line);
+                (!self.excluded(dec, he)).then_some(dec as i32)
+            }
+            Stmt::ClassDef(c) => {
+                let dec = c
+                    .decorator_list
+                    .first()
+                    .map(|d| {
+                        self.line_idx
+                            .line(d.range().start().to_u32())
+                            .min(start_line)
+                    })
+                    .unwrap_or(start_line);
+                let (_, he) = self.node_hdr_lines(stmt, c.body.first(), start_line, end_line);
+                (!self.excluded(dec, he)).then_some(dec as i32)
+            }
+            Stmt::For(f) => {
+                let (hs, he) = self.node_hdr_lines(stmt, f.body.first(), start_line, end_line);
+                (!self.excluded(hs, he)).then_some(start_line as i32)
+            }
+            Stmt::While(w) => {
+                let (hs, he) = self.node_hdr_lines(stmt, w.body.first(), start_line, end_line);
+                (!self.excluded(hs, he)).then_some(start_line as i32)
+            }
+            Stmt::With(w) => {
+                let (hs, he) = self.node_hdr_lines(stmt, w.body.first(), start_line, end_line);
+                (!self.excluded(hs, he)).then_some(start_line as i32)
+            }
+            Stmt::Try(t) => {
+                let (hs, he) = self.node_hdr_lines(stmt, t.body.first(), start_line, end_line);
+                (!self.excluded(hs, he)).then_some(start_line as i32)
+            }
+            Stmt::Match(m) => {
+                let hdr_end = if let Some(p) = self.parsed
+                    && let Some((_, he)) = p.clause_header_lines(stmt, self.line_idx)
+                {
+                    he.max(start_line)
+                } else {
+                    m.cases
                         .first()
                         .map(|c| {
                             self.line_idx
@@ -184,19 +224,45 @@ impl BranchCtx<'_> {
                                 .saturating_sub(1)
                         })
                         .unwrap_or(end_line)
-                        .max(start_line);
-                    if !self.excluded(start_line, hdr_end) {
-                        return start_line as i32;
-                    }
-                }
-                _ => {
-                    if !self.excluded(start_line, end_line) {
-                        return start_line as i32;
-                    }
-                }
+                        .max(start_line)
+                };
+                (!self.excluded(start_line, hdr_end)).then_some(start_line as i32)
+            }
+            _ => (!self.excluded(start_line, end_line)).then_some(start_line as i32),
+        }
+    }
+
+    fn first_suite_target(&self, stmts: &[Stmt], fallback: i32) -> i32 {
+        stmts
+            .iter()
+            .find_map(|stmt| self.stmt_entry_target(stmt))
+            .unwrap_or(fallback)
+    }
+
+    fn suite_next_targets(&self, stmts: &[Stmt], fallback: i32) -> Vec<i32> {
+        let needs_targets = stmts.iter().any(|s| {
+            matches!(
+                s,
+                Stmt::If(_)
+                    | Stmt::For(_)
+                    | Stmt::While(_)
+                    | Stmt::With(_)
+                    | Stmt::Try(_)
+                    | Stmt::Match(_)
+            )
+        });
+        if !needs_targets {
+            return Vec::new();
+        }
+        let mut out = vec![fallback; stmts.len()];
+        let mut running = fallback;
+        for idx in (0..stmts.len()).rev() {
+            out[idx] = running;
+            if let Some(entry) = self.stmt_entry_target(&stmts[idx]) {
+                running = entry;
             }
         }
-        fallback
+        out
     }
 
     fn clause_false_target(
@@ -205,7 +271,7 @@ impl BranchCtx<'_> {
     ) -> Option<BranchTarget> {
         let cs = self.line_idx.line(clause.range().start().to_u32());
         let ce = self.line_idx.line(clause.range().end().to_u32());
-        let ch = self.hdr_end(clause.body.first(), cs, ce);
+        let (_, ch) = self.node_hdr_lines(clause, clause.body.first(), cs, ce);
         if self.excluded(cs, ch) {
             return None;
         }
@@ -300,10 +366,17 @@ impl BranchCtx<'_> {
     }
 
     fn collect(&mut self, stmts: &[Stmt], enclosing_fallthrough: i32) {
+        let next_targets = self.suite_next_targets(stmts, enclosing_fallthrough);
         for (idx, stmt) in stmts.iter().enumerate() {
+            if emits_no_bytecode_in_any_scope(stmt) {
+                continue;
+            }
             let start_line = self.line_idx.line(stmt.range().start().to_u32());
             let end_line = self.line_idx.line(stmt.range().end().to_u32());
-            let next_expected = self.next_stmt_target(&stmts[idx + 1..], enclosing_fallthrough);
+            let next_expected = next_targets
+                .get(idx)
+                .copied()
+                .unwrap_or(enclosing_fallthrough);
 
             match stmt {
                 Stmt::FunctionDef(f) => {
@@ -316,7 +389,8 @@ impl BranchCtx<'_> {
                                 .min(start_line)
                         })
                         .unwrap_or(start_line);
-                    if !self.excluded(dec, self.hdr_end(f.body.first(), start_line, end_line)) {
+                    let (_, he) = self.node_hdr_lines(stmt, f.body.first(), start_line, end_line);
+                    if !self.excluded(dec, he) {
                         self.collect(&f.body, -(dec as i32));
                     }
                 }
@@ -330,14 +404,17 @@ impl BranchCtx<'_> {
                                 .min(start_line)
                         })
                         .unwrap_or(start_line);
-                    if !self.excluded(dec, self.hdr_end(c.body.first(), start_line, end_line)) {
+                    let (_, he) = self.node_hdr_lines(stmt, c.body.first(), start_line, end_line);
+                    if !self.excluded(dec, he) {
                         self.collect(&c.body, -(dec as i32));
                     }
                 }
                 Stmt::If(i) => {
-                    let hdr_end = self.hdr_end(i.body.first(), start_line, end_line);
+                    let (_, hdr_end) =
+                        self.node_hdr_lines(stmt, i.body.first(), start_line, end_line);
+                    let const_test = is_constant_bool(&i.test);
                     if !self.excluded(start_line, hdr_end) {
-                        if !self.no_branch(start_line, hdr_end) {
+                        if const_test.is_none() && !self.no_branch(start_line, hdr_end) {
                             self.push_if(
                                 start_line,
                                 hdr_end,
@@ -346,17 +423,20 @@ impl BranchCtx<'_> {
                                 next_expected,
                             );
                         }
-                        self.collect(&i.body, next_expected);
+                        if const_test != Some(false) {
+                            self.collect(&i.body, next_expected);
+                        }
                     }
                     // Still visit non-excluded `elif`/`else` clauses when the leading `if` is excluded.
                     for (ci, cl) in i.elif_else_clauses.iter().enumerate() {
                         let cs = self.line_idx.line(cl.range().start().to_u32());
                         let ce = self.line_idx.line(cl.range().end().to_u32());
-                        let ch = self.hdr_end(cl.body.first(), cs, ce);
+                        let (_, ch) = self.node_hdr_lines(cl, cl.body.first(), cs, ce);
                         if self.excluded(cs, ch) {
                             continue;
                         }
-                        if cl.test.is_some() && !self.no_branch(cs, ch) {
+                        let cl_const = cl.test.as_ref().and_then(is_constant_bool);
+                        if cl.test.is_some() && cl_const.is_none() && !self.no_branch(cs, ch) {
                             self.push_if(
                                 cs,
                                 ch,
@@ -365,71 +445,102 @@ impl BranchCtx<'_> {
                                 next_expected,
                             );
                         }
-                        self.collect(&cl.body, next_expected);
+                        if cl_const != Some(false) {
+                            self.collect(&cl.body, next_expected);
+                        }
                     }
                 }
                 Stmt::For(f) => {
-                    let hdr_end = self.hdr_end(f.body.first(), start_line, end_line);
+                    let (_, hdr_end) =
+                        self.node_hdr_lines(stmt, f.body.first(), start_line, end_line);
                     if !self.excluded(start_line, hdr_end) {
+                        let else_excl = self.else_hdr_excluded(stmt);
+                        let orelse = if else_excl { &[][..] } else { &f.orelse };
                         if !self.no_branch(start_line, hdr_end) {
-                            self.push_loop(start_line, hdr_end, &f.body, &f.orelse, next_expected);
+                            self.push_loop(start_line, hdr_end, &f.body, orelse, next_expected);
                         }
                         self.collect(&f.body, start_line as i32);
-                        self.collect(&f.orelse, next_expected);
+                        if !else_excl {
+                            self.collect(&f.orelse, next_expected);
+                        }
                     }
                 }
                 Stmt::While(w) => {
-                    let hdr_end = self.hdr_end(w.body.first(), start_line, end_line);
+                    let (_, hdr_end) =
+                        self.node_hdr_lines(stmt, w.body.first(), start_line, end_line);
                     if !self.excluded(start_line, hdr_end) {
+                        let else_excl = self.else_hdr_excluded(stmt);
+                        let orelse = if else_excl { &[][..] } else { &w.orelse };
                         if !self.no_branch(start_line, hdr_end)
                             && !matches!(&*w.test, Expr::BooleanLiteral(b) if b.value)
                         {
-                            self.push_loop(start_line, hdr_end, &w.body, &w.orelse, next_expected);
+                            self.push_loop(start_line, hdr_end, &w.body, orelse, next_expected);
                         }
                         self.collect(&w.body, start_line as i32);
-                        self.collect(&w.orelse, next_expected);
+                        if !else_excl {
+                            self.collect(&w.orelse, next_expected);
+                        }
                     }
                 }
                 Stmt::With(w) => {
-                    if !self.excluded(
-                        start_line,
-                        self.hdr_end(w.body.first(), start_line, end_line),
-                    ) {
+                    let (_, he) = self.node_hdr_lines(stmt, w.body.first(), start_line, end_line);
+                    if !self.excluded(start_line, he) {
                         self.collect(&w.body, next_expected);
                     }
                 }
                 Stmt::Try(t) => {
-                    if self.excluded(
-                        start_line,
-                        self.hdr_end(t.body.first(), start_line, end_line),
-                    ) {
+                    let (_, he) = self.node_hdr_lines(stmt, t.body.first(), start_line, end_line);
+                    if self.excluded(start_line, he) {
                         continue;
                     }
-                    let final_tgt = self.next_stmt_target(&t.finalbody, next_expected);
-                    let body_tgt = self.next_stmt_target(&t.orelse, final_tgt);
+                    let final_excl = self
+                        .parsed
+                        .and_then(|p| p.finally_header_lines(stmt, self.line_idx))
+                        .is_some_and(|(fs, fe)| self.excluded(fs, fe));
+                    let else_excl = self.else_hdr_excluded(stmt);
+                    let final_tgt = if final_excl {
+                        next_expected
+                    } else {
+                        self.first_suite_target(&t.finalbody, next_expected)
+                    };
+                    let body_tgt = if else_excl {
+                        final_tgt
+                    } else {
+                        self.first_suite_target(&t.orelse, final_tgt)
+                    };
                     self.collect(&t.body, body_tgt);
                     for h in &t.handlers {
                         let ExceptHandler::ExceptHandler(eh) = h;
                         let hs = self.line_idx.line(eh.range().start().to_u32());
                         let he = self.line_idx.line(eh.range().end().to_u32());
-                        if !self.excluded(hs, self.hdr_end(eh.body.first(), hs, he)) {
+                        let (_, h_end) = self.node_hdr_lines(h, eh.body.first(), hs, he);
+                        if !self.excluded(hs, h_end) {
                             self.collect(&eh.body, final_tgt);
                         }
                     }
-                    self.collect(&t.orelse, final_tgt);
-                    self.collect(&t.finalbody, next_expected);
+                    if !else_excl {
+                        self.collect(&t.orelse, final_tgt);
+                    }
+                    if !final_excl {
+                        self.collect(&t.finalbody, next_expected);
+                    }
                 }
                 Stmt::Match(m) => {
-                    let hdr_end = m
-                        .cases
-                        .first()
-                        .map(|c| {
-                            self.line_idx
-                                .line(c.range().start().to_u32())
-                                .saturating_sub(1)
-                        })
-                        .unwrap_or(end_line)
-                        .max(start_line);
+                    let hdr_end = if let Some(p) = self.parsed
+                        && let Some((_, he)) = p.clause_header_lines(stmt, self.line_idx)
+                    {
+                        he.max(start_line)
+                    } else {
+                        m.cases
+                            .first()
+                            .map(|c| {
+                                self.line_idx
+                                    .line(c.range().start().to_u32())
+                                    .saturating_sub(1)
+                            })
+                            .unwrap_or(end_line)
+                            .max(start_line)
+                    };
                     if self.excluded(start_line, hdr_end) {
                         continue;
                     }
@@ -437,7 +548,7 @@ impl BranchCtx<'_> {
                     for (ci, case) in m.cases.iter().enumerate() {
                         let cs = self.line_idx.line(case.range().start().to_u32());
                         let ce = self.line_idx.line(case.range().end().to_u32());
-                        let ch = self.hdr_end(case.body.first(), cs, ce);
+                        let (_, ch) = self.node_hdr_lines(case, case.body.first(), cs, ce);
                         if self.excluded(cs, ch) {
                             continue;
                         }
@@ -454,7 +565,12 @@ impl BranchCtx<'_> {
                             if let Some(next_case) = m.cases.get(ci + 1) {
                                 let ncs = self.line_idx.line(next_case.range().start().to_u32());
                                 let nce = self.line_idx.line(next_case.range().end().to_u32());
-                                let nch = self.hdr_end(next_case.body.first(), ncs, nce);
+                                let (_, nch) = self.node_hdr_lines(
+                                    next_case,
+                                    next_case.body.first(),
+                                    ncs,
+                                    nce,
+                                );
                                 if !self.excluded(ncs, nch) {
                                     let end = if is_irrefutable_match_case(next_case) {
                                         stmt_body_span(&next_case.body, self.line_idx)
@@ -560,6 +676,28 @@ pub fn evaluate_file_branches_with_dead_lines_and_partial(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn evaluate_parsed_file_branches_with_tables(
+    rel_path: String,
+    parsed: &heki_ast::ParsedModule,
+    line_idx: &LineIndex,
+    exclude_table: &LineExcludeTable,
+    no_branch_table: &LineExcludeTable,
+    dead_tc_lines: &FxHashSet<u32>,
+    observed_arcs: &[(u32, i32)],
+) -> FileBranchCoverage {
+    evaluate_branches_inner(
+        rel_path,
+        Some(parsed),
+        parsed.suite(),
+        line_idx,
+        exclude_table,
+        no_branch_table,
+        dead_tc_lines,
+        observed_arcs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_file_branches_with_tables(
     rel_path: String,
     stmts: &[Stmt],
@@ -569,7 +707,31 @@ pub fn evaluate_file_branches_with_tables(
     dead_tc_lines: &FxHashSet<u32>,
     observed_arcs: &[(u32, i32)],
 ) -> FileBranchCoverage {
+    evaluate_branches_inner(
+        rel_path,
+        None,
+        stmts,
+        line_idx,
+        exclude_table,
+        no_branch_table,
+        dead_tc_lines,
+        observed_arcs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_branches_inner(
+    rel_path: String,
+    parsed: Option<&heki_ast::ParsedModule>,
+    stmts: &[Stmt],
+    line_idx: &LineIndex,
+    exclude_table: &LineExcludeTable,
+    no_branch_table: &LineExcludeTable,
+    dead_tc_lines: &FxHashSet<u32>,
+    observed_arcs: &[(u32, i32)],
+) -> FileBranchCoverage {
     let mut ctx = BranchCtx {
+        parsed,
         line_idx,
         exclude_table,
         no_branch_table,
