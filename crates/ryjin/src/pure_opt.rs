@@ -512,7 +512,10 @@ fn classify_hazard_flags(src: &str, parsed: Option<&heki_ast::ParsedModule>) -> 
         || mut_sys_mod
         || src.contains("os.chdir(")
         || src.contains("os.umask(")
-        || parsed.is_some_and(|m| suite_has_global_stmt(m.suite()));
+        || parsed.is_some_and(|m| {
+            suite_has_global_stmt(m.suite())
+                || crate::io_lanes::suite_mutates_module_vars(m.suite())
+        });
 
     (proc_global_hazard, stateful_order_locked)
 }

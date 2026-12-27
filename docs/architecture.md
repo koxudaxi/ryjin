@@ -51,11 +51,12 @@ runtime test protocol inside isolated workers.
 2. **Fork backend (`fork`, copy-on-write `fork` / in-process serial fallback)**: Used on Python
    3.11-3.13, when a single-phase C-extension raises `ImportError` inside a sub-interpreter, or
    when `heki_ast` statically detects OS-process-global mutations (`os.umask`, `os.chdir`,
-   `monkeypatch.setenv`, `pytester`). Enforces thread-count guards before `os.fork()`, skips
-   `gc.freeze()` when Hypothesis is present, opens `flock` descriptors after fork, checks every
-   child exit status and result file, pins proper-subset non-autouse session fixtures to Worker 0,
-   preserves session fixtures across scheduling-unit boundaries via lookahead `nextitem` /
-   `teardown_exact(sess)`, and scrubs `PYTEST_XDIST_WORKER` for `pytester` items.
+   `monkeypatch.setenv`, `pytester`). Enforces thread-count guards before `os.fork()`, keeps
+   CPython GC untouched across collection and fork, opens `flock` descriptors after fork, checks
+   every child exit status and result file, distributes non-autouse session fixtures across workers
+   (pinning only fixed-port server fixtures to Worker 0), preserves session fixtures across
+   scheduling-unit boundaries via lookahead `nextitem` / `teardown_exact(sess)`, and scrubs
+   `PYTEST_XDIST_WORKER` for `pytester` items.
 3. **Single-process passthrough**: Interactive flags (`--pdb`, `-s`, IDE runners) and unknown
    third-party flags execute directly under single-process `pytest`.
 

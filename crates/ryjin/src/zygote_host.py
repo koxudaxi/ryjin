@@ -12524,7 +12524,11 @@ class SubInterpreterPlanPool:
                     for mod_rel, tset in (part.get("dyn_reach") or {}).items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
                     fdurs = part.get("file_durations_ms") or {}
-                    w_exec_ms = sum(float(ms) for ms in fdurs.values())
+                    w_exec_ms = sum(
+                        float(ms)
+                        for k, ms in fdurs.items()
+                        if not str(k).startswith(("fn::", "node::", "xgroup::"))
+                    )
                     if w_exec_ms > max_worker_exec_ms:
                         max_worker_exec_ms = w_exec_ms
                     for frel, ms in fdurs.items():
@@ -13164,7 +13168,11 @@ def _execute_plan_spawned(
                     for mod_rel, tset in (part.get("dyn_reach") or {}).items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
                     fdurs = part.get("file_durations_ms") or {}
-                    w_exec_ms = sum(float(ms) for ms in fdurs.values())
+                    w_exec_ms = sum(
+                        float(ms)
+                        for k, ms in fdurs.items()
+                        if not str(k).startswith(("fn::", "node::", "xgroup::"))
+                    )
                     if w_exec_ms > max_worker_exec_ms:
                         max_worker_exec_ms = w_exec_ms
                     for frel, ms in fdurs.items():
@@ -14992,7 +15000,11 @@ def _execute_plan_forked(
                         merged_branches.setdefault(fn, set()).update(arcs)
                     for mod_rel, tset in dr.items():
                         merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
-                    w_exec_ms = sum(float(ms) for ms in fdurs.values())
+                    w_exec_ms = sum(
+                        float(ms)
+                        for k, ms in fdurs.items()
+                        if not str(k).startswith(("fn::", "node::", "xgroup::"))
+                    )
                     if w_exec_ms > max_worker_exec_ms:
                         max_worker_exec_ms = w_exec_ms
                     for frel, ms in fdurs.items():
