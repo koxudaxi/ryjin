@@ -74,6 +74,7 @@ pub struct RunConfig {
     pub keyword: Option<String>,
     pub markexpr: Option<String>,
     pub workers: usize,
+    pub workers_auto: bool,
     pub backend: String,
     pub subinterp: bool,
     pub cov: bool,
@@ -158,6 +159,7 @@ impl Default for RunConfig {
                 .map(|n| n.get())
                 .unwrap_or(2)
                 .max(1),
+            workers_auto: true,
             backend: "auto".to_string(),
             subinterp: false,
             cov: false,
@@ -248,21 +250,6 @@ pub enum RunMode {
         require_tests: bool,
     },
     Help,
-}
-
-pub fn resolve_worker_count(raw: &str) -> Result<usize> {
-    match raw.trim() {
-        "auto" | "logical" => Ok(std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .max(1)),
-        other => {
-            let n: usize = other
-                .parse()
-                .map_err(|_| usage_err(format!("invalid worker count `{other}` for -n")))?;
-            Ok(n.max(1))
-        }
-    }
 }
 
 pub fn parse_shard(raw: &str) -> Result<(usize, usize)> {
@@ -670,7 +657,8 @@ pub fn parse_run_args_merged_with_config(
             "-k" | "--keyword" => cfg.keyword = Some(next_value(raw, &mut i, arg)?.to_string()),
             "-m" | "--markexpr" => cfg.markexpr = Some(next_value(raw, &mut i, arg)?.to_string()),
             "-n" | "--workers" | "--numprocesses" => {
-                cfg.workers = resolve_worker_count(next_value(raw, &mut i, arg)?)?;
+                (cfg.workers, cfg.workers_auto) =
+                    crate::cli_flags::parse_worker_spec(next_value(raw, &mut i, arg)?)?;
             }
             "--backend" => {
                 let v = next_value(raw, &mut i, arg)?;
@@ -895,13 +883,14 @@ pub fn parse_run_args_merged_with_config(
                 } else if let Some(v) = arg.strip_prefix("--markexpr=") {
                     cfg.markexpr = Some(v.to_string());
                 } else if let Some(v) = arg.strip_prefix("-n=") {
-                    cfg.workers = resolve_worker_count(v)?;
+                    (cfg.workers, cfg.workers_auto) = crate::cli_flags::parse_worker_spec(v)?;
                 } else if arg.starts_with("-n") && arg.len() > 2 {
-                    cfg.workers = resolve_worker_count(&arg[2..])?;
+                    (cfg.workers, cfg.workers_auto) =
+                        crate::cli_flags::parse_worker_spec(&arg[2..])?;
                 } else if let Some(v) = arg.strip_prefix("--workers=") {
-                    cfg.workers = resolve_worker_count(v)?;
+                    (cfg.workers, cfg.workers_auto) = crate::cli_flags::parse_worker_spec(v)?;
                 } else if let Some(v) = arg.strip_prefix("--numprocesses=") {
-                    cfg.workers = resolve_worker_count(v)?;
+                    (cfg.workers, cfg.workers_auto) = crate::cli_flags::parse_worker_spec(v)?;
                 } else if let Some(v) = arg.strip_prefix("--backend=") {
                     if !matches!(v, "auto" | "subinterp" | "fork" | "spawn") {
                         return Err(usage_err(format!(

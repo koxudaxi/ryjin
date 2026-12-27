@@ -847,7 +847,7 @@ pub fn build_plan_report(root: &Path, cfg: &RunConfig) -> Result<PlanReport> {
 
     Ok(PlanReport {
         backend,
-        workers: cfg.workers,
+        workers: crate::runner::compute_io_worker_scaling(cfg, &audit, None).0,
         shard: cfg.shard,
         total_test_files: audit.total_test_files,
         surviving_test_files: audit.surviving_test_files.len(),

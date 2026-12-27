@@ -179,7 +179,8 @@ def test_second():
     assert_eq!(sum["passed"].as_u64(), Some(5));
     assert_eq!(sum["failed"].as_u64(), Some(0));
 
-    // Also verify `_compile_direct_item_plan` accepts pure session autouse and rejects impure ones.
+    // Also verify `_compile_direct_item_plan` accepts pure session and function yield autouse
+    // fixtures while keeping unsupported ones on the standard protocol path.
     let probe = Command::new(&repo.python)
         .args([
             "-c",
@@ -194,8 +195,8 @@ by_name = {it.name: bool(plan["direct_single"][i]) for i, it in enumerate(plan["
 assert by_name["test_a"] is True, by_name
 assert by_name["test_b"] is True, by_name
 assert by_name["test_unit_kept"] is False, by_name
-assert by_name["test_first"] is False, by_name
-assert by_name["test_second"] is False, by_name
+assert by_name["test_first"] is True, by_name
+assert by_name["test_second"] is True, by_name
 "#,
             &Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("src/zygote_host.py")
@@ -395,15 +396,15 @@ assert all(bool(plan["direct_single"][i]) for i in range(len(plan["all_items"]))
 import _pytest.outcomes as _po
 it0, it1 = plan["all_items"][0], plan["all_items"][1]
 dp0, dp1 = plan["direct_plans"][0], plan["direct_plans"][1]
-o0, _ = zh._run_direct_item(
+o0, f0 = zh._run_direct_item(
     it0, dp0, plan["cfg"], plan["sess"], None, it1, [], [], str(p),
     False, False, False, 0.0, _po.Skipped, _po.XFailed,
 )
-o1, _ = zh._run_direct_item(
+o1, f1 = zh._run_direct_item(
     it1, dp1, plan["cfg"], plan["sess"], None, plan["sess"], [], [], str(p),
     False, False, False, 0.0, _po.Skipped, _po.XFailed,
 )
-assert o0 == "failed" and o1 == "failed", (o0, o1)
+assert o0 == "setup_error" and len(f0) == 1 and o1 == "setup_error" and len(f1) == 1, (o0, f0, o1, f1)
 mod = it0.module
 assert len(mod.CALLS) == 1, f"expected 1 call, got {mod.CALLS}"
 

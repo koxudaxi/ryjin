@@ -19,6 +19,27 @@ fn next_val<'a>(raw: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str>
     Ok(raw[*i].as_str())
 }
 
+pub fn parse_worker_spec(raw: &str) -> Result<(usize, bool)> {
+    match raw.trim() {
+        "auto" | "logical" => Ok((
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .max(1),
+            true,
+        )),
+        other => {
+            let n: usize = other
+                .parse()
+                .map_err(|_| usage_err(format!("invalid worker count `{other}` for -n")))?;
+            if n == 0 {
+                return Err(usage_err("invalid worker count `0` for -n: must be >= 1"));
+            }
+            Ok((n, false))
+        }
+    }
+}
+
 pub fn parse_import_mode(raw: &str) -> Result<String> {
     let v = raw.trim();
     if matches!(v, "prepend" | "append" | "importlib") {
