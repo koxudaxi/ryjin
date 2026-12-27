@@ -2647,7 +2647,7 @@ def _finalize_probes(raw_probes: list[dict[str, Any]], max_hits: int) -> list[di
 
 
 _SUBPROC_SITECUSTOMIZE_PY = r'''
-import atexit, importlib, marshal, os, sys, time
+import atexit, importlib, marshal, os, sys, time, zlib
 
 _boot_dir = os.environ.get("RYJIN_COV_BOOT_DIR", "")
 if _boot_dir and _boot_dir in sys.path:
@@ -2669,6 +2669,8 @@ _src_root = os.environ.get("RYJIN_COV_SRC_ROOT", "")
 _subproc_cov = os.environ.get("RYJIN_SUBPROC_COV", "0") == "1"
 _subproc_branch = os.environ.get("RYJIN_SUBPROC_COV_BRANCH", "0") == "1"
 _cov_paths_raw = os.environ.get("RYJIN_COV_PATHS_JSON", "")
+_ml_cache_dir = os.environ.get("RYJIN_COV_ML_CACHE_DIR", "")
+_cov_rel_prefixes_raw = os.environ.get("RYJIN_COV_REL_PREFIXES_JSON", "")
 _force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE", "0") == "1"
 _active_test = os.environ.get("RYJIN_ACTIVE_TEST_FILE", "")
 _excl_parts = {".venv", "venv", "site-packages", "_pytest", "pluggy"}
@@ -2680,6 +2682,19 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
     _root_real = os.path.realpath(_src_root)
     _root_posix = _root_real.replace("\\", "/").rstrip("/")
     _prefix = _root_real if _root_real.endswith(os.sep) else _root_real + os.sep
+    _cov_rel_prefixes = ()
+    if _cov_rel_prefixes_raw:
+        try:
+            _parsed_pre = _json.loads(_cov_rel_prefixes_raw)
+            if isinstance(_parsed_pre, list):
+                _cov_rel_prefixes = tuple(
+                    str(_p).replace("\\", "/").strip("/")
+                    for _p in _parsed_pre
+                    if isinstance(_p, str) and _p.strip("/")
+                )
+        except Exception:
+            _cov_rel_prefixes = ()
+    _use_ml_disk = bool(_ml_cache_dir and os.path.isdir(_ml_cache_dir))
     _cov_path_rules = []
     if _cov_paths_raw:
         try:
@@ -2717,12 +2732,29 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                     _cov_path_rules.append((_crel, _pats))
         except Exception:
             _cov_path_rules = []
+    _fast_reject_prefixes = ()
+    if not _cov_path_rules:
+        _rej = []
+        for _p_raw in (sys.base_prefix, sys.exec_prefix):
+            if not _p_raw:
+                continue
+            _pr = os.path.realpath(_p_raw)
+            _pr_sep = _pr if _pr.endswith(os.sep) else _pr + os.sep
+            if not _root_real.startswith(_pr_sep) and _root_real != _pr:
+                _rej.append(_pr_sep)
+                if _p_raw != _pr:
+                    _rej.append(_p_raw if _p_raw.endswith(os.sep) else _p_raw + os.sep)
+        for _vname in (".venv", "venv"):
+            _rej.append(os.path.join(_root_real, _vname) + os.sep)
+        _fast_reject_prefixes = tuple(dict.fromkeys(_rej))
     _lines = {}
     _branches = {}
     _reached = set()
     _rel_cache = {}
     _off_cache = {}
     _trail_cache = {}
+    _bound_ids = set()
+    _code_rel = {}
     _code_refs = []
     import dis as _dis
     _jmp_ops = frozenset(
@@ -2769,6 +2801,9 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         if not fn or fn.startswith("<"):
             _rel_cache[fn] = ""
             return ""
+        if _fast_reject_prefixes and fn.startswith(_fast_reject_prefixes):
+            _rel_cache[fn] = ""
+            return ""
         real = os.path.realpath(fn)
         if real == _self_file:
             _rel_cache[fn] = ""
@@ -2802,12 +2837,45 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
             _disable = _mon.DISABLE
             _mon.use_tool_id(_tool_id, "ryjin_subproc_cov")
             if _subproc_cov:
-                def _on_line(code, lineno):
+                _local_mask = _mon.events.LINE
+                _has_split = False
+                if _subproc_branch:
+                    _has_split = (
+                        os.environ.get("RYJIN_FORCE_LEGACY_BRANCH") != "1"
+                        and hasattr(_mon.events, "BRANCH_LEFT")
+                        and hasattr(_mon.events, "BRANCH_RIGHT")
+                    )
+                    _local_mask |= _mon.events.PY_RETURN
+                    if _has_split:
+                        _local_mask |= _mon.events.BRANCH_LEFT | _mon.events.BRANCH_RIGHT
+                    elif hasattr(_mon.events, "BRANCH"):
+                        _local_mask |= _mon.events.BRANCH
+
+                def _on_start_cov(code, _offset):
                     if code.co_name == "__annotate__":
                         return _disable
                     rel = _to_rel(code.co_filename)
-                    if rel:
-                        _reached.add(rel)
+                    if not rel:
+                        return _disable
+                    _reached.add(rel)
+                    if _cov_rel_prefixes and not any(
+                        rel == _p or rel.startswith(_p + "/") for _p in _cov_rel_prefixes
+                    ):
+                        return _disable
+                    cid = id(code)
+                    if cid not in _bound_ids:
+                        _bound_ids.add(cid)
+                        _code_rel[cid] = rel
+                        _code_refs.append(code)
+                        try:
+                            _mon.set_local_events(_tool_id, code, _local_mask)
+                        except Exception:
+                            pass
+                    return _disable
+
+                def _on_line(code, lineno):
+                    rel = _code_rel.get(id(code))
+                    if rel is not None:
                         s = _lines.get(rel)
                         if s is None:
                             s = set()
@@ -2815,14 +2883,9 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                         s.add(lineno)
                     return _disable
 
+                _mon.register_callback(_tool_id, _mon.events.PY_START, _on_start_cov)
                 _mon.register_callback(_tool_id, _mon.events.LINE, _on_line)
-                _ev_mask = _mon.events.LINE
                 if _subproc_branch:
-                    _has_split = (
-                        os.environ.get("RYJIN_FORCE_LEGACY_BRANCH") != "1"
-                        and hasattr(_mon.events, "BRANCH_LEFT")
-                        and hasattr(_mon.events, "BRANCH_RIGHT")
-                    )
                     _first_br = {}
                     _ml_cache = {}
                     def _get_ml(fn):
@@ -2830,7 +2893,23 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                         if ml is not None:
                             return ml
                         ml = {}
+                        _cache_fp = ""
                         if fn and not fn.startswith("<"):
+                            if _use_ml_disk:
+                                try:
+                                    _st = os.stat(fn)
+                                    _h = zlib.crc32(os.fsencode(fn)) & 0xFFFFFFFF
+                                    _cache_fp = os.path.join(
+                                        _ml_cache_dir, f"ml_{_h:08x}_{_st.st_mtime_ns}_{_st.st_size}.marshal"
+                                    )
+                                    if os.path.isfile(_cache_fp):
+                                        with open(_cache_fp, "rb") as _cfh:
+                                            _loaded = marshal.loads(_cfh.read())
+                                        if isinstance(_loaded, dict):
+                                            _ml_cache[fn] = _loaded
+                                            return _loaded
+                                except Exception:
+                                    _cache_fp = ""
                             try:
                                 import ast as _ast
                                 with open(fn, "rb") as _fh:
@@ -2909,6 +2988,17 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                                         else:
                                             _mr(_s, _e)
                                 _vis(_tree.body)
+                                if _cache_fp:
+                                    _tmp_fp = f"{_cache_fp}.{os.getpid()}.tmp"
+                                    try:
+                                        with open(_tmp_fp, "wb") as _cfh:
+                                            _cfh.write(marshal.dumps(ml))
+                                        os.replace(_tmp_fp, _cache_fp)
+                                    except Exception:
+                                        try:
+                                            os.unlink(_tmp_fp)
+                                        except OSError:
+                                            pass
                             except Exception:
                                 ml = {}
                         _ml_cache[fn] = ml
@@ -2938,12 +3028,11 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                         return im
 
                     def _on_ret(code, off, _retval):
-                        if code.co_name == "__annotate__":
+                        cid = id(code)
+                        rel = _code_rel.get(cid)
+                        if rel is None:
                             return _disable
-                        rel = _to_rel(code.co_filename)
-                        if not rel:
-                            return _disable
-                        om = _off_cache.get(id(code))
+                        om = _off_cache.get(cid)
                         if om is not None:
                             fl = om.get(off)
                         else:
@@ -2957,16 +3046,15 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                         return _disable
 
                     def _on_br(code, src_off, dst_off):
-                        if code.co_name == "__annotate__":
+                        cid = id(code)
+                        rel = _code_rel.get(cid)
+                        if rel is None:
                             return _disable
                         if not _has_split:
-                            key = (id(code), src_off)
+                            key = (cid, src_off)
                             first = _first_br.get(key)
                             if first == dst_off:
                                 return None
-                        rel = _to_rel(code.co_filename)
-                        if not rel:
-                            return _disable
                         m = _o2l(code)
                         raw_fl = m.get(src_off)
                         if raw_fl is not None:
@@ -3011,15 +3099,12 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                         return _disable
 
                     _mon.register_callback(_tool_id, _mon.events.PY_RETURN, _on_ret)
-                    _ev_mask |= _mon.events.PY_RETURN
                     if _has_split:
                         _mon.register_callback(_tool_id, _mon.events.BRANCH_LEFT, _on_br)
                         _mon.register_callback(_tool_id, _mon.events.BRANCH_RIGHT, _on_br)
-                        _ev_mask |= _mon.events.BRANCH_LEFT | _mon.events.BRANCH_RIGHT
                     elif hasattr(_mon.events, "BRANCH"):
                         _mon.register_callback(_tool_id, _mon.events.BRANCH, _on_br)
-                        _ev_mask |= _mon.events.BRANCH
-                _mon.set_events(_tool_id, _ev_mask)
+                _mon.set_events(_tool_id, _mon.events.PY_START)
             else:
                 def _on_start(code, _offset):
                     rel = _to_rel(code.co_filename)
@@ -3092,6 +3177,11 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         except Exception:
             pass
         if _mon_ok and _mon is not None:
+            for _co in _code_refs:
+                try:
+                    _mon.set_local_events(_tool_id, _co, 0)
+                except Exception:
+                    pass
             try:
                 _mon.set_events(_tool_id, 0)
                 _mon.free_tool_id(_tool_id)
@@ -3100,6 +3190,44 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
 
     atexit.register(_flush_spool)
 '''
+
+
+def _resolve_cov_rel_prefixes(root_real: str, cov_sources: list[str] | tuple[str, ...] | None) -> list[str]:
+    if not cov_sources:
+        return []
+    prefixes: list[str] = []
+    for cs in cov_sources:
+        norm = str(cs).replace("\\", "/").rstrip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm in ("", "."):
+            return []
+        if os.path.isabs(cs):
+            cand = _strip_win_verbatim_path(cs)
+            if not os.path.exists(cand):
+                return []
+            rel = _normalize_rel_posix(cand, root_real).rstrip("/")
+        else:
+            cand = os.path.normpath(os.path.join(root_real, *norm.split("/")))
+            found: str | None = cand if os.path.exists(cand) else None
+            if found is None:
+                parts = norm.replace("/", ".").split(".")
+                for base in (os.path.join(root_real, "src"), root_real):
+                    p_dir = os.path.normpath(os.path.join(base, *parts))
+                    if os.path.isdir(p_dir) or os.path.isfile(p_dir):
+                        found = p_dir
+                        break
+                    if os.path.isfile(p_dir + ".py"):
+                        found = p_dir + ".py"
+                        break
+            if found is None:
+                return []
+            rel = _normalize_rel_posix(found, root_real).rstrip("/")
+        if rel in ("", "."):
+            return []
+        if rel not in prefixes:
+            prefixes.append(rel)
+    return prefixes
 
 
 class _SubprocessSpoolEnv:
@@ -3111,6 +3239,8 @@ class _SubprocessSpoolEnv:
         "RYJIN_SUBPROC_COV",
         "RYJIN_SUBPROC_COV_BRANCH",
         "RYJIN_COV_PATHS_JSON",
+        "RYJIN_COV_ML_CACHE_DIR",
+        "RYJIN_COV_REL_PREFIXES_JSON",
         "RYJIN_ACTIVE_TEST_FILE",
     )
 
@@ -3121,14 +3251,17 @@ class _SubprocessSpoolEnv:
         active: bool,
         cov_branch: bool = False,
         cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
+        cov_sources: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.root_real = root_real
         self.enable_cov = enable_cov
         self.cov_branch = bool(enable_cov and cov_branch)
         self.cov_paths = [list(g) for g in (cov_paths or ())]
+        self.cov_sources = [str(s) for s in (cov_sources or ())]
         self.active = active
         self.spool_root: str | None = None
         self.spools_dir: str | None = None
+        self.ml_cache_dir: str | None = None
         self._orig_env: dict[str, str | None] = {}
 
     def __enter__(self) -> _SubprocessSpoolEnv:
@@ -3138,8 +3271,10 @@ class _SubprocessSpoolEnv:
         self.spool_root = tempfile.mkdtemp(prefix=f"ryjin_spool_{os.getpid()}_")
         _HOST_CTX.active_tmp_dirs.add(self.spool_root)
         self.spools_dir = os.path.join(self.spool_root, "spools")
+        self.ml_cache_dir = os.path.join(self.spool_root, "ml")
         boot_dir = os.path.join(self.spool_root, "boot")
         os.makedirs(self.spools_dir, exist_ok=True)
+        os.makedirs(self.ml_cache_dir, exist_ok=True)
         os.makedirs(boot_dir, exist_ok=True)
         with open(os.path.join(boot_dir, "sitecustomize.py"), "w", encoding="utf-8") as f:
             f.write(_SUBPROC_SITECUSTOMIZE_PY)
@@ -3150,10 +3285,16 @@ class _SubprocessSpoolEnv:
         os.environ["RYJIN_COV_SRC_ROOT"] = self.root_real
         os.environ["RYJIN_SUBPROC_COV"] = "1" if self.enable_cov else "0"
         os.environ["RYJIN_SUBPROC_COV_BRANCH"] = "1" if self.cov_branch else "0"
+        os.environ["RYJIN_COV_ML_CACHE_DIR"] = self.ml_cache_dir
         if self.cov_paths:
             os.environ["RYJIN_COV_PATHS_JSON"] = json.dumps(self.cov_paths)
         else:
             os.environ.pop("RYJIN_COV_PATHS_JSON", None)
+        rel_prefixes = _resolve_cov_rel_prefixes(self.root_real, self.cov_sources)
+        if rel_prefixes:
+            os.environ["RYJIN_COV_REL_PREFIXES_JSON"] = json.dumps(rel_prefixes)
+        else:
+            os.environ.pop("RYJIN_COV_REL_PREFIXES_JSON", None)
         return self
 
     def merge_into(
@@ -3165,7 +3306,7 @@ class _SubprocessSpoolEnv:
         if not self.active or not self.spools_dir or not os.path.isdir(self.spools_dir):
             return
         for name in os.listdir(self.spools_dir):
-            if not name.endswith(".marshal"):
+            if not (name.startswith("spool_") and name.endswith(".marshal")):
                 continue
             fp = os.path.join(self.spools_dir, name)
             try:
@@ -14595,6 +14736,7 @@ class SubInterpreterPlanPool:
             active=(enable_cov or track_dyn_reach),
             cov_branch=cov_branch,
             cov_paths=cov_paths_tup,
+            cov_sources=cov_sources_tup,
         )
         run_uid = uuid.uuid4().hex
         timed_out_flag = False
@@ -15448,6 +15590,7 @@ def _execute_plan_spawned(
         active=(enable_cov or track_dyn_reach),
         cov_branch=cov_branch,
         cov_paths=opts.get("cov_paths"),
+        cov_sources=opts.get("cov_sources"),
     )
     procs: list[subprocess.Popen[bytes]] = []
     w_files: list[str] = []
@@ -16338,6 +16481,7 @@ def _execute_plan_forked(
             active=(enable_cov or track_dyn_reach),
             cov_branch=cov_branch,
             cov_paths=cov_paths,
+            cov_sources=cov_sources,
         )
         serial_tmp = tempfile.mkdtemp(prefix=f"ryjin_run_{os.getpid()}_")
         serial_active_path = os.path.join(serial_tmp, "active_w0.txt")
@@ -16632,6 +16776,7 @@ def _execute_plan_forked(
         active=(enable_cov or track_dyn_reach),
         cov_branch=cov_branch,
         cov_paths=cov_paths,
+        cov_sources=cov_sources,
     )
 
     pids: list[int] = []
