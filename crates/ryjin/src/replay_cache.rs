@@ -719,7 +719,7 @@ pub fn maybe_prepare_replay_plan(
     emit_test_cases: bool,
     active_py_files: &[String],
 ) -> Option<ReplayPlan> {
-    if !is_replay_enabled(cfg) || settings.doctest_active {
+    if cfg.pyargs || !is_replay_enabled(cfg) || settings.doctest_active {
         return None;
     }
     let target_paths: Vec<PathBuf> = targets.iter().map(PathBuf::from).collect();

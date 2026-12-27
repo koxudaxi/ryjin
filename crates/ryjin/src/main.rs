@@ -166,7 +166,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         raw_args,
     );
     if let Some(ref err) = settings.invalid_explicit_config {
-        anyhow::bail!("{err}");
+        return Err(cli::cli_addopts::pytest_usage_err(err));
     }
     let effective_inline_snapshot = cfg_eff
         .inline_snapshot
@@ -680,6 +680,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
 
     let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
     let maxfail_reached = resp["maxfail_reached"].as_bool().unwrap_or(false);
+    let session_exit_code = resp["session_exit_code"].as_i64().map(|v| v as i32);
 
     let passed = resp["passed"].as_u64().unwrap_or(0);
     let failed = resp["failed"].as_u64().unwrap_or(0);
@@ -700,7 +701,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         coverage::merge_and_save_dyn_reach(root, &dyn_reach);
     }
 
-    if failed == 0 && !maxfail_reached {
+    if failed == 0 && !maxfail_reached && session_exit_code.is_none() {
         if workspace_mode {
             for (m_root, sk, hashes) in &ws_pending_green {
                 pure_opt::record_green_hashes_scoped(m_root, sk, hashes);
@@ -815,7 +816,8 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         && skipped == 0
         && !maxfail_reached
         && !timed_out
-        && !collection_error;
+        && !collection_error
+        && session_exit_code.is_none();
     let llm_status = if let Some(ref red) = red_outcome {
         red.status
     } else if total_failed > 0
@@ -824,6 +826,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         || maxfail_reached
         || timed_out
         || collection_error
+        || session_exit_code.is_some_and(|c| c != 0)
     {
         "failed"
     } else if no_tests_executed {
@@ -840,7 +843,12 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         .cloned()
         .unwrap_or(serde_json::Value::Null);
 
-    if total_failed == 0 && passed > 0 && !maxfail_reached && !timed_out {
+    if total_failed == 0
+        && passed > 0
+        && !maxfail_reached
+        && !timed_out
+        && session_exit_code.is_none()
+    {
         daemon::daemon_mgmt::record_green_marker(root);
     }
 
@@ -878,6 +886,12 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         red_outcome: red_outcome.as_ref(),
     });
 
+    if let Some(code) = session_exit_code {
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     if let Some(red) = red_outcome {
         if red.exit_code != 0 {
             std::process::exit(red.exit_code);
@@ -1145,13 +1159,11 @@ fn main() {
         }
     };
     if let Err(err) = run_main(cli) {
-        eprintln!("Error: {err:#}");
-        if err
-            .downcast_ref::<cli::cli_addopts::CliUsageError>()
-            .is_some()
-        {
+        if let Some(usage) = err.downcast_ref::<cli::cli_addopts::CliUsageError>() {
+            eprintln!("{}", cli::cli_addopts::format_usage_error(&usage.0));
             std::process::exit(4);
         }
+        eprintln!("Error: {err:#}");
         std::process::exit(3);
     }
 }

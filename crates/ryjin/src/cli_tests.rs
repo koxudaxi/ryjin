@@ -692,3 +692,90 @@ fn addopts_shlex_merging_override_and_passthrough_conflicts() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn parse_run_args_handles_pyargs_natively_and_formats_usage_errors() {
+    use crate::cli::cli_addopts::{CliUsageError, format_usage_error, pytest_usage_err};
+
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let RunMode::Native(cfg) =
+        parse_run_args(&s(&["-n", "4", "--pyargs", "aiosqlite.tests.smoke"])).unwrap()
+    else {
+        panic!("expected native mode for --pyargs");
+    };
+    assert!(cfg.pyargs);
+    assert_eq!(cfg.workers, 4);
+    assert_eq!(cfg.paths, vec!["aiosqlite.tests.smoke"]);
+    assert_eq!(
+        cfg.extra_cli_args
+            .iter()
+            .filter(|a| a.as_str() == "--pyargs")
+            .count(),
+        1
+    );
+
+    // Duplicate `--pyargs` (e.g. from addopts + CLI) is deduplicated in `extra_cli_args`.
+    let RunMode::Native(dup) = parse_run_args(&s(&["--pyargs", "--pyargs", "pkg.mod"])).unwrap()
+    else {
+        panic!("expected native mode");
+    };
+    assert!(dup.pyargs);
+    assert_eq!(
+        dup.extra_cli_args
+            .iter()
+            .filter(|a| a.as_str() == "--pyargs")
+            .count(),
+        1
+    );
+
+    // `--pyargs` is preserved during pytest passthrough (e.g. with `--pdb`).
+    let RunMode::Passthrough { pytest_args, .. } =
+        parse_run_args(&s(&["--pdb", "--pyargs", "pkg.mod"])).unwrap()
+    else {
+        panic!("expected passthrough mode");
+    };
+    assert_eq!(pytest_args, s(&["--pdb", "--pyargs", "pkg.mod"]));
+
+    // Usage error formatting adds `ERROR:` once and never doubles it.
+    assert_eq!(
+        format_usage_error("file or directory not found: tests"),
+        "ERROR: file or directory not found: tests"
+    );
+    assert_eq!(
+        format_usage_error("ERROR: file or directory not found: tests\n"),
+        "ERROR: file or directory not found: tests"
+    );
+    let err = pytest_usage_err("file or directory not found: tests");
+    let usage = err
+        .downcast_ref::<CliUsageError>()
+        .expect("expected CliUsageError");
+    assert_eq!(usage.0, "ERROR: file or directory not found: tests");
+}
+
+#[test]
+fn parse_run_args_accepts_space_separated_tb_reportchars_and_no_migrations() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let RunMode::Native(cfg) = parse_run_args(&s(&[
+        "--tb",
+        "native",
+        "-v",
+        "-r",
+        "sfxX",
+        "--color",
+        "auto",
+        "--show-capture",
+        "no",
+        "tests/",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode for space-separated --tb/-r/--color/--show-capture");
+    };
+    assert_eq!(cfg.paths, vec!["tests/"]);
+
+    let RunMode::Native(drf) = parse_run_args(&s(&["--no-migrations", "tests/"])).unwrap() else {
+        panic!("expected native mode for --no-migrations");
+    };
+    assert!(drf.requires_process_isolation);
+    assert!(drf.extra_cli_args.iter().any(|a| a == "--no-migrations"));
+    assert_eq!(drf.paths, vec!["tests/"]);
+}

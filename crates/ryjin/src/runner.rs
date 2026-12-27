@@ -12,7 +12,73 @@ use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn target_path_exists(root: &Path, target: &str) -> bool {
+    let file_part = target.split("::").next().unwrap_or(target);
+    let p = Path::new(file_part);
+    if p.is_absolute() {
+        p.exists()
+    } else {
+        root.join(p).exists()
+    }
+}
+
+pub(crate) fn resolve_pyargs_audit_targets(root: &Path, targets: &[String]) -> (Vec<String>, bool) {
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let is_under_root = |p: &Path| {
+        p.canonicalize()
+            .is_ok_and(|canon| canon.starts_with(&root_canon))
+    };
+    let mut out = Vec::new();
+    let mut has_external = false;
+    for raw in targets {
+        let base = raw.split("::").next().unwrap_or(raw).trim();
+        if base.is_empty() {
+            continue;
+        }
+        let direct = if Path::new(base).is_absolute() {
+            PathBuf::from(base)
+        } else {
+            root.join(base)
+        };
+        if direct.exists() {
+            if is_under_root(&direct) {
+                out.push(base.to_string());
+            } else {
+                has_external = true;
+            }
+            continue;
+        }
+        let mut resolved_local = false;
+        if !base.contains('/') && !base.contains('\\') {
+            let rel_mod = base.replace('.', "/");
+            for cand in [
+                format!("{rel_mod}.py"),
+                rel_mod.clone(),
+                format!("src/{rel_mod}.py"),
+                format!("src/{rel_mod}"),
+            ] {
+                let cand_path = root.join(&cand);
+                if cand_path.exists() {
+                    if is_under_root(&cand_path) {
+                        out.push(cand);
+                        resolved_local = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if !resolved_local {
+            has_external = true;
+        }
+    }
+    (out, has_external)
+}
+
+pub(crate) fn has_external_pyargs_targets(root: &Path, targets: &[String]) -> bool {
+    resolve_pyargs_audit_targets(root, targets).1
+}
 
 pub fn resolve_effective_backend(backend: &str, subinterp_flag: bool) -> &'static str {
     if subinterp_flag || backend == "subinterp" {
@@ -267,7 +333,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             all_ignore_globs.push(igg.clone());
         }
     }
-    if input.eff_lf {
+    if input.eff_lf && !cfg.pyargs {
         match crate::pytest_config::plan_last_failed_scoped(
             input.root,
             input.lf_root,
@@ -294,40 +360,67 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
             }
             lastfailed::LastFailedPlan::RunAll => {}
         }
+    } else if input.eff_lf && cfg.pyargs {
+        if input.prev_lastfailed.is_empty() && input.eff_lfnf == "none" {
+            return Ok(SuiteRunOutcome::DeselectedByLastFailed);
+        }
+        if !input.prev_lastfailed.is_empty() {
+            lf_nodeids = input.prev_lastfailed.iter().cloned().collect();
+            lf_active = true;
+        }
     } else if input.eff_ff {
         lf_nodeids = input.prev_lastfailed.iter().cloned().collect();
     }
 
-    let audit = pure_opt::audit_and_prune_test_files_scoped(
-        input.root,
-        &targets,
-        &all_ignores,
-        &all_ignore_globs,
-        cfg.keyword.as_deref(),
-        cfg.markexpr.as_deref(),
-        input.default_markexpr,
-        input.python_files,
-        input.testpaths,
-        input.norecursedirs_patterns,
-        input.doctest_modules,
-        input.allow_static_pruning,
-        targets_are_explicit,
-    );
-    if audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
+    let has_missing_target = !cfg.pyargs
+        && !targets.is_empty()
+        && targets.iter().any(|t| !target_path_exists(input.root, t));
+    let allow_pruning = input.allow_static_pruning && !cfg.pyargs && !has_missing_target;
+    let (pyargs_audit_targets, has_external_pyargs_target) = if cfg.pyargs {
+        resolve_pyargs_audit_targets(input.root, &targets)
+    } else {
+        (Vec::new(), false)
+    };
+    let (audit_targets, audit_explicit) = if cfg.pyargs {
+        (&pyargs_audit_targets[..], !pyargs_audit_targets.is_empty())
+    } else {
+        (&targets[..], targets_are_explicit)
+    };
+    let audit = if cfg.pyargs && audit_targets.is_empty() && !targets.is_empty() {
+        pure_opt::PruneAuditSummary::default()
+    } else {
+        pure_opt::audit_and_prune_test_files_scoped(
+            input.root,
+            audit_targets,
+            &all_ignores,
+            &all_ignore_globs,
+            cfg.keyword.as_deref(),
+            cfg.markexpr.as_deref(),
+            input.default_markexpr,
+            input.python_files,
+            input.testpaths,
+            input.norecursedirs_patterns,
+            input.doctest_modules,
+            allow_pruning,
+            audit_explicit,
+        )
+    };
+    if allow_pruning && audit.total_test_files > 0 && audit.surviving_test_files.is_empty() {
         return Ok(SuiteRunOutcome::PrunedAll {
             total_test_files: audit.total_test_files,
             pruned_by_kleene: audit.pruned_by_kleene,
         });
     }
     let (effective_workers, async_io_concurrency) = compute_io_worker_scaling(cfg, &audit, None);
-    let effective_targets = if audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty()
-    {
-        audit.surviving_test_files
-    } else {
-        targets
-    };
+    let effective_targets =
+        if allow_pruning && audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty() {
+            audit.surviving_test_files
+        } else {
+            targets
+        };
 
     let force_proc_isolation = audit.requires_process_isolation
+        || has_external_pyargs_target
         || crate::cli_flags::plugin_requires_process_isolation(&cfg.plugins)
         || cfg.requires_process_isolation;
     let dispatched_backend = if input.effective_backend == "auto" && force_proc_isolation {
@@ -498,7 +591,8 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["no_subproc_zygote"] = json!(no_subproc_zygote);
     req_payload["replay_record"] = json!(input.replay_record);
     req_payload["idle_ttl_sec"] = json!(cfg.daemon_ttl_sec);
-    let run_cold = daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
+    let run_cold =
+        has_external_pyargs_target || daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
     let starting_daemon = !run_cold && !daemon::endpoint_for(input.root, py_override).exists();
     if run_cold {
         prefetch::unlink_subsecond_stale_pycs(input.root);
@@ -529,6 +623,9 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     drop(_prefetch);
     let resp = resp_res?;
     if !resp["ok"].as_bool().unwrap_or(false) {
+        if let Some(msg) = resp["usage_error"].as_str() {
+            return Err(crate::cli::cli_addopts::pytest_usage_err(msg));
+        }
         bail!("{}: {resp}", input.error_context);
     }
     if !resp["timed_out"].as_bool().unwrap_or(false) {

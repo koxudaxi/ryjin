@@ -195,6 +195,24 @@ fn dead_type_checking_lines(
     lines
 }
 
+fn has_future_annotations(suite: &[Stmt]) -> bool {
+    for stmt in suite {
+        match stmt {
+            Stmt::Expr(e) if matches!(&*e.value, Expr::StringLiteral(_)) => continue,
+            Stmt::ImportFrom(imp) => {
+                if imp.level == 0
+                    && imp.module.as_deref() == Some("__future__")
+                    && imp.names.iter().any(|a| a.name.as_str() == "annotations")
+                {
+                    return true;
+                }
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
 struct StmtCollectCtx<'a> {
     parsed: &'a heki_ast::ParsedModule,
     line_idx: &'a LineIndex,
@@ -202,6 +220,7 @@ struct StmtCollectCtx<'a> {
     matcher: &'a ExcludeMatcher,
     dead_tc_lines: &'a FxHashSet<u32>,
     covered_hit_lines: &'a FxHashSet<u32>,
+    deferred_class_annotations: bool,
     out_stmts: Vec<u32>,
     out_hits: FxHashSet<u32>,
     out_excluded: Vec<u32>,
@@ -260,7 +279,14 @@ impl StmtCollectCtx<'_> {
         }
     }
 
-    fn collect(&mut self, stmts: &[Stmt], skip_docstring: bool, in_excluded: bool) {
+    fn collect(
+        &mut self,
+        stmts: &[Stmt],
+        skip_docstring: bool,
+        in_excluded: bool,
+        in_class_body: bool,
+        in_function: bool,
+    ) {
         for (idx, stmt) in stmts.iter().enumerate() {
             if idx == 0
                 && skip_docstring
@@ -269,10 +295,29 @@ impl StmtCollectCtx<'_> {
             {
                 continue;
             }
+            // PEP 526: a bare value-less local annotation (`x: T`) inside a function emits no bytecode.
+            if in_function
+                && let Stmt::AnnAssign(a) = stmt
+                && a.value.is_none()
+                && a.simple
+            {
+                continue;
+            }
             let start_line = self.line_idx.line(stmt.range().start().to_u32());
             let end_line = self.line_idx.line(stmt.range().end().to_u32());
 
             match stmt {
+                Stmt::AnnAssign(ann)
+                    if in_class_body
+                        && self.deferred_class_annotations
+                        && ann.value.is_none()
+                        && ann.simple =>
+                {
+                    // On Python 3.14+ without `from __future__ import annotations`, valueless
+                    // class-body annotations compile exclusively into `__annotate__` and are not
+                    // executable statements in `coverage.py`.
+                    continue;
+                }
                 Stmt::FunctionDef(f) => {
                     let (h_start, h_end) = self
                         .parsed
@@ -286,7 +331,7 @@ impl StmtCollectCtx<'_> {
                         h_end,
                         blk_excl,
                     );
-                    self.collect(&f.body, true, blk_excl);
+                    self.collect(&f.body, true, blk_excl, false, true);
                 }
                 Stmt::ClassDef(c) => {
                     let (h_start, h_end) = self
@@ -301,7 +346,7 @@ impl StmtCollectCtx<'_> {
                         h_end,
                         blk_excl,
                     );
-                    self.collect(&c.body, true, blk_excl);
+                    self.collect(&c.body, true, blk_excl, true, false);
                 }
                 Stmt::If(i) => {
                     let (h_start, h_end) = self
@@ -310,7 +355,7 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let if_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, if_excl);
-                    self.collect(&i.body, false, if_excl);
+                    self.collect(&i.body, false, if_excl, false, in_function);
                     for clause in &i.elif_else_clauses {
                         let (cl_start, cl_hdr_end) = self
                             .parsed
@@ -325,7 +370,7 @@ impl StmtCollectCtx<'_> {
                         if clause.test.is_some() {
                             self.record(cl_start, cl_start, cl_hdr_end, cl_excl);
                         }
-                        self.collect(&clause.body, false, cl_excl);
+                        self.collect(&clause.body, false, cl_excl, false, in_function);
                     }
                 }
                 Stmt::For(f) => {
@@ -335,8 +380,8 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, blk_excl);
-                    self.collect(&f.body, false, blk_excl);
-                    self.collect(&f.orelse, false, blk_excl);
+                    self.collect(&f.body, false, blk_excl, false, in_function);
+                    self.collect(&f.orelse, false, blk_excl, false, in_function);
                 }
                 Stmt::While(w) => {
                     let (h_start, h_end) = self
@@ -345,8 +390,8 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, blk_excl);
-                    self.collect(&w.body, false, blk_excl);
-                    self.collect(&w.orelse, false, blk_excl);
+                    self.collect(&w.body, false, blk_excl, false, in_function);
+                    self.collect(&w.orelse, false, blk_excl, false, in_function);
                 }
                 Stmt::With(w) => {
                     let (h_start, h_end) = self
@@ -355,7 +400,7 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, blk_excl);
-                    self.collect(&w.body, false, blk_excl);
+                    self.collect(&w.body, false, blk_excl, false, in_function);
                 }
                 Stmt::Try(t) => {
                     let (h_start, h_end) = self
@@ -364,7 +409,7 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, blk_excl);
-                    self.collect(&t.body, false, blk_excl);
+                    self.collect(&t.body, false, blk_excl, false, in_function);
                     for h in &t.handlers {
                         let (eh_start, eh_hdr_end) = self
                             .parsed
@@ -376,10 +421,10 @@ impl StmtCollectCtx<'_> {
                         let ExceptHandler::ExceptHandler(eh) = h;
                         let eh_excl = blk_excl || self.excluded(eh_start, eh_hdr_end);
                         self.record(eh_start, eh_start, eh_hdr_end, eh_excl);
-                        self.collect(&eh.body, false, eh_excl);
+                        self.collect(&eh.body, false, eh_excl, false, in_function);
                     }
-                    self.collect(&t.orelse, false, blk_excl);
-                    self.collect(&t.finalbody, false, blk_excl);
+                    self.collect(&t.orelse, false, blk_excl, false, in_function);
+                    self.collect(&t.finalbody, false, blk_excl, false, in_function);
                 }
                 Stmt::Match(m) => {
                     let (h_start, h_end) = self
@@ -398,7 +443,7 @@ impl StmtCollectCtx<'_> {
                             });
                         let case_excl = blk_excl || self.excluded(cs, ch);
                         self.record(cs, cs, ch, case_excl);
-                        self.collect(&case.body, false, case_excl);
+                        self.collect(&case.body, false, case_excl, false, in_function);
                     }
                 }
                 _ => {
@@ -703,6 +748,8 @@ pub fn analyze_coverage_with_branches(
                 .unwrap_or_default();
 
             let dead_tc_lines = dead_type_checking_lines(&parsed, &src, &line_idx);
+            let deferred_class_annotations = cfg.python_version.is_some_and(|v| v >= (3, 14))
+                && !has_future_annotations(parsed.suite());
             let mut ctx = StmtCollectCtx {
                 parsed: &parsed,
                 line_idx: &line_idx,
@@ -710,11 +757,12 @@ pub fn analyze_coverage_with_branches(
                 matcher: &matcher,
                 dead_tc_lines: &dead_tc_lines,
                 covered_hit_lines: &hit_set,
+                deferred_class_annotations,
                 out_stmts: Vec::new(),
                 out_hits: FxHashSet::default(),
                 out_excluded: Vec::new(),
             };
-            ctx.collect(parsed.suite(), true, false);
+            ctx.collect(parsed.suite(), true, false, false, false);
             let mut exec_stmts = ctx.out_stmts;
             let hit_stmts = ctx.out_hits;
             exec_stmts.sort_unstable();

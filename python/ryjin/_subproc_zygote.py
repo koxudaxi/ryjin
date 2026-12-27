@@ -13,6 +13,7 @@ import atexit
 import gc
 import importlib
 import importlib.util
+import io
 import json
 import os
 import random
@@ -35,6 +36,7 @@ from typing import Any
 
 _ORIG_POPEN = subprocess.Popen
 _CURRENT_PY_REAL = os.path.realpath(sys.executable)
+_CURRENT_PY_BIN_DIR = os.path.realpath(os.path.dirname(os.path.abspath(sys.executable)))
 _IS_POSIX_SUPPORTED = (
     os.name == "posix"
     and hasattr(os, "fork")
@@ -81,6 +83,7 @@ _SERVER_BOOT_STRIP_ENV = frozenset({
     "PYTHONPATH",
     "PYTHONWARNINGS",
     "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED",
     "RYJIN_COV_BOOT_DIR",
 })
 _INTERNAL_ENV_KEYS = (
@@ -641,6 +644,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             mon.use_tool_id(tool_id, "ryjin_subproc_cov")
             if subproc_cov:
                 def _on_line(code: Any, lineno: int) -> Any:
+                    if code.co_name == "__annotate__":
+                        return disable
                     rel = _to_rel(code.co_filename)
                     if rel:
                         reached.add(rel)
@@ -658,6 +663,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                     first_br: dict[tuple[int, int], int] = {}
 
                     def _on_br(code: Any, src_off: int, dst_off: int) -> Any:
+                        if code.co_name == "__annotate__":
+                            return disable
                         rel = _to_rel(code.co_filename)
                         if not rel:
                             return disable
@@ -697,7 +704,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             mon_ok = False
     if not mon_ok:
         def _st_trace(frame: Any, event: str, _arg: Any) -> Any:
-            if event != "call":
+            if event != "call" or frame.f_code.co_name == "__annotate__":
                 return None
             rel = _to_rel(frame.f_code.co_filename)
             if not rel:
@@ -871,7 +878,10 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             warnings._processoptions(wopts)
 
         # Rebind stdio to fresh wrappers preserving interpreter defaults unless PYTHONIOENCODING overrides.
-        unbuf = bool(req.get("unbuffered", False))
+        unbuf = bool(
+            req.get("unbuffered", False)
+            or ((not isolated and not ignore_env) and bool(os.environ.get("PYTHONUNBUFFERED", "")))
+        )
         io_enc_raw = "" if ignore_env else os.environ.get("PYTHONIOENCODING", "")
         if ":" in io_enc_raw:
             io_enc, io_err = io_enc_raw.split(":", 1)
@@ -889,22 +899,41 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             out_enc, out_err = _DEFAULT_STDOUT_ENC, _DEFAULT_STDOUT_ERR
             err_enc, err_err = _DEFAULT_STDERR_ENC, "backslashreplace"
         sys.stdin = open(0, "r", closefd=False, encoding=in_enc, errors=in_err)
-        sys.stdout = open(
-            1,
-            "w",
-            buffering=(1 if (unbuf or os.isatty(1)) else -1),
-            closefd=False,
-            encoding=out_enc,
-            errors=out_err,
-        )
-        sys.stderr = open(
-            2,
-            "w",
-            buffering=1,
-            closefd=False,
-            encoding=err_enc,
-            errors=err_err,
-        )
+        if unbuf:
+            sys.stdout = io.TextIOWrapper(
+                io.FileIO(1, "w", closefd=False),
+                encoding=out_enc,
+                errors=out_err,
+                line_buffering=False,
+                write_through=True,
+            )
+            sys.stderr = io.TextIOWrapper(
+                io.FileIO(2, "w", closefd=False),
+                encoding=err_enc,
+                errors=err_err,
+                line_buffering=False,
+                write_through=True,
+            )
+        else:
+            sys.stdout = open(
+                1,
+                "w",
+                buffering=(1 if os.isatty(1) else -1),
+                closefd=False,
+                encoding=out_enc,
+                errors=out_err,
+            )
+            sys.stderr = open(
+                2,
+                "w",
+                buffering=1,
+                closefd=False,
+                encoding=err_enc,
+                errors=err_err,
+            )
+        sys.__stdin__ = sys.stdin
+        sys.__stdout__ = sys.stdout
+        sys.__stderr__ = sys.stderr
 
         flush_cov = _install_grandchild_coverage(req)
 
@@ -1597,6 +1626,7 @@ def _request_layer_sock(
 def _parse_python_command(
     args: Any,
     cwd: Any = None,
+    env: Any = None,
 ) -> tuple[bool, bool, bool, bool, list[str], str, str, list[str]] | None:
     if not isinstance(args, (list, tuple)) or len(args) < 2:
         return None
@@ -1606,12 +1636,32 @@ def _parse_python_command(
     exe_s = os.fspath(exe)
     if not isinstance(exe_s, str):
         return None
-    if exe_s != sys.executable and exe_s != _CURRENT_PY_REAL:
+    eff_cwd = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
+    if exe_s != sys.executable:
         base = os.path.basename(exe_s).lower()
         if not base.startswith(("python", "pypy")):
             return None
         try:
-            if os.path.realpath(exe_s) != _CURRENT_PY_REAL:
+            resolved_exe = exe_s
+            if not os.path.isabs(resolved_exe) and os.sep not in resolved_exe:
+                src_env = os.environ if env is None else env
+                raw_path = src_env.get("PATH", os.defpath)
+                if not isinstance(raw_path, str):
+                    return None
+                norm_entries = [
+                    p if os.path.isabs(p) else (eff_cwd if not p else os.path.join(eff_cwd, p))
+                    for p in raw_path.split(os.pathsep)
+                ] if raw_path else []
+                found = shutil.which(resolved_exe, path=os.pathsep.join(norm_entries)) if norm_entries else None
+                if not found:
+                    return None
+                resolved_exe = found
+            if (
+                os.path.realpath(os.path.dirname(os.path.abspath(resolved_exe)))
+                != _CURRENT_PY_BIN_DIR
+            ):
+                return None
+            if os.path.realpath(resolved_exe) != _CURRENT_PY_REAL:
                 return None
         except OSError:
             return None
@@ -1624,7 +1674,6 @@ def _parse_python_command(
     unbuffered = False
     dont_write_bytecode = False
     warnopts: list[str] = []
-    eff_cwd = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
@@ -1721,6 +1770,50 @@ def _fd_from_stdio_spec(spec: Any, is_stdin: bool) -> tuple[int, Any | None, int
     raise ValueError("unsupported stdio spec")
 
 
+def _called_from_asyncio_subprocess() -> bool:
+    """Return True when invoked from asyncio's Unix subprocess transport, which calls os.waitpid(pid)."""
+    try:
+        frame = sys._getframe(2)
+    except (AttributeError, ValueError):
+        return False
+    for _ in range(4):
+        if frame is None:
+            break
+        code = frame.f_code
+        if (
+            frame.f_globals.get("__name__") == "asyncio.unix_events"
+            or (code.co_name == "_start" and code.co_filename.endswith("unix_events.py"))
+        ):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _in_running_async_loop() -> bool:
+    """Return True when called from an active asyncio or Trio event loop.
+
+    Async subprocess transports expect a direct OS child process (for SIGCHLD /
+    waitpid / kqueue reaping) and libraries like blockbuster forbid blocking
+    syscalls (getcwd, stat, AF_UNIX connect) on the event loop thread.
+    """
+    aio = sys.modules.get("asyncio")
+    if aio is not None:
+        get_loop = getattr(aio, "_get_running_loop", None)
+        if callable(get_loop) and get_loop() is not None:
+            return True
+    trio_run = sys.modules.get("trio._core._run")
+    if trio_run is not None:
+        ctx = getattr(trio_run, "GLOBAL_RUN_CONTEXT", None)
+        if ctx is not None and getattr(ctx, "runner", None) is not None:
+            return True
+    trio_threads = sys.modules.get("trio._threads")
+    if trio_threads is not None:
+        ptd = getattr(trio_threads, "PARENT_TASK_DATA", None)
+        if ptd is not None and getattr(ptd, "token", None) is not None:
+            return True
+    return False
+
+
 class _ZygotePopen(_ORIG_POPEN):
     def __init__(self, args: Any, bufsize: int = -1, executable: Any = None,
                  stdin: Any = None, stdout: Any = None, stderr: Any = None,
@@ -1736,6 +1829,7 @@ class _ZygotePopen(_ORIG_POPEN):
         parsed = None if (
             not cfg
             or not cfg.get("enabled")
+            or _in_running_async_loop()
             or shell
             or executable is not None
             or preexec_fn is not None
@@ -1749,7 +1843,8 @@ class _ZygotePopen(_ORIG_POPEN):
             or umask != -1
             or pipesize != -1
             or stdout == subprocess.STDOUT
-        ) else _parse_python_command(args, cwd=cwd)
+            or _called_from_asyncio_subprocess()
+        ) else _parse_python_command(args, cwd=cwd, env=env)
 
         use_sock: str | None = None
         has_external_pythonpath = False

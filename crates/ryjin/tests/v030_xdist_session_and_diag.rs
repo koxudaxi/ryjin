@@ -719,3 +719,299 @@ plugins = ["covdefaults"]
     assert!(ok_rep.unsupported_cov_plugins.is_empty());
     assert!(ok_rep.custom_runtest_hooks.is_empty());
 }
+
+#[test]
+fn subclassed_server_config_pins_while_ephemeral_and_non_server_distribute() {
+    // 1. Subclassed uvicorn-style Server/Config defaulting to a fixed port pins to gw0 under -n 4.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let fixed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let repo = TempRepo::new("sess_asgi_fixed", false);
+    repo.write("uvicorn/__init__.py", "");
+    repo.write(
+        "uvicorn/config.py",
+        &format!(
+            r#"
+class Config:
+    def __init__(self, app, host="127.0.0.1", port={fixed_port}, lifespan="off"):
+        self.app = app
+        self.host = host
+        self.port = port
+        self.lifespan = lifespan
+"#
+        ),
+    );
+    repo.write(
+        "uvicorn/server.py",
+        r#"
+import socket
+import time
+
+class Server:
+    def __init__(self, config):
+        self.config = config
+        self.started = False
+        self.should_exit = False
+        self._sock = None
+
+    def run(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind((self.config.host, self.config.port))
+        sock.listen(5)
+        self._sock = sock
+        self.started = True
+        try:
+            while not self.should_exit:
+                time.sleep(0.005)
+        finally:
+            sock.close()
+"#,
+    );
+    repo.write(
+        "conftest.py",
+        r#"
+import pathlib
+import threading
+import time
+import pytest
+from uvicorn.config import Config
+from uvicorn.server import Server
+
+class TestServer(Server):
+    @property
+    def bound_port(self):
+        return self._sock.getsockname()[1]
+
+def serve_in_thread(srv):
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    try:
+        while not srv.started:
+            time.sleep(1e-3)
+        yield srv
+    finally:
+        srv.should_exit = True
+        t.join(timeout=2.0)
+
+@pytest.fixture(scope="session")
+def server(worker_id):
+    cfg = Config(app=object(), lifespan="off")
+    srv = TestServer(config=cfg)
+    with pathlib.Path("asgi_fixed_workers.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"{worker_id}\n")
+    yield from serve_in_thread(srv)
+"#,
+    );
+    repo.write(
+        "tests/test_asgi_fixed.py",
+        &format!(
+            r#"
+import time
+import pytest
+
+@pytest.mark.parametrize("i", range(8))
+def test_uses_fixed_asgi_server(server, i):
+    time.sleep(0.02)
+    assert server.bound_port == {fixed_port}
+
+def test_plain_a():
+    assert True
+
+def test_plain_b():
+    assert True
+"#
+        ),
+    );
+
+    let out = repo.run(&["--cold", "-n", "4", "--llm", "--python", &repo.python]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(parse_summary(&out.stdout)["passed"].as_u64(), Some(10));
+    let workers: BTreeSet<String> = fs::read_to_string(repo.path.join("asgi_fixed_workers.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        workers,
+        BTreeSet::from(["gw0".to_string()]),
+        "expected subclassed fixed-port Server/Config fixture pinned to gw0, got {workers:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(repo.path.join("asgi_fixed_workers.log"));
+        let fork_out = repo.run(&[
+            "--cold",
+            "--backend",
+            "fork",
+            "-n",
+            "4",
+            "--llm",
+            "--python",
+            &repo.python,
+        ]);
+        assert!(
+            fork_out.status.success(),
+            "fork stdout={} stderr={}",
+            String::from_utf8_lossy(&fork_out.stdout),
+            String::from_utf8_lossy(&fork_out.stderr),
+        );
+        assert_eq!(parse_summary(&fork_out.stdout)["passed"].as_u64(), Some(10));
+        let fork_workers: BTreeSet<String> =
+            fs::read_to_string(repo.path.join("asgi_fixed_workers.log"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+        assert_eq!(
+            fork_workers,
+            BTreeSet::from(["gw0".to_string()]),
+            "expected fork backend to pin subclassed fixed-port fixture to gw0, got {fork_workers:?}"
+        );
+    }
+
+    // 2. Ephemeral `port=0` override on the same Config/Server still distributes across workers.
+    let eph = TempRepo::new("sess_asgi_ephemeral", false);
+    eph.write("uvicorn/__init__.py", "");
+    eph.write(
+        "uvicorn/config.py",
+        r#"
+class Config:
+    def __init__(self, app, host="127.0.0.1", port=8000):
+        self.app = app
+        self.host = host
+        self.port = port
+"#,
+    );
+    eph.write(
+        "uvicorn/server.py",
+        r#"
+import socket
+
+class Server:
+    def __init__(self, config):
+        self.config = config
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind((config.host, config.port))
+        self._sock.listen(5)
+
+    @property
+    def bound_port(self):
+        return self._sock.getsockname()[1]
+
+    def close(self):
+        self._sock.close()
+"#,
+    );
+    eph.write(
+        "conftest.py",
+        r#"
+import pathlib
+import pytest
+from uvicorn.config import Config
+from uvicorn.server import Server
+
+class EphemeralServer(Server):
+    pass
+
+@pytest.fixture(scope="session")
+def ephemeral_server(worker_id):
+    cfg = Config(app=object(), host="127.0.0.1", port=0)
+    srv = EphemeralServer(config=cfg)
+    status_ok = 200
+    with pathlib.Path("ephemeral_workers.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"{worker_id}\n")
+    try:
+        yield (srv.bound_port, status_ok)
+    finally:
+        srv.close()
+"#,
+    );
+    eph.write(
+        "tests/test_ephemeral.py",
+        r#"
+import time
+import pytest
+
+@pytest.mark.parametrize("i", range(16))
+def test_ephemeral_parallel(ephemeral_server, i):
+    time.sleep(0.05)
+    port, code = ephemeral_server
+    assert port > 0 and code == 200
+"#,
+    );
+    let eph_out = eph.run(&["--cold", "-n", "4", "--llm", "--python", &eph.python]);
+    assert!(
+        eph_out.status.success(),
+        "ephemeral stdout={} stderr={}",
+        String::from_utf8_lossy(&eph_out.stdout),
+        String::from_utf8_lossy(&eph_out.stderr),
+    );
+    assert_eq!(parse_summary(&eph_out.stdout)["passed"].as_u64(), Some(16));
+    let eph_workers: BTreeSet<String> = fs::read_to_string(eph.path.join("ephemeral_workers.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        eph_workers.len() >= 2,
+        "expected ephemeral port=0 session server to distribute across workers, got {eph_workers:?}"
+    );
+
+    // 3. Non-server session fixture referencing a class with a `port=8000` default still distributes.
+    let non_srv = TempRepo::new("sess_non_server_port_attr", false);
+    non_srv.write(
+        "conftest.py",
+        r#"
+import pathlib
+import pytest
+
+class ClientOptions:
+    def __init__(self, host="127.0.0.1", port=8000):
+        self.host = host
+        self.port = port
+
+@pytest.fixture(scope="session")
+def client_opts(worker_id):
+    with pathlib.Path("non_server_workers.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"{worker_id}\n")
+    return ClientOptions()
+"#,
+    );
+    non_srv.write(
+        "tests/test_non_server.py",
+        r#"
+import time
+import pytest
+
+@pytest.mark.parametrize("i", range(16))
+def test_non_server_parallel(client_opts, i):
+    time.sleep(0.05)
+    assert client_opts.port == 8000
+"#,
+    );
+    let ns_out = non_srv.run(&["--cold", "-n", "4", "--llm", "--python", &non_srv.python]);
+    assert!(
+        ns_out.status.success(),
+        "non-server stdout={} stderr={}",
+        String::from_utf8_lossy(&ns_out.stdout),
+        String::from_utf8_lossy(&ns_out.stderr),
+    );
+    assert_eq!(parse_summary(&ns_out.stdout)["passed"].as_u64(), Some(16));
+    let ns_workers: BTreeSet<String> =
+        fs::read_to_string(non_srv.path.join("non_server_workers.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+    assert!(
+        ns_workers.len() >= 2,
+        "expected non-server session fixture with port=8000 class to distribute across workers, got {ns_workers:?}"
+    );
+}

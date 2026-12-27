@@ -12,7 +12,7 @@ fn default_exclude_matcher_handles_standard_coverage_patterns() {
     assert!(m.is_excluded("@overload"));
     assert!(m.is_excluded("@typing.overload"));
     assert!(m.is_excluded("@t.overload"));
-    assert!(m.is_excluded("    raise NotImplementedError('todo')"));
+    assert!(!m.is_excluded("    raise NotImplementedError('todo')"));
     assert!(m.is_excluded("    ...   "));
     assert!(m.is_excluded(r#"if __name__ == "__main__":"#));
     assert!(m.is_excluded("if __name__ == '__main__':"));

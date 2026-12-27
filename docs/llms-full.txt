@@ -1247,6 +1247,37 @@ CPython `3.14.10`, `-o addopts=`, no `--cov` flag). On `pallets/click`, `pytest`
 | `pallets/click` | 1.00s | 2.66s | **2.7×** | **0.68s** | **3.9×** |
 | `fastapi/fastapi` | 6.59s | 11.86s | **1.8×** | **6.54s** | **1.8×** |
 
+## Async I/O & enterprise database / ORM suites
+
+Verified on the same Apple M6 machine (`CPython 3.14.10`) using `scripts/diff_oracle.py` (`-n 4`,
+`DIFFS = 0` across cold and warm runs) to validate real-world async networking, ASGI servers,
+process-isolated DB fixtures, DDL column/schema migrations, and ORM transactions.
+
+| Suite | Commit | Workload | Tests | `pytest` (serial oracle) | `ryjin` cold (`-n 4`) | `ryjin` warm (`-n 4`) | Parity |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `agronholm/anyio` | `ba743cf` | AsyncIO / Trio networking, signals, TLS, subprocesses | 4,991 | 75.42s | 19.77s | **19.44s** | `DIFFS = 0` |
+| `Kludex/starlette` | `a82d635` | ASGI streaming, WebSockets, forms, middleware | 1,449 | 5.50s | 2.55s | **1.90s** | `DIFFS = 0` |
+| `encode/httpx` | `e347fb5` | HTTP/1.1 & HTTP/2 client, fixed-port Uvicorn session server | 1,418 | 3.17s | 2.54s | **1.78s** | `DIFFS = 0` |
+| `Kludex/uvicorn` | `2a9369d` | ASGI server, TLS, reloads, conditional coverage (`100.0%`) | 1,461 | 24.51s | 28.02s | 27.91s | `DIFFS = 0` |
+| `omnilib/aiosqlite` | `9b127ce` | `unittest.IsolatedAsyncioTestCase` SQLite (`--pyargs` & file) | 30 | 0.43s | 0.69s | 0.53s | `DIFFS = 0` |
+| `tortoise/tortoise-orm` | `222aefa` | Async ORM joins, transactions, migrations (`aiosqlite`) | 2,553 | 7.67s | 3.22s | **2.05s** | `DIFFS = 0` |
+| `sqlalchemy/alembic` | `a7db0e4` | Schema/column DDL migrations, `ALTER TABLE`, autogenerate | 2,219 | 6.13s | 3.31s | **2.61s** | `DIFFS = 0` |
+| `encode/django-rest-framework` | `e95187f` | Django 6.1 ORM, `pytest-django` DB isolation, DRF `--cov` | 1,703 | 2.47s | 1.76s | **1.34s** | `DIFFS = 0` |
+| `fastapi/sqlmodel` | `ce0f15b` | SQLAlchemy + Pydantic ORM columns, FastAPI CRUD `--cov` | 339 | 3.00s | 2.16s | **1.61s** | `DIFFS = 0` |
+
+Notes:
+- On `encode/httpx`, `ryjin --cold -n auto` finishes in `3.52s` (`--cov=httpx` in `3.62s`) by pinning
+  the fixed-port `uvicorn.config.Config` session server to Worker 0, whereas `pytest -n auto` hangs
+  indefinitely on port collision.
+- On `Kludex/uvicorn`, `ryjin --cold -n auto --cov=uvicorn` passes with native
+  `coverage_conditional_plugin` support at `100.0%` coverage (`3,820/3,820` statements, exit `0`)
+  in `18.13s`; `test_lame_duck` accounts for the long single-test tail at `-n 4`.
+- On `encode/django-rest-framework` (`8,487` covered lines) and `fastapi/sqlmodel` (`1,856` covered
+  lines), `diff_oracle.py -n 4 --cov` matches `coverage.py` line-for-line, including PEP 649
+  deferred `__annotate__` handling on Python 3.14+.
+- On `fastapi/sqlmodel`, full-repo `ryjin --cold -n 1` preserves pytest's alphabetical collection
+  order (`docs_src/` before `tests/`) and passes all `357` tests.
+
 ## Runner feature & compatibility matrix
 
 Observed versions tested on the same machine against `pallets/click` (`-m "not stress"`,

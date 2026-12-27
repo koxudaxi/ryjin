@@ -58,6 +58,119 @@ from typing import Any
 
 # Disjoint `sys.monitoring` tool slots (never overlap across features).
 DEBUGGER_TOOL_ID = 0
+
+
+def _file_mutates_session_fixtures(
+    path: Path, session_names: set[str], cache: dict[tuple[str, frozenset[str]], bool]
+) -> bool:
+    """Return True when a test file assigns to attributes or subscripts of a session fixture."""
+    if not session_names:
+        return False
+    key = (str(path), frozenset(session_names))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    mutates = False
+    try:
+        src = path.read_text(encoding="utf-8", errors="ignore")
+        if any(name in src for name in session_names):
+            tree = ast.parse(src)
+
+            def _root_id(node: ast.AST) -> str | None:
+                cur = node
+                while isinstance(cur, (ast.Attribute, ast.Subscript)):
+                    cur = cur.value
+                return cur.id if isinstance(cur, ast.Name) else None
+
+            def _target_mutates(node: ast.AST) -> bool:
+                if isinstance(node, (ast.Attribute, ast.Subscript)):
+                    rid = _root_id(node)
+                    return rid is not None and rid in session_names
+                if isinstance(node, (ast.Tuple, ast.List)):
+                    return any(_target_mutates(e) for e in node.elts)
+                if isinstance(node, ast.Starred):
+                    return _target_mutates(node.value)
+                return False
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    if any(_target_mutates(t) for t in node.targets):
+                        mutates = True
+                        break
+                elif isinstance(node, ast.AugAssign):
+                    if _target_mutates(node.target):
+                        mutates = True
+                        break
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    if _target_mutates(node.target):
+                        mutates = True
+                        break
+                elif isinstance(node, ast.Delete):
+                    if any(_target_mutates(t) for t in node.targets):
+                        mutates = True
+                        break
+    except Exception:
+        mutates = False
+    cache[key] = mutates
+    return mutates
+
+
+def _is_unraisable_warning_exc(exc: BaseException) -> bool:
+    if isinstance(exc, ResourceWarning):
+        return True
+    try:
+        import pytest as _pt
+
+        uw = getattr(_pt, "PytestUnraisableExceptionWarning", None)
+        if uw is not None and isinstance(exc, uw):
+            return True
+    except Exception:
+        pass
+    if type(exc).__name__ == "PytestUnraisableExceptionWarning":
+        return True
+    eg_cls = getattr(builtins, "BaseExceptionGroup", None)
+    if eg_cls is not None and isinstance(exc, eg_cls) and getattr(exc, "exceptions", ()):
+        return all(_is_unraisable_warning_exc(sub) for sub in exc.exceptions)
+    return False
+
+
+def _safe_unconfigure(cfg: Any) -> None:
+    """Unconfigure pytest without letting GC-triggered unraisable warnings crash workers."""
+    try:
+        cfg._ensure_unconfigure()
+    except BaseException as exc:
+        if type(exc) is KeyboardInterrupt or isinstance(exc, SystemExit):
+            raise
+        if not _is_unraisable_warning_exc(exc):
+            raise
+
+
+def _raise_nofile_soft_limit(min_target: int = 65536) -> None:
+    """Raise POSIX `RLIMIT_NOFILE` soft limit to avoid EMFILE under high worker counts."""
+    try:
+        import resource as _resource
+    except ImportError:
+        return
+    if not hasattr(_resource, "RLIMIT_NOFILE"):
+        return
+    try:
+        soft, hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return
+    if soft == _resource.RLIM_INFINITY or soft >= min_target:
+        return
+    candidates = [min_target]
+    if min_target > 10240:
+        candidates.append(10240)
+    for target in candidates:
+        desired = target if hard == _resource.RLIM_INFINITY else min(target, hard)
+        if desired <= soft:
+            continue
+        try:
+            _resource.setrlimit(_resource.RLIMIT_NOFILE, (desired, hard))
+            return
+        except (OSError, ValueError):
+            continue
 PROBE_TOOL_ID = 3
 COVERAGE_TOOL_ID = getattr(getattr(sys, "monitoring", None), "COVERAGE_ID", 1)
 
@@ -201,6 +314,30 @@ def _collect_tb_secret_values(tb: Any, root_real: str) -> set[str]:
     finally:
         cur = None
     return out
+
+
+def _collect_exc_secret_values(exc: BaseException, root_real: str) -> set[str]:
+    out: set[str] = set()
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        tb = getattr(cur, "__traceback__", None)
+        if tb is not None:
+            out.update(_collect_tb_secret_values(tb, root_real))
+        nxt = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+        cur = nxt if isinstance(nxt, BaseException) else None
+    return out
+
+
+def _pytest_exit_code(exc: BaseException) -> int:
+    rc = getattr(exc, "returncode", None)
+    if rc is not None:
+        try:
+            return int(rc)
+        except (TypeError, ValueError):
+            pass
+    return 2
 
 
 def _scrub_secrets_in_text(text: str, extra_secrets: set[str] | None = None) -> str:
@@ -1187,7 +1324,7 @@ class _ScopedCoverageController:
         active_test_rel = self.active_test_rel
 
         def _global_trace(frame: Any, event: str, _arg: Any) -> Any:
-            if event != "call":
+            if event != "call" or frame.f_code.co_name == "__annotate__":
                 return None
             in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(frame.f_code.co_filename)
             obs = self._replay_observer
@@ -1342,6 +1479,8 @@ class _ScopedCoverageController:
                 self._code_arc_sets[cid] = a
 
         def _on_py_start(code: types.CodeType, _offset: int) -> Any:
+            if code.co_name == "__annotate__":
+                return disable
             self.py_start_calls += 1
             in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
             obs = self._replay_observer
@@ -2466,6 +2605,8 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
             _mon.use_tool_id(_tool_id, "ryjin_subproc_cov")
             if _subproc_cov:
                 def _on_line(code, lineno):
+                    if code.co_name == "__annotate__":
+                        return _disable
                     rel = _to_rel(code.co_filename)
                     if rel:
                         _reached.add(rel)
@@ -2509,6 +2650,8 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                         return im
 
                     def _on_br(code, src_off, dst_off):
+                        if code.co_name == "__annotate__":
+                            return _disable
                         rel = _to_rel(code.co_filename)
                         if not rel:
                             return _disable
@@ -2828,6 +2971,7 @@ _FIXED_PORT_SERVER_NAMES = frozenset({
     "bind",
     "create_server",
     "make_server",
+    "run_simple",
     "HTTPServer",
     "ThreadingHTTPServer",
     "TCPServer",
@@ -2836,8 +2980,283 @@ _FIXED_PORT_SERVER_NAMES = frozenset({
     "ThreadingUDPServer",
     "WSGIServer",
     "DualStackServer",
+    "BaseServer",
+    "BaseWSGIServer",
+    "TCPSite",
+    "AppRunner",
     "socketserver",
 })
+
+_FIXED_PORT_SERVER_MRO_MATCHES = (
+    ("uvicorn.server", "Server"),
+    ("uvicorn.config", "Config"),
+    ("uvicorn.", "Server"),
+    ("uvicorn.", "Config"),
+    ("socketserver", "BaseServer"),
+    ("http.server", "HTTPServer"),
+    ("wsgiref.simple_server", "WSGIServer"),
+    ("aiohttp.web_runner", "TCPSite"),
+    ("aiohttp.web_runner", "AppRunner"),
+    ("aiohttp.web_runner", "BaseSite"),
+    ("tornado.httpserver", "HTTPServer"),
+    ("tornado.tcpserver", "TCPServer"),
+    ("werkzeug.serving", "BaseWSGIServer"),
+    ("hypercorn.config", "Config"),
+    ("hypercorn.", "Server"),
+    ("daphne.server", "Server"),
+    ("gunicorn.", "BaseApplication"),
+    ("granian.", "Granian"),
+)
+
+_FIXED_PORT_SERVER_CALLABLE_MODULES = (
+    "uvicorn.",
+    "hypercorn.",
+    "werkzeug.serving",
+    "wsgiref.simple_server",
+    "aiohttp.web",
+    "daphne.",
+    "granian.",
+)
+
+_FIXED_PORT_SERVER_CALLABLE_NAMES = frozenset({
+    "run",
+    "serve",
+    "make_server",
+    "run_simple",
+    "run_app",
+})
+
+_EPHEMERAL_PORT_ARG_NAMES = frozenset({
+    "unused_tcp_port",
+    "unused_tcp_port_factory",
+    "unused_udp_port",
+    "unused_udp_port_factory",
+    "unused_port",
+    "free_port",
+})
+
+
+def _type_is_network_server_or_config(cls: type) -> bool:
+    for base in getattr(cls, "__mro__", ()):
+        bmod = getattr(base, "__module__", "") or ""
+        bname = getattr(base, "__name__", "") or ""
+        for mod_pat, cls_name in _FIXED_PORT_SERVER_MRO_MATCHES:
+            if bname == cls_name and (
+                bmod == mod_pat or (mod_pat.endswith(".") and bmod.startswith(mod_pat))
+            ):
+                return True
+    return False
+
+
+def _is_fixed_port_bind_value(val: Any) -> bool:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return 1 <= val <= 65535
+    if (
+        isinstance(val, tuple)
+        and len(val) == 2
+        and isinstance(val[0], (str, bytes))
+        and isinstance(val[1], int)
+        and not isinstance(val[1], bool)
+    ):
+        return 1 <= val[1] <= 65535
+    if isinstance(val, str) and ":" in val:
+        tail = val.rsplit(":", 1)[1].strip()
+        if tail.isdigit():
+            p = int(tail)
+            return 1 <= p <= 65535
+        return False
+    if isinstance(val, (list, tuple)):
+        return any(_is_fixed_port_bind_value(elem) for elem in val)
+    return False
+
+
+def _is_ephemeral_bind_value(val: Any) -> bool:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val == 0
+    if (
+        isinstance(val, tuple)
+        and len(val) == 2
+        and isinstance(val[0], (str, bytes))
+        and isinstance(val[1], int)
+        and not isinstance(val[1], bool)
+    ):
+        return val[1] == 0
+    if isinstance(val, str) and ":" in val:
+        tail = val.rsplit(":", 1)[1].strip()
+        return tail == "0"
+    if isinstance(val, (list, tuple)):
+        return any(_is_ephemeral_bind_value(elem) for elem in val)
+    return False
+
+
+def _callable_has_default_fixed_port(callable_obj: Any) -> bool:
+    fn = getattr(callable_obj, "__init__", None) if isinstance(callable_obj, type) else callable_obj
+    fn = getattr(fn, "__func__", fn)
+    code = getattr(fn, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return False
+    defaults = getattr(fn, "__defaults__", None) or ()
+    varnames = getattr(code, "co_varnames", ()) or ()
+    offset = code.co_argcount - len(defaults)
+    for idx, dval in enumerate(defaults):
+        pos = offset + idx
+        if 0 <= pos < len(varnames) and varnames[pos] in ("port", "bind"):
+            if _is_fixed_port_bind_value(dval):
+                return True
+    kwdefaults = getattr(fn, "__kwdefaults__", None) or {}
+    for pname in ("port", "bind"):
+        if pname in kwdefaults and _is_fixed_port_bind_value(kwdefaults[pname]):
+            return True
+    return False
+
+
+def _scan_code_port_bytecode(co: types.CodeType) -> tuple[bool, bool]:
+    """Detect explicit fixed or ephemeral-zero port arguments in bytecode across Python 3.10-3.14+."""
+    explicit_fixed = False
+    ephemeral_zero = False
+    unknown = object()
+    stack: list[Any] = []
+    local_vals: dict[str, Any] = {}
+    pending_kwnames: tuple[Any, ...] | None = None
+
+    def _inspect_kw_pair(kname: Any, kval: Any) -> None:
+        nonlocal explicit_fixed, ephemeral_zero
+        if kname == "port":
+            if isinstance(kval, int) and not isinstance(kval, bool):
+                if kval == 0:
+                    ephemeral_zero = True
+                elif 1 <= kval <= 65535:
+                    explicit_fixed = True
+        elif kname == "bind":
+            if _is_fixed_port_bind_value(kval):
+                explicit_fixed = True
+            if _is_ephemeral_bind_value(kval):
+                ephemeral_zero = True
+
+    try:
+        instrs = list(dis.get_instructions(co))
+    except Exception:
+        return False, False
+
+    for idx, instr in enumerate(instrs):
+        op = instr.opname
+        argval = instr.argval
+        if op in ("LOAD_CONST", "LOAD_SMALL_INT"):
+            stack.append(argval)
+        elif op in (
+            "LOAD_FAST",
+            "LOAD_FAST_BORROW",
+            "LOAD_FAST_CHECK",
+            "LOAD_FAST_AND_CLEAR",
+            "LOAD_NAME",
+            "LOAD_DEREF",
+        ):
+            stack.append(local_vals.get(argval, unknown) if isinstance(argval, str) else unknown)
+        elif op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
+            if isinstance(argval, tuple) and len(argval) == 2:
+                stack.append(local_vals.get(argval[0], unknown))
+                stack.append(local_vals.get(argval[1], unknown))
+            else:
+                stack.extend((unknown, unknown))
+        elif op in ("STORE_FAST", "STORE_NAME", "STORE_DEREF"):
+            val = stack.pop() if stack else unknown
+            if isinstance(argval, str):
+                if val is unknown:
+                    local_vals.pop(argval, None)
+                else:
+                    local_vals[argval] = val
+        elif op == "STORE_ATTR":
+            if len(stack) >= 2:
+                _obj = stack.pop()
+                val = stack.pop()
+                if argval in ("port", "bind"):
+                    _inspect_kw_pair(argval, val)
+            else:
+                stack.clear()
+        elif op in ("BUILD_TUPLE", "BUILD_LIST"):
+            count = instr.arg if isinstance(instr.arg, int) and instr.arg >= 0 else 0
+            if count > 0 and len(stack) >= count:
+                elems = tuple(stack[-count:])
+                del stack[-count:]
+                if op == "BUILD_TUPLE" and count == 2:
+                    host_elem, port_elem = elems
+                    if isinstance(port_elem, int) and not isinstance(port_elem, bool):
+                        if isinstance(host_elem, (str, bytes)):
+                            if port_elem == 0:
+                                ephemeral_zero = True
+                            elif 1 <= port_elem <= 65535:
+                                explicit_fixed = True
+                        elif host_elem is unknown:
+                            next_op = instrs[idx + 1].opname if idx + 1 < len(instrs) else ""
+                            if next_op not in ("YIELD_VALUE", "RETURN_VALUE"):
+                                if port_elem == 0:
+                                    ephemeral_zero = True
+                                elif 1 <= port_elem <= 65535:
+                                    explicit_fixed = True
+                stack.append(elems)
+            else:
+                stack.append(unknown)
+        elif op == "KW_NAMES":
+            if isinstance(argval, tuple):
+                pending_kwnames = argval
+            elif isinstance(instr.arg, int) and 0 <= instr.arg < len(co.co_consts):
+                const_kw = co.co_consts[instr.arg]
+                pending_kwnames = const_kw if isinstance(const_kw, tuple) else None
+            else:
+                pending_kwnames = None
+        elif op in ("CALL_KW", "CALL_FUNCTION_KW"):
+            kwnames = stack.pop() if stack else None
+            if isinstance(kwnames, tuple) and kwnames and all(isinstance(k, str) for k in kwnames):
+                tail = min(len(stack), len(kwnames))
+                if tail > 0:
+                    for kname, kval in zip(kwnames[-tail:], stack[-tail:]):
+                        _inspect_kw_pair(kname, kval)
+            argc = instr.arg if isinstance(instr.arg, int) and instr.arg >= 0 else 0
+            pop_n = min(len(stack), argc + 1)
+            if pop_n > 0:
+                del stack[-pop_n:]
+            stack.append(unknown)
+            pending_kwnames = None
+        elif op in ("CALL", "CALL_FUNCTION", "CALL_METHOD"):
+            if (
+                pending_kwnames is not None
+                and pending_kwnames
+                and all(isinstance(k, str) for k in pending_kwnames)
+            ):
+                tail = min(len(stack), len(pending_kwnames))
+                if tail > 0:
+                    for kname, kval in zip(pending_kwnames[-tail:], stack[-tail:]):
+                        _inspect_kw_pair(kname, kval)
+            argc = instr.arg if isinstance(instr.arg, int) and instr.arg >= 0 else 0
+            pop_n = min(len(stack), argc + 1)
+            if pop_n > 0:
+                del stack[-pop_n:]
+            stack.append(unknown)
+            pending_kwnames = None
+        elif op in ("BINARY_SUBSCR", "BINARY_OP"):
+            if len(stack) >= 2:
+                del stack[-2:]
+            else:
+                stack.clear()
+            stack.append(unknown)
+        elif op == "LOAD_GLOBAL":
+            stack.append(unknown)
+        elif op in ("LOAD_ATTR", "LOAD_SUPER_ATTR", "LOAD_METHOD"):
+            if stack:
+                stack[-1] = unknown
+            else:
+                stack.append(unknown)
+        elif op in ("POP_TOP", "RETURN_VALUE", "RETURN_CONST"):
+            if op == "POP_TOP" and stack:
+                stack.pop()
+            else:
+                stack.clear()
+            pending_kwnames = None
+        elif op.startswith(("JUMP_", "POP_JUMP_", "FOR_ITER", "END_")):
+            stack.clear()
+            pending_kwnames = None
+
+    return explicit_fixed, ephemeral_zero
 
 
 def _fn_has_fixed_port_server(fn: Any) -> bool:
@@ -2852,21 +3271,49 @@ def _fn_has_fixed_port_server(fn: Any) -> bool:
         (root_code, root_globals if isinstance(root_globals, dict) else {})
     ]
     has_server_name = False
-    has_fixed_port = False
+    has_explicit_fixed_port = False
+    has_default_fixed_port = False
     has_ephemeral_zero = False
 
+    root_arg_count = root_code.co_argcount + root_code.co_kwonlyargcount
+    for arg_name in (getattr(root_code, "co_varnames", ()) or ())[:root_arg_count]:
+        if arg_name in _EPHEMERAL_PORT_ARG_NAMES or ("unused" in arg_name and "port" in arg_name):
+            has_ephemeral_zero = True
+
     def _scan_val(val: Any, g_dict: dict[str, Any], depth: int, from_const: bool) -> None:
-        nonlocal has_fixed_port, has_ephemeral_zero
+        nonlocal has_server_name, has_explicit_fixed_port, has_default_fixed_port, has_ephemeral_zero
         if depth > 3:
             return
         if isinstance(val, types.CodeType):
             if id(val) not in seen_codes and len(seen_codes) + len(stack) < 16:
                 stack.append((val, g_dict))
             return
-        if isinstance(val, types.FunctionType):
+        if isinstance(val, type):
+            if _type_is_network_server_or_config(val):
+                has_server_name = True
+                if _callable_has_default_fixed_port(val):
+                    has_default_fixed_port = True
             if (
                 fn_module is not None
                 and getattr(val, "__module__", None) == fn_module
+                and id(val) not in seen_funcs
+            ):
+                seen_funcs.add(id(val))
+                if _callable_has_default_fixed_port(val):
+                    has_default_fixed_port = True
+                cls_dict = getattr(val, "__dict__", None) or {}
+                for mname in ("__init__", "run", "serve", "start", "startup", "bind"):
+                    raw_m = cls_dict.get(mname)
+                    if isinstance(raw_m, (staticmethod, classmethod)):
+                        raw_m = raw_m.__func__
+                    if isinstance(raw_m, types.FunctionType):
+                        _scan_val(raw_m, g_dict, depth + 1, False)
+            return
+        if isinstance(val, types.FunctionType):
+            vmod = getattr(val, "__module__", None) or ""
+            if (
+                fn_module is not None
+                and vmod == fn_module
                 and id(val) not in seen_funcs
                 and len(seen_codes) + len(stack) < 16
             ):
@@ -2884,6 +3331,13 @@ def _fn_has_fixed_port_server(fn: Any) -> bool:
                         _scan_val(cell.cell_contents, g_dict, depth + 1, False)
                     except ValueError:
                         pass
+            elif (
+                getattr(val, "__name__", "") in _FIXED_PORT_SERVER_CALLABLE_NAMES
+                and any(vmod.startswith(p) for p in _FIXED_PORT_SERVER_CALLABLE_MODULES)
+            ):
+                has_server_name = True
+                if _callable_has_default_fixed_port(val):
+                    has_default_fixed_port = True
             return
         if (
             isinstance(val, tuple)
@@ -2895,13 +3349,14 @@ def _fn_has_fixed_port_server(fn: Any) -> bool:
             if val[1] == 0:
                 has_ephemeral_zero = True
             elif 1 <= val[1] <= 65535:
-                has_fixed_port = True
+                has_explicit_fixed_port = True
             return
         if isinstance(val, int) and not isinstance(val, bool):
-            if not from_const and val == 0:
-                has_ephemeral_zero = True
-            elif 2 <= val <= 65535 or (val == 1 and not from_const):
-                has_fixed_port = True
+            if not from_const:
+                if val == 0:
+                    has_ephemeral_zero = True
+                elif 1 <= val <= 65535:
+                    has_explicit_fixed_port = True
             return
         if isinstance(val, (tuple, list, frozenset, set)):
             for elem in val:
@@ -2926,15 +3381,24 @@ def _fn_has_fixed_port_server(fn: Any) -> bool:
         names = getattr(co, "co_names", ()) or ()
         if any(n in _FIXED_PORT_SERVER_NAMES for n in names):
             has_server_name = True
+        bc_fixed, bc_zero = _scan_code_port_bytecode(co)
+        if bc_fixed:
+            has_explicit_fixed_port = True
+        if bc_zero:
+            has_ephemeral_zero = True
         for n in names:
             if n in g_dict:
                 _scan_val(g_dict[n], g_dict, 0, False)
         for c in getattr(co, "co_consts", ()) or ():
             _scan_val(c, g_dict, 0, True)
-        if has_server_name and has_fixed_port:
-            return True
 
-    return bool(has_server_name and (has_fixed_port or not has_ephemeral_zero))
+    if not has_server_name:
+        return False
+    if has_explicit_fixed_port:
+        return True
+    if has_ephemeral_zero:
+        return False
+    return bool(has_default_fixed_port or not has_ephemeral_zero)
 
 
 def _is_fixed_port_session_fixture(fd: Any) -> bool:
@@ -4165,6 +4629,7 @@ class _RyjinBuiltinFlagsPlugin:
         benchmark_loaded: bool = False,
         split_loaded: bool = False,
         randomly_loaded: bool = False,
+        timeout_loaded: bool = False,
     ) -> None:
         self.ryjin_benchmark_disable = benchmark_disable
         self.ryjin_benchmark_skip = benchmark_skip
@@ -4174,6 +4639,7 @@ class _RyjinBuiltinFlagsPlugin:
         self.ryjin_benchmark_loaded = benchmark_loaded
         self.ryjin_split_loaded = split_loaded
         self.ryjin_randomly_loaded = randomly_loaded
+        self.ryjin_timeout_loaded = timeout_loaded
 
     def pytest_addoption(self, parser: Any) -> None:
         grp = parser.getgroup("ryjin_consolidated_plugins")
@@ -4195,10 +4661,13 @@ class _RyjinBuiltinFlagsPlugin:
             (("--reruns",), {"action": "store", "type": int, "default": 0, "dest": "ryjin_reruns"}),
             (("--reruns-delay",), {"action": "store", "type": float, "default": 0.0, "dest": "ryjin_reruns_delay"}),
             (("--only-rerun",), {"action": "append", "default": [], "dest": "ryjin_only_rerun"}),
-            (("--timeout",), {"action": "store", "default": None, "dest": "timeout"}),
-            (("--timeout-method",), {"action": "store", "default": None, "dest": "timeout_method"}),
-            (("--timeout-func-only",), {"action": "store_true", "default": None, "dest": "timeout_func_only"}),
         ]
+        if not self.ryjin_timeout_loaded:
+            specs.extend([
+                (("--timeout",), {"action": "store", "default": None, "dest": "timeout"}),
+                (("--timeout-method",), {"action": "store", "default": None, "dest": "timeout_method"}),
+                (("--timeout-func-only",), {"action": "store_true", "default": None, "dest": "timeout_func_only"}),
+            ])
         if not self.ryjin_split_loaded:
             specs.extend([
                 (("--splits",), {"action": "store", "default": None, "dest": "ryjin_splits"}),
@@ -4246,20 +4715,24 @@ class _RyjinBuiltinFlagsPlugin:
             except (ValueError, argparse.ArgumentError):
                 pass
 
-        for ini_name, ini_help, ini_type, ini_default in (
+        ini_specs: list[tuple[str, str, str, Any]] = [
             ("env", "environment variables to set (consolidated pytest-env)", "linelist", []),
             ("env_files", "dotenv files to load (consolidated pytest-dotenv)", "linelist", []),
             ("env_override_existing_values", "override existing environment variables from dotenv files", "bool", False),
-            ("timeout", "per-test execution timeout in seconds (consolidated pytest-timeout)", "string", None),
-            ("timeout_method", "timeout mechanism: signal or thread (consolidated pytest-timeout)", "string", None),
-            ("timeout_func_only", "apply timeout only to test call phase (consolidated pytest-timeout)", "bool", False),
             ("junit_family", "emit XML for schema: xunit1, xunit2, or legacy", "string", "xunit2"),
             ("junit_suite_name", "test suite name for JUnit XML output", "string", "pytest"),
             ("junit_logging", "write captured log messages to JUnit report", "string", "no"),
             ("junit_log_passing_tests", "write captured output for passing tests in JUnit report", "bool", True),
             ("junit_duration_report", "duration reporting mode for JUnit report", "string", "total"),
             ("junit_xunit1", "deprecated JUnit XML compatibility option", "bool", False),
-        ):
+        ]
+        if not self.ryjin_timeout_loaded:
+            ini_specs.extend([
+                ("timeout", "per-test execution timeout in seconds (consolidated pytest-timeout)", "string", None),
+                ("timeout_method", "timeout mechanism: signal or thread (consolidated pytest-timeout)", "string", None),
+                ("timeout_func_only", "apply timeout only to test call phase (consolidated pytest-timeout)", "bool", False),
+            ])
+        for ini_name, ini_help, ini_type, ini_default in ini_specs:
             try:
                 parser.addini(ini_name, ini_help, type=ini_type, default=ini_default)
             except ValueError:
@@ -4343,6 +4816,7 @@ def _make_xdist_compat_plugin(
                     "workerid": self._worker_id,
                     "workercount": self._worker_count,
                     "testrunuid": self._testrun_uid,
+                    "follower_ident": f"test_{self._worker_id}",
                 }
 
         @pytest.fixture(scope="session")
@@ -4371,16 +4845,57 @@ def _apply_worker_xdist_identity(
     cfg._ryjin_worker_id = wid_label
     cfg._ryjin_testrun_uid = run_uid
     if requested_workers > 1:
+        follower_ident = f"test_{wid_label}"
         cfg.workerinput = {
             "workerid": wid_label,
             "workercount": requested_workers,
             "testrunuid": run_uid,
+            "follower_ident": follower_ident,
         }
-    elif hasattr(cfg, "workerinput"):
-        try:
-            delattr(cfg, "workerinput")
-        except Exception:
-            pass
+        _sa_prov = sys.modules.get("sqlalchemy.testing.provision")
+        if _sa_prov is not None:
+            _sa_prov.FOLLOWER_IDENT = follower_ident
+        else:
+            for _pb_name in ("sqlalchemy.testing.plugin.plugin_base", "sqla_plugin_base"):
+                _sa_pb = sys.modules.get(_pb_name)
+                if _sa_pb is not None and hasattr(_sa_pb, "configure_follower"):
+                    try:
+                        _sa_pb.configure_follower(follower_ident)
+                    except Exception:
+                        pass
+                    break
+        _sa_cfg = sys.modules.get("sqlalchemy.testing.config")
+        if _sa_cfg is not None:
+            _sa_cfg.ident = follower_ident
+            _sa_eng = sys.modules.get("sqlalchemy.testing.engines")
+            _sa_ns = sys.modules.get("sqlalchemy.testing")
+            if _sa_prov is not None and _sa_eng is not None and _sa_ns is not None:
+                try:
+                    for _sc in list(_sa_cfg.Config.all_configs()):
+                        _old_db = getattr(_sc, "db", None)
+                        if _old_db is None or getattr(_old_db, "name", None) != "sqlite":
+                            continue
+                        _new_url = _sa_prov.follower_url_from_main(_old_db.url, follower_ident)
+                        _opts = dict(getattr(_sc, "db_opts", None) or {})
+                        _new_eng = _sa_eng.testing_engine(_new_url, _opts)
+                        _sa_prov.post_configure_engine(_new_url, _new_eng, follower_ident)
+                        _sc.db = _new_eng
+                        if _sc is getattr(_sa_cfg, "_current", None):
+                            _sa_cfg.Config.set_as_current(_sc, _sa_ns)
+                except Exception:
+                    pass
+    else:
+        if hasattr(cfg, "workerinput"):
+            try:
+                delattr(cfg, "workerinput")
+            except Exception:
+                pass
+        _sa_prov = sys.modules.get("sqlalchemy.testing.provision")
+        if _sa_prov is not None:
+            _sa_prov.FOLLOWER_IDENT = None
+        _sa_cfg = sys.modules.get("sqlalchemy.testing.config")
+        if _sa_cfg is not None:
+            _sa_cfg.ident = None
     fm = getattr(sess, "_fixturemanager", None)
     if fm is not None:
         raw_fmap = getattr(fm, "_arg2node2fixturedefs", getattr(fm, "_arg2fixturedefs", {}))
@@ -4791,6 +5306,11 @@ def _fast_asgi_cached_portal() -> Any:
 def _patch_starlette_testclient(tc_mod: Any) -> bool:
     if tc_mod is None or getattr(tc_mod, "_ryjin_fast_asgi_patched", False):
         return bool(getattr(tc_mod, "_ryjin_fast_asgi_patched", False))
+    # Starlette's streaming TestClient (`_TestClientResponseStream`) enforces true backpressure,
+    # cancellation on response/client close, and non-blocking request reads incompatible with
+    # buffered single-loop interception.
+    if hasattr(tc_mod, "_TestClientResponseStream"):
+        return False
     tc_cls = getattr(tc_mod, "TestClient", None)
     tr_cls = getattr(tc_mod, "_TestClientTransport", None)
     if tc_cls is None or tr_cls is None:
@@ -5869,6 +6389,21 @@ def _discover_needed_plugins(
     if benchmark_only:
         boot_args.append("--benchmark-only")
 
+    _, ao_disabled_keys, _, ao_enabled_keys = _parse_plugin_directives(
+        root,
+        override_ini=override_ini,
+        config_file=config_file,
+        cli_plugins=None,
+    )
+    timeout_in_addopts = bool({"timeout", "pytest_timeout"} & ao_enabled_keys) and not bool(
+        {"timeout", "pytest_timeout"} & (ao_disabled_keys | disabled_keys)
+    )
+    timeout_loaded = False
+    if timeout_in_addopts:
+        try:
+            timeout_loaded = importlib.util.find_spec("pytest_timeout") is not None
+        except Exception:
+            timeout_loaded = False
     return boot_args, {
         "entrypoint_names": entrypoint_names,
         "terminal_disabled": bool({"terminal", "terminalreporter"} & disabled_keys),
@@ -5877,6 +6412,7 @@ def _discover_needed_plugins(
         "benchmark_loaded": benchmark_loaded,
         "split_loaded": split_loaded,
         "randomly_loaded": randomly_loaded,
+        "timeout_loaded": timeout_loaded,
         "process_isolation_reason": active_iso_reason,
     }
 
@@ -6152,6 +6688,8 @@ def _run_item_with_retry(
     item_rel: str = "",
     item_hit_project: list[bool] | None = None,
 ) -> tuple[int, int]:
+    from _pytest.outcomes import Exit as _PytestExit
+
     retries_used = 0
     rerun_traces: list[str] = []
     final_state: dict[str, Any] = _new_attempt_state()
@@ -6166,7 +6704,7 @@ def _run_item_with_retry(
         t_att0 = time.perf_counter()
         try:
             cfg.hook.pytest_runtest_protocol(item=it, nextitem=eff_nxt)
-        except (KeyboardInterrupt, SystemExit):
+        except (KeyboardInterrupt, SystemExit, _PytestExit):
             rec.end_attempt()
             raise
         finally:
@@ -7432,6 +7970,8 @@ def _run_direct_item(
     junit_log_pass: bool = False,
     td_skip_sink: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
+    from _pytest.outcomes import Exit as _PytestExit
+
     if test_cases_out is not None:
         _reset_capture_bufs(devnull_out, devnull_err)
     if sess._setupstate.stack:
@@ -7603,9 +8143,9 @@ def _run_direct_item(
                     td_skip_msg = str(getattr(td_xf, "msg", None) or td_xf or "").removeprefix("reason: ")
                 if td_skip_sink is not None:
                     td_skip_sink.append("xfailed")
-            except KeyboardInterrupt:
-                raise
             except BaseException as td_e:
+                if type(td_e) is KeyboardInterrupt or isinstance(td_e, _PytestExit):
+                    raise
                 td_excs.append(td_e)
 
     def _run_all_sync_teardown() -> None:
@@ -7613,9 +8153,9 @@ def _run_direct_item(
         if t_direct:
             try:
                 _run_t_direct_hooks()
-            except KeyboardInterrupt:
-                raise
             except BaseException as td_e:
+                if type(td_e) is KeyboardInterrupt or isinstance(td_e, _PytestExit):
+                    raise
                 td_excs.append(td_e)
 
     def _do_sync_setup_and_call() -> None:
@@ -7691,9 +8231,9 @@ def _run_direct_item(
                 else:
                     t_call_end = t_now
                     record_phase_fn(t_now - t_call0, "call", it.nodeid)
-        except KeyboardInterrupt:
-            raise
         except BaseException as exc:
+            if type(exc) is KeyboardInterrupt or isinstance(exc, _PytestExit):
+                raise
             call_outcome = "setup_error" if in_setup else "failed"
             direct_exc_short = f"{type(exc).__name__}: {exc}"
             t_now = time.perf_counter()
@@ -7735,9 +8275,9 @@ def _run_direct_item(
                             td_skip_msg = str(getattr(td_xf, "msg", None) or td_xf or "").removeprefix("reason: ")
                         if td_skip_sink is not None:
                             td_skip_sink.append("xfailed")
-                    except KeyboardInterrupt:
-                        raise
                     except BaseException as td_e:
+                        if type(td_e) is KeyboardInterrupt or isinstance(td_e, _PytestExit):
+                            raise
                         td_excs.append(td_e)
 
     def _run_async_item_full() -> None:
@@ -7882,9 +8422,9 @@ def _run_direct_item(
                 else:
                     t_call_end = t_now
                     record_phase_fn(t_now - t_call0, "call", it.nodeid)
-        except KeyboardInterrupt:
-            raise
         except BaseException as exc:
+            if type(exc) is KeyboardInterrupt or isinstance(exc, _PytestExit):
+                raise
             if not fail_entries and call_outcome == "passed":
                 call_outcome = "setup_error" if in_setup else "failed"
                 direct_exc_short = f"{type(exc).__name__}: {exc}"
@@ -7936,11 +8476,11 @@ def _run_direct_item(
                                     pass
                     else:
                         _run_async_item_full()
-            except KeyboardInterrupt:
-                raise
             except TimeoutError as td_to:
                 td_excs.append(td_to)
             except BaseException as exc:
+                if type(exc) is KeyboardInterrupt or isinstance(exc, _PytestExit):
+                    raise
                 if not fail_entries and call_outcome == "passed":
                     call_outcome = "setup_error" if in_setup else "failed"
                     direct_exc_short = f"{type(exc).__name__}: {exc}"
@@ -7981,9 +8521,9 @@ def _run_direct_item(
                             else:
                                 t_call_end = t_now
                                 record_phase_fn(t_now - t_call0, "call", it.nodeid)
-                    except KeyboardInterrupt:
-                        raise
                     except BaseException as exc:
+                        if type(exc) is KeyboardInterrupt or isinstance(exc, _PytestExit):
+                            raise
                         if isinstance(exc, TimeoutError):
                             setup_or_call_timed_out = True
                         call_outcome = "setup_error" if in_setup else "failed"
@@ -8039,10 +8579,12 @@ def _run_direct_item(
                                             td_excs.append(td_to)
                             else:
                                 _run_all_sync_teardown()
-            except KeyboardInterrupt:
-                raise
             except TimeoutError as td_to:
                 td_excs.append(td_to)
+            except BaseException as td_exc_outer:
+                if type(td_exc_outer) is KeyboardInterrupt or isinstance(td_exc_outer, _PytestExit):
+                    raise
+                td_excs.append(td_exc_outer)
 
         if td_excs:
             td_exc = (
@@ -8125,6 +8667,7 @@ def _run_direct_async_batch(
     record_final_failure_fn: Any = None,
 ) -> None:
     """Multiplex a contiguous slice of hermetic direct async tests on one event loop."""
+    from _pytest.outcomes import Exit as _PytestExit
     from _pytest.python import Class
 
     if sess._setupstate.stack:
@@ -8182,6 +8725,35 @@ def _run_direct_async_batch(
     slot_t_s0: list[float] = [0.0] * n_slots
     slot_ready: list[bool] = [False] * n_slots
 
+    def _make_batch_fail_entry(
+        slot: int, exc: BaseException, stage: str, t_now: float
+    ) -> dict[str, Any]:
+        it = all_items[batch_indices[slot]]
+        t_s0 = slot_t_s0[slot]
+        tb = exc.__traceback__
+        extra_secrets = _collect_tb_secret_values(tb, root_real)
+        msg = (
+            _format_llm_traceback(type(exc), exc, tb, root_real)
+            if (llm and not llm_full_tb)
+            else "".join(traceback.format_exception(type(exc), exc, tb))
+        )
+        if stage == "setup":
+            msg = f"error_setup: {msg}"
+        fail_entry: dict[str, Any] = {
+            "node_id": it.nodeid,
+            "duration_ms": round((t_now - t_s0) * 1000.0, 2),
+            "stage": stage,
+            "exc_type": type(exc).__name__,
+            "hit_project_code": bool(slot_hits[slot][0] or _tb_hits_project_code(tb, root_real)),
+            "longrepr": msg,
+        }
+        if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
+            fail_entry["first_party_missing_symbol"] = True
+        if capture_locals:
+            fail_entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
+        _scrub_failure_entry(fail_entry, extra_secrets)
+        return fail_entry
+
     def _run_slot_sync_setup(slot: int) -> None:
         idx = batch_indices[slot]
         it = all_items[idx]
@@ -8232,36 +8804,11 @@ def _run_direct_async_batch(
             except XFailed:
                 t_now = time.perf_counter()
                 slot_results[slot] = ("xfailed", None, t_now - t_s0, None, (t_now - t_s0) * 1000.0)
-            except KeyboardInterrupt:
-                raise
             except BaseException as exc:
+                if type(exc) is KeyboardInterrupt or isinstance(exc, _PytestExit):
+                    raise
                 t_now = time.perf_counter()
-                tb = exc.__traceback__
-                extra_secrets = _collect_tb_secret_values(tb, root_real)
-                msg = (
-                    _format_llm_traceback(type(exc), exc, tb, root_real)
-                    if (llm and not llm_full_tb)
-                    else "".join(traceback.format_exception(type(exc), exc, tb))
-                )
-                msg = f"error_setup: {msg}"
-                fail_entry = {
-                    "node_id": it.nodeid,
-                    "duration_ms": round((t_now - t_s0) * 1000.0, 2),
-                    "stage": "setup",
-                    "exc_type": type(exc).__name__,
-                    "hit_project_code": bool(slot_hits[slot][0] or _tb_hits_project_code(tb, root_real)),
-                    "longrepr": msg,
-                }
-                if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
-                    fail_entry["first_party_missing_symbol"] = True
-                if capture_locals:
-                    fail_entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
-                _scrub_failure_entry(fail_entry, extra_secrets)
-                if (
-                    created_tmps[slot] is not None
-                    and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
-                ):
-                    pass
+                fail_entry = _make_batch_fail_entry(slot, exc, "setup", t_now)
                 slot_results[slot] = ("setup_error", fail_entry, t_now - t_s0, None, (t_now - t_s0) * 1000.0)
 
     for slot in range(n_slots):
@@ -8297,11 +8844,11 @@ def _run_direct_async_batch(
             setup_dur_s: float | None = None
             call_dur_s: float | None = None
             t_c0: float | None = None
+            t_s0 = slot_t_s0[slot]
             warn_cm = _configured_warnings_context(cfg, item=None) if ctx_aware_warn else contextlib.nullcontext()
-            async with sem:
-                t_s0 = slot_t_s0[slot]
-                with warn_cm:
-                    try:
+            try:
+                async with sem:
+                    with warn_cm:
                         for fx_name, fx_kind, fx_fn, fx_deps in topo_steps:
                             if fx_kind == "async_val":
                                 fkw = {d: env_vals[d] for d in fx_deps}
@@ -8315,69 +8862,61 @@ def _run_direct_async_batch(
                         if not has_anyio_param:
                             _warn_if_return_not_none(res, it.nodeid)
                         call_dur_s = time.perf_counter() - t_c0
-                    except Skipped:
-                        outcome = "skipped"
-                        t_now = time.perf_counter()
-                        if t_c0 is None:
-                            setup_dur_s = t_now - t_s0
-                        else:
-                            call_dur_s = t_now - t_c0
-                    except XFailed:
-                        outcome = "xfailed"
-                        t_now = time.perf_counter()
-                        if t_c0 is None:
-                            setup_dur_s = t_now - t_s0
-                        else:
-                            call_dur_s = t_now - t_c0
-                    except KeyboardInterrupt:
-                        raise
-                    except BaseException as exc:
-                        outcome = "setup_error" if in_setup else "failed"
-                        t_now = time.perf_counter()
-                        if t_c0 is None:
-                            setup_dur_s = t_now - t_s0
-                        else:
-                            call_dur_s = t_now - t_c0
-                        tb = exc.__traceback__
-                        extra_secrets = _collect_tb_secret_values(tb, root_real)
-                        msg = (
-                            _format_llm_traceback(type(exc), exc, tb, root_real)
-                            if (llm and not llm_full_tb)
-                            else "".join(traceback.format_exception(type(exc), exc, tb))
-                        )
-                        stage = "setup" if in_setup else "call"
-                        if in_setup:
-                            msg = f"error_setup: {msg}"
-                        fail_entry = {
-                            "node_id": it.nodeid,
-                            "duration_ms": round((t_now - t_s0) * 1000.0, 2),
-                            "stage": stage,
-                            "exc_type": type(exc).__name__,
-                            "hit_project_code": bool(slot_hits[slot][0] or _tb_hits_project_code(tb, root_real)),
-                            "longrepr": msg,
-                        }
-                        if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
-                            fail_entry["first_party_missing_symbol"] = True
-                        if capture_locals:
-                            fail_entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
-                        _scrub_failure_entry(fail_entry, extra_secrets)
-                    finally:
-                        if (
-                            created_tmps[slot] is not None
-                            and fail_entry is None
-                            and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
-                        ):
-                            shutil.rmtree(created_tmps[slot], ignore_errors=True)
-                total_ms = (time.perf_counter() - t_s0) * 1000.0
-                slot_results[slot] = (outcome, fail_entry, setup_dur_s, call_dur_s, total_ms)
+            except Skipped:
+                outcome = "skipped"
+                t_now = time.perf_counter()
+                if t_c0 is None:
+                    setup_dur_s = t_now - t_s0
+                else:
+                    call_dur_s = t_now - t_c0
+            except XFailed:
+                outcome = "xfailed"
+                t_now = time.perf_counter()
+                if t_c0 is None:
+                    setup_dur_s = t_now - t_s0
+                else:
+                    call_dur_s = t_now - t_c0
+            except BaseException as exc:
+                if type(exc) is KeyboardInterrupt or isinstance(exc, _PytestExit):
+                    raise
+                outcome = "setup_error" if in_setup else "failed"
+                t_now = time.perf_counter()
+                if t_c0 is None:
+                    setup_dur_s = t_now - t_s0
+                else:
+                    call_dur_s = t_now - t_c0
+                fail_entry = _make_batch_fail_entry(slot, exc, "setup" if in_setup else "call", t_now)
+            finally:
+                if (
+                    created_tmps[slot] is not None
+                    and fail_entry is None
+                    and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
+                ):
+                    shutil.rmtree(created_tmps[slot], ignore_errors=True)
+            total_ms = (time.perf_counter() - t_s0) * 1000.0
+            slot_results[slot] = (outcome, fail_entry, setup_dur_s, call_dur_s, total_ms)
 
+        ready_slots = [slot for slot in range(n_slots) if slot_ready[slot]]
         tasks = [
             loop.create_task(_slot_coro(slot), context=slot_ctxs[slot])
-            for slot in range(n_slots)
-            if slot_ready[slot]
+            for slot in ready_slots
         ]
         if tasks:
-            await asyncio.gather(*tasks)
+            gather_results = await asyncio.gather(*tasks, return_exceptions=True)
+            for slot, g_res in zip(ready_slots, gather_results):
+                if isinstance(g_res, BaseException):
+                    if type(g_res) is KeyboardInterrupt or isinstance(g_res, _PytestExit):
+                        raise g_res
+                    if slot_results[slot][1] is None:
+                        t_now = time.perf_counter()
+                        fe = _make_batch_fail_entry(slot, g_res, "call", t_now)
+                        slot_results[slot] = (
+                            "failed",
+                            fe,
+                            slot_results[slot][2],
+                            t_now - slot_t_s0[slot],
+                            (t_now - slot_t_s0[slot]) * 1000.0,
+                        )
 
     outer_warn_cm = (
         contextlib.nullcontext()
@@ -8469,6 +9008,22 @@ def _teardown_session_safely(
                 "hit_project_code": False,
                 "longrepr": f"error_teardown: {td_call.excinfo.getrepr()}",
             })
+
+
+def _is_pytest_usage_error(exc: BaseException) -> bool:
+    try:
+        import pytest
+        if isinstance(exc, pytest.UsageError):
+            return True
+    except Exception:
+        pass
+    try:
+        from _pytest.config import UsageError
+        if isinstance(exc, UsageError):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _build_session_and_plan(
@@ -8805,6 +9360,7 @@ def _build_session_and_plan(
     detector_plugin = _CollectionMonitor()
     cfg = None
     eff_dist: str | None = dist
+    _built_ok = False
     try:
         # Suppress pytest11 autoload only during config creation so child pytest runs stay unaffected.
         _prev_autoload = os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
@@ -8823,6 +9379,7 @@ def _build_session_and_plan(
                         benchmark_loaded=bool(plugin_meta["benchmark_loaded"]),
                         split_loaded=bool(plugin_meta["split_loaded"]),
                         randomly_loaded=bool(plugin_meta["randomly_loaded"]),
+                        timeout_loaded=bool(plugin_meta.get("timeout_loaded", False)),
                     ),
                     _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid, worker_count=n_workers),
                 ],
@@ -8858,7 +9415,10 @@ def _build_session_and_plan(
 
         eff_mark = cfg.option.markexpr or ""
         eff_kw = cfg.option.keyword or ""
-        m_ast = ast.parse(eff_mark, mode="eval") if eff_mark else None
+        try:
+            m_ast = ast.parse(eff_mark, mode="eval") if eff_mark else None
+        except SyntaxError:
+            m_ast = None
 
         def _is_builtin_safe_hookimpl(impl: Any) -> bool:
             pname = impl.plugin_name or ""
@@ -9377,6 +9937,7 @@ def _build_session_and_plan(
 
         PyCollector._genfunctions = _symbolic_genfunctions
         cfg.hook.pytest_collection(session=sess)
+        _built_ok = True
     finally:
         builtins.open = orig_builtin_open  # type: ignore[assignment]
         io.open = orig_io_open  # type: ignore[assignment]
@@ -9391,6 +9952,17 @@ def _build_session_and_plan(
         if cfg is not None and detector_plugin is not None:
             try:
                 cfg.pluginmanager.unregister(detector_plugin)
+            except Exception:
+                pass
+        if not _built_ok and cfg is not None:
+            try:
+                _tr = cfg.pluginmanager.get_plugin("terminalreporter")
+                if _tr is not None:
+                    cfg.pluginmanager.unregister(_tr)
+            except Exception:
+                pass
+            try:
+                cfg._ensure_unconfigure()
             except Exception:
                 pass
         PyCollector._genfunctions = orig_genfunctions
@@ -9578,6 +10150,7 @@ def _build_session_and_plan(
 
     has_hypothesis = False
     used_custom_session_fixture = autouse_custom_session
+    session_mut_cache: dict[tuple[str, frozenset[str]], bool] = {}
     direct_single = [False] * len(all_items)
     direct_plans: list[Any] = [None] * len(all_items)
     item_retry_policies: list[tuple[int, float]] = [(0, 0.0)] * len(all_items)
@@ -9589,6 +10162,15 @@ def _build_session_and_plan(
     free_std: list[int] = []
     sym_cases_total = 0
     direct_single_total = 0
+
+    classified_items: list[
+        tuple[int, Any, Any, Any, bool, bool, bool, bool, bool, str | None]
+    ] = []
+    promoted_session_mod_paths: set[str] = set()
+    mod_cls_keys: set[tuple[str, str]] = set()
+    pkg_cls_keys: set[tuple[str, str]] = set()
+    pinned_cls_keys_all: set[tuple[str, str]] = set()
+    stateful_cls_keys_all: set[tuple[str, str]] = set()
 
     for idx, it in enumerate(all_items):
         if isinstance(it, SymbolicParamAxisGroup):
@@ -9616,11 +10198,13 @@ def _build_session_and_plan(
         fnames = set(getattr(it, "fixturenames", ()))
         if fi is not None:
             fnames.update(getattr(fi, "names_closure", ()))
+        promoted_mutated_session = False
         if name2fds is not None:
             item_has_session = False
             item_has_pkg = False
             item_has_mod = False
             item_has_cls = False
+            item_custom_session_names: set[str] = set()
             for fn_name in fnames:
                 fds = name2fds.get(fn_name)
                 if not fds:
@@ -9638,6 +10222,7 @@ def _build_session_and_plan(
                         and not _is_builtin_xdist_fixture_func(fd.func)
                     ):
                         used_custom_session_fixture = True
+                        item_custom_session_names.add(fn_name)
                         if _is_fixed_port_session_fixture(fd):
                             item_has_session = True
                 elif sc == "package":
@@ -9646,39 +10231,109 @@ def _build_session_and_plan(
                     item_has_mod = True
                 elif sc == "class":
                     item_has_cls = True
+            if (
+                not item_has_session
+                and not item_has_mod
+                and item_custom_session_names
+                and _file_mutates_session_fixtures(
+                    it.path, item_custom_session_names, session_mut_cache
+                )
+            ):
+                item_has_mod = True
+                promoted_mutated_session = True
             use_global_autouse = False
         else:
-            if non_autouse_session and (fnames & non_autouse_session):
+            item_custom_session_names = (fnames & non_autouse_session) if non_autouse_session else set()
+            if item_custom_session_names:
                 used_custom_session_fixture = True
             item_has_session = bool(fixed_port_session and (fnames & fixed_port_session))
             item_has_pkg = bool(has_autouse_pkg_fixture or (fnames & pkg_fixtures))
-            item_has_mod = bool(fnames & mod_fixtures)
+            promoted_mutated_session = (
+                not item_has_session
+                and bool(item_custom_session_names)
+                and _file_mutates_session_fixtures(
+                    it.path, item_custom_session_names, session_mut_cache
+                )
+            )
+            item_has_mod = bool(fnames & mod_fixtures) or promoted_mutated_session
             item_has_cls = bool(fnames & cls_fixtures)
             use_global_autouse = True
+
+        xg_name = _xdist_group_name(it)
+        path_str = str(it.path)
+        if promoted_mutated_session:
+            promoted_session_mod_paths.add(path_str)
+        if cls_parent is not None:
+            ck = (path_str, cls_parent.nodeid)
+            if item_has_session:
+                pinned_cls_keys_all.add(ck)
+            if item_has_pkg:
+                pkg_cls_keys.add(ck)
+            if item_has_mod or _is_module_stateful(mod_parent, use_global_autouse):
+                mod_cls_keys.add(ck)
+            if item_has_cls or _is_class_stateful(cls_parent, use_global_autouse):
+                stateful_cls_keys_all.add(ck)
+        classified_items.append((
+            idx,
+            it,
+            cls_parent,
+            mod_parent,
+            item_has_session,
+            item_has_pkg,
+            item_has_mod,
+            item_has_cls,
+            use_global_autouse,
+            xg_name,
+        ))
+
+    pinned_stateful_cls_keys = pinned_cls_keys_all & stateful_cls_keys_all
+    for (
+        idx,
+        it,
+        cls_parent,
+        mod_parent,
+        item_has_session,
+        item_has_pkg,
+        item_has_mod,
+        item_has_cls,
+        use_global_autouse,
+        xg_name,
+    ) in classified_items:
+        path_str = str(it.path)
+        if cls_parent is not None:
+            ck = (path_str, cls_parent.nodeid)
+            if ck in pinned_stateful_cls_keys:
+                item_has_session = True
+            if ck in pkg_cls_keys:
+                item_has_pkg = True
+            if ck in mod_cls_keys:
+                item_has_mod = True
+        if path_str in promoted_session_mod_paths:
+            item_has_mod = True
 
         if item_has_session:
             used_custom_session_fixture = True
             pinned_w0.append(idx)
-            if (xg_name := _xdist_group_name(it)) is not None:
+            if xg_name is not None:
                 pinned_xdist_groups.add(xg_name)
-        elif (xg_name := _xdist_group_name(it)) is not None:
+        elif xg_name is not None:
             stateful_buckets.setdefault(("xdist_group", xg_name), []).append(idx)
         elif item_has_pkg:
             scope_key = ("pkg", str(it.path.parent))
             stateful_buckets.setdefault(scope_key, []).append(idx)
         elif item_has_mod or _is_module_stateful(mod_parent, use_global_autouse):
-            scope_key = ("mod", str(it.path))
+            scope_key = ("mod", path_str)
             stateful_buckets.setdefault(scope_key, []).append(idx)
         elif item_has_cls or (cls_parent is not None and _is_class_stateful(cls_parent, use_global_autouse)):
-            scope_key = ("cls", str(it.path), cls_parent.nodeid if cls_parent is not None else "")
+            scope_key = ("cls", path_str, cls_parent.nodeid if cls_parent is not None else "")
             stateful_buckets.setdefault(scope_key, []).append(idx)
         elif cls_parent is not None:
             if eff_dist == "loadscope":
                 # Keep every unpinned class together as an indivisible unit under `loadscope`.
-                scope_key = ("cls", str(it.path), cls_parent.nodeid)
+                scope_key = ("cls", path_str, cls_parent.nodeid)
                 stateful_buckets.setdefault(scope_key, []).append(idx)
             else:
-                scope_key = ("free_cls", str(it.path), cls_parent.nodeid)
+                scope_key = ("free_cls", path_str, cls_parent.nodeid)
                 stateless_cls_buckets.setdefault(scope_key, []).append(idx)
         else:
             free_std.append(idx)
@@ -9726,7 +10381,8 @@ def _build_session_and_plan(
     shard_n = shard[1] if shard is not None else 1
     w_eff = 1 if eff_dist == "no" else max(1, n_workers)
     use_fine_lpt = (
-        shard_n == 1
+        w_eff > 1
+        and shard_n == 1
         and randomly_seed is None
         and not mutating_inline_snapshot
         and not (syrupy_loaded and snapshot_update)
@@ -9966,9 +10622,39 @@ def _build_session_and_plan(
                 tagged_units.append(("std", free_std[pos : pos + csize], False))
                 pos += csize
 
-        tagged_units.sort(key=lambda u: len(u[1]), reverse=True)
-        for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
-            tagged_units.append(("sym", idx, False))
+        if w_eff > 1:
+            tagged_units.sort(key=lambda u: len(u[1]), reverse=True)
+            for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
+                tagged_units.append(("sym", idx, False))
+        elif shard_n <= 1 and randomly_seed is None:
+            merged_std = sorted(
+                idx
+                for ukind, upayload, _ in tagged_units
+                if ukind == "std"
+                for idx in upayload
+            )
+            ordered_units: list[tuple[str, Any, bool]] = []
+            sym_sorted = sorted(sym_units, key=lambda x: x[1])
+            s_pos = 0
+            cur_std: list[int] = []
+            for idx in merged_std:
+                while s_pos < len(sym_sorted) and sym_sorted[s_pos][1] < idx:
+                    if cur_std:
+                        ordered_units.append(("std", cur_std, False))
+                        cur_std = []
+                    ordered_units.append(("sym", sym_sorted[s_pos][1], False))
+                    s_pos += 1
+                cur_std.append(idx)
+            if cur_std:
+                ordered_units.append(("std", cur_std, False))
+            while s_pos < len(sym_sorted):
+                ordered_units.append(("sym", sym_sorted[s_pos][1], False))
+                s_pos += 1
+            tagged_units = ordered_units
+        else:
+            for _, idx, _ in sym_units:
+                tagged_units.append(("sym", idx, False))
+            tagged_units.sort(key=lambda u: u[1][0] if u[0] == "std" else u[1])
         if ff_front_units:
             tagged_units = [(uk, up, True) for uk, up in ff_front_units] + tagged_units
 
@@ -10125,7 +10811,7 @@ def _run_symbolic_group(
     devnull_err: io.StringIO | None = None,
     junit_log_pass: bool = False,
 ) -> tuple[int, int, int, list[dict[str, Any]]]:
-    from _pytest.outcomes import Skipped, XFailed
+    from _pytest.outcomes import Exit as _PytestExit, Skipped, XFailed
 
     fn = vc.func_obj
     c_cls = vc.cls_obj
@@ -10187,6 +10873,8 @@ def _run_symbolic_group(
 
     def rec_fail(idx_tuple: tuple[int, ...], exc: BaseException, stage: str = "call") -> dict[str, Any]:
         nonlocal aborted
+        if type(exc) is KeyboardInterrupt or isinstance(exc, _PytestExit):
+            raise exc
         tb = exc.__traceback__
         extra_secrets = _collect_tb_secret_values(tb, root_real) if root_real else set()
         if llm and not llm_full_tb and root_real:
@@ -10520,7 +11208,11 @@ def _run_symbolic_group(
                     case_skip_msg = str(getattr(xf_exc, "msg", None) or xf_exc or "").removeprefix("reason: ")
                     if track_cleared:
                         _clear_label(global_idxs)
+                except _PytestExit:
+                    raise
                 except BaseException as exc:
+                    if type(exc) is KeyboardInterrupt:
+                        raise
                     case_outcome = "failed"
                     case_exc_short = f"{type(exc).__name__}: {exc}"
                     case_fail_entry = rec_fail(global_idxs, exc)
@@ -10528,7 +11220,11 @@ def _run_symbolic_group(
                     if t_call is not None:
                         try:
                             t_call()
+                        except _PytestExit:
+                            raise
                         except BaseException as td_exc:
+                            if type(td_exc) is KeyboardInterrupt:
+                                raise
                             if case_fail_entry is None:
                                 if case_outcome == "passed":
                                     passed -= 1
@@ -10831,7 +11527,7 @@ def _execute_shard_in_current_subinterp(
 ) -> dict[str, Any]:
     """Runs inside a `PEP 734` sub-interpreter (or `inproc-serial` / `--dap`) with isolated
     `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=1`)."""
-    from _pytest.outcomes import Skipped, XFailed
+    from _pytest.outcomes import Exit as _PytestExit, Skipped, XFailed
     from _pytest.python import Class
 
     snap_mod = None
@@ -10868,6 +11564,8 @@ def _execute_shard_in_current_subinterp(
     base_direct_warn_filters = plan.get("base_direct_warn_filters")
     eff_maxfail = max(0, int(maxfail_limit if maxfail_limit is not None else plan.get("eff_maxfail", 0)))
     maxfail_reached = False
+    session_exit_code: int | None = None
+    session_exit_reason: str | None = None
     local_reported_failures = 0
     prev_lf_set: set[str] = set(prev_lastfailed) if prev_lastfailed else set()
     cleared_lastfailed: set[str] = set()
@@ -10995,6 +11693,10 @@ def _execute_shard_in_current_subinterp(
 
     def _check_abort() -> bool:
         nonlocal maxfail_reached
+        if session_exit_code is not None:
+            return True
+        if abort_mv is not None and abort_mv[1] != 0:
+            return True
         if maxfail_reached:
             return True
         if eff_maxfail <= 0:
@@ -11366,7 +12068,40 @@ def _execute_shard_in_current_subinterp(
                             if n_new_fails > 0:
                                 _record_final_failure(n_new_fails)
                         else:
-                            cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                            try:
+                                cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                            except _PytestExit:
+                                raise
+                            except BaseException as _proto_exc:
+                                if type(_proto_exc) is KeyboardInterrupt:
+                                    raise
+                                if len(failures) == prev_fail_len:
+                                    tb_p = _proto_exc.__traceback__
+                                    msg_p = (
+                                        _format_llm_traceback(type(_proto_exc), _proto_exc, tb_p, root_real)
+                                        if (llm and not llm_full_tb)
+                                        else "".join(traceback.format_exception(type(_proto_exc), _proto_exc, tb_p))
+                                    )
+                                    fe_p = {
+                                        "node_id": it.nodeid,
+                                        "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
+                                        "stage": "call",
+                                        "exc_type": type(_proto_exc).__name__,
+                                        "hit_project_code": bool(
+                                            (item_hit_project and item_hit_project[0])
+                                            or _tb_hits_project_code(tb_p, root_real)
+                                        ),
+                                        "longrepr": msg_p,
+                                    }
+                                    _scrub_failure_entry(fe_p, _collect_tb_secret_values(tb_p, root_real))
+                                    failures.append(fe_p)
+                                    if prog_batcher is not None:
+                                        prog_batcher.record(failed=1, file=rel_it)
+                                    _record_final_failure(1)
+                                try:
+                                    sess._setupstate.teardown_exact(nxt)
+                                except BaseException:
+                                    pass
                     finally:
                         if restore_xdist_s:
                             os.environ["PYTEST_XDIST_WORKER"] = worker_id_label
@@ -11513,6 +12248,15 @@ def _execute_shard_in_current_subinterp(
             curr_u_idx = next_u_idx
 
         _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
+    except _PytestExit as _exit_exc:
+        session_exit_code = _pytest_exit_code(_exit_exc)
+        session_exit_reason = _scrub_secrets_in_text(
+            str(getattr(_exit_exc, "msg", None) or _exit_exc or ""),
+            _collect_exc_secret_values(_exit_exc, root_real),
+        )
+        if abort_mv is not None:
+            abort_mv[1] = 1
+        _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
     finally:
         _set_fast_asgi_worker_active(False)
         _cleanup_fast_asgi_tls()
@@ -11539,9 +12283,16 @@ def _execute_shard_in_current_subinterp(
         terminal_summary_lines: list[str] = []
         if finalize_session:
             try:
-                cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
+                _eff_exit = session_exit_code if session_exit_code is not None else (1 if failures else 0)
+                cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_eff_exit)
             except (KeyboardInterrupt, SystemExit):
                 raise
+            except _PytestExit as _sf_exit:
+                session_exit_code = _pytest_exit_code(_sf_exit)
+                session_exit_reason = _scrub_secrets_in_text(
+                    str(getattr(_sf_exit, "msg", None) or _sf_exit or ""),
+                    _collect_exc_secret_values(_sf_exit, root_real),
+                )
             except BaseException as _sf_exc:
                 failures.append(_make_sessionfinish_failure(_sf_exc))
             finally:
@@ -11556,7 +12307,7 @@ def _execute_shard_in_current_subinterp(
                     )
                 except Exception:
                     terminal_summary_lines = []
-                cfg._ensure_unconfigure()
+                _safe_unconfigure(cfg)
 
     snapshot_updates = snap_mod._drain_records() if snap_mod is not None else []
     if snap_mod is not None:
@@ -11583,6 +12334,8 @@ def _execute_shard_in_current_subinterp(
         "flaky": flaky_total,
         "test_cases": test_cases,
         "maxfail_reached": bool(maxfail_reached),
+        "session_exit_code": session_exit_code,
+        "session_exit_reason": session_exit_reason,
         "cleared_lastfailed": sorted(cleared_lastfailed),
         "phase_durations": [[ms, w_s, nid] for ms, w_s, nid in phase_durations],
         "hidden_durations": hidden_durations[0],
@@ -11755,13 +12508,22 @@ else:
                 "collection_data_files": _col_data,
             }))
     except BaseException as _exc:
-        _ryjin_boot_q.put(json.dumps({
-            "wid": int(_ryjin_wid),
-            "ok": False,
-            "retain_unclosed": bool("time_machine" in sys.modules or "_time_machine" in sys.modules),
-            "exc_type": type(_exc).__name__,
-            "error": f"{_exc}\\n{traceback.format_exc()}",
-        }))
+        _retain_unclosed = bool("time_machine" in sys.modules or "_time_machine" in sys.modules)
+        if _zh._is_pytest_usage_error(_exc):
+            _ryjin_boot_q.put(json.dumps({
+                "wid": int(_ryjin_wid),
+                "ok": False,
+                "retain_unclosed": _retain_unclosed,
+                "usage_error": str(_exc),
+            }))
+        else:
+            _ryjin_boot_q.put(json.dumps({
+                "wid": int(_ryjin_wid),
+                "ok": False,
+                "retain_unclosed": _retain_unclosed,
+                "exc_type": type(_exc).__name__,
+                "error": f"{_exc}\\n{traceback.format_exc()}",
+            }))
 """
 
 _SUBINTERP_RUN_SNIPPET = """
@@ -11809,6 +12571,11 @@ try:
         cov_context=_ryjin_cov_context,
     )
     _ryjin_last_failed = len(_res["failures"])
+    _ryjin_last_exitstatus = (
+        _res["session_exit_code"]
+        if _res.get("session_exit_code") is not None
+        else (1 if _ryjin_last_failed else 0)
+    )
     _ryjin_res_q.put(_pkl.dumps(_res, protocol=5))
 finally:
     _ryjin_abort_mv = None
@@ -11820,9 +12587,9 @@ import json
 try:
     _cfg = _RYJIN_PLAN["cfg"]
     _sess = _RYJIN_PLAN["sess"]
-    _cfg.hook.pytest_sessionfinish(session=_sess, exitstatus=1 if _ryjin_last_failed else 0)
+    _cfg.hook.pytest_sessionfinish(session=_sess, exitstatus=_ryjin_last_exitstatus)
     if bool(_ryjin_unconfigure):
-        _cfg._ensure_unconfigure()
+        _zh._safe_unconfigure(_cfg)
     _ryjin_fin_q.put(json.dumps({"ok": True}))
 except BaseException as _exc:
     _ryjin_fin_q.put(json.dumps({"ok": False, "error": str(_exc)}))
@@ -11854,7 +12621,7 @@ try:
         else []
     )
     if bool(_args.get("unconfigure", False)):
-        _cfg._ensure_unconfigure()
+        _zh._safe_unconfigure(_cfg)
     _ryjin_sum_q.put(json.dumps({"ok": True, "header": _hdr, "summary": _sum}))
 except BaseException as _exc:
     _ryjin_sum_q.put(json.dumps({"ok": False, "header": [], "summary": [], "error": str(_exc)}))
@@ -12108,6 +12875,8 @@ class SubInterpreterPlanPool:
                 retain0 = bool(meta0.get("retain_unclosed", False))
                 for it in interps:
                     _discard_interp(it, retain0)
+                if "usage_error" in meta0:
+                    return None, {"ok": False, "usage_error": str(meta0["usage_error"])}, None
                 return None, None, f"{meta0.get('exc_type')}: {meta0.get('error')}"
             if meta0.get("collection_failed", False):
                 retain0 = bool(meta0.get("retain_unclosed", False))
@@ -12168,6 +12937,8 @@ class SubInterpreterPlanPool:
                     for wid_i, it in enumerate(interps):
                         _discard_interp(it, retain_by_wid.get(wid_i, False))
                     first_bad = bad_metas[0]
+                    if "usage_error" in first_bad:
+                        return None, {"ok": False, "usage_error": str(first_bad["usage_error"])}, None
                     return None, None, f"{first_bad.get('exc_type')}: {first_bad.get('error')}"
 
             boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 2)
@@ -12349,12 +13120,10 @@ class SubInterpreterPlanPool:
         work_q = _pep734_ci.create_queue()
         res_q = _pep734_ci.create_queue()
         eff_maxfail = self.eff_maxfail
-        abort_buf: bytearray | None = None
-        abort_mv: memoryview | None = None
+        abort_buf = bytearray(8)
+        abort_mv = memoryview(abort_buf)
         fail_count_q: Any = None
         if eff_maxfail > 0:
-            abort_buf = bytearray(8)
-            abort_mv = memoryview(abort_buf)
             fail_count_q = _pep734_ci.create_queue()
             fail_count_q.put(0)
         prev_lf_tup = tuple(prev_lastfailed or ())
@@ -12408,6 +13177,8 @@ class SubInterpreterPlanPool:
         tot_flaky = 0
         all_failures: list[dict[str, Any]] = []
         any_maxfail = False
+        session_exit_code: int | None = None
+        session_exit_reason: str | None = None
         merged_cleared_lf: set[str] = set()
         cov_sources_tup = tuple(cov_sources or ())
         cov_paths_tup = tuple(tuple(g) for g in (cov_paths or ()))
@@ -12470,7 +13241,13 @@ class SubInterpreterPlanPool:
                         )
                         interp.exec(_SUBINTERP_RUN_SNIPPET)
                     except BaseException as exc:
-                        worker_errors.append(f"subinterp[{wid}] failed: {exc}\n{traceback.format_exc()}")
+                        err_secrets = _collect_exc_secret_values(exc, self.root_real)
+                        worker_errors.append(
+                            _scrub_secrets_in_text(
+                                f"subinterp[{wid}] failed: {exc}\n{traceback.format_exc()}",
+                                err_secrets,
+                            )
+                        )
 
                 threads = [
                     threading.Thread(target=_drive, args=(interp, wid), daemon=True)
@@ -12515,6 +13292,9 @@ class SubInterpreterPlanPool:
                     tot_reruns += int(part.get("reruns", 0))
                     tot_flaky += int(part.get("flaky", 0))
                     any_maxfail = any_maxfail or bool(part.get("maxfail_reached", False))
+                    if session_exit_code is None and part.get("session_exit_code") is not None:
+                        session_exit_code = int(part["session_exit_code"])
+                        session_exit_reason = part.get("session_exit_reason")
                     merged_cleared_lf.update(part.get("cleared_lastfailed") or ())
                     all_failures.extend(part["failures"])
                     for fn, lines in part["cov"].items():
@@ -12634,7 +13414,7 @@ class SubInterpreterPlanPool:
                 pass
         exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
         maxfail_reached = any_maxfail or (eff_maxfail > 0 and len(all_failures) >= eff_maxfail)
-        return {
+        res_sub = {
             "ok": True,
             "backend_used": "pep734-subinterp",
             "workers_used": n_active,
@@ -12667,6 +13447,11 @@ class SubInterpreterPlanPool:
             "report_header_lines": header_lines,
             "terminal_summary_lines": summary_lines,
         }
+        if session_exit_code is not None:
+            res_sub["session_exit_code"] = session_exit_code
+            if session_exit_reason:
+                res_sub["session_exit_reason"] = session_exit_reason
+        return res_sub
 
     def close(self) -> None:
         if self.closed:
@@ -13131,10 +13916,14 @@ def _execute_plan_spawned(
                     p.wait()
 
             if timed_out_resp is None:
+                session_exit_code: int | None = None
+                session_exit_reason: str | None = None
                 for w, (proc, wf, ef) in enumerate(zip(procs, w_files, err_files)):
                     err_txt = ""
                     try:
-                        err_txt = Path(ef).read_bytes()[-8192:].decode("utf-8", "replace").strip()
+                        err_txt = _scrub_secrets_in_text(
+                            Path(ef).read_bytes()[-8192:].decode("utf-8", "replace").strip()
+                        )
                     except OSError:
                         pass
                     if proc.returncode != 0:
@@ -13152,13 +13941,20 @@ def _execute_plan_spawned(
                     try:
                         part = pickle.loads(p_w.read_bytes())
                     except Exception as exc:
-                        worker_errors.append(f"spawn worker {w} (pid={proc.pid}) wrote invalid result: {exc}")
+                        worker_errors.append(
+                            _scrub_secrets_in_text(
+                                f"spawn worker {w} (pid={proc.pid}) wrote invalid result: {exc}"
+                            )
+                        )
                         continue
                     tot_pass += int(part["passed"])
                     tot_skip += int(part["skipped"])
                     tot_reruns += int(part.get("reruns", 0))
                     tot_flaky += int(part.get("flaky", 0))
                     any_maxfail = any_maxfail or bool(part.get("maxfail_reached", False))
+                    if session_exit_code is None and part.get("session_exit_code") is not None:
+                        session_exit_code = int(part["session_exit_code"])
+                        session_exit_reason = part.get("session_exit_reason")
                     merged_cleared_lf.update(part.get("cleared_lastfailed") or ())
                     all_failures.extend(part["failures"])
                     for fn, lines in part["cov"].items():
@@ -13240,7 +14036,7 @@ def _execute_plan_spawned(
         failures=all_failures,
     )
     cfg._ensure_unconfigure()
-    return {
+    res_sp = {
         "ok": True,
         "backend_used": backend_label,
         "workers_used": actual_workers,
@@ -13273,6 +14069,11 @@ def _execute_plan_spawned(
         "report_header_lines": report_header_lines,
         "terminal_summary_lines": terminal_summary_lines,
     }
+    if session_exit_code is not None:
+        res_sp["session_exit_code"] = session_exit_code
+        if session_exit_reason:
+            res_sp["session_exit_reason"] = session_exit_reason
+    return res_sp
 
 
 def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> None:
@@ -13511,16 +14312,29 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             conn.sendall(b"F")
             _recv_exact(1)
         try:
+            _sp_exit = (
+                part["session_exit_code"]
+                if part.get("session_exit_code") is not None
+                else (1 if part["failures"] else 0)
+            )
             plan["cfg"].hook.pytest_sessionfinish(
-                session=plan["sess"], exitstatus=1 if part["failures"] else 0
+                session=plan["sess"], exitstatus=_sp_exit
             )
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as _sf_exc:
-            part["failures"].append(_make_sessionfinish_failure(_sf_exc))
+            from _pytest.outcomes import Exit as _PytestExit
+            if isinstance(_sf_exc, _PytestExit):
+                part["session_exit_code"] = _pytest_exit_code(_sf_exc)
+                part["session_exit_reason"] = _scrub_secrets_in_text(
+                    str(getattr(_sf_exc, "msg", None) or _sf_exc or ""),
+                    _collect_exc_secret_values(_sf_exc, os.path.realpath(str(root))),
+                )
+            else:
+                part["failures"].append(_make_sessionfinish_failure(_sf_exc))
         finally:
             try:
-                plan["cfg"]._ensure_unconfigure()
+                _safe_unconfigure(plan["cfg"])
             finally:
                 if serialize_finish:
                     try:
@@ -13690,6 +14504,7 @@ def _execute_plan_forked(
     cov_context: str | None = None,
     prewarm_cexts: list[str] | None = None,
 ) -> dict[str, Any]:
+    _raise_nofile_soft_limit()
     t_exec0 = time.perf_counter()
     root_real = os.path.realpath(str(root))
     global _COLLECTED_TEST_RELS
@@ -13712,7 +14527,7 @@ def _execute_plan_forked(
             include_phase_durations=True,
         )
 
-    from _pytest.outcomes import Skipped, XFailed
+    from _pytest.outcomes import Exit as _PytestExit, Skipped, XFailed
     from _pytest.python import Class
 
     cfg = plan["cfg"]
@@ -13957,7 +14772,7 @@ def _execute_plan_forked(
         dyn_reach_s = _normalize_dyn_reach(merged_reach_s)
         durations_s = {k: round(v, 2) for k, v in sorted((part.get("file_durations_ms") or {}).items())}
         probes_s = _finalize_probes(list(part.get("probes") or ()), max_hits)
-        return {
+        res_serial = {
             "ok": True,
             "backend_used": "inproc-serial",
             "workers_used": 1,
@@ -13990,6 +14805,11 @@ def _execute_plan_forked(
             "report_header_lines": list(plan.get("report_header_lines") or ()),
             "terminal_summary_lines": list(part.get("terminal_summary_lines") or ()),
         }
+        if part.get("session_exit_code") is not None:
+            res_serial["session_exit_code"] = int(part["session_exit_code"])
+            if part.get("session_exit_reason"):
+                res_serial["session_exit_reason"] = part["session_exit_reason"]
+        return res_serial
 
     call_setup = (
         None
@@ -14023,6 +14843,22 @@ def _execute_plan_forked(
     shm.seek(0)
 
     tmp_dir = tempfile.mkdtemp(prefix="ryjin_run_")
+    short_worker_base: Path | None = None
+    if (
+        sys.platform == "darwin"
+        and parent_base is not None
+        and not getattr(getattr(cfg, "option", None), "basetemp", None)
+        and len(str(parent_base)) >= 75
+    ):
+        try:
+            short_worker_base = Path(tempfile.mkdtemp(prefix="ryj_", dir="/tmp")).resolve()
+            # Preserve the user's primary GID on macOS (`/tmp` defaults to group `wheel`).
+            try:
+                os.chown(short_worker_base, -1, os.getgid())
+            except OSError:
+                pass
+        except OSError:
+            short_worker_base = None
     lock_path = os.path.join(tmp_dir, "queue.lock")
     open(lock_path, "w").close()
     finish_lock_path = os.path.join(tmp_dir, "finish.lock")
@@ -14046,6 +14882,8 @@ def _execute_plan_forked(
     tot_reruns = 0
     tot_flaky = 0
     any_maxfail = False
+    session_exit_code: int | None = None
+    session_exit_reason: str | None = None
     merged_cleared_lf: set[str] = set()
     all_failures: list[dict[str, Any]] = []
     merged_cov: dict[str, set[int]] = (
@@ -14123,7 +14961,11 @@ def _execute_plan_forked(
                         lock_fd = lf.fileno()
 
                         if parent_base is not None and hasattr(cfg, "_tmp_path_factory"):
-                            wbase = parent_base / f"gw{w}"
+                            wbase = (
+                                (short_worker_base / f"w{w}")
+                                if short_worker_base is not None
+                                else (parent_base / f"gw{w}")
+                            )
                             wbase.mkdir(parents=True, exist_ok=True)
                             cfg._tmp_path_factory._basetemp = wbase
                             if hasattr(cfg, "_tmpdirhandler"):
@@ -14182,6 +15024,8 @@ def _execute_plan_forked(
                         reruns_total = 0
                         flaky_total = 0
                         maxfail_reached = False
+                        child_exit_code: int | None = None
+                        child_exit_reason: str | None = None
                         cleared_lastfailed: set[str] = set()
                         last_item_box: list[Any] = [None]
                         test_cases: list[dict[str, Any]] = (
@@ -14246,6 +15090,8 @@ def _execute_plan_forked(
 
                         def _check_abort() -> bool:
                             nonlocal maxfail_reached
+                            if child_exit_code is not None or shm[9] != 0:
+                                return True
                             if maxfail_reached:
                                 return True
                             if eff_maxfail > 0 and shm[8] != 0:
@@ -14377,7 +15223,7 @@ def _execute_plan_forked(
                         devnull_err = io.StringIO()
 
                         def claim_unit() -> int:
-                            if eff_maxfail > 0 and shm[8] != 0:
+                            if shm[9] != 0 or (eff_maxfail > 0 and shm[8] != 0):
                                 return len(units)
                             fcntl.flock(lock_fd, fcntl.LOCK_EX)
                             try:
@@ -14627,7 +15473,40 @@ def _execute_plan_forked(
                                                 if n_new_fails > 0:
                                                     _record_final_failure(n_new_fails)
                                             else:
-                                                cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                                                try:
+                                                    cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                                                except _PytestExit:
+                                                    raise
+                                                except BaseException as _proto_exc:
+                                                    if type(_proto_exc) is KeyboardInterrupt:
+                                                        raise
+                                                    if len(failures) == prev_fail_len:
+                                                        tb_p = _proto_exc.__traceback__
+                                                        msg_p = (
+                                                            _format_llm_traceback(type(_proto_exc), _proto_exc, tb_p, root_real)
+                                                            if (llm and not llm_full_tb)
+                                                            else "".join(traceback.format_exception(type(_proto_exc), _proto_exc, tb_p))
+                                                        )
+                                                        fe_p = {
+                                                            "node_id": it.nodeid,
+                                                            "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
+                                                            "stage": "call",
+                                                            "exc_type": type(_proto_exc).__name__,
+                                                            "hit_project_code": bool(
+                                                                (item_hit_project and item_hit_project[0])
+                                                                or _tb_hits_project_code(tb_p, root_real)
+                                                            ),
+                                                            "longrepr": msg_p,
+                                                        }
+                                                        _scrub_failure_entry(fe_p, _collect_tb_secret_values(tb_p, root_real))
+                                                        failures.append(fe_p)
+                                                        if prog_batcher is not None:
+                                                            prog_batcher.record(failed=1, file=rel_it)
+                                                        _record_final_failure(1)
+                                                    try:
+                                                        sess._setupstate.teardown_exact(nxt)
+                                                    except BaseException:
+                                                        pass
                                         finally:
                                             if restore_xdist:
                                                 os.environ["PYTEST_XDIST_WORKER"] = wid_label
@@ -14682,79 +15561,93 @@ def _execute_plan_forked(
                                 _clear_module_requests([all_items[idx_m] for idx_m in g_idxs], not sess._setupstate.stack)
 
                         pending_u: int | None = None
-                        if w == 0 and pinned_w0 and not _check_abort():
-                            pending_u = claim_unit()
-                            _run_file_unit_f(pinned_w0, next_after_unit(pending_u))
-                            if prog_batcher is not None:
-                                prog_batcher.flush(force=True)
+                        try:
+                            if w == 0 and pinned_w0 and not _check_abort():
+                                pending_u = claim_unit()
+                                _run_file_unit_f(pinned_w0, next_after_unit(pending_u))
+                                if prog_batcher is not None:
+                                    prog_batcher.flush(force=True)
 
-                        curr_u = len(units) if _check_abort() else (claim_unit() if pending_u is None else pending_u)
-                        while curr_u < len(units) and not _check_abort():
-                            next_u = claim_unit()
-                            ukind, upayload = units[curr_u]
-                            if ukind == "sym":
-                                if sess._setupstate.stack:
-                                    sess._setupstate.teardown_exact(sess)
-                                vc = all_items[upayload]
-                                last_item_box[0] = vc
-                                rel_vc = _normalize_rel_posix(str(vc.path), root_real)
-                                active_test_rel[0] = rel_vc
-                                if update_env_test and rel_vc != last_env_rel[0]:
-                                    os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_vc
-                                    last_env_rel[0] = rel_vc
-                                orig_out, orig_err = sys.stdout, sys.stderr
-                                sys.stdout, sys.stderr = devnull_out, devnull_err
-                                t_sym0 = time.perf_counter()
-                                try:
-                                    p_a, s_a, x_a, f_a = _run_symbolic_group(
-                                        vc,
-                                        call_setup,
-                                        call_teardown,
-                                        root_real=root_real,
-                                        llm=llm,
-                                        llm_full_tb=llm_full_tb,
-                                        capture_locals=capture_locals,
-                                        should_abort_fn=_check_abort if eff_maxfail > 0 else None,
-                                        on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
-                                        prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
-                                        cleared_out=cleared_lastfailed if prev_lf_set else None,
-                                        rel_vc=rel_vc,
-                                        item_hit_project=item_hit_project,
-                                        test_cases_out=tc_sink,
-                                        devnull_out=devnull_out,
-                                        devnull_err=devnull_err,
-                                        junit_log_pass=junit_log_pass,
-                                    )
-                                    counts[0] += p_a
-                                    counts[1] += s_a
-                                    counts[2] += x_a
-                                    if f_a:
-                                        failures.extend(f_a)
-                                    if prog_batcher is not None:
-                                        prog_batcher.record(
-                                            passed=p_a,
-                                            failed=len(f_a),
-                                            skipped=s_a + x_a,
-                                            file=rel_vc,
+                            curr_u = len(units) if _check_abort() else (claim_unit() if pending_u is None else pending_u)
+                            while curr_u < len(units) and not _check_abort():
+                                next_u = claim_unit()
+                                ukind, upayload = units[curr_u]
+                                if ukind == "sym":
+                                    if sess._setupstate.stack:
+                                        sess._setupstate.teardown_exact(sess)
+                                    vc = all_items[upayload]
+                                    last_item_box[0] = vc
+                                    rel_vc = _normalize_rel_posix(str(vc.path), root_real)
+                                    active_test_rel[0] = rel_vc
+                                    if update_env_test and rel_vc != last_env_rel[0]:
+                                        os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_vc
+                                        last_env_rel[0] = rel_vc
+                                    orig_out, orig_err = sys.stdout, sys.stderr
+                                    sys.stdout, sys.stderr = devnull_out, devnull_err
+                                    t_sym0 = time.perf_counter()
+                                    try:
+                                        p_a, s_a, x_a, f_a = _run_symbolic_group(
+                                            vc,
+                                            call_setup,
+                                            call_teardown,
+                                            root_real=root_real,
+                                            llm=llm,
+                                            llm_full_tb=llm_full_tb,
+                                            capture_locals=capture_locals,
+                                            should_abort_fn=_check_abort if eff_maxfail > 0 else None,
+                                            on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
+                                            prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
+                                            cleared_out=cleared_lastfailed if prev_lf_set else None,
+                                            rel_vc=rel_vc,
+                                            item_hit_project=item_hit_project,
+                                            test_cases_out=tc_sink,
+                                            devnull_out=devnull_out,
+                                            devnull_err=devnull_err,
+                                            junit_log_pass=junit_log_pass,
                                         )
-                                finally:
-                                    file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
-                                        (time.perf_counter() - t_sym0) * 1000.0
-                                    )
-                                    sys.stdout, sys.stderr = orig_out, orig_err
-                                    if devnull_out.tell():
-                                        devnull_out.seek(0)
-                                        devnull_out.truncate(0)
-                                    if devnull_err.tell():
-                                        devnull_err.seek(0)
-                                        devnull_err.truncate(0)
-                            else:
-                                _run_file_unit_f(upayload, next_after_unit(next_u))
-                            if prog_batcher is not None:
-                                prog_batcher.flush(force=True)
-                            if _check_abort():
-                                break
-                            curr_u = next_u
+                                        counts[0] += p_a
+                                        counts[1] += s_a
+                                        counts[2] += x_a
+                                        if f_a:
+                                            failures.extend(f_a)
+                                        if prog_batcher is not None:
+                                            prog_batcher.record(
+                                                passed=p_a,
+                                                failed=len(f_a),
+                                                skipped=s_a + x_a,
+                                                file=rel_vc,
+                                            )
+                                    finally:
+                                        file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
+                                            (time.perf_counter() - t_sym0) * 1000.0
+                                        )
+                                        sys.stdout, sys.stderr = orig_out, orig_err
+                                        if devnull_out.tell():
+                                            devnull_out.seek(0)
+                                            devnull_out.truncate(0)
+                                        if devnull_err.tell():
+                                            devnull_err.seek(0)
+                                            devnull_err.truncate(0)
+                                else:
+                                    _run_file_unit_f(upayload, next_after_unit(next_u))
+                                if prog_batcher is not None:
+                                    prog_batcher.flush(force=True)
+                                if _check_abort():
+                                    break
+                                curr_u = next_u
+                        except _PytestExit as _exit_exc:
+                            child_exit_code = _pytest_exit_code(_exit_exc)
+                            child_exit_reason = _scrub_secrets_in_text(
+                                str(getattr(_exit_exc, "msg", None) or _exit_exc or ""),
+                                _collect_exc_secret_values(_exit_exc, root_real),
+                            )
+                            shm[9] = 1
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                            try:
+                                shm.seek(0)
+                                shm.write(struct.pack("i", len(units)))
+                            finally:
+                                fcntl.flock(lock_fd, fcntl.LOCK_UN)
 
                         _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
                         _set_fast_asgi_worker_active(False)
@@ -14784,25 +15677,39 @@ def _execute_plan_forked(
                             with open(finish_lock_path, "r+") as flf:
                                 fcntl.flock(flf.fileno(), fcntl.LOCK_EX)
                                 try:
-                                    cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
+                                    _eff_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
+                                    cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_eff_sf_exit)
                                 except (KeyboardInterrupt, SystemExit):
                                     raise
+                                except _PytestExit as _sf_exit:
+                                    child_exit_code = _pytest_exit_code(_sf_exit)
+                                    child_exit_reason = _scrub_secrets_in_text(
+                                        str(getattr(_sf_exit, "msg", None) or _sf_exit or ""),
+                                        _collect_exc_secret_values(_sf_exit, root_real),
+                                    )
                                 except BaseException as _sf_exc:
                                     failures.append(_make_sessionfinish_failure(_sf_exc))
                                 finally:
                                     try:
-                                        cfg._ensure_unconfigure()
+                                        _safe_unconfigure(cfg)
                                     finally:
                                         fcntl.flock(flf.fileno(), fcntl.LOCK_UN)
                         else:
                             try:
-                                cfg.hook.pytest_sessionfinish(session=sess, exitstatus=1 if failures else 0)
+                                _eff_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
+                                cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_eff_sf_exit)
                             except (KeyboardInterrupt, SystemExit):
                                 raise
+                            except _PytestExit as _sf_exit:
+                                child_exit_code = _pytest_exit_code(_sf_exit)
+                                child_exit_reason = _scrub_secrets_in_text(
+                                    str(getattr(_sf_exit, "msg", None) or _sf_exit or ""),
+                                    _collect_exc_secret_values(_sf_exit, root_real),
+                                )
                             except BaseException as _sf_exc:
                                 failures.append(_make_sessionfinish_failure(_sf_exc))
                             finally:
-                                cfg._ensure_unconfigure()
+                                _safe_unconfigure(cfg)
                         child_snap_updates = snap_mod._drain_records() if snap_mod is not None else []
                         if snap_mod is not None:
                             snap_mod._set_update_mode(False)
@@ -14834,6 +15741,8 @@ def _execute_plan_forked(
                                 [[ms, w_s, nid] for ms, w_s, nid in phase_durations],
                                 hidden_durations[0],
                                 replay_capsules,
+                                child_exit_code,
+                                child_exit_reason,
                             ))
                         )
                         os._exit(0)
@@ -14865,8 +15774,25 @@ def _execute_plan_forked(
                                 probe_mgr.uninstall()
                             except Exception:
                                 pass
+                        scrubbed_crash: str | None = None
                         try:
-                            sys.stderr.write(f"ryjin worker {w} crashed: {exc}\n{traceback.format_exc()}\n")
+                            crash_secrets = _collect_exc_secret_values(exc, root_real)
+                            scrubbed_crash = _scrub_secrets_in_text(
+                                f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                                crash_secrets,
+                            )
+                            Path(f"{wf}.err").write_text(scrubbed_crash, encoding="utf-8", errors="replace")
+                        except Exception:
+                            pass
+                        try:
+                            stderr_msg = (
+                                f"ryjin worker {w} crashed: {scrubbed_crash}\n"
+                                if scrubbed_crash is not None
+                                else _scrub_secrets_in_text(
+                                    f"ryjin worker {w} crashed: {exc}\n{traceback.format_exc()}\n"
+                                )
+                            )
+                            sys.stderr.write(stderr_msg)
                             sys.stderr.flush()
                         except Exception:
                             pass
@@ -14949,18 +15875,37 @@ def _execute_plan_forked(
                 prog_reader = None
 
             if timed_out_resp is None:
+                def _read_worker_err_snippet(wf_path: str) -> str:
+                    err_p = Path(f"{wf_path}.err")
+                    if not err_p.is_file():
+                        return ""
+                    try:
+                        raw_err = err_p.read_text(encoding="utf-8", errors="replace").strip()
+                    except OSError:
+                        return ""
+                    if not raw_err:
+                        return ""
+                    raw_err = _scrub_secrets_in_text(raw_err)
+                    lines = [ln for ln in raw_err.splitlines() if ln.strip()]
+                    head = " | ".join(lines[:6])
+                    if len(head) > 600:
+                        head = head[:597] + "..."
+                    return f": {head}"
+
                 for w, (pid, status, wf) in enumerate(zip(pids, statuses, w_files)):
                     if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
                         sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
                         code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else None
+                        err_detail = _read_worker_err_snippet(wf)
                         worker_errors.append(
-                            f"worker {w} (pid={pid}) exited abnormally (code={code}, signal={sig})"
+                            f"worker {w} (pid={pid}) exited abnormally (code={code}, signal={sig}){err_detail}"
                         )
                         continue
                     p_w = Path(wf)
                     if not p_w.is_file():
+                        err_detail = _read_worker_err_snippet(wf)
                         worker_errors.append(
-                            f"worker {w} (pid={pid}) exited without writing result file"
+                            f"worker {w} (pid={pid}) exited without writing result file{err_detail}"
                         )
                         continue
                     try:
@@ -14983,15 +15928,22 @@ def _execute_plan_forked(
                             c_phase_durs,
                             c_hidden_durs,
                             c_replay_caps,
+                            c_exit_code,
+                            c_exit_reason,
                         ) = pickle.loads(p_w.read_bytes())
                     except Exception as exc:
-                        worker_errors.append(f"worker {w} (pid={pid}) wrote invalid result: {exc}")
+                        worker_errors.append(
+                            _scrub_secrets_in_text(f"worker {w} (pid={pid}) wrote invalid result: {exc}")
+                        )
                         continue
                     tot_pass += p_c
                     tot_skip += s_c + x_c
                     tot_reruns += creruns
                     tot_flaky += cflaky
                     any_maxfail = any_maxfail or bool(c_maxfail)
+                    if session_exit_code is None and c_exit_code is not None:
+                        session_exit_code = int(c_exit_code)
+                        session_exit_reason = c_exit_reason
                     merged_cleared_lf.update(c_cleared_lf or ())
                     all_failures.extend(f_l)
                     for fn, lines in ch.items():
@@ -15037,6 +15989,10 @@ def _execute_plan_forked(
                 Path(wf).unlink(missing_ok=True)
             except OSError:
                 pass
+            try:
+                Path(f"{wf}.err").unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             if os.path.exists(lock_path):
                 os.unlink(lock_path)
@@ -15046,6 +16002,8 @@ def _execute_plan_forked(
                 os.rmdir(tmp_dir)
         except OSError:
             pass
+        if short_worker_base is not None and not all_failures and not worker_errors:
+            shutil.rmtree(short_worker_base, ignore_errors=True)
         shm_aborted = bool(eff_maxfail > 0 and shm[8] != 0)
         shm.close()
 
@@ -15088,7 +16046,7 @@ def _execute_plan_forked(
         skipped=tot_skip,
         failures=all_failures,
     )
-    return {
+    res_fork = {
         "ok": True,
         "backend_used": backend_label,
         "workers_used": actual_workers,
@@ -15121,6 +16079,11 @@ def _execute_plan_forked(
         "report_header_lines": report_header_lines,
         "terminal_summary_lines": terminal_summary_lines,
     }
+    if session_exit_code is not None:
+        res_fork["session_exit_code"] = session_exit_code
+        if session_exit_reason:
+            res_fork["session_exit_reason"] = session_exit_reason
+    return res_fork
 
 
 _MAX_RPC_BYTES = 64 * 1024 * 1024
@@ -16220,11 +17183,14 @@ def _serve_loop(
                                 cov_context=opts["cov_context"],
                             )
                             if col_err_resp is not None:
-                                if opts["llm"] and not opts["llm_full_tb"]:
-                                    rr = os.path.realpath(str(root))
-                                    for cf in col_err_resp.get("failures") or ():
-                                        cf["longrepr"] = _format_llm_longrepr_text(str(cf.get("longrepr") or ""), rr)
-                                res = col_err_resp
+                                if "usage_error" in col_err_resp:
+                                    res = {"ok": False, "usage_error": str(col_err_resp["usage_error"])}
+                                else:
+                                    if opts["llm"] and not opts["llm_full_tb"]:
+                                        rr = os.path.realpath(str(root))
+                                        for cf in col_err_resp.get("failures") or ():
+                                            cf["longrepr"] = _format_llm_longrepr_text(str(cf.get("longrepr") or ""), rr)
+                                    res = col_err_resp
                             elif pool is None:
                                 pep734_incompatible_keys.add(cache_key)
                                 fallback_reason = fb_err
@@ -16500,6 +17466,11 @@ def _serve_loop(
                         if fallback_reason:
                             res["fallback_reason"] = fallback_reason
 
+                    if res.get("ok") is False and "usage_error" in res:
+                        with send_lock:
+                            _send_msg(conn, {"ok": False, "usage_error": str(res["usage_error"])})
+                        last_idle_check = time.monotonic()
+                        continue
                     force_exit = bool(res.pop("_force_daemon_exit", False))
                     if plan_hit:
                         res["collect_ms"] = 0.0
@@ -16519,13 +17490,18 @@ def _serve_loop(
                         _start_bg_prewarm(*bg_prewarm_after_send)
                     last_idle_check = time.monotonic()
                 except Exception as exc:
-                    with send_lock:
-                        _send_msg(conn, {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"})
+                    if _is_pytest_usage_error(exc):
+                        with send_lock:
+                            _send_msg(conn, {"ok": False, "usage_error": str(exc)})
+                    else:
+                        with send_lock:
+                            _send_msg(conn, {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"})
             else:
                 _send_msg(conn, {"ok": False, "error": f"unknown cmd: {cmd}"})
 
 
 def serve_daemon(sock_path: str, root_dir: str) -> None:
+    _raise_nofile_soft_limit()
     t_boot0 = time.perf_counter()
     root = Path(root_dir).resolve()
     if os.path.exists(sock_path):
@@ -16541,6 +17517,7 @@ def serve_daemon(sock_path: str, root_dir: str) -> None:
 
 
 def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
+    _raise_nofile_soft_limit()
     t_boot0 = time.perf_counter()
     root = Path(root_dir).resolve()
     token = os.environ.pop("RYJIN_RPC_TOKEN")
@@ -16566,6 +17543,7 @@ def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
 
 
 def run_cold_cli(root_dir: str, resp_path: str) -> None:
+    _raise_nofile_soft_limit()
     t0 = time.perf_counter()
     orig_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
     root = Path(root_dir).resolve()
@@ -16675,11 +17653,14 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 cov_context=opts["cov_context"],
             )
             if col_err_resp is not None:
-                if opts["llm"] and not opts["llm_full_tb"]:
-                    rr = os.path.realpath(str(root))
-                    for cf in col_err_resp.get("failures") or ():
-                        cf["longrepr"] = _format_llm_longrepr_text(str(cf.get("longrepr") or ""), rr)
-                res = col_err_resp
+                if "usage_error" in col_err_resp:
+                    res = {"ok": False, "usage_error": str(col_err_resp["usage_error"])}
+                else:
+                    if opts["llm"] and not opts["llm_full_tb"]:
+                        rr = os.path.realpath(str(root))
+                        for cf in col_err_resp.get("failures") or ():
+                            cf["longrepr"] = _format_llm_longrepr_text(str(cf.get("longrepr") or ""), rr)
+                    res = col_err_resp
             elif pool is not None:
                 res = pool.execute(
                     enable_cov=opts["enable_cov"],
@@ -16841,11 +17822,23 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
             if fallback_reason:
                 res["fallback_reason"] = fallback_reason
 
-        res.pop("_force_daemon_exit", None)
-        res["plan_cache_hit"] = False
-        res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-    except Exception as exc:
-        res = {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"}
+        if not (res.get("ok") is False and "usage_error" in res):
+            res.pop("_force_daemon_exit", None)
+            res["plan_cache_hit"] = False
+            res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:
+        if _is_pytest_usage_error(exc):
+            res = {"ok": False, "usage_error": str(exc)}
+        else:
+            res = {
+                "ok": False,
+                "error": _scrub_secrets_in_text(
+                    f"{exc}\n{traceback.format_exc()}",
+                    _collect_exc_secret_values(exc, os.path.realpath(str(root))),
+                ),
+            }
     finally:
         if cold_sz_mgr is not None:
             try:

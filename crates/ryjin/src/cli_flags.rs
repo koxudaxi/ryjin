@@ -279,9 +279,14 @@ pub fn try_parse_extended_flag(
             cfg.rootdir = Some(PathBuf::from(next_val(raw, i, arg)?));
             return Ok(ExtendedFlagResult::Matched);
         }
+        "--tb" | "-r" | "--color" | "--show-capture" => {
+            let _ = next_val(raw, i, arg)?;
+            return Ok(ExtendedFlagResult::Matched);
+        }
         "--reuse-db"
         | "--create-db"
         | "--nomigrations"
+        | "--no-migrations"
         | "--migrations"
         | "--fail-on-template-vars" => {
             cfg.extra_cli_args.push(arg.to_string());
@@ -334,6 +339,13 @@ pub fn try_parse_extended_flag(
         }
         "--import-mode" => {
             cfg.import_mode = Some(parse_import_mode(next_val(raw, i, arg)?)?);
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--pyargs" => {
+            cfg.pyargs = true;
+            if !cfg.extra_cli_args.iter().any(|a| a == "--pyargs") {
+                cfg.extra_cli_args.push("--pyargs".to_string());
+            }
             return Ok(ExtendedFlagResult::Matched);
         }
         "--ignore-glob" => {

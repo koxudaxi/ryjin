@@ -21,6 +21,7 @@ pub struct ResolvedCovConfig {
     pub covdefaults_enabled: bool,
     pub explicit_branch_config: bool,
     pub unknown_plugins: Vec<String>,
+    pub python_version: Option<(u32, u32)>,
 }
 
 impl Default for ResolvedCovConfig {
@@ -39,6 +40,7 @@ impl Default for ResolvedCovConfig {
             covdefaults_enabled: false,
             explicit_branch_config: false,
             unknown_plugins: Vec::new(),
+            python_version: None,
         }
     }
 }
@@ -351,9 +353,16 @@ fn parse_toml_cov_doc(
         {
             resolved.data_file = Some(df.to_string());
         }
-        if fill_sources && let Some(src) = run_tbl.get("source") {
-            for item in read_toml_string_list(src) {
-                resolved.sources.push(normalize_cov_source(root, &item));
+        if fill_sources {
+            if let Some(src) = run_tbl.get("source") {
+                for item in read_toml_string_list(src) {
+                    resolved.sources.push(normalize_cov_source(root, &item));
+                }
+            }
+            if let Some(src_pkgs) = run_tbl.get("source_pkgs") {
+                for item in read_toml_string_list(src_pkgs) {
+                    resolved.sources.push(normalize_cov_source(root, &item));
+                }
             }
         }
         if let Some(omit) = run_tbl.get("omit") {
@@ -429,6 +438,13 @@ fn parse_toml_cov_doc(
             python,
         },
     );
+    if plugins
+        .iter()
+        .any(|p| p.trim().eq_ignore_ascii_case("coverage_conditional_plugin"))
+    {
+        let cond_cfg = crate::cov_conditional::parse_toml_conditional_config(cov_tbl);
+        crate::cov_conditional::apply_conditional_plugin(resolved, &cond_cfg, root, python);
+    }
     Ok(())
 }
 
@@ -449,6 +465,7 @@ fn parse_ini_cov_text(
 ) -> Result<()> {
     let mut plugins: Vec<String> = Vec::new();
     let mut subtract_omit: Vec<String> = Vec::new();
+    let mut conditional_rules_raw: Vec<String> = Vec::new();
     let mut explicit_branch: Option<bool> = None;
     let mut has_explicit_fail_under = false;
     let mut exclude_lines_override: Option<Vec<String>> = None;
@@ -521,11 +538,17 @@ fn parse_ini_cov_text(
         let in_rep = report_sections.contains(&section.as_str());
         let in_cd = covdefaults_sections.contains(&section.as_str());
         let in_paths = paths_sections.contains(&section.as_str());
+        let in_cond = matches!(
+            section.as_str(),
+            "coverage_conditional_plugin" | "coverage:coverage_conditional_plugin"
+        );
         if in_paths {
             let group = split_line_patterns(&val);
             if group.len() >= 2 {
                 resolved.paths.push(group);
             }
+        } else if in_cond && key == "rules" {
+            conditional_rules_raw.push(val);
         } else if in_run && key == "plugins" {
             plugins.extend(split_pattern_list(&val));
         } else if in_run && key == "branch" {
@@ -535,7 +558,7 @@ fn parse_ini_cov_text(
             if !trimmed.is_empty() {
                 resolved.data_file = Some(trimmed.to_string());
             }
-        } else if in_run && key == "source" && fill_sources {
+        } else if in_run && (key == "source" || key == "source_pkgs") && fill_sources {
             resolved.sources.extend(
                 split_pattern_list(&val)
                     .into_iter()
@@ -596,6 +619,21 @@ fn parse_ini_cov_text(
             python,
         },
     );
+    if plugins
+        .iter()
+        .any(|p| p.trim().eq_ignore_ascii_case("coverage_conditional_plugin"))
+        && !conditional_rules_raw.is_empty()
+    {
+        let mut cond_cfg = crate::cov_conditional::ConditionalPluginConfig::default();
+        for raw_rules in &conditional_rules_raw {
+            cond_cfg
+                .rules
+                .extend(crate::cov_conditional::parse_ini_conditional_rules(
+                    raw_rules,
+                ));
+        }
+        crate::cov_conditional::apply_conditional_plugin(resolved, &cond_cfg, root, python);
+    }
     Ok(())
 }
 
@@ -623,6 +661,7 @@ pub fn resolve_cov_config_with_python(
             .map(|s| normalize_cov_source(root, s))
             .collect(),
         fail_under: cli_fail_under,
+        python_version: crate::cov_defaults::detect_python_minor_version(root, python),
         ..ResolvedCovConfig::default()
     };
     let fill_sources = resolved.sources.is_empty();

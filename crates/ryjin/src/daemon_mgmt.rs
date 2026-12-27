@@ -104,6 +104,9 @@ pub fn effective_cold_mode(root: &Path, cfg: &RunConfig) -> bool {
     if cfg.cold {
         return true;
     }
+    if cfg.pyargs && crate::runner::has_external_pyargs_targets(root, &cfg.paths) {
+        return true;
+    }
     if cfg.warm {
         return false;
     }
@@ -689,6 +692,14 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
         if c.maxfail_reached {
             summary["maxfail_reached"] = json!(true);
         }
+        if let Some(code) = c.resp["session_exit_code"].as_i64() {
+            summary["session_exit_code"] = json!(code);
+            if let Some(reason) = c.resp["session_exit_reason"].as_str()
+                && !reason.is_empty()
+            {
+                summary["session_exit_reason"] = json!(reason);
+            }
+        }
         if c.reruns_total > 0 {
             summary["reruns"] = json!(c.reruns_total);
             if c.flaky_total > 0 {
@@ -751,6 +762,11 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
     }
     for conflict in &c.snap_outcome.conflicts {
         println!("FAIL <snapshot-conflict>\n{conflict}");
+    }
+    if let Some(reason) = c.resp["session_exit_reason"].as_str()
+        && !reason.is_empty()
+    {
+        println!("Exit: {reason}");
     }
     if !c.cov_term.is_empty() {
         print!("{}", c.cov_term);

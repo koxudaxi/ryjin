@@ -858,3 +858,126 @@ def test_both_exits():
         );
     }
 }
+
+#[test]
+fn coverage_conditional_plugin_source_pkgs_and_local_annassign_parity() {
+    let repo = TempRepo::new("cov_conditional_uvicorn");
+    repo.write(
+        "pyproject.toml",
+        r#"
+[tool.coverage.run]
+source_pkgs = ["pkg"]
+plugins = ["coverage_conditional_plugin"]
+
+[tool.coverage.report]
+fail_under = 100
+
+[tool.coverage.coverage_conditional_plugin.omit]
+"sys_platform != 'nonexistent_os'" = ["pkg/omitted_mod.py"]
+
+[tool.coverage.coverage_conditional_plugin.rules]
+py-active = "sys_version_info >= (3, 0)"
+py-inactive = "sys_version_info < (2, 0)"
+"#,
+    );
+    repo.write("pkg/__init__.py", "");
+    repo.write(
+        "pkg/omitted_mod.py",
+        "def never_called():\n    return 999\n",
+    );
+    repo.write(
+        "pkg/mod.py",
+        r#"
+import sys
+
+def compute(flag: bool) -> list[str]:
+    result: list[str]
+    if sys.platform == "nonexistent_os":  # pragma: py-active
+        return ["dead"]
+    if flag:
+        result = ["yes"]
+    else:
+        result = ["no"]
+    return result
+"#,
+    );
+    repo.write(
+        "tests/test_mod.py",
+        r#"
+from pkg.mod import compute
+
+def test_compute():
+    assert compute(True) == ["yes"]
+    assert compute(False) == ["no"]
+"#,
+    );
+
+    let out = repo.run(&[
+        "--cold",
+        "-n",
+        "2",
+        "--cov",
+        "--cov-report=json:cov.json",
+        "--python",
+        &repo.python,
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "coverage_conditional_plugin + source_pkgs + bare local AnnAssign should hit 100%: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    assert!(
+        !stderr.contains("unsupported coverage.py plugin"),
+        "coverage_conditional_plugin must not emit unsupported warning: {stderr}"
+    );
+    let doc: Value =
+        serde_json::from_str(&fs::read_to_string(repo.path.join("cov.json")).unwrap()).unwrap();
+    let files = doc["files"].as_object().unwrap();
+    assert!(
+        files.contains_key("pkg/mod.py"),
+        "source_pkgs=['pkg'] must include pkg/mod.py: {files:?}"
+    );
+    assert!(
+        !files.contains_key("pkg/omitted_mod.py"),
+        "conditional omit must exclude pkg/omitted_mod.py: {files:?}"
+    );
+    assert_eq!(
+        files["pkg/mod.py"]["summary"]["missing_lines"].as_u64(),
+        Some(0),
+        "bare local annotation and active conditional pragma must not leave missing lines: {}",
+        files["pkg/mod.py"]
+    );
+    assert_eq!(doc["totals"]["percent_covered"].as_f64(), Some(100.0));
+
+    let doc_rep =
+        ryjin::doctor::run_doctor_compat(&repo.path, Some(std::path::Path::new(&repo.python)))
+            .unwrap();
+    assert!(
+        doc_rep.unsupported_cov_plugins.is_empty(),
+        "doctor should treat coverage_conditional_plugin as supported: {:?}",
+        doc_rep.unsupported_cov_plugins
+    );
+
+    // Inactive conditional rule (`py-inactive`) must NOT exclude uncovered code.
+    repo.write(
+        "pkg/mod.py",
+        r#"
+def compute(flag: bool) -> int:
+    if not flag:  # pragma: py-inactive
+        return 0
+    return 1
+"#,
+    );
+    repo.write(
+        "tests/test_mod.py",
+        "from pkg.mod import compute\n\ndef test_compute():\n    assert compute(True) == 1\n",
+    );
+    let fail_out = repo.run(&["--cold", "-n", "1", "--cov", "--python", &repo.python]);
+    assert!(
+        !fail_out.status.success(),
+        "inactive conditional rule must not hide uncovered lines under fail_under=100: stdout={} stderr={}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr),
+    );
+}
