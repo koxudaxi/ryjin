@@ -14,7 +14,7 @@ change in this repository keeps the rules and invariants below.
    - Only `heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or
      `ruff_text_size`.
    - Consume `heki_ast`, `heki_env` (`default-features = false`), and `heki_semantic` directly
-     from `https://github.com/koxudaxi/heki` at tag `v0.40.0` (never vendor `crates/heki_*`), and
+     from `https://github.com/koxudaxi/heki` at tag `v0.42.0` (never vendor `crates/heki_*`), and
      keep root `Cargo.toml`, `crates/ryjin`, `pyproject.toml`, and `python/ryjin/__init__.py` on
      the `ryjin` release version (`0.3.0`).
    - Keep new `.rs` source files under `crates/ryjin/src/` modular and at or below 1,200 lines.

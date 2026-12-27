@@ -59,7 +59,7 @@ execution engine written in Rust and Python. It ships via `maturin` with `bindin
     `ryjin_test`, `ryjin_probe`, post-edit `after_tool_execute` hook, and no-`print` debugging
     instructions.
 - `heki_ast`, `heki_env` (`default-features = false`), `heki_semantic`: External static analysis
-  crates consumed from `https://github.com/koxudaxi/heki` at tag `v0.40.0`. Never link
+  crates consumed from `https://github.com/koxudaxi/heki` at tag `v0.42.0`. Never link
   `heki_effect`.
 - `scripts/`:
   - `diff_oracle.py`: Differential parity gate verifying `DIFFS = 0` against upstream `pytest`.

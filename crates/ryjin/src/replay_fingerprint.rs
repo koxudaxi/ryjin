@@ -7,8 +7,9 @@ use crate::semantic_hazards::{
 };
 use heki_ast::raw_ast::{Expr, Stmt};
 use heki_ast::{LineIndex, parse_module, read_source};
+use heki_env::project_layout::{detect_project_source_roots, module_of_path};
 use heki_env::{PythonVersion, RuntimeProfile};
-use heki_semantic::{SemanticModel, analyze_module, module_fingerprints};
+use heki_semantic::{ModuleIdentity, SemanticModel, analyze_module, module_fingerprints};
 use ignore::WalkBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -117,6 +118,22 @@ pub fn fingerprint_module_source(src: &str) -> ModuleFp {
 }
 
 pub fn fingerprint_module_source_with_profile(src: &str, profile: RuntimeProfile) -> ModuleFp {
+    fingerprint_module_source_with_identity(
+        src,
+        profile,
+        ModuleIdentity {
+            name: "",
+            is_package: false,
+            root_is_package: false,
+        },
+    )
+}
+
+fn fingerprint_module_source_with_identity(
+    src: &str,
+    profile: RuntimeProfile,
+    identity: ModuleIdentity<'_>,
+) -> ModuleFp {
     let file_hash = blake3::hash(src.as_bytes()).to_hex().to_string();
     let Ok(parsed) = parse_module(src) else {
         return ModuleFp {
@@ -137,14 +154,16 @@ pub fn fingerprint_module_source_with_profile(src: &str, profile: RuntimeProfile
     let introspects = hazards
         .flags
         .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC)
-        || mod_hazards.introspection.any();
+        || mod_hazards
+            .module
+            .may(heki_semantic::ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
     let env_access = collect_env_access(parsed.suite(), introspects);
     let uses_unmocked_nondeterminism = hazards
         .flags
         .contains(ModuleHazardFlags::USES_NON_DETERMINISTIC_CALLS)
         && has_unmocked_nondeterminism_in_scopes(parsed.suite(), &model);
 
-    let mfps = module_fingerprints(&parsed, src, &model, &line_idx, profile);
+    let mfps = module_fingerprints(&parsed, src, &model, identity, profile);
     let mut non_ov_counts: FxHashMap<&str, u32> = FxHashMap::default();
     for fp in &mfps.functions {
         if !fp.is_overload {
@@ -223,6 +242,7 @@ pub fn scan_repo_module_fps_with_profile(
 ) -> (BTreeMap<String, ModuleFp>, BTreeMap<String, String>) {
     let mut fps = BTreeMap::new();
     let mut conftests = BTreeMap::new();
+    let source_roots = detect_project_source_roots(root);
     let mut walker = WalkBuilder::new(root);
     walker
         .standard_filters(false)
@@ -252,7 +272,25 @@ pub fn scan_repo_module_fps_with_profile(
         let Ok(src) = read_source(path) else {
             continue;
         };
-        let fp = fingerprint_module_source_with_profile(&src, profile);
+        let (mod_name, is_package) = module_of_path(&rel, &source_roots).unwrap_or_else(|| {
+            let no_ext = rel.strip_suffix(".py").unwrap_or(&rel);
+            if let Some(pkg) = no_ext.strip_suffix("/__init__") {
+                (pkg.replace('/', "."), true)
+            } else if no_ext == "__init__" {
+                (String::new(), true)
+            } else {
+                (no_ext.replace('/', "."), false)
+            }
+        });
+        let fp = fingerprint_module_source_with_identity(
+            &src,
+            profile,
+            ModuleIdentity {
+                name: &mod_name,
+                is_package,
+                root_is_package: false,
+            },
+        );
         if entry.file_name() == "conftest.py" {
             conftests.insert(rel.clone(), fp.file_hash.clone());
         }

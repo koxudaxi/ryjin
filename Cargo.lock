@@ -90,6 +90,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures",
+ "serde",
 ]
 
 [[package]]
@@ -349,7 +350,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "heki_ast"
 version = "0.41.0"
-source = "git+https://github.com/koxudaxi/heki?rev=4ad82e7ed5a488e658bc653612fbe22e454d5864#4ad82e7ed5a488e658bc653612fbe22e454d5864"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.42.0#b6eaaa21c769e3eccb46f9083d9a767f8c08c115"
 dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
@@ -362,7 +363,7 @@ dependencies = [
 [[package]]
 name = "heki_env"
 version = "0.41.0"
-source = "git+https://github.com/koxudaxi/heki?rev=4ad82e7ed5a488e658bc653612fbe22e454d5864#4ad82e7ed5a488e658bc653612fbe22e454d5864"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.42.0#b6eaaa21c769e3eccb46f9083d9a767f8c08c115"
 dependencies = [
  "blake3",
  "glob",
@@ -377,7 +378,7 @@ dependencies = [
 [[package]]
 name = "heki_semantic"
 version = "0.41.0"
-source = "git+https://github.com/koxudaxi/heki?rev=4ad82e7ed5a488e658bc653612fbe22e454d5864#4ad82e7ed5a488e658bc653612fbe22e454d5864"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.42.0#b6eaaa21c769e3eccb46f9083d9a767f8c08c115"
 dependencies = [
  "blake3",
  "heki_ast",

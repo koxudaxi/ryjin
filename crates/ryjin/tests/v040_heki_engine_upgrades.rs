@@ -187,7 +187,7 @@ fn coverage_and_branch_ast_handle_non_bytecode_stmts_body_comments_and_maturin_l
     let repo = TempRepo::new("cov_maturin");
     repo.write(
         "pyproject.toml",
-        "[project]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\n\n[tool.maturin]\npython-source = \"python\"\n",
+        "[build-system]\nbuild-backend = \"maturin\"\n\n[project]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\n\n[tool.maturin]\npython-source = \"python\"\n",
     );
     repo.write("python/demo_pkg/__init__.py", "");
     repo.write(
@@ -439,6 +439,7 @@ fn affected_and_custom_opts_resolve_maturin_and_pytest_pythonpath_layouts() {
     repo.write(
         "pyproject.toml",
         concat!(
+            "[build-system]\nbuild-backend = \"maturin\"\n\n",
             "[project]\nname = \"ry-app\"\nversion = \"0.1.0\"\n\n",
             "[tool.maturin]\npython-source = \"python\"\n\n",
             "[tool.pytest.ini_options]\npythonpath = [\"test_support\"]\n",
