@@ -715,3 +715,194 @@ def test_bad(x):
     assert!(!bad_ryjin.status.success());
     assert!(!bad_pytest.status.success());
 }
+
+#[test]
+fn nested_conftest_custom_timeout_hook_disables_direct_call_after_collection() {
+    let repo = TempRepo::new("nested_timeout_hook");
+    repo.write("pyproject.toml", "[tool.pytest.ini_options]\ntimeout = 5\n");
+    repo.write(
+        "conftest.py",
+        r#"import types
+import pytest
+
+
+class TimeoutHooks:
+    @pytest.hookspec(firstresult=True)
+    def pytest_timeout_set_timer(self, item, settings):
+        pass
+
+    @pytest.hookspec(firstresult=True)
+    def pytest_timeout_cancel_timer(self, item):
+        pass
+
+
+def pytest_addhooks(pluginmanager):
+    pluginmanager.add_hookspecs(TimeoutHooks)
+
+
+mod = types.ModuleType("pytest_timeout")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    yield
+
+
+pytest_runtest_protocol.__module__ = "pytest_timeout"
+mod.pytest_runtest_protocol = pytest_runtest_protocol
+
+
+def pytest_configure(config):
+    if not config.pluginmanager.hasplugin("timeout"):
+        config.pluginmanager.register(mod, "timeout")
+"#,
+    );
+    repo.write(
+        "tests/sub/test_plain.py",
+        r#"def test_plain():
+    assert 1 + 1 == 2
+"#,
+    );
+
+    let run_probe = |with_nested: bool| {
+        if with_nested {
+            repo.write(
+                "tests/sub/conftest.py",
+                "def pytest_timeout_set_timer(item, settings):\n    return True\n",
+            );
+        }
+        let out = Command::new(&repo.python)
+            .args([
+                "-c",
+                r#"import importlib.util, os, pathlib, sys
+zh_path, root = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("ryjin_zh_probe", zh_path)
+zh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(zh)
+old_cwd = os.getcwd()
+os.chdir(root)
+try:
+    plan = zh._build_session_and_plan(
+        pathlib.Path(root),
+        ["tests/sub/test_plain.py"],
+        None,
+        None,
+        [],
+        1,
+    )
+    print(plan["direct_cases"])
+finally:
+    os.chdir(old_cwd)
+"#,
+                &zygote_host_path().to_string_lossy(),
+                &repo.path.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "nested timeout hook probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<usize>()
+            .expect("expected numeric direct_cases output")
+    };
+
+    assert_eq!(
+        run_probe(false),
+        1,
+        "expected direct call without nested pytest_timeout_set_timer hook"
+    );
+    assert_eq!(
+        run_probe(true),
+        0,
+        "expected nested conftest pytest_timeout_set_timer hook to disable direct call after collection"
+    );
+}
+
+#[test]
+fn symbolic_callable_ids_run_once_on_fallback_and_class_marks() {
+    let repo = TempRepo::new("callable_ids_once");
+    repo.write("pyproject.toml", "[tool.pytest.ini_options]\n");
+    repo.write(
+        "test_callable_once.py",
+        r#"import itertools
+import pytest
+
+_counter = itertools.count()
+_finite = iter(["only0", "only1"])
+_cls_counter = itertools.count()
+
+
+@pytest.mark.parametrize("x", [1, 2], ids=lambda _: f"id{next(_counter)}")
+def test_with_tmp(x, tmp_path):
+    assert x in (1, 2)
+    assert tmp_path.exists()
+
+
+@pytest.mark.parametrize("x", [1, 2], ids=lambda _: next(_finite))
+def test_finite_with_tmp(x, tmp_path):
+    assert x in (1, 2)
+    assert tmp_path.exists()
+
+
+@pytest.mark.parametrize("x", [1, 2], ids=lambda _: f"cls{next(_cls_counter)}")
+class TestSharedCallableIds:
+    def test_sym(self, x):
+        assert x in (1, 2)
+
+    def test_fallback(self, x, tmp_path):
+        assert x in (1, 2)
+        assert tmp_path.exists()
+"#,
+    );
+
+    let ryjin_xml = repo.path.join("ryjin.xml");
+    let pytest_xml = repo.path.join("pytest.xml");
+    let ryjin_out = repo.run_env(
+        &[
+            "--cold",
+            "-n",
+            "1",
+            "--junitxml",
+            ryjin_xml.to_str().unwrap(),
+            "--python",
+            &repo.python,
+            "test_callable_once.py",
+        ],
+        &[],
+    );
+    assert!(
+        ryjin_out.status.success(),
+        "ryjin failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ryjin_out.stdout),
+        String::from_utf8_lossy(&ryjin_out.stderr)
+    );
+
+    let pytest_out = Command::new(&repo.python)
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            &format!("--junitxml={}", pytest_xml.to_str().unwrap()),
+            "test_callable_once.py",
+        ])
+        .current_dir(&repo.path)
+        .output()
+        .unwrap();
+    assert!(
+        pytest_out.status.success(),
+        "pytest failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pytest_out.stdout),
+        String::from_utf8_lossy(&pytest_out.stderr)
+    );
+
+    let ryjin_cases = parse_junit_testcases(&fs::read_to_string(&ryjin_xml).unwrap(), &repo.python);
+    let pytest_cases =
+        parse_junit_testcases(&fs::read_to_string(&pytest_xml).unwrap(), &repo.python);
+    assert_eq!(ryjin_cases, pytest_cases);
+    assert_eq!(ryjin_cases.len(), 8);
+}

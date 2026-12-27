@@ -9098,14 +9098,25 @@ def _build_session_and_plan(
             cls_obj = None
             if isinstance(self, Class):
                 cls_obj = self.obj
-                if any(hasattr(cls_obj, h) for h in ("setup_class", "teardown_class", "setup_method", "teardown_method", "setUp", "tearDown")):
+                if any(hasattr(cls_obj, h) for h in ("setup_class", "teardown_class", "setup_method", "teardown_method", "setUp", "tearDown", "pytest_generate_tests")):
                     return orig_genfunctions(self, name, funcobj)
             mod_p = self if isinstance(self, Module) else self.getparent(Module)
-            if mod_p is not None and any(hasattr(mod_p.obj, h) for h in ("setup_module", "teardown_module", "setup_function", "teardown_function")):
+            if mod_p is not None and any(hasattr(mod_p.obj, h) for h in ("setup_module", "teardown_module", "setup_function", "teardown_function", "pytest_generate_tests")):
                 return orig_genfunctions(self, name, funcobj)
 
             if hasattr(fm, "_getautousenames") and any(True for _ in fm._getautousenames(self)):
                 return orig_genfunctions(self, name, funcobj)
+
+            co = funcobj.__code__
+            if co.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
+                return orig_genfunctions(self, name, funcobj)
+            total_pos_kw = co.co_argcount + co.co_kwonlyargcount
+            varnames = co.co_varnames[:total_pos_kw]
+            start_v = 1 if (cls_obj is not None and varnames and varnames[0] == "self") else 0
+            req_params = varnames[start_v:]
+            n_defaults = len(funcobj.__defaults__ or ())
+            non_default_cutoff = len(co.co_varnames[:co.co_argcount]) - start_v - n_defaults
+            kw_defaults = funcobj.__kwdefaults__ or {}
 
             # Match pytest's function -> class -> module marker order for canonical IDs.
             p_marks = [
@@ -9114,12 +9125,10 @@ def _build_session_and_plan(
             if not p_marks:
                 return orig_genfunctions(self, name, funcobj)
 
-            axes_names: list[tuple[str, ...]] = []
-            axes_vals: list[list[Any]] = []
-            axes_ids: list[tuple[str, ...]] = []
-            axis_multi: list[bool] = []
+            raw_axes: list[tuple[Any, Any, Any, tuple[str, ...], bool, list[Any], list[Any], list[int], Any, list[Any] | None]] = []
             seen_args: set[str] = set()
             bail_out = False
+            # Pass 1: validate structure and eligibility before running any callable ids=.
             for pm in p_marks:
                 if (
                     len(pm.args) < 2
@@ -9150,7 +9159,7 @@ def _build_session_and_plan(
                     if isinstance(raw_an, str)
                     else tuple(raw_an)
                 )
-                if not an_tuple or any(a in seen_args for a in an_tuple):
+                if not an_tuple or "request" in an_tuple or any(a in seen_args for a in an_tuple):
                     bail_out = True
                     break
                 seen_args.update(an_tuple)
@@ -9160,6 +9169,11 @@ def _build_session_and_plan(
                     bail_out = True
                     break
                 av_list = list(raw_av) if isinstance(raw_av, range) else raw_av
+
+                src_mark = getattr(pm, "_param_ids_from", None)
+                pre_gen = getattr(src_mark, "_param_ids_generated", None) if src_mark is not None else None
+                if pre_gen is not None:
+                    eff_ids = list(pre_gen)
 
                 if eff_ids is None:
                     idfn_val: Any = None
@@ -9221,6 +9235,60 @@ def _build_session_and_plan(
                     ):
                         bail_out = True
                         break
+                raw_axes.append(
+                    (
+                        pm,
+                        src_mark,
+                        pre_gen,
+                        an_tuple,
+                        is_multi,
+                        clean_vals,
+                        all_psets,
+                        kept_indices,
+                        idfn_val,
+                        ids_val,
+                    )
+                )
+
+            if bail_out:
+                return orig_genfunctions(self, name, funcobj)
+
+            for idx_p, pname in enumerate(req_params):
+                if pname not in seen_args:
+                    has_def = (idx_p >= non_default_cutoff and idx_p < (co.co_argcount - start_v)) or (pname in kw_defaults)
+                    if pname in raw_fmap or not has_def:
+                        return orig_genfunctions(self, name, funcobj)
+
+            # Pass 2: resolve non-callable axes before invoking any user callable ids=.
+            resolved_ids_by_idx: dict[int, list[Any]] = {}
+
+            def _fallback_preserving_ids() -> Any:
+                saved_attrs: list[tuple[Any, Any, Any]] = []
+                try:
+                    for ax_i, all_ids_i in resolved_ids_by_idx.items():
+                        pm_i, src_mark_i, pre_gen_i = raw_axes[ax_i][0], raw_axes[ax_i][1], raw_axes[ax_i][2]
+                        if src_mark_i is not None and pre_gen_i is None:
+                            object.__setattr__(src_mark_i, "_param_ids_generated", all_ids_i)
+                        elif src_mark_i is None:
+                            saved_attrs.append(
+                                (
+                                    pm_i,
+                                    getattr(pm_i, "_param_ids_from", None),
+                                    getattr(pm_i, "_param_ids_generated", None),
+                                )
+                            )
+                            object.__setattr__(pm_i, "_param_ids_from", pm_i)
+                            object.__setattr__(pm_i, "_param_ids_generated", all_ids_i)
+                    return iter(list(orig_genfunctions(self, name, funcobj)))
+                finally:
+                    for pm_i, old_from, old_gen in saved_attrs:
+                        object.__setattr__(pm_i, "_param_ids_from", old_from)
+                        object.__setattr__(pm_i, "_param_ids_generated", old_gen)
+
+            non_callable_idxs = [i for i, ax in enumerate(raw_axes) if ax[8] is None]
+            callable_idxs = [i for i, ax in enumerate(raw_axes) if ax[8] is not None]
+            for ax_i in (*non_callable_idxs, *callable_idxs):
+                pm, src_mark, pre_gen, an_tuple, _is_multi, _clean_vals, all_psets, _kept_indices, idfn_val, ids_val = raw_axes[ax_i]
                 im_kwargs: dict[str, Any] = {
                     "argnames": an_tuple,
                     "parametersets": all_psets,
@@ -9231,50 +9299,45 @@ def _build_session_and_plan(
                 }
                 if _sym_im_has_func_name:
                     im_kwargs["func_name"] = name
-                try:
-                    im = _SymIdMaker(**im_kwargs)
+                if idfn_val is None:
+                    try:
+                        im = _SymIdMaker(**im_kwargs)
+                        all_ids = im.make_unique_parameterset_ids()
+                    except BaseException:
+                        return orig_genfunctions(self, name, funcobj)
+                else:
+                    try:
+                        im = _SymIdMaker(**im_kwargs)
+                    except TypeError:
+                        return _fallback_preserving_ids()
                     all_ids = im.make_unique_parameterset_ids()
-                except BaseException:
-                    bail_out = True
-                    break
-                if not all(isinstance(x, str) for x in all_ids):
-                    bail_out = True
-                    break
+                if all(isinstance(x, str) for x in all_ids):
+                    if src_mark is not None and pre_gen is None:
+                        object.__setattr__(src_mark, "_param_ids_generated", all_ids)
+                    resolved_ids_by_idx[ax_i] = all_ids
+                else:
+                    return _fallback_preserving_ids()
+
+            axes_names: list[tuple[str, ...]] = []
+            axes_vals: list[list[Any]] = []
+            axes_ids: list[tuple[str, ...]] = []
+            axis_multi: list[bool] = []
+            for ax_i, ax in enumerate(raw_axes):
+                an_tuple, is_multi, clean_vals, kept_indices = ax[3], ax[4], ax[5], ax[7]
                 if not clean_vals:
                     return iter(())
+                all_ids = resolved_ids_by_idx[ax_i]
                 axes_names.append(an_tuple)
                 axes_vals.append(clean_vals)
                 axes_ids.append(tuple(all_ids[i] for i in kept_indices))
                 axis_multi.append(is_multi)
 
-            if bail_out:
-                return orig_genfunctions(self, name, funcobj)
             if (
                 emit_test_cases
                 and len(axes_ids) > 1
                 and sum(1 for ids in axes_ids if any("-" in s for s in ids)) > 1
             ):
-                return orig_genfunctions(self, name, funcobj)
-
-            co = funcobj.__code__
-            if co.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
-                return orig_genfunctions(self, name, funcobj)
-            total_pos_kw = co.co_argcount + co.co_kwonlyargcount
-            varnames = co.co_varnames[:total_pos_kw]
-            start_v = 1 if (cls_obj is not None and varnames and varnames[0] == "self") else 0
-            req_params = varnames[start_v:]
-            n_defaults = len(funcobj.__defaults__ or ())
-            non_default_cutoff = len(co.co_varnames[:co.co_argcount]) - start_v - n_defaults
-            kw_defaults = funcobj.__kwdefaults__ or {}
-
-            for idx_p, pname in enumerate(req_params):
-                if pname not in seen_args:
-                    has_def = (idx_p >= non_default_cutoff and idx_p < (co.co_argcount - start_v)) or (pname in kw_defaults)
-                    if pname in raw_fmap or not has_def:
-                        bail_out = True
-                        break
-            if bail_out:
-                return orig_genfunctions(self, name, funcobj)
+                return _fallback_preserving_ids()
 
             flat_argnames = tuple(a for grp in axes_names for a in grp)
             positional_exact = flat_argnames == tuple(req_params)
@@ -9408,6 +9471,7 @@ def _build_session_and_plan(
     t_direct: list[tuple[Any, tuple[str, ...]]] = []
     zero_arg_setup: list[Any] = []
     zero_arg_teardown: list[Any] = []
+    pytest_timeout_blocking = _has_blocking_pytest_timeout_feature(cfg)
     hook_direct_ok = (not disable_direct_call) and (
         not any(has_any_direct_blocking_hook(hn) for hn in _DIRECT_CALL_BLOCKED_HOOKS)
     )
