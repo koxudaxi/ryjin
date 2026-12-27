@@ -466,6 +466,12 @@ pub fn run_passthrough_strict(opts: &PassthroughExecOptions<'_>) -> Result<i32> 
     if opts.require_tests && exit_code == 5 {
         return Ok(5);
     }
+    if !opts.llm {
+        eprintln!(
+            "ryjin: note: completed via pytest passthrough ({})",
+            opts.reason
+        );
+    }
 
     Ok(exit_code)
 }
@@ -873,6 +879,15 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
     } else {
         ""
     };
+    if !c.cfg.expect_red
+        && c.total_failed > 0
+        && c.workers_used > 1
+        && !has_prior_green_marker(c.root)
+    {
+        eprintln!(
+            "ryjin: hint: parallel run failed on an unverified repo; try `ryjin -n 1` or `ryjin doctor` to diagnose isolation issues."
+        );
+    }
     println!(
         "ryjin: {} passed, {} failed, {} skipped{reruns_note} in {:.1} ms{maxfail_note}{opt_note}{cov_note}",
         c.passed, c.failed, c.skipped, c.wall_ms
@@ -905,15 +920,6 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
         eprintln!(
             "FAIL Required diff coverage of {th:.1}% not reached. Diff coverage: {:.1}%",
             c.diff_cov_summary.map(|d| d.percent).unwrap_or(0.0)
-        );
-    }
-    if !c.cfg.expect_red
-        && c.total_failed > 0
-        && c.workers_used > 1
-        && !has_prior_green_marker(c.root)
-    {
-        eprintln!(
-            "ryjin: hint: parallel run failed on an unverified repo; try `ryjin -n 1` or `ryjin doctor` to diagnose isolation issues."
         );
     }
 }

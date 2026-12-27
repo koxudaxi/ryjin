@@ -5,9 +5,9 @@ use clap::{Parser, Subcommand};
 use ryjin::cli::{self, RunConfig, RunMode};
 use ryjin::pure_opt::EarlyCutoffOutcome;
 use ryjin::{
-    affected, cli_flags, collector, cov_config, cov_passthrough, coverage, daemon, dev, doctor,
-    durations, init_cmd, lastfailed, pure_opt, pytest_config, red_green, replay_cache, reports,
-    runner, snapshot, uv_workspace, watch,
+    affected, cli_flags, collector, cov_config, coverage, daemon, dev, doctor, durations, init_cmd,
+    lastfailed, pure_opt, pytest_config, red_green, replay_cache, reports, runner, snapshot,
+    uv_workspace, watch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -174,6 +174,14 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         .inline_snapshot
         .clone()
         .or_else(|| snapshot::extract_inline_snapshot_from_tokens(&settings.addopts_tokens));
+    if let Some(mode) = effective_inline_snapshot.as_deref()
+        && cfg_eff.workers > 1
+        && mode
+            .split(',')
+            .any(|m| matches!(m.trim(), "create" | "fix" | "update"))
+    {
+        eprintln!("ryjin: note: running with workers=1 for mutating --inline-snapshot={mode}");
+    }
     if effective_inline_snapshot
         .as_deref()
         .is_some_and(|mode| mode.split(',').any(|m| m.trim() == "review"))
@@ -220,19 +228,6 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
             Some(&resolved_py),
         )?;
         if cov_resolved.branch_enabled {
-            if cov_resolved.explicit_branch_config
-                && !cfg_eff.cov_branch
-                && !cov_resolved.covdefaults_enabled
-                && cov_config::python_has_pytest_cov(root, cfg_eff.python.as_deref())
-            {
-                return cov_passthrough::run_branch_coverage_passthrough(
-                    root,
-                    &cfg_eff,
-                    raw_args,
-                    &cov_resolved,
-                    t_wall,
-                );
-            }
             cfg_eff.cov_branch = true;
         }
         for plugin in &cov_resolved.unknown_plugins {

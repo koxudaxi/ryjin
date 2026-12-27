@@ -281,6 +281,7 @@ fn insert_before_double_dash(args: &mut Vec<String>, extra: String) {
 }
 
 /// Run `pytest-cov` branch coverage passthrough while enforcing native constraints.
+#[allow(dead_code)]
 pub fn run_branch_coverage_passthrough(
     root: &Path,
     cfg: &RunConfig,

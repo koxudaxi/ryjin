@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import atexit
 import builtins
 import configparser
 import contextlib
@@ -749,10 +750,23 @@ def _collect_preloaded_cext_modules() -> tuple[str, ...]:
     return tuple(ordered)
 
 
+def _strip_to_after_site_packages(norm: str) -> str:
+    best = norm
+    for marker in ("/site-packages/", "/dist-packages/"):
+        pos = best.rfind(marker)
+        if pos >= 0:
+            best = best[pos + len(marker) :]
+    for prefix in ("site-packages/", "dist-packages/"):
+        if best.startswith(prefix):
+            best = best[len(prefix) :]
+    return best
+
+
 def _is_explicit_test_cov_source(norm: str) -> bool:
     if norm in _COLLECTED_TEST_RELS:
         return True
-    parts = [p for p in norm.split("/") if p]
+    scoped = _strip_to_after_site_packages(norm)
+    parts = [p for p in scoped.split("/") if p]
     if any(p in ("tests", "testing") for p in parts):
         return True
     last = parts[-1] if parts else ""
@@ -762,12 +776,87 @@ def _is_explicit_test_cov_source(norm: str) -> bool:
         or last.endswith(("_test", "_test.py"))
     ):
         return True
-    if not norm.endswith(".py") and "." in norm:
-        mod_parts = [p for p in norm.split(".") if p]
+    if not scoped.endswith(".py") and "." in scoped:
+        mod_parts = [p for p in scoped.split(".") if p]
         if any(
             p in ("tests", "testing", "conftest") or p.startswith("test_") or p.endswith("_test")
             for p in mod_parts
         ):
+            return True
+    return False
+
+
+def _compile_explicit_cov_fs_targets(
+    root_real: str,
+    cov_sources: list[str] | tuple[str, ...] | None,
+) -> tuple[tuple[str, str, bool], ...]:
+    if not cov_sources:
+        return ()
+    root_clean = _strip_win_verbatim_path(root_real)
+    root_key = _canonical_fs_key(root_clean)
+    root_pre = root_key if root_key.endswith(os.sep) else root_key + os.sep
+    out: list[tuple[str, str, bool]] = []
+    seen: set[tuple[str, str]] = set()
+    for cs in cov_sources:
+        raw = str(cs).strip()
+        if not raw:
+            continue
+        norm = raw.replace("\\", "/").rstrip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm in ("", "."):
+            continue
+        cand = (
+            _strip_win_verbatim_path(raw)
+            if os.path.isabs(raw)
+            else os.path.normpath(os.path.join(root_clean, *norm.split("/")))
+        )
+        if not os.path.exists(cand):
+            continue
+        canon = _canonical_fs_key(cand).rstrip(os.sep)
+        if not canon or canon == root_key.rstrip(os.sep):
+            continue
+        if canon.startswith(root_pre):
+            rel_key = canon[len(root_pre) :].replace("\\", "/").rstrip("/")
+        else:
+            rel_key = canon.replace("\\", "/").rstrip("/")
+        if not rel_key or rel_key == ".":
+            continue
+        key = (canon, rel_key)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((canon, rel_key, _is_explicit_test_cov_source(norm)))
+    return tuple(out)
+
+
+def _match_explicit_cov_target(
+    real_key: str,
+    explicit_targets: tuple[tuple[str, str, bool], ...],
+) -> tuple[str, bool] | None:
+    if not explicit_targets:
+        return None
+    for canon, rel_key, is_test_target in explicit_targets:
+        if real_key == canon:
+            return (rel_key, True)
+        c_pre = canon if canon.endswith(os.sep) else canon + os.sep
+        if real_key.startswith(c_pre):
+            sub = real_key[len(c_pre) :].replace("\\", "/")
+            in_cov = is_test_target or not _is_test_rel_path(sub)
+            return (f"{rel_key}/{sub}", in_cov)
+    return None
+
+
+def _is_rel_in_explicit_cov_targets(
+    rel: str,
+    explicit_targets: tuple[tuple[str, str, bool], ...],
+) -> bool:
+    if not rel or not explicit_targets:
+        return False
+    norm_cmp = os.path.normcase(rel) if os.name == "nt" else rel
+    for _canon, rel_key, _is_test in explicit_targets:
+        rk_cmp = os.path.normcase(rel_key) if os.name == "nt" else rel_key
+        if norm_cmp == rk_cmp or norm_cmp.startswith(rk_cmp + "/"):
             return True
     return False
 
@@ -1231,6 +1320,7 @@ class _ScopedCoverageController:
         self.root_key = _canonical_fs_key(self.root_real)
         self.prefix = self.root_key if self.root_key.endswith(os.sep) else self.root_key + os.sep
         self.cov_sources = list(cov_sources or ())
+        self._explicit_cov_targets = _compile_explicit_cov_fs_targets(self.root_real, self.cov_sources)
         self._compiled_cov_paths = _compile_cov_path_aliases(self.root_real, cov_paths)
         self.enable_cov = bool(enable_cov)
         self.cov_branch = bool(enable_cov and cov_branch)
@@ -1250,6 +1340,7 @@ class _ScopedCoverageController:
         self._prev_profile: Any = None
         self._profile_active = False
         self._settrace_cb: Any = None
+        self._py_cov: Any = None
         # Key CodeType maps by id(code) with pinned refs because CPython's CodeType.__eq__/__hash__ ignores co_filename.
         self._bound_code_ids: set[int] = set()
         self._bound_code_refs: list[types.CodeType] = []
@@ -1292,6 +1383,8 @@ class _ScopedCoverageController:
         self._cov_pkg_sources = tuple(cov_pkg_sources)
         self._used_branch_split = False
         cov_source_keys: list[str] = []
+        for canon_p, _rel_k, _is_t in self._explicit_cov_targets:
+            cov_source_keys.append(canon_p if canon_p.endswith(os.sep) else canon_p + os.sep)
         for cs in self.cov_sources:
             if not cs:
                 continue
@@ -1303,7 +1396,9 @@ class _ScopedCoverageController:
             if os.path.exists(cs_abs):
                 try:
                     csk = _canonical_fs_key(cs_abs)
-                    cov_source_keys.append(csk if csk.endswith(os.sep) else csk + os.sep)
+                    sk = csk if csk.endswith(os.sep) else csk + os.sep
+                    if sk not in cov_source_keys:
+                        cov_source_keys.append(sk)
                 except Exception:
                     pass
 
@@ -1384,6 +1479,14 @@ class _ScopedCoverageController:
         real = _canonical_fs_key(fn)
         if real == _HOST_FILE_REAL:
             res = (False, False, False, "")
+            self._cls_cache_full[fn] = res
+            return res
+        exp_match = _match_explicit_cov_target(real, self._explicit_cov_targets)
+        if exp_match is not None:
+            exp_rel, exp_in_cov = exp_match
+            exp_is_test = not exp_in_cov
+            in_proj_exp = (self.track_dyn_reach or self.track_project_hit) and not exp_is_test
+            res = (self.enable_cov and exp_in_cov, False, in_proj_exp, exp_rel)
             self._cls_cache_full[fn] = res
             return res
         remapped = False
@@ -1554,12 +1657,85 @@ class _ScopedCoverageController:
         _SETTRACE_HUB.register(_global_trace)
         return True
 
+    def _install_py_cov_ctracer(self) -> bool:
+        try:
+            import coverage as _cov_mod
+
+            cov_obj = _cov_mod.Coverage(
+                data_file=None,
+                branch=self.cov_branch,
+                config_file=False,
+                auto_data=False,
+            )
+            cov_obj.start()
+            self._py_cov = cov_obj
+            return True
+        except Exception:
+            self._py_cov = None
+            return False
+
+    def _harvest_py_cov(self) -> None:
+        cov_obj = self._py_cov
+        if cov_obj is None:
+            return
+        self._py_cov = None
+        try:
+            cov_obj.stop()
+            data = cov_obj.get_data()
+            for mf in data.measured_files():
+                in_dir_cov, in_pkg_cov, _, rel = self._classify_full(mf)
+                if not (in_dir_cov or in_pkg_cov) or not rel:
+                    continue
+                if self.cov_branch:
+                    raw_arcs = data.arcs(mf) or ()
+                    if raw_arcs:
+                        ls = self.cov_hits.setdefault(rel, set())
+                        bs = self.branch_arcs.setdefault(rel, set())
+                        for a, b in raw_arcs:
+                            if a > 0:
+                                ls.add(int(a))
+                            if b > 0:
+                                ls.add(int(b))
+                            if a > 0 and a != b:
+                                bs.add((int(a), int(b)))
+                else:
+                    raw_lns = data.lines(mf) or ()
+                    if raw_lns:
+                        self.cov_hits.setdefault(rel, set()).update(int(x) for x in raw_lns if x > 0)
+        except Exception:
+            pass
+
     def install(self) -> bool:
         if not self.enable_cov and not self.track_dyn_reach and not self.track_project_hit and not self.replay_record:
             return False
         force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE") == "1"
         mon = None if force_settrace else getattr(sys, "monitoring", None)
         if mon is None:
+            if self.enable_cov and not self.replay_record and not self.track_dyn_reach and not force_settrace:
+                if self._install_py_cov_ctracer():
+                    if self.track_project_hit and self.item_hit_project is not None:
+                        item_hit_project = self.item_hit_project
+                        classify = self._classify
+                        prev_prof = sys.getprofile()
+
+                        def _prof_cov(frame: Any, event: str, arg: Any) -> Any:
+                            if event == "call":
+                                slot_box = _ACTIVE_SLOT_HIT_CV.get()
+                                if slot_box is not None:
+                                    if not slot_box[0] and classify(frame.f_code.co_filename)[1]:
+                                        slot_box[0] = True
+                                elif not item_hit_project[0]:
+                                    if classify(frame.f_code.co_filename)[1]:
+                                        item_hit_project[0] = True
+                            if prev_prof is not None:
+                                return prev_prof(frame, event, arg)
+                            return None
+
+                        if prev_prof is None or callable(prev_prof):
+                            self._prev_profile = prev_prof
+                            self._profile_active = True
+                            sys.setprofile(_prof_cov)
+                    return True
             if self.enable_cov or self.track_dyn_reach or self.replay_record:
                 return self._install_settrace()
             if self.track_project_hit and self.item_hit_project is not None:
@@ -1788,6 +1964,7 @@ class _ScopedCoverageController:
         return True
 
     def uninstall(self) -> None:
+        self._harvest_py_cov()
         if self._settrace_cb is not None:
             _SETTRACE_HUB.unregister(self._settrace_cb)
             self._settrace_cb = None
@@ -2647,41 +2824,75 @@ def _finalize_probes(raw_probes: list[dict[str, Any]], max_hits: int) -> list[di
 
 
 _SUBPROC_SITECUSTOMIZE_PY = r'''
-import atexit, importlib, marshal, os, sys, time, zlib
+import atexit, importlib, json as _json_boot, marshal, os, signal as _sig_boot, sys, time, zlib
 
-_boot_dir = os.environ.get("RYJIN_COV_BOOT_DIR", "")
+_EMBEDDED_CFG = __RYJIN_EMBEDDED_CFG__
+_boot_dir = os.environ.get("RYJIN_COV_BOOT_DIR", "") or _EMBEDDED_CFG.get("boot_dir", "")
 if _boot_dir and _boot_dir in sys.path:
     sys.path.remove(_boot_dir)
 
-# Chain any downstream sitecustomize module cleanly.
-_self_mod = sys.modules.pop("sitecustomize", None)
-_self_file = os.path.realpath(__file__)
-try:
-    _other = importlib.import_module("sitecustomize")
-    if getattr(_other, "__file__", None) and os.path.realpath(_other.__file__) == _self_file:
-        sys.modules["sitecustomize"] = _self_mod
-except Exception:
-    if _self_mod is not None:
-        sys.modules["sitecustomize"] = _self_mod
-
-_spool_dir = os.environ.get("RYJIN_COV_SPOOL_DIR", "")
-_src_root = os.environ.get("RYJIN_COV_SRC_ROOT", "")
-_subproc_cov = os.environ.get("RYJIN_SUBPROC_COV", "0") == "1"
-_subproc_branch = os.environ.get("RYJIN_SUBPROC_COV_BRANCH", "0") == "1"
-_cov_paths_raw = os.environ.get("RYJIN_COV_PATHS_JSON", "")
-_ml_cache_dir = os.environ.get("RYJIN_COV_ML_CACHE_DIR", "")
-_cov_rel_prefixes_raw = os.environ.get("RYJIN_COV_REL_PREFIXES_JSON", "")
+_spool_dir = os.environ.get("RYJIN_COV_SPOOL_DIR", "") or _EMBEDDED_CFG.get("spool_dir", "")
+_src_root = os.environ.get("RYJIN_COV_SRC_ROOT", "") or _EMBEDDED_CFG.get("src_root", "")
+_subproc_cov = (
+    os.environ.get("RYJIN_SUBPROC_COV", "") == "1"
+    if "RYJIN_SUBPROC_COV" in os.environ
+    else bool(_EMBEDDED_CFG.get("subproc_cov", False))
+)
+_subproc_branch = (
+    os.environ.get("RYJIN_SUBPROC_COV_BRANCH", "") == "1"
+    if "RYJIN_SUBPROC_COV_BRANCH" in os.environ
+    else bool(_EMBEDDED_CFG.get("subproc_branch", False))
+)
+_cov_paths_raw = os.environ.get("RYJIN_COV_PATHS_JSON", "") or _EMBEDDED_CFG.get("cov_paths_json", "")
+_ml_cache_dir = os.environ.get("RYJIN_COV_ML_CACHE_DIR", "") or _EMBEDDED_CFG.get("ml_cache_dir", "")
+_cov_rel_prefixes_raw = (
+    os.environ.get("RYJIN_COV_REL_PREFIXES_JSON", "") or _EMBEDDED_CFG.get("cov_rel_prefixes_json", "")
+)
+_cov_explicit_raw = (
+    os.environ.get("RYJIN_COV_EXPLICIT_TARGETS_JSON", "") or _EMBEDDED_CFG.get("cov_explicit_targets_json", "")
+)
 _force_settrace = os.environ.get("RYJIN_FORCE_SETTRACE", "0") == "1"
 _active_test = os.environ.get("RYJIN_ACTIVE_TEST_FILE", "")
-_excl_parts = {".venv", "venv", "site-packages", "_pytest", "pluggy"}
-_is_ryjin_spawn_worker = len(sys.argv) >= 2 and sys.argv[1] == "--spawn-worker"
+_excl_parts = {".venv", "venv", "site-packages", "dist-packages", "_pytest", "pluggy"}
+_argv0_base = os.path.basename(sys.argv[0]) if sys.argv else ""
+_is_ryjin_internal = (
+    (len(sys.argv) >= 2 and sys.argv[1] in ("--spawn-worker", "--cold", "--tcp", "--dap"))
+    or (_argv0_base == "_subproc_zygote.py" and "--server" in sys.argv[1:3])
+)
+_env_spool_check = os.environ.get("RYJIN_COV_SPOOL_DIR", "")
+_emb_spool_check = str(_EMBEDDED_CFG.get("spool_dir", "") or "")
+_already_installed = (
+    getattr(sys, "_ryjin_subproc_cov_pid", None) == os.getpid()
+    or (bool(_env_spool_check) and bool(_emb_spool_check) and _env_spool_check != _emb_spool_check)
+)
 
-if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
+if (
+    _spool_dir
+    and os.path.isdir(_spool_dir)
+    and _src_root
+    and not _is_ryjin_internal
+    and not _already_installed
+):
+    sys._ryjin_subproc_cov_pid = os.getpid()
+    _self_file = os.path.realpath(__file__)
     import json as _json
     import re as _re
     _root_real = os.path.realpath(_src_root)
     _root_posix = _root_real.replace("\\", "/").rstrip("/")
     _prefix = _root_real if _root_real.endswith(os.sep) else _root_real + os.sep
+    _explicit_targets = []
+    if _cov_explicit_raw:
+        try:
+            _parsed_exp = _json.loads(_cov_explicit_raw)
+            if isinstance(_parsed_exp, list):
+                for _item in _parsed_exp:
+                    if isinstance(_item, list) and len(_item) >= 3:
+                        _cp = os.path.realpath(str(_item[0])).rstrip(os.sep)
+                        _rk = str(_item[1]).replace("\\", "/").rstrip("/")
+                        if _cp and _rk:
+                            _explicit_targets.append((_cp, _rk, bool(_item[2])))
+        except Exception:
+            _explicit_targets = []
     _cov_rel_prefixes = ()
     if _cov_rel_prefixes_raw:
         try:
@@ -2733,7 +2944,7 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         except Exception:
             _cov_path_rules = []
     _fast_reject_prefixes = ()
-    if not _cov_path_rules:
+    if not _cov_path_rules and not _explicit_targets:
         _rej = []
         for _p_raw in (sys.base_prefix, sys.exec_prefix):
             if not _p_raw:
@@ -2777,6 +2988,7 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
     _tool_id = getattr(_mon, "COVERAGE_ID", 1) if _mon is not None else 1
     _mon_ok = False
     _used_settrace = False
+    _cov_obj = None
 
     def _remap_path(real):
         if not _cov_path_rules:
@@ -2794,6 +3006,28 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                     return _cand
         return ""
 
+    def _match_explicit(real):
+        if not _explicit_targets:
+            return None
+        for _cp, _rk, _is_t in _explicit_targets:
+            if real == _cp:
+                return _rk
+            _cpre = _cp if _cp.endswith(os.sep) else _cp + os.sep
+            if real.startswith(_cpre):
+                _sub = real[len(_cpre):].replace("\\", "/")
+                if not _is_t:
+                    _sp = _sub.split("/")
+                    _sf = _sp[-1]
+                    if (
+                        _sf == "conftest.py"
+                        or (_sf.startswith("test_") and _sf.endswith(".py"))
+                        or _sf.endswith("_test.py")
+                        or any(_sg in ("tests", "testing") for _sg in _sp[:-1])
+                    ):
+                        return ""
+                return f"{_rk}/{_sub}"
+        return None
+
     def _to_rel(fn):
         cached = _rel_cache.get(fn)
         if cached is not None:
@@ -2808,6 +3042,10 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         if real == _self_file:
             _rel_cache[fn] = ""
             return ""
+        _exp = _match_explicit(real)
+        if _exp is not None:
+            _rel_cache[fn] = _exp
+            return _exp
         if real.startswith(_prefix):
             rel = real[len(_prefix):].replace("\\", "/")
             parts = rel.split("/")
@@ -3117,7 +3355,19 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
             _mon_ok = True
         except Exception:
             _mon_ok = False
-    else:
+    if not _mon_ok and _subproc_cov and not _force_settrace:
+        try:
+            import coverage as _cov_mod
+            _cov_obj = _cov_mod.Coverage(
+                data_file=None,
+                branch=_subproc_branch,
+                config_file=False,
+                auto_data=False,
+            )
+            _cov_obj.start()
+        except Exception:
+            _cov_obj = None
+    if not _mon_ok and _cov_obj is None:
         def _st_trace(frame, event, _arg):
             if event != "call":
                 return None
@@ -3126,6 +3376,10 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                 return None
             _reached.add(rel)
             if not _subproc_cov:
+                return None
+            if _cov_rel_prefixes and not any(
+                rel == _p or rel.startswith(_p + "/") for _p in _cov_rel_prefixes
+            ):
                 return None
             ls = _lines.get(rel)
             if ls is None:
@@ -3157,36 +3411,139 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
         sys.settrace(_st_trace)
         _used_settrace = True
 
-    def _flush_spool():
-        if _used_settrace:
-            sys.settrace(None)
-        if not _lines and not _reached and not _branches:
+    _flushed_pid = [0]
+
+    def _collect_cov_obj():
+        if _cov_obj is None:
             return
         try:
-            payload = marshal.dumps({
-                "test_file": _active_test,
-                "lines": {k: tuple(sorted(v)) for k, v in _lines.items()},
-                "branches": {k: tuple(sorted(v)) for k, v in _branches.items()},
-                "reached": tuple(sorted(_reached)),
-            })
-            base = os.path.join(_spool_dir, f"spool_{os.getpid()}_{time.time_ns()}.marshal")
-            tmp = base + ".tmp"
-            with open(tmp, "wb") as f:
-                f.write(payload)
-            os.replace(tmp, base)
+            _cov_obj.stop()
+            _data = _cov_obj.get_data()
+            for _mf in _data.measured_files():
+                _rel = _to_rel(_mf)
+                if not _rel:
+                    continue
+                _reached.add(_rel)
+                if _cov_rel_prefixes and not any(
+                    _rel == _p or _rel.startswith(_p + "/") for _p in _cov_rel_prefixes
+                ):
+                    continue
+                if _subproc_branch:
+                    _raw_arcs = _data.arcs(_mf) or ()
+                    if _raw_arcs:
+                        _ls = _lines.setdefault(_rel, set())
+                        _bs = _branches.setdefault(_rel, set())
+                        for _a, _b in _raw_arcs:
+                            if _a > 0:
+                                _ls.add(int(_a))
+                            if _b > 0:
+                                _ls.add(int(_b))
+                            if _a > 0 and _a != _b:
+                                _bs.add((int(_a), int(_b)))
+                else:
+                    _raw_lns = _data.lines(_mf) or ()
+                    if _raw_lns:
+                        _lines.setdefault(_rel, set()).update(int(_x) for _x in _raw_lns if _x > 0)
         except Exception:
             pass
-        if _mon_ok and _mon is not None:
-            for _co in _code_refs:
-                try:
-                    _mon.set_local_events(_tool_id, _co, 0)
-                except Exception:
-                    pass
+
+    def _flush_spool():
+        _cpid = os.getpid()
+        if _flushed_pid[0] == _cpid:
+            return
+        _sig_blocked = False
+        if hasattr(_sig_boot, "pthread_sigmask"):
             try:
-                _mon.set_events(_tool_id, 0)
-                _mon.free_tool_id(_tool_id)
+                _sig_boot.pthread_sigmask(_sig_boot.SIG_BLOCK, {_sig_boot.SIGTERM})
+                _sig_blocked = True
             except Exception:
                 pass
+        try:
+            if _flushed_pid[0] == _cpid:
+                return
+            _flushed_pid[0] = _cpid
+            if _used_settrace:
+                sys.settrace(None)
+            _collect_cov_obj()
+            if not _lines and not _reached and not _branches:
+                return
+            try:
+                payload = marshal.dumps({
+                    "test_file": _active_test,
+                    "lines": {k: tuple(sorted(v)) for k, v in _lines.items()},
+                    "branches": {k: tuple(sorted(v)) for k, v in _branches.items()},
+                    "reached": tuple(sorted(_reached)),
+                })
+                base = os.path.join(_spool_dir, f"spool_{_cpid}_{time.time_ns()}.marshal")
+                tmp = base + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(payload)
+                os.replace(tmp, base)
+            except Exception:
+                pass
+            if _mon_ok and _mon is not None:
+                for _co in _code_refs:
+                    try:
+                        _mon.set_local_events(_tool_id, _co, 0)
+                    except Exception:
+                        pass
+                try:
+                    _mon.set_events(_tool_id, 0)
+                    _mon.free_tool_id(_tool_id)
+                except Exception:
+                    pass
+        finally:
+            if _sig_blocked:
+                try:
+                    _sig_boot.pthread_sigmask(_sig_boot.SIG_UNBLOCK, {_sig_boot.SIGTERM})
+                except Exception:
+                    pass
+
+    def _after_fork_child():
+        _lines.clear()
+        _branches.clear()
+        _reached.clear()
+        _flushed_pid[0] = 0
+        sys._ryjin_subproc_cov_pid = os.getpid()
+        if _cov_obj is not None:
+            try:
+                _cov_obj.erase()
+                _cov_obj.start()
+            except Exception:
+                pass
+
+    if hasattr(os, "register_at_fork"):
+        try:
+            os.register_at_fork(after_in_child=_after_fork_child)
+        except Exception:
+            pass
+
+    _orig_os_exit = os._exit
+    if not getattr(_orig_os_exit, "_ryjin_cov_wrapped", False):
+        def _wrapped_os_exit(_code):
+            try:
+                _flush_spool()
+            except Exception:
+                pass
+            _orig_os_exit(_code)
+        _wrapped_os_exit._ryjin_cov_wrapped = True
+        os._exit = _wrapped_os_exit
+
+    try:
+        if _sig_boot.getsignal(_sig_boot.SIGTERM) in (_sig_boot.SIG_DFL, None):
+            def _on_sigterm(_sn, _fr):
+                try:
+                    _flush_spool()
+                except Exception:
+                    pass
+                try:
+                    _sig_boot.signal(_sig_boot.SIGTERM, _sig_boot.SIG_DFL)
+                    os.kill(os.getpid(), _sig_boot.SIGTERM)
+                except OSError:
+                    os._exit(143)
+            _sig_boot.signal(_sig_boot.SIGTERM, _on_sigterm)
+    except Exception:
+        pass
 
     atexit.register(_flush_spool)
 '''
@@ -3202,32 +3559,152 @@ def _resolve_cov_rel_prefixes(root_real: str, cov_sources: list[str] | tuple[str
             norm = norm[2:]
         if norm in ("", "."):
             return []
+        found_list: list[str] = []
         if os.path.isabs(cs):
             cand = _strip_win_verbatim_path(cs)
             if not os.path.exists(cand):
                 return []
-            rel = _normalize_rel_posix(cand, root_real).rstrip("/")
+            found_list.append(cand)
         else:
             cand = os.path.normpath(os.path.join(root_real, *norm.split("/")))
-            found: str | None = cand if os.path.exists(cand) else None
-            if found is None:
+            if os.path.exists(cand):
+                found_list.append(cand)
+            else:
                 parts = norm.replace("/", ".").split(".")
                 for base in (os.path.join(root_real, "src"), root_real):
                     p_dir = os.path.normpath(os.path.join(base, *parts))
                     if os.path.isdir(p_dir) or os.path.isfile(p_dir):
-                        found = p_dir
-                        break
+                        found_list.append(p_dir)
                     if os.path.isfile(p_dir + ".py"):
-                        found = p_dir + ".py"
-                        break
-            if found is None:
+                        found_list.append(p_dir + ".py")
+            if not found_list:
                 return []
+        for found in found_list:
             rel = _normalize_rel_posix(found, root_real).rstrip("/")
-        if rel in ("", "."):
-            return []
-        if rel not in prefixes:
-            prefixes.append(rel)
+            if rel in ("", "."):
+                return []
+            if rel not in prefixes:
+                prefixes.append(rel)
     return prefixes
+
+
+_ACTIVE_COV_PTH_FILES: set[str] = set()
+
+
+def _cleanup_cov_pth_files() -> None:
+    for pth in list(_ACTIVE_COV_PTH_FILES):
+        try:
+            os.unlink(pth)
+        except OSError:
+            pass
+        _ACTIVE_COV_PTH_FILES.discard(pth)
+
+
+atexit.register(_cleanup_cov_pth_files)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # On Windows, os.kill(pid, 0) sends CTRL_C_EVENT instead of probing liveness.
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() != 87
+            try:
+                exit_code = wintypes.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _sweep_stale_cov_pth_files(sp_dir: str) -> None:
+    try:
+        names = os.listdir(sp_dir)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith("zzz_ryjin_cov_") and name.endswith(".pth")):
+            continue
+        parts = name[:-4].split("_")
+        if len(parts) < 5:
+            continue
+        try:
+            owner_pid = int(parts[3])
+        except ValueError:
+            continue
+        if owner_pid <= 0 or owner_pid == os.getpid():
+            continue
+        if not _is_pid_alive(owner_pid):
+            try:
+                os.unlink(os.path.join(sp_dir, name))
+            except OSError:
+                pass
+
+
+def _install_cov_pth_file(boot_py_path: str) -> str | None:
+    cands: list[str] = []
+    try:
+        sp = sysconfig.get_paths()
+        for k in ("purelib", "platlib"):
+            val = sp.get(k)
+            if isinstance(val, str) and val and os.path.isdir(val):
+                cands.append(val)
+    except Exception:
+        pass
+    for entry in sys.path:
+        if isinstance(entry, str) and entry and ("site-packages" in entry or "dist-packages" in entry):
+            if os.path.isdir(entry):
+                cands.append(entry)
+    seen: set[str] = set()
+    for sp_dir in cands:
+        key = _canonical_fs_key(sp_dir)
+        if key in seen:
+            continue
+        seen.add(key)
+        _sweep_stale_cov_pth_files(sp_dir)
+        pth_name = f"zzz_ryjin_cov_{os.getpid()}_{uuid.uuid4().hex[:8]}.pth"
+        pth_path = os.path.join(sp_dir, pth_name)
+        tmp_path = f"{pth_path}.tmp"
+        line = (
+            f"import os; _p = {boot_py_path!r}; "
+            'os.path.isfile(_p) and exec(compile(open(_p, "rb").read(), _p, "exec"), '
+            '{"__name__": "_ryjin_cov_boot", "__file__": _p})\n'
+        )
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(line)
+            os.replace(tmp_path, pth_path)
+            _ACTIVE_COV_PTH_FILES.add(pth_path)
+            return pth_path
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return None
 
 
 class _SubprocessSpoolEnv:
@@ -3241,6 +3718,7 @@ class _SubprocessSpoolEnv:
         "RYJIN_COV_PATHS_JSON",
         "RYJIN_COV_ML_CACHE_DIR",
         "RYJIN_COV_REL_PREFIXES_JSON",
+        "RYJIN_COV_EXPLICIT_TARGETS_JSON",
         "RYJIN_ACTIVE_TEST_FILE",
     )
 
@@ -3258,10 +3736,12 @@ class _SubprocessSpoolEnv:
         self.cov_branch = bool(enable_cov and cov_branch)
         self.cov_paths = [list(g) for g in (cov_paths or ())]
         self.cov_sources = [str(s) for s in (cov_sources or ())]
+        self.explicit_targets = _compile_explicit_cov_fs_targets(self.root_real, self.cov_sources)
         self.active = active
         self.spool_root: str | None = None
         self.spools_dir: str | None = None
         self.ml_cache_dir: str | None = None
+        self._pth_path: str | None = None
         self._orig_env: dict[str, str | None] = {}
 
     def __enter__(self) -> _SubprocessSpoolEnv:
@@ -3276,25 +3756,75 @@ class _SubprocessSpoolEnv:
         os.makedirs(self.spools_dir, exist_ok=True)
         os.makedirs(self.ml_cache_dir, exist_ok=True)
         os.makedirs(boot_dir, exist_ok=True)
+        cov_paths_json = json.dumps(self.cov_paths) if self.cov_paths else ""
+        rel_prefixes = _resolve_cov_rel_prefixes(self.root_real, self.cov_sources)
+        rel_prefixes_json = json.dumps(rel_prefixes) if rel_prefixes else ""
+        explicit_json = (
+            json.dumps([[cp, rk, it] for cp, rk, it in self.explicit_targets])
+            if self.explicit_targets
+            else ""
+        )
+        embedded_cfg = {
+            "boot_dir": boot_dir,
+            "spool_dir": self.spools_dir,
+            "src_root": self.root_real,
+            "subproc_cov": bool(self.enable_cov),
+            "subproc_branch": bool(self.cov_branch),
+            "cov_paths_json": cov_paths_json,
+            "ml_cache_dir": self.ml_cache_dir,
+            "cov_rel_prefixes_json": rel_prefixes_json,
+            "cov_explicit_targets_json": explicit_json,
+        }
+        boot_py_path = os.path.join(boot_dir, "ryjin_cov_boot.py")
+        boot_src = _SUBPROC_SITECUSTOMIZE_PY.replace(
+            "__RYJIN_EMBEDDED_CFG__",
+            repr(embedded_cfg),
+            1,
+        )
+        with open(boot_py_path, "w", encoding="utf-8") as f:
+            f.write(boot_src)
+        shim_src = (
+            "import importlib, os, sys\n"
+            f"_bd = {boot_dir!r}\n"
+            f"_bp = {boot_py_path!r}\n"
+            "if _bd in sys.path:\n"
+            "    sys.path.remove(_bd)\n"
+            "if os.path.isfile(_bp):\n"
+            '    exec(compile(open(_bp, "rb").read(), _bp, "exec"), {"__name__": "_ryjin_cov_boot", "__file__": _bp})\n'
+            '_self_mod = sys.modules.pop("sitecustomize", None)\n'
+            "_self_file = os.path.realpath(__file__)\n"
+            "try:\n"
+            '    _other = importlib.import_module("sitecustomize")\n'
+            '    if getattr(_other, "__file__", None) and os.path.realpath(_other.__file__) == _self_file:\n'
+            '        sys.modules["sitecustomize"] = _self_mod\n'
+            "except Exception:\n"
+            "    if _self_mod is not None:\n"
+            '        sys.modules["sitecustomize"] = _self_mod\n'
+        )
         with open(os.path.join(boot_dir, "sitecustomize.py"), "w", encoding="utf-8") as f:
-            f.write(_SUBPROC_SITECUSTOMIZE_PY)
-        prev_pp = os.environ.get("PYTHONPATH", "")
-        os.environ["PYTHONPATH"] = f"{boot_dir}{os.pathsep}{prev_pp}" if prev_pp else boot_dir
+            f.write(shim_src)
+        self._pth_path = _install_cov_pth_file(boot_py_path) if self.enable_cov else None
+        if self._pth_path is None:
+            prev_pp = os.environ.get("PYTHONPATH", "")
+            os.environ["PYTHONPATH"] = f"{boot_dir}{os.pathsep}{prev_pp}" if prev_pp else boot_dir
         os.environ["RYJIN_COV_SPOOL_DIR"] = self.spools_dir
         os.environ["RYJIN_COV_BOOT_DIR"] = boot_dir
         os.environ["RYJIN_COV_SRC_ROOT"] = self.root_real
         os.environ["RYJIN_SUBPROC_COV"] = "1" if self.enable_cov else "0"
         os.environ["RYJIN_SUBPROC_COV_BRANCH"] = "1" if self.cov_branch else "0"
         os.environ["RYJIN_COV_ML_CACHE_DIR"] = self.ml_cache_dir
-        if self.cov_paths:
-            os.environ["RYJIN_COV_PATHS_JSON"] = json.dumps(self.cov_paths)
+        if cov_paths_json:
+            os.environ["RYJIN_COV_PATHS_JSON"] = cov_paths_json
         else:
             os.environ.pop("RYJIN_COV_PATHS_JSON", None)
-        rel_prefixes = _resolve_cov_rel_prefixes(self.root_real, self.cov_sources)
-        if rel_prefixes:
-            os.environ["RYJIN_COV_REL_PREFIXES_JSON"] = json.dumps(rel_prefixes)
+        if rel_prefixes_json:
+            os.environ["RYJIN_COV_REL_PREFIXES_JSON"] = rel_prefixes_json
         else:
             os.environ.pop("RYJIN_COV_REL_PREFIXES_JSON", None)
+        if explicit_json:
+            os.environ["RYJIN_COV_EXPLICIT_TARGETS_JSON"] = explicit_json
+        else:
+            os.environ.pop("RYJIN_COV_EXPLICIT_TARGETS_JSON", None)
         return self
 
     def merge_into(
@@ -3321,13 +3851,19 @@ class _SubprocessSpoolEnv:
             if self.enable_cov and isinstance(raw_lines, dict):
                 for raw_path, lns in raw_lines.items():
                     rel = _normalize_rel_posix(str(raw_path), self.root_real)
-                    if rel and not _is_excluded_rel_parts(rel):
+                    if rel and (
+                        _is_rel_in_explicit_cov_targets(rel, self.explicit_targets)
+                        or not _is_excluded_rel_parts(rel)
+                    ):
                         cov_out.setdefault(rel, set()).update(int(x) for x in lns)
             raw_branches = data.get("branches") or {}
             if self.cov_branch and branch_arcs_out is not None and isinstance(raw_branches, dict):
                 for raw_path, arcs in raw_branches.items():
                     rel = _normalize_rel_posix(str(raw_path), self.root_real)
-                    if rel and not _is_excluded_rel_parts(rel):
+                    if rel and (
+                        _is_rel_in_explicit_cov_targets(rel, self.explicit_targets)
+                        or not _is_excluded_rel_parts(rel)
+                    ):
                         bset = branch_arcs_out.setdefault(rel, set())
                         for arc in arcs:
                             if isinstance(arc, (list, tuple)) and len(arc) == 2:
@@ -3342,6 +3878,13 @@ class _SubprocessSpoolEnv:
     def __exit__(self, *_: Any) -> None:
         if not self.active:
             return
+        if self._pth_path is not None:
+            try:
+                os.unlink(self._pth_path)
+            except OSError:
+                pass
+            _ACTIVE_COV_PTH_FILES.discard(self._pth_path)
+            self._pth_path = None
         for k, v in self._orig_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -3353,14 +3896,22 @@ class _SubprocessSpoolEnv:
                 shutil.rmtree(self.spool_root, ignore_errors=True)
 
 
-def _normalize_cov_hits(raw_cov: dict[str, set[int]], root_real: str) -> dict[str, list[int]]:
+def _normalize_cov_hits(
+    raw_cov: dict[str, set[int]],
+    root_real: str,
+    cov_sources: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, list[int]]:
+    explicit_targets = _compile_explicit_cov_fs_targets(root_real, cov_sources)
     merged: dict[str, set[int]] = {}
     for raw_fn, lines in raw_cov.items():
         if not lines:
             continue
         rel = _normalize_rel_posix(raw_fn, root_real)
-        if not rel or os.path.isabs(rel) or _is_excluded_rel_parts(rel):
+        if not rel:
             continue
+        if not _is_rel_in_explicit_cov_targets(rel, explicit_targets):
+            if os.path.isabs(rel) or _is_excluded_rel_parts(rel):
+                continue
         merged.setdefault(rel, set()).update(lines)
     return {k: sorted(v) for k, v in sorted(merged.items())}
 
@@ -3368,14 +3919,19 @@ def _normalize_cov_hits(raw_cov: dict[str, set[int]], root_real: str) -> dict[st
 def _normalize_branch_arcs(
     raw_arcs: dict[str, set[tuple[int, int]]],
     root_real: str,
+    cov_sources: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, list[list[int]]]:
+    explicit_targets = _compile_explicit_cov_fs_targets(root_real, cov_sources)
     merged: dict[str, set[tuple[int, int]]] = {}
     for raw_fn, arcs in raw_arcs.items():
         if not arcs:
             continue
         rel = _normalize_rel_posix(raw_fn, root_real)
-        if not rel or os.path.isabs(rel) or _is_excluded_rel_parts(rel):
+        if not rel:
             continue
+        if not _is_rel_in_explicit_cov_targets(rel, explicit_targets):
+            if os.path.isabs(rel) or _is_excluded_rel_parts(rel):
+                continue
         merged.setdefault(rel, set()).update(arcs)
     return {
         k: [[a, b] for (a, b) in sorted(v)]
@@ -4565,12 +5121,7 @@ def _sweep_dead_ryjin_tempdirs(min_age_sec: float = 5.0) -> int:
                     st = entry.stat(follow_symlinks=False)
                     if min_age_sec > 0.0 and (now - st.st_mtime) < min_age_sec:
                         continue
-                    try:
-                        os.kill(pid, 0)
-                        continue
-                    except ProcessLookupError:
-                        pass
-                    except (PermissionError, OverflowError, ValueError, OSError):
+                    if _is_pid_alive(pid):
                         continue
                     shutil.rmtree(entry.path, ignore_errors=True)
                     removed += 1
@@ -4951,6 +5502,7 @@ def _terminate_and_cleanup_host(signum: int, reason: str, exit_code: int | None 
                 mgr.close()
         except Exception:
             pass
+    _cleanup_cov_pth_files()
     for tdir in list(_HOST_CTX.active_tmp_dirs):
         try:
             if os.path.isdir(tdir):
@@ -5796,6 +6348,8 @@ class _RyjinBuiltinFlagsPlugin:
         split_loaded: bool = False,
         randomly_loaded: bool = False,
         timeout_loaded: bool = False,
+        numprocesses_default: int | None = None,
+        inline_snapshot_default: str | None = None,
     ) -> None:
         self.ryjin_benchmark_disable = benchmark_disable
         self.ryjin_benchmark_skip = benchmark_skip
@@ -5806,6 +6360,8 @@ class _RyjinBuiltinFlagsPlugin:
         self.ryjin_split_loaded = split_loaded
         self.ryjin_randomly_loaded = randomly_loaded
         self.ryjin_timeout_loaded = timeout_loaded
+        self.ryjin_numprocesses_default = numprocesses_default
+        self.ryjin_inline_snapshot_default = inline_snapshot_default
 
     def pytest_addoption(self, parser: Any) -> None:
         grp = parser.getgroup("ryjin_consolidated_plugins")
@@ -5819,7 +6375,7 @@ class _RyjinBuiltinFlagsPlugin:
             (("--no-cov-on-fail",), {"action": "store_true", "default": False, "dest": "ryjin_no_cov_on_fail"}),
             (("--cov-append",), {"action": "store_true", "default": False, "dest": "ryjin_cov_append"}),
             (("--cov-context",), {"action": "store", "default": None, "dest": "ryjin_cov_context"}),
-            (("-n", "--numprocesses"), {"action": "store", "default": None, "dest": "ryjin_numprocesses"}),
+            (("-n", "--numprocesses"), {"action": "store", "default": self.ryjin_numprocesses_default, "dest": "numprocesses"}),
             (("--dist",), {"action": "store", "default": None, "dest": "ryjin_dist"}),
             (("--maxprocesses",), {"action": "store", "default": None, "dest": "ryjin_maxprocesses"}),
             (("--junitxml",), {"action": "store", "default": None, "dest": "ryjin_junitxml"}),
@@ -5862,7 +6418,7 @@ class _RyjinBuiltinFlagsPlugin:
             ])
         if not self.ryjin_inline_snapshot_loaded:
             specs.append(
-                (("--inline-snapshot",), {"action": "store", "default": None, "dest": "ryjin_inline_snapshot"})
+                (("--inline-snapshot",), {"action": "store", "default": self.ryjin_inline_snapshot_default, "dest": "inline_snapshot"})
             )
         for names, kw in specs:
             clean_kw = {k.strip(): v for k, v in kw.items()}
@@ -5905,6 +6461,13 @@ class _RyjinBuiltinFlagsPlugin:
                 pass
 
     def pytest_configure(self, config: Any) -> None:
+        if getattr(config.option, "numprocesses", None) is None and self.ryjin_numprocesses_default is not None:
+            config.option.numprocesses = self.ryjin_numprocesses_default
+        config.option.ryjin_numprocesses = getattr(config.option, "numprocesses", None)
+        if not self.ryjin_inline_snapshot_loaded:
+            if getattr(config.option, "inline_snapshot", None) is None and self.ryjin_inline_snapshot_default is not None:
+                config.option.inline_snapshot = self.ryjin_inline_snapshot_default
+            config.option.ryjin_inline_snapshot = getattr(config.option, "inline_snapshot", None)
         existing = {
             line.split(":", 1)[0].split("(", 1)[0].strip()
             for line in (config.getini("markers") or [])
@@ -6080,9 +6643,12 @@ def _apply_worker_xdist_identity(
         if requested_workers > 1:
             os.environ["PYTEST_XDIST_WORKER"] = wid_label
             os.environ["PYTEST_XDIST_WORKER_COUNT"] = str(requested_workers)
+            if run_uid:
+                os.environ["PYTEST_XDIST_TESTRUNUID"] = str(run_uid)
         else:
             os.environ.pop("PYTEST_XDIST_WORKER", None)
             os.environ.pop("PYTEST_XDIST_WORKER_COUNT", None)
+            os.environ.pop("PYTEST_XDIST_TESTRUNUID", None)
 
 
 BUILTIN_SAFE_PLUGINS = {
@@ -6945,7 +7511,104 @@ def _resolve_effective_import_mode(
     return eff
 
 
-def _configure_sys_path(root: Path, import_mode: str | None = None) -> None:
+def _read_configured_pythonpath(
+    root: Path,
+    override_ini: list[str] | None = None,
+    config_file: str | None = None,
+) -> list[str]:
+    entries: list[str] = []
+    for ov in override_ini or ():
+        if "=" in ov:
+            k, v = ov.split("=", 1)
+            if k.strip() == "pythonpath":
+                entries.extend(v.split())
+    if entries:
+        return entries
+
+    def _read_ini_pp(path: Path) -> list[str]:
+        import configparser
+
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(path, encoding="utf-8")
+        except Exception:
+            return []
+        for sec in ("pytest", "tool:pytest"):
+            if cp.has_option(sec, "pythonpath"):
+                raw = cp.get(sec, "pythonpath", fallback="")
+                return [tok for tok in raw.split() if tok]
+        return []
+
+    def _read_toml_pp(path: Path) -> list[str]:
+        try:
+            import tomllib
+
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        pytest_tbl = (data.get("tool") or {}).get("pytest") or {}
+        ini_tbl = pytest_tbl.get("ini_options") if isinstance(pytest_tbl.get("ini_options"), dict) else {}
+        val = ini_tbl.get("pythonpath") if "pythonpath" in ini_tbl else pytest_tbl.get("pythonpath")
+        if isinstance(val, list):
+            return [str(x).strip() for x in val if isinstance(x, str) and x.strip()]
+        if isinstance(val, str):
+            return [tok for tok in val.split() if tok]
+        return []
+
+    if config_file:
+        cf = Path(config_file)
+        if not cf.is_absolute():
+            cf = root / cf
+        if cf.is_file():
+            return _read_toml_pp(cf) if cf.suffix == ".toml" else _read_ini_pp(cf)
+    for name in ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
+        cand = root / name
+        if not cand.is_file():
+            continue
+        found = _read_toml_pp(cand) if name == "pyproject.toml" else _read_ini_pp(cand)
+        if found:
+            return found
+    return []
+
+
+def _spec_resolves_outside_dir(spec: Any, excluded_real: str) -> bool:
+    if spec is None:
+        return False
+    # Ignore PEP 420 namespace/data-only directories (e.g. `site-packages/pkg/resources/`).
+    if getattr(spec, "loader", None) is None and getattr(spec, "origin", None) is None:
+        return False
+    ex_cmp = os.path.normcase(excluded_real).rstrip(os.sep)
+    ex_pre = ex_cmp + os.sep
+
+    def _is_outside(p_val: Any) -> bool:
+        if not isinstance(p_val, (str, os.PathLike)):
+            return False
+        try:
+            raw = os.fspath(p_val)
+        except TypeError:
+            return False
+        if not isinstance(raw, str) or not raw or raw in ("built-in", "frozen"):
+            return False
+        rp = os.path.normcase(os.path.realpath(raw))
+        return not (rp == ex_cmp or rp.startswith(ex_pre))
+
+    if _is_outside(getattr(spec, "origin", None)):
+        return True
+    locs = getattr(spec, "submodule_search_locations", None)
+    if locs:
+        for loc in locs:
+            if _is_outside(loc):
+                return True
+    return False
+
+
+def _configure_sys_path(
+    root: Path,
+    import_mode: str | None = None,
+    no_src_path: bool = False,
+    override_ini: list[str] | None = None,
+    config_file: str | None = None,
+) -> None:
     os.chdir(root)
     # Place non-package `tests/` helper directory on sys.path (e.g. Click's `from test_options import ...`)
     # unless importlib/append mode specifies isolated or trailing import precedence.
@@ -6957,20 +7620,81 @@ def _configure_sys_path(root: Path, import_mode: str | None = None) -> None:
         if import_mode not in ("importlib", "append"):
             sys.path.insert(0, t_str)
 
+    configured_pp = _read_configured_pythonpath(root, override_ini=override_ini, config_file=config_file)
+    for pp_entry in reversed(configured_pp):
+        pp_path = Path(pp_entry)
+        if not pp_path.is_absolute():
+            pp_path = root / pp_path
+        pp_str = str(pp_path)
+        if pp_str in sys.path:
+            sys.path.remove(pp_str)
+        sys.path.insert(0, pp_str)
+
     r_str = str(root)
     if r_str in sys.path:
         sys.path.remove(r_str)
     sys.path.insert(0, r_str)
 
     src_dir = root / "src"
+    root_real = os.path.realpath(str(root))
+    src_real = os.path.realpath(str(src_dir)) if src_dir.is_dir() else ""
+    explicit_src = bool(src_real) and any(
+        os.path.realpath(str(Path(p) if Path(p).is_absolute() else (root / p))) == src_real
+        for p in configured_pp
+    )
+    skip_src_dir = False
+    src_pkg_names: list[str] = []
+    if src_dir.is_dir():
+        for child in src_dir.iterdir():
+            if child.name.startswith(".") or child.name in ("tests", "testing", "test", "docs", "doc", "examples", "benchmarks"):
+                continue
+            pname = (
+                child.stem
+                if (child.is_file() and child.suffix == ".py")
+                else (child.name if child.is_dir() and (child / "__init__.py").is_file() else None)
+            )
+            if pname:
+                src_pkg_names.append(pname)
+        if not explicit_src:
+            if no_src_path or _is_env_truthy("RYJIN_NO_SRC_PATH"):
+                skip_src_dir = True
+            elif src_pkg_names:
+                import importlib.machinery as _mach
+
+                ext_search = [
+                    p
+                    for p in sys.path
+                    if p and os.path.realpath(p) not in (root_real, src_real)
+                ]
+                for pname in src_pkg_names:
+                    try:
+                        ext_spec = _mach.PathFinder.find_spec(pname, ext_search)
+                    except Exception:
+                        ext_spec = None
+                    if _spec_resolves_outside_dir(ext_spec, src_real):
+                        skip_src_dir = True
+                        break
+
     pkg_bases = [root]
     if src_dir.is_dir():
         s_str = str(src_dir)
-        if s_str in sys.path:
+        while s_str in sys.path:
             sys.path.remove(s_str)
-        sys.path.insert(0, s_str)
-        pkg_bases.insert(0, src_dir)
-    # Evict any shadowing 3rd-party wheel with the same package name from `.venv/site-packages`
+        if not skip_src_dir:
+            sys.path.insert(0, s_str)
+            pkg_bases.insert(0, src_dir)
+        else:
+            src_cmp = os.path.normcase(src_real).rstrip(os.sep)
+            src_pre = src_cmp + os.sep
+            for pname in src_pkg_names:
+                loaded_mod = sys.modules.get(pname)
+                loaded_file = getattr(loaded_mod, "__file__", "") or ""
+                if loaded_file:
+                    lf_cmp = os.path.normcase(os.path.realpath(loaded_file))
+                    if lf_cmp == src_cmp or lf_cmp.startswith(src_pre):
+                        for k in [m for m in sys.modules if m == pname or m.startswith(f"{pname}.")]:
+                            sys.modules.pop(k, None)
+    # Evict any shadowing 3rd-party wheel with the same package name unless wheel precedence won.
     root_prefix = str(root)
     for base_d in pkg_bases:
         for child in base_d.iterdir():
@@ -6979,6 +7703,8 @@ def _configure_sys_path(root: Path, import_mode: str | None = None) -> None:
             pkg_name = child.stem if (base_d != root and child.is_file() and child.suffix == ".py") else (
                 child.name if child.is_dir() and (child / "__init__.py").is_file() else None
             )
+            if skip_src_dir and base_d == root and pkg_name in src_pkg_names:
+                continue
             if pkg_name and pkg_name in sys.modules:
                 loaded_file = getattr(sys.modules[pkg_name], "__file__", "") or ""
                 if loaded_file and not loaded_file.startswith(root_prefix):
@@ -10252,6 +10978,7 @@ def _build_session_and_plan(
     hermetic_async_files: list[str] | None = None,
     cov_context: str | None = None,
     run_custom_runtestloop: bool = True,
+    no_src_path: bool = False,
 ) -> dict[str, Any]:
     """Collect once in a fresh Session and build the fixture-scope execution plan."""
     t_col0 = time.perf_counter()
@@ -10259,7 +10986,13 @@ def _build_session_and_plan(
     eff_import_mode = _resolve_effective_import_mode(
         root, import_mode, override_ini=override_ini, config_file=config_file
     )
-    _configure_sys_path(root, import_mode=eff_import_mode)
+    _configure_sys_path(
+        root,
+        import_mode=eff_import_mode,
+        no_src_path=no_src_path,
+        override_ini=override_ini,
+        config_file=config_file,
+    )
     mutating_inline_snapshot = _is_mutating_inline_snapshot_mode(inline_snapshot_mode)
 
     # Guard gc.freeze() inside PEP 734 sub-interpreters on Python 3.14t.
@@ -10547,6 +11280,8 @@ def _build_session_and_plan(
                         split_loaded=bool(plugin_meta["split_loaded"]),
                         randomly_loaded=bool(plugin_meta["randomly_loaded"]),
                         timeout_loaded=bool(plugin_meta.get("timeout_loaded", False)),
+                        numprocesses_default=(int(n_workers) if int(n_workers) > 1 else None),
+                        inline_snapshot_default=(inline_snapshot_mode if inline_snapshot_mode else None),
                     ),
                     _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid, worker_count=n_workers),
                 ],
@@ -11614,10 +12349,19 @@ def _build_session_and_plan(
             item_has_autouse_non_sess,
         ))
 
-    locked_rel_set: set[str] = {
+    raw_locked_rel_set: set[str] = {
         _normalize_rel_posix(p, root_real)
         for p in (stateful_order_locked_files or ())
     }
+    shard_n_early = shard[1] if shard is not None else 1
+    unlock_for_worksteal = (
+        eff_dist in ("worksteal", "load")
+        and randomly_seed is None
+        and shard_n_early == 1
+        and not mutating_inline_snapshot
+        and not (syrupy_loaded and snapshot_update)
+    )
+    locked_rel_set: set[str] = set() if unlock_for_worksteal else raw_locked_rel_set
     pinned_stateful_cls_keys = pinned_cls_keys_all & stateful_cls_keys_all
     for (
         idx,
@@ -13542,6 +14286,7 @@ def _execute_shard_in_current_subinterp(
                     restore_xdist_s = False
                     if set_xdist_env and uses_pytester_s:
                         os.environ.pop("PYTEST_XDIST_WORKER", None)
+                        os.environ.pop("PYTEST_XDIST_TESTRUNUID", None)
                         restore_xdist_s = requested_workers > 1
                     try:
                         nxt_idx = indices[pos_i + 1] if pos_i + 1 < n_indices else None
@@ -13612,6 +14357,8 @@ def _execute_shard_in_current_subinterp(
                     finally:
                         if restore_xdist_s:
                             os.environ["PYTEST_XDIST_WORKER"] = worker_id_label
+                            if testrun_uid:
+                                os.environ["PYTEST_XDIST_TESTRUNUID"] = str(testrun_uid)
             finally:
                 active_tracker.clear()
                 dt_ms = (time.perf_counter() - t_it0) * 1000.0
@@ -13691,11 +14438,27 @@ def _execute_shard_in_current_subinterp(
         first_idx = npayload[0]
         return sess if _can_direct(first_idx) else all_items[first_idx]
 
+    _next_u_file = f"{active_status_path}.next_u" if active_status_path else None
+
+    def _set_sub_prefetched_u(val: int | None) -> None:
+        if not _next_u_file:
+            return
+        try:
+            if val is None or val < 0 or val >= n_units:
+                if os.path.exists(_next_u_file):
+                    os.unlink(_next_u_file)
+            else:
+                with open(_next_u_file, "w", encoding="ascii") as _nuf:
+                    _nuf.write(str(val))
+        except OSError:
+            pass
+
     try:
         try:
             pending_u_idx: int | None = None
             if wid == 0 and pinned_w0 and not _check_abort():
                 pending_u_idx = work_q.get()
+                _set_sub_prefetched_u(pending_u_idx)
                 _run_file_unit(pinned_w0, _next_after_unit(pending_u_idx))
                 if prog_batcher is not None:
                     prog_batcher.flush(force=True)
@@ -13706,9 +14469,11 @@ def _execute_shard_in_current_subinterp(
                 curr_u_idx = work_q.get()
             else:
                 curr_u_idx = pending_u_idx
+            _set_sub_prefetched_u(None)
 
             while curr_u_idx >= 0 and not _check_abort():
                 next_u_idx = work_q.get()
+                _set_sub_prefetched_u(next_u_idx)
                 if curr_u_idx < n_units:
                     ukind, upayload = units[curr_u_idx]
                     if ukind == "sym":
@@ -13777,6 +14542,7 @@ def _execute_shard_in_current_subinterp(
                 if _check_abort():
                     break
                 curr_u_idx = next_u_idx
+                _set_sub_prefetched_u(None)
         finally:
             _flush_active_replay(sys.exc_info())
 
@@ -13792,6 +14558,7 @@ def _execute_shard_in_current_subinterp(
         _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
     finally:
         _flush_active_replay(sys.exc_info())
+        _set_sub_prefetched_u(None)
         active_tracker.clear()
         active_tracker.close()
         if tc_stream is not None:
@@ -13964,6 +14731,7 @@ else:
             async_io_concurrency=int(_ryjin_async_io_concurrency),
             hermetic_async_files=list(_ryjin_hermetic_async_files),
             cov_context=_ryjin_cov_context,
+            no_src_path=bool(globals().get("_ryjin_no_src_path", False)),
         )
         _has_tm = ("time_machine" in sys.modules or "_time_machine" in sys.modules)
         _has_django = ("pytest_django" in sys.modules)
@@ -14291,6 +15059,7 @@ class SubInterpreterPlanPool:
         async_io_concurrency: int = 1,
         hermetic_async_files: list[str] | None = None,
         cov_context: str | None = None,
+        no_src_path: bool = False,
     ) -> tuple[SubInterpreterPlanPool | None, dict[str, Any] | None, str | None]:
         """Creates and boots `PEP 734` sub-interpreters with serialized `i0` initialization.
         Returns `(pool, collection_error_response, fallback_reason)`."""
@@ -14301,7 +15070,13 @@ class SubInterpreterPlanPool:
         eff_import_mode = _resolve_effective_import_mode(
             root, import_mode, override_ini=override_ini, config_file=config_file
         )
-        _configure_sys_path(root, import_mode=eff_import_mode)
+        _configure_sys_path(
+            root,
+            import_mode=eff_import_mode,
+            no_src_path=no_src_path,
+            override_ini=override_ini,
+            config_file=config_file,
+        )
         so_incompat = _check_referenced_single_phase_cext(root, targets)
         if so_incompat is not None:
             return None, None, so_incompat
@@ -14364,6 +15139,7 @@ class SubInterpreterPlanPool:
             "_ryjin_bench_only": benchmark_only,
             "_ryjin_disable_direct_call": disable_direct_call,
             "_ryjin_inline_snapshot_mode": inline_snapshot_mode,
+            "_ryjin_no_src_path": bool(no_src_path),
             "_ryjin_has_empty_snapshot_call": has_empty_snapshot_call,
             "_ryjin_uses_inline_snapshot": uses_inline_snapshot,
             "_ryjin_snapshot_update": snapshot_update,
@@ -14610,9 +15386,9 @@ class SubInterpreterPlanPool:
                     summary_lines_0 = list(smeta0.get("summary") or ())
             if finalize_and_close and not process_exiting:
                 self.close()
-            cov_file_lines_0 = _normalize_cov_hits(self.import_cov, self.root_real) if enable_cov else {}
+            cov_file_lines_0 = _normalize_cov_hits(self.import_cov, self.root_real, cov_sources_tup) if enable_cov else {}
             branch_arcs_0 = (
-                _normalize_branch_arcs(self.import_branches, self.root_real)
+                _normalize_branch_arcs(self.import_branches, self.root_real, cov_sources_tup)
                 if (enable_cov and cov_branch)
                 else {}
             )
@@ -15017,9 +15793,9 @@ class SubInterpreterPlanPool:
         if finalize_and_close and not process_exiting:
             self.close()
 
-        cov_file_lines = _normalize_cov_hits(merged_cov, self.root_real) if enable_cov else {}
+        cov_file_lines = _normalize_cov_hits(merged_cov, self.root_real, cov_sources_tup) if enable_cov else {}
         branch_arcs_out = (
-            _normalize_branch_arcs(merged_branches, self.root_real)
+            _normalize_branch_arcs(merged_branches, self.root_real, cov_sources_tup)
             if (enable_cov and cov_branch)
             else {}
         )
@@ -15551,6 +16327,7 @@ def _execute_plan_spawned(
         "async_io_concurrency": int(opts.get("async_io_concurrency", 1)),
         "hermetic_async_files": list(opts.get("hermetic_async_files") or ()),
         "cov_context": opts.get("cov_context"),
+        "no_src_path": bool(opts.get("no_src_path", False)),
         "prewarm_cexts": list(opts.get("prewarm_cexts") or ()),
         "extra_cli_args": list(opts.get("extra_cli_args") or ()),
         "cov_sources": list(opts.get("cov_sources") or ()),
@@ -15735,6 +16512,8 @@ def _execute_plan_spawned(
             if timed_out_resp is None:
                 session_exit_code: int | None = None
                 session_exit_reason: str | None = None
+                crashed_spawn_nids: list[str] = []
+                crashed_spawn_prefetched: list[int] = []
                 for w, (proc, wf, ef) in enumerate(zip(procs, w_files, err_files)):
                     err_txt = ""
                     try:
@@ -15743,18 +16522,54 @@ def _execute_plan_spawned(
                         )
                     except OSError:
                         pass
-                    if proc.returncode != 0:
-                        detail = f": {err_txt}" if err_txt else ""
-                        worker_errors.append(
-                            f"spawn worker {w} (pid={proc.pid}) exited abnormally (code={proc.returncode}){detail}"
+                    if proc.returncode != 0 or not Path(wf).is_file():
+                        crashed_nid, crashed_elapsed = _read_active_worker_status(
+                            active_status_paths[w], time.time()
                         )
+                        if crashed_nid is not None:
+                            up, us, uf, utcs = _read_partial_worker_test_cases(tc_stream_paths[w])
+                            tot_pass += up
+                            tot_skip += us
+                            all_failures.extend(uf)
+                            all_test_cases.extend(utcs)
+                            detail = f": {err_txt}" if err_txt else ""
+                            sig_s = -proc.returncode if (proc.returncode is not None and proc.returncode < 0) else None
+                            code_s = proc.returncode if (proc.returncode is not None and proc.returncode >= 0) else None
+                            fe_c, tc_c = _make_worker_crash_failure_and_tc(
+                                w,
+                                proc.pid,
+                                code_s,
+                                sig_s,
+                                crashed_nid,
+                                crashed_elapsed,
+                                detail,
+                                root_real,
+                                bool(opts["emit_test_cases"]),
+                            )
+                            all_failures.append(fe_c)
+                            if tc_c is not None and not any(tc.get("node_id") == crashed_nid for tc in utcs):
+                                all_test_cases.append(tc_c)
+                            crashed_spawn_nids.append(crashed_nid)
+                            try:
+                                _sp_nup = Path(f"{active_status_paths[w]}.next_u")
+                                if _sp_nup.is_file():
+                                    _sp_pidx = int(_sp_nup.read_text(encoding="ascii").strip())
+                                    if 0 <= _sp_pidx < len(unit_nodeids):
+                                        crashed_spawn_prefetched.append(_sp_pidx)
+                            except (OSError, ValueError):
+                                pass
+                            continue
+                        if proc.returncode != 0:
+                            detail = f": {err_txt}" if err_txt else ""
+                            worker_errors.append(
+                                f"spawn worker {w} (pid={proc.pid}) exited abnormally (code={proc.returncode}){detail}"
+                            )
+                        else:
+                            worker_errors.append(
+                                f"spawn worker {w} (pid={proc.pid}) exited without writing result file"
+                            )
                         continue
                     p_w = Path(wf)
-                    if not p_w.is_file():
-                        worker_errors.append(
-                            f"spawn worker {w} (pid={proc.pid}) exited without writing result file"
-                        )
-                        continue
                     try:
                         part = pickle.loads(p_w.read_bytes())
                     except Exception as exc:
@@ -15797,6 +16612,125 @@ def _execute_plan_spawned(
                     all_replay_capsules.extend(part.get("replay_capsules") or ())
                     tot_hidden_durs += int(part.get("hidden_durations", 0))
 
+                if crashed_spawn_nids and not worker_errors:
+                    max_sp_respawns = min(8, max(1, len(unit_nodeids) + (1 if pinned_nodeids else 0)))
+                    sp_respawn_i = 0
+                    pending_sp_nids = list(crashed_spawn_nids)
+                    pending_sp_prefetched = list(crashed_spawn_prefetched)
+                    while (pending_sp_nids or pending_sp_prefetched) and sp_respawn_i < max_sp_respawns:
+                        tail_nodeid_units: list[list[str]] = []
+                        for _pidx in pending_sp_prefetched:
+                            if 0 <= _pidx < len(unit_nodeids):
+                                tail_nodeid_units.append(list(unit_nodeids[_pidx]))
+                        pending_sp_prefetched = []
+                        for cnid in pending_sp_nids:
+                            if cnid in pinned_nodeids:
+                                ppos = pinned_nodeids.index(cnid)
+                                if ppos + 1 < len(pinned_nodeids):
+                                    tail_nodeid_units.append(list(pinned_nodeids[ppos + 1 :]))
+                                continue
+                            for ulist in unit_nodeids:
+                                if cnid in ulist:
+                                    upos = ulist.index(cnid)
+                                    if upos + 1 < len(ulist):
+                                        tail_nodeid_units.append(list(ulist[upos + 1 :]))
+                                    break
+                        pending_sp_nids = []
+                        with q_lock:
+                            rem_units = list(tail_nodeid_units) + list(unit_nodeids[next_unit[0] :])
+                            if not rem_units:
+                                break
+                            unit_nodeids[:] = rem_units
+                            next_unit[0] = 0
+                        rep_w = actual_workers + sp_respawn_i
+                        sp_respawn_i += 1
+                        rep_spec = dict(spec)
+                        rep_spec["pinned_nodeids"] = []
+                        rep_spec["unit_nodeids"] = list(unit_nodeids)
+                        rep_spec_path = os.path.join(tmp_dir, f"spec_r{rep_w}.json")
+                        Path(rep_spec_path).write_text(json.dumps(rep_spec), encoding="utf-8")
+                        rep_wf = os.path.join(tmp_dir, f"w{rep_w}.pkl")
+                        rep_ef = os.path.join(tmp_dir, f"w{rep_w}.stderr")
+                        rep_status_p = os.path.join(tmp_dir, f"active_w{rep_w}.txt")
+                        rep_tc_p = os.path.join(tmp_dir, f"tc_w{rep_w}.jsonl") if bool(opts["emit_test_cases"]) else None
+                        with open(rep_ef, "wb") as rep_err_fh:
+                            rep_proc = subprocess.Popen(
+                                [sys.executable, host_script, "--spawn-worker", rep_spec_path, str(rep_w), rep_wf],
+                                cwd=str(root),
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=rep_err_fh,
+                            )
+                            rep_proc.wait()
+                        rep_err_txt = ""
+                        try:
+                            rep_err_txt = _scrub_secrets_in_text(
+                                Path(rep_ef).read_bytes()[-8192:].decode("utf-8", "replace").strip()
+                            )
+                        except OSError:
+                            pass
+                        if rep_proc.returncode != 0 or not Path(rep_wf).is_file():
+                            rc_nid, rc_el = _read_active_worker_status(rep_status_p, time.time())
+                            if rc_nid is not None:
+                                up, us, uf, utcs = _read_partial_worker_test_cases(rep_tc_p)
+                                tot_pass += up
+                                tot_skip += us
+                                all_failures.extend(uf)
+                                all_test_cases.extend(utcs)
+                                sig_r = -rep_proc.returncode if (rep_proc.returncode is not None and rep_proc.returncode < 0) else None
+                                code_r = rep_proc.returncode if (rep_proc.returncode is not None and rep_proc.returncode >= 0) else None
+                                fe_r, tc_r = _make_worker_crash_failure_and_tc(
+                                    rep_w,
+                                    rep_proc.pid,
+                                    code_r,
+                                    sig_r,
+                                    rc_nid,
+                                    rc_el,
+                                    (f": {rep_err_txt}" if rep_err_txt else ""),
+                                    root_real,
+                                    bool(opts["emit_test_cases"]),
+                                )
+                                all_failures.append(fe_r)
+                                if tc_r is not None and not any(tc.get("node_id") == rc_nid for tc in utcs):
+                                    all_test_cases.append(tc_r)
+                                pending_sp_nids.append(rc_nid)
+                                try:
+                                    _rp_nup = Path(f"{rep_status_p}.next_u")
+                                    if _rp_nup.is_file():
+                                        _rp_pidx = int(_rp_nup.read_text(encoding="ascii").strip())
+                                        if 0 <= _rp_pidx < len(unit_nodeids):
+                                            pending_sp_prefetched.append(_rp_pidx)
+                                except (OSError, ValueError):
+                                    pass
+                                continue
+                            detail_r = f": {rep_err_txt}" if rep_err_txt else ""
+                            worker_errors.append(
+                                f"spawn worker {rep_w} (pid={rep_proc.pid}) exited abnormally (code={rep_proc.returncode}){detail_r}"
+                            )
+                            break
+                        part_r = pickle.loads(Path(rep_wf).read_bytes())
+                        tot_pass += int(part_r["passed"])
+                        tot_skip += int(part_r["skipped"])
+                        tot_reruns += int(part_r.get("reruns", 0))
+                        tot_flaky += int(part_r.get("flaky", 0))
+                        any_maxfail = any_maxfail or bool(part_r.get("maxfail_reached", False))
+                        merged_cleared_lf.update(part_r.get("cleared_lastfailed") or ())
+                        all_failures.extend(part_r["failures"])
+                        for fn, lines in part_r["cov"].items():
+                            merged_cov.setdefault(fn, set()).update(lines)
+                        for fn, arcs in (part_r.get("branch_arcs") or {}).items():
+                            merged_branches.setdefault(fn, set()).update(arcs)
+                        for mod_rel, tset in (part_r.get("dyn_reach") or {}).items():
+                            merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
+                        for frel, ms in (part_r.get("file_durations_ms") or {}).items():
+                            merged_durations[frel] = merged_durations.get(frel, 0.0) + float(ms)
+                        all_probes.extend(part_r.get("probes") or ())
+                        all_snapshot_updates.extend(part_r.get("snapshot_updates") or ())
+                        all_test_cases.extend(part_r.get("test_cases") or ())
+                        all_phase_durs.extend(part_r.get("phase_durations") or ())
+                        all_replay_capsules.extend(part_r.get("replay_capsules") or ())
+                        tot_hidden_durs += int(part_r.get("hidden_durations", 0))
+
                 spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
     finally:
         _HOST_CTX.active_worker_procs.clear()
@@ -15825,9 +16759,9 @@ def _execute_plan_spawned(
             "workers_used": actual_workers,
         }
 
-    cov_file_lines = _normalize_cov_hits(merged_cov, root_real) if enable_cov else {}
+    cov_file_lines = _normalize_cov_hits(merged_cov, root_real, opts.get("cov_sources")) if enable_cov else {}
     branch_arcs_out = (
-        _normalize_branch_arcs(merged_branches, root_real) if (enable_cov and cov_branch) else {}
+        _normalize_branch_arcs(merged_branches, root_real, opts.get("cov_sources")) if (enable_cov and cov_branch) else {}
     )
     dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
     probes_out = _finalize_probes(all_probes, max_hits)
@@ -15991,6 +16925,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         async_io_concurrency=int(spec.get("async_io_concurrency", 1)),
         hermetic_async_files=list(spec.get("hermetic_async_files") or ()),
         cov_context=spec.get("cov_context"),
+        no_src_path=bool(spec.get("no_src_path", False)),
     )
     if plan["collection_failed"]:
         raise RuntimeError("collection failed inside spawn worker")
@@ -16301,6 +17236,56 @@ def _prewarm_fork_cexts(
     return loaded
 
 
+def _make_worker_crash_failure_and_tc(
+    w: int,
+    pid: int,
+    code: int | None,
+    sig: int | None,
+    crashed_nid: str,
+    crashed_elapsed: float | None,
+    err_detail: str,
+    root_real: str,
+    emit_test_cases: bool,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    raw_desc = (
+        f"worker {w} (pid={pid}) crashed with signal {sig}"
+        if sig is not None
+        else f"worker {w} (pid={pid}) exited unexpectedly with code {code}"
+    )
+    if err_detail:
+        raw_desc = f"{raw_desc}{err_detail}"
+    scrubbed_desc = _scrub_secrets_in_text(raw_desc)
+    dur_ms = round(float(crashed_elapsed or 0.0) * 1000.0, 2)
+    fail_entry: dict[str, Any] = {
+        "node_id": crashed_nid,
+        "duration_ms": dur_ms,
+        "stage": "call",
+        "exc_type": "WorkerCrash",
+        "hit_project_code": False,
+        "longrepr": scrubbed_desc,
+    }
+    tc_entry: dict[str, Any] | None = None
+    if emit_test_cases:
+        file_part = crashed_nid.split("::", 1)[0]
+        c_cls, c_name = _split_collect_nodeid_for_junit(crashed_nid, file_part, root_real)
+        tc_entry = {
+            "node_id": crashed_nid,
+            "file": file_part,
+            "classname": c_cls,
+            "name": c_name,
+            "status": "error",
+            "duration_ms": dur_ms,
+            "retries": 0,
+            "flaky": False,
+            "message": f"WorkerCrash: {scrubbed_desc[:200]}",
+            "trace": scrubbed_desc,
+            "stdout": None,
+            "stderr": None,
+            "rerun_traces": [],
+        }
+    return fail_entry, tc_entry
+
+
 def _execute_plan_forked(
     root: Path,
     plan: dict[str, Any],
@@ -16404,9 +17389,9 @@ def _execute_plan_forked(
                 "plan_hit": plan_hit,
             },
         )
-        cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real) if enable_cov else {}
+        cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real, cov_sources) if enable_cov else {}
         br_arcs_0 = (
-            _normalize_branch_arcs(plan.get("import_branches") or {}, root_real)
+            _normalize_branch_arcs(plan.get("import_branches") or {}, root_real, cov_sources)
             if (enable_cov and cov_branch)
             else {}
         )
@@ -16657,9 +17642,9 @@ def _execute_plan_forked(
             _HOST_CTX.active_tmp_dirs.discard(serial_tmp)
             shutil.rmtree(serial_tmp, ignore_errors=True)
 
-        cov_file_lines_s = _normalize_cov_hits(merged_cov_s, root_real) if enable_cov else {}
+        cov_file_lines_s = _normalize_cov_hits(merged_cov_s, root_real, cov_sources) if enable_cov else {}
         branch_arcs_s = (
-            _normalize_branch_arcs(merged_branches_s, root_real)
+            _normalize_branch_arcs(merged_branches_s, root_real, cov_sources)
             if (enable_cov and cov_branch)
             else {}
         )
@@ -16741,6 +17726,9 @@ def _execute_plan_forked(
     active_status_paths = {
         w: os.path.join(tmp_dir, f"active_w{w}.txt") for w in range(actual_workers)
     }
+    active_next_u_paths = {
+        w: os.path.join(tmp_dir, f"next_u_w{w}.txt") for w in range(actual_workers)
+    }
     tc_stream_paths = {
         w: (os.path.join(tmp_dir, f"tc_w{w}.jsonl") if emit_test_cases else None)
         for w in range(actual_workers)
@@ -16751,7 +17739,7 @@ def _execute_plan_forked(
         sys.platform == "darwin"
         and parent_base is not None
         and not getattr(getattr(cfg, "option", None), "basetemp", None)
-        and len(str(parent_base)) >= 75
+        and len(tempfile.gettempdir()) >= 65
     ):
         try:
             short_worker_base = Path(tempfile.mkdtemp(prefix="ryj_", dir="/tmp")).resolve()
@@ -17360,6 +18348,7 @@ def _execute_plan_forked(
                                         restore_xdist = False
                                         if uses_pytester:
                                             os.environ.pop("PYTEST_XDIST_WORKER", None)
+                                            os.environ.pop("PYTEST_XDIST_TESTRUNUID", None)
                                             restore_xdist = requested_workers > 1
                                         try:
                                             nxt_idx = indices[pos_i + 1] if pos_i + 1 < n_indices else None
@@ -17430,6 +18419,8 @@ def _execute_plan_forked(
                                         finally:
                                             if restore_xdist:
                                                 os.environ["PYTEST_XDIST_WORKER"] = wid_label
+                                                if run_uid:
+                                                    os.environ["PYTEST_XDIST_TESTRUNUID"] = str(run_uid)
                                 finally:
                                     active_tracker.clear()
                                     dt_ms = (time.perf_counter() - t_it0) * 1000.0
@@ -17503,17 +18494,33 @@ def _execute_plan_forked(
                                 run_std_indices(g_idxs, nxt_after)
 
                         pending_u: int | None = None
+                        next_u_path = active_next_u_paths[w]
+
+                        def _set_prefetched_u(val: int | None) -> None:
+                            try:
+                                if val is None or val >= len(units):
+                                    if os.path.exists(next_u_path):
+                                        os.unlink(next_u_path)
+                                else:
+                                    with open(next_u_path, "w", encoding="ascii") as _nuf:
+                                        _nuf.write(str(val))
+                            except OSError:
+                                pass
+
                         try:
                             try:
                                 if w == 0 and pinned_w0 and not _check_abort():
                                     pending_u = claim_unit()
+                                    _set_prefetched_u(pending_u)
                                     _run_file_unit_f(pinned_w0, next_after_unit(pending_u))
                                     if prog_batcher is not None:
                                         prog_batcher.flush(force=True)
 
                                 curr_u = len(units) if _check_abort() else (claim_unit() if pending_u is None else pending_u)
+                                _set_prefetched_u(None)
                                 while curr_u < len(units) and not _check_abort():
                                     next_u = claim_unit()
+                                    _set_prefetched_u(next_u)
                                     ukind, upayload = units[curr_u]
                                     if ukind == "sym":
                                         _flush_active_replay_f()
@@ -17581,6 +18588,7 @@ def _execute_plan_forked(
                                     if _check_abort():
                                         break
                                     curr_u = next_u
+                                    _set_prefetched_u(None)
                             finally:
                                 _flush_active_replay_f(sys.exc_info())
                         except _PytestExit as _exit_exc:
@@ -17888,38 +18896,74 @@ def _execute_plan_forked(
 
             if timed_out_resp is None:
                 def _read_worker_err_snippet(wf_path: str) -> str:
-                    err_p = Path(f"{wf_path}.err")
-                    if not err_p.is_file():
-                        return ""
-                    try:
-                        raw_err = err_p.read_text(encoding="utf-8", errors="replace").strip()
-                    except OSError:
-                        return ""
-                    if not raw_err:
-                        return ""
-                    raw_err = _scrub_secrets_in_text(raw_err)
-                    lines = [ln for ln in raw_err.splitlines() if ln.strip()]
-                    head = " | ".join(lines[:6])
-                    if len(head) > 600:
-                        head = head[:597] + "..."
-                    return f": {head}"
+                    for suffix in (".err", ".child_stderr"):
+                        err_p = Path(f"{wf_path}{suffix}")
+                        if not err_p.is_file():
+                            continue
+                        try:
+                            raw_err = err_p.read_text(encoding="utf-8", errors="replace").strip()
+                        except OSError:
+                            continue
+                        if not raw_err:
+                            continue
+                        raw_err = _scrub_secrets_in_text(raw_err)
+                        lines = [ln for ln in raw_err.splitlines() if ln.strip()]
+                        head = " | ".join(lines[:6])
+                        if len(head) > 600:
+                            head = head[:597] + "..."
+                        return f": {head}"
+                    return ""
 
+                crashed_fork_nids: list[str] = []
+                crashed_prefetched_u: list[int] = []
                 for w, (pid, status, wf) in enumerate(zip(pids, statuses, w_files)):
-                    if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                    if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0) or not Path(wf).is_file():
                         sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
                         code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else None
                         err_detail = _read_worker_err_snippet(wf)
-                        worker_errors.append(
-                            f"worker {w} (pid={pid}) exited abnormally (code={code}, signal={sig}){err_detail}"
+                        crashed_nid, crashed_elapsed = _read_active_worker_status(
+                            active_status_paths[w], time.time()
                         )
+                        if crashed_nid is not None:
+                            up, us, uf, utcs = _read_partial_worker_test_cases(tc_stream_paths[w])
+                            tot_pass += up
+                            tot_skip += us
+                            all_failures.extend(uf)
+                            all_test_cases.extend(utcs)
+                            fe_c, tc_c = _make_worker_crash_failure_and_tc(
+                                w,
+                                pid,
+                                code,
+                                sig,
+                                crashed_nid,
+                                crashed_elapsed,
+                                err_detail,
+                                root_real,
+                                emit_test_cases,
+                            )
+                            all_failures.append(fe_c)
+                            if tc_c is not None and not any(tc.get("node_id") == crashed_nid for tc in utcs):
+                                all_test_cases.append(tc_c)
+                            crashed_fork_nids.append(crashed_nid)
+                            try:
+                                _nup = Path(active_next_u_paths[w])
+                                if _nup.is_file():
+                                    _pidx = int(_nup.read_text(encoding="ascii").strip())
+                                    if 0 <= _pidx < len(units):
+                                        crashed_prefetched_u.append(_pidx)
+                            except (OSError, ValueError):
+                                pass
+                            continue
+                        if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                            worker_errors.append(
+                                f"worker {w} (pid={pid}) exited abnormally (code={code}, signal={sig}){err_detail}"
+                            )
+                        else:
+                            worker_errors.append(
+                                f"worker {w} (pid={pid}) exited without writing result file{err_detail}"
+                            )
                         continue
                     p_w = Path(wf)
-                    if not p_w.is_file():
-                        err_detail = _read_worker_err_snippet(wf)
-                        worker_errors.append(
-                            f"worker {w} (pid={pid}) exited without writing result file{err_detail}"
-                        )
-                        continue
                     try:
                         (
                             p_c,
@@ -17980,6 +19024,202 @@ def _execute_plan_forked(
                     tot_hidden_durs += int(c_hidden_durs or 0)
                     all_replay_capsules.extend(c_replay_caps or ())
 
+                if crashed_fork_nids and not worker_errors:
+                    if subproc_zygote_mgr is not None:
+                        subproc_zygote_mgr.stop_control_loop()
+                    shm.seek(0)
+                    cur_u_idx = struct.unpack("i", shm.read(4))[0]
+                    shm.seek(0)
+                    shm.write(struct.pack("i", len(units)))
+                    pending_rep_units: list[tuple[str, Any]] = []
+                    pending_rep_nids = list(crashed_fork_nids)
+                    unclaimed_added = False
+                    saved_plan_units = list(plan["units"])
+                    saved_plan_pinned = list(plan["pinned_w0"])
+                    cur_rep_units = list(saved_plan_units)
+                    cur_rep_pinned = list(saved_plan_pinned)
+                    max_f_respawns = min(8, max(1, len(all_items)))
+                    rep_i = 0
+
+                    class _RespawnQueue:
+                        def __init__(self, seq: list[int]) -> None:
+                            self._it = iter(seq)
+
+                        def get(self) -> int:
+                            return next(self._it, -1)
+
+                    try:
+                        while rep_i < max_f_respawns:
+                            for cnid in pending_rep_nids:
+                                matched_tail: list[int] = []
+                                for pos_p, idx_p in enumerate(cur_rep_pinned):
+                                    if all_items[idx_p].nodeid == cnid:
+                                        matched_tail = list(cur_rep_pinned[pos_p + 1 :])
+                                        break
+                                if not matched_tail:
+                                    for ukind_u, upayload_u in cur_rep_units:
+                                        if ukind_u != "std":
+                                            continue
+                                        for pos_u, idx_u in enumerate(upayload_u):
+                                            if all_items[idx_u].nodeid == cnid:
+                                                matched_tail = list(upayload_u[pos_u + 1 :])
+                                                break
+                                        if matched_tail:
+                                            break
+                                if matched_tail:
+                                    pending_rep_units.append(("std", matched_tail))
+                            pending_rep_nids = []
+                            if not unclaimed_added:
+                                for _pf_u in crashed_prefetched_u:
+                                    if 0 <= _pf_u < len(saved_plan_units):
+                                        pending_rep_units.append(saved_plan_units[_pf_u])
+                                pending_rep_units.extend(saved_plan_units[cur_u_idx:])
+                                unclaimed_added = True
+                            if not pending_rep_units or threading.active_count() != 1:
+                                break
+                            rep_w = actual_workers + rep_i
+                            rep_i += 1
+                            rep_wf = os.path.join(tmp_dir, f"w{rep_w}.pkl")
+                            rep_active = os.path.join(tmp_dir, f"active_w{rep_w}.txt")
+                            rep_tc = os.path.join(tmp_dir, f"tc_w{rep_w}.jsonl") if emit_test_cases else None
+                            cur_rep_units = list(pending_rep_units)
+                            cur_rep_pinned = []
+                            plan["units"] = list(cur_rep_units)
+                            plan["pinned_w0"] = []
+                            sys.stdout.flush()
+                            sys.stderr.flush()
+                            rep_pid = os.fork()
+                            if rep_pid == 0:
+                                _restore_child_signal_handlers()
+                                if _USE_COLD_LIFELINE:
+                                    _redirect_worker_stderr(f"{rep_wf}.child_stderr")
+                                try:
+                                    part_r = _execute_shard_in_current_subinterp(
+                                        plan=plan,
+                                        root=root,
+                                        wid=rep_w,
+                                        work_q=_RespawnQueue(list(range(len(pending_rep_units))) + [-1]),
+                                        enable_cov=enable_cov,
+                                        finalize_session=True,
+                                        track_dyn_reach=track_dyn_reach,
+                                        llm=llm,
+                                        llm_full_tb=llm_full_tb,
+                                        capture_locals=capture_locals,
+                                        probes=probes,
+                                        probe_vars=probe_vars,
+                                        max_hits=max_hits,
+                                        snapshot_update=False,
+                                        emit_test_cases=emit_test_cases,
+                                        cov_sources=cov_sources,
+                                        cov_paths=cov_paths,
+                                        maxfail_limit=eff_maxfail,
+                                        prev_lastfailed=prev_lf_set,
+                                        expect_red=expect_red,
+                                        capture_durations=capture_durations,
+                                        durations_n=durations_n,
+                                        durations_min=durations_min,
+                                        worker_id_label=("master" if requested_workers <= 1 else f"gw{rep_w % requested_workers}"),
+                                        testrun_uid=run_uid,
+                                        set_xdist_env=(requested_workers > 1),
+                                        requested_workers=requested_workers,
+                                        cov_branch=cov_branch,
+                                        no_fast_asgi=no_fast_asgi,
+                                        subproc_zygote_cfg=None,
+                                        replay_record=replay_record,
+                                        async_io_concurrency=async_io_concurrency,
+                                        hermetic_async_files=hermetic_async_files,
+                                        cov_context=cov_context,
+                                        active_status_path=rep_active,
+                                        tc_stream_path=rep_tc,
+                                    )
+                                    Path(rep_wf).write_bytes(pickle.dumps(part_r))
+                                    os._exit(0)
+                                except BaseException as rep_exc:
+                                    try:
+                                        cr = _scrub_secrets_in_text(
+                                            f"{type(rep_exc).__name__}: {rep_exc}\n{traceback.format_exc()}",
+                                            _collect_exc_secret_values(rep_exc, root_real),
+                                        )
+                                        Path(f"{rep_wf}.err").write_text(cr, encoding="utf-8", errors="replace")
+                                    except Exception:
+                                        pass
+                                    os._exit(2)
+                            _, rep_status = os.waitpid(rep_pid, 0)
+                            if not (os.WIFEXITED(rep_status) and os.WEXITSTATUS(rep_status) == 0) or not Path(rep_wf).is_file():
+                                rep_sig = os.WTERMSIG(rep_status) if os.WIFSIGNALED(rep_status) else None
+                                rep_code = os.WEXITSTATUS(rep_status) if os.WIFEXITED(rep_status) else None
+                                rep_err = _read_worker_err_snippet(rep_wf)
+                                rc_nid, rc_el = _read_active_worker_status(rep_active, time.time())
+                                if rc_nid is not None:
+                                    up, us, uf, utcs = _read_partial_worker_test_cases(rep_tc)
+                                    tot_pass += up
+                                    tot_skip += us
+                                    all_failures.extend(uf)
+                                    all_test_cases.extend(utcs)
+                                    fe_r, tc_r = _make_worker_crash_failure_and_tc(
+                                        rep_w,
+                                        rep_pid,
+                                        rep_code,
+                                        rep_sig,
+                                        rc_nid,
+                                        rc_el,
+                                        rep_err,
+                                        root_real,
+                                        emit_test_cases,
+                                    )
+                                    all_failures.append(fe_r)
+                                    if tc_r is not None and not any(tc.get("node_id") == rc_nid for tc in utcs):
+                                        all_test_cases.append(tc_r)
+                                    pending_rep_units = []
+                                    try:
+                                        _rf_nup = Path(f"{rep_active}.next_u")
+                                        if _rf_nup.is_file():
+                                            _rf_pidx = int(_rf_nup.read_text(encoding="ascii").strip())
+                                            if 0 <= _rf_pidx < len(cur_rep_units):
+                                                pending_rep_units.extend(cur_rep_units[_rf_pidx:])
+                                    except (OSError, ValueError):
+                                        pass
+                                    for uk_r, up_r in cur_rep_units:
+                                        if uk_r != "std":
+                                            continue
+                                        for pos_r, idx_r in enumerate(up_r):
+                                            if all_items[idx_r].nodeid == rc_nid and pos_r + 1 < len(up_r):
+                                                pending_rep_nids.append(rc_nid)
+                                                break
+                                    if not pending_rep_nids and not pending_rep_units:
+                                        break
+                                    continue
+                                worker_errors.append(
+                                    f"worker {rep_w} (pid={rep_pid}) exited abnormally (code={rep_code}, signal={rep_sig}){rep_err}"
+                                )
+                                break
+                            part_r = pickle.loads(Path(rep_wf).read_bytes())
+                            tot_pass += int(part_r["passed"])
+                            tot_skip += int(part_r["skipped"])
+                            tot_reruns += int(part_r.get("reruns", 0))
+                            tot_flaky += int(part_r.get("flaky", 0))
+                            any_maxfail = any_maxfail or bool(part_r.get("maxfail_reached", False))
+                            merged_cleared_lf.update(part_r.get("cleared_lastfailed") or ())
+                            all_failures.extend(part_r["failures"])
+                            for fn, lines in part_r["cov"].items():
+                                merged_cov.setdefault(fn, set()).update(lines)
+                            for fn, arcs in (part_r.get("branch_arcs") or {}).items():
+                                merged_branches.setdefault(fn, set()).update(arcs)
+                            for mod_rel, tset in (part_r.get("dyn_reach") or {}).items():
+                                merged_dyn_reach.setdefault(mod_rel, set()).update(tset)
+                            for frel, ms in (part_r.get("file_durations_ms") or {}).items():
+                                merged_durations[frel] = merged_durations.get(frel, 0.0) + float(ms)
+                            all_probes.extend(part_r.get("probes") or ())
+                            all_snapshot_updates.extend(part_r.get("snapshot_updates") or ())
+                            all_test_cases.extend(part_r.get("test_cases") or ())
+                            all_phase_durs.extend(part_r.get("phase_durations") or ())
+                            tot_hidden_durs += int(part_r.get("hidden_durations", 0))
+                            all_replay_capsules.extend(part_r.get("replay_capsules") or ())
+                            break
+                    finally:
+                        plan["units"] = saved_plan_units
+                        plan["pinned_w0"] = saved_plan_pinned
+
                 spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
     finally:
         _HOST_CTX.active_worker_pids.clear()
@@ -18003,9 +19243,7 @@ def _execute_plan_forked(
         if prog_reader is not None:
             prog_reader.join(timeout=1.0)
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        if short_worker_base is not None and (
-            timed_out_resp is not None or (not all_failures and not worker_errors)
-        ):
+        if short_worker_base is not None:
             shutil.rmtree(short_worker_base, ignore_errors=True)
         shm_aborted = bool(eff_maxfail > 0 and shm[8] != 0)
         shm.close()
@@ -18027,9 +19265,9 @@ def _execute_plan_forked(
             "workers_used": actual_workers,
         }
 
-    cov_file_lines = _normalize_cov_hits(merged_cov, root_real) if enable_cov else {}
+    cov_file_lines = _normalize_cov_hits(merged_cov, root_real, cov_sources) if enable_cov else {}
     branch_arcs_out = (
-        _normalize_branch_arcs(merged_branches, root_real) if (enable_cov and cov_branch) else {}
+        _normalize_branch_arcs(merged_branches, root_real, cov_sources) if (enable_cov and cov_branch) else {}
     )
     dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
     probes_out = _finalize_probes(all_probes, max_hits)
@@ -18475,6 +19713,7 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "rootdir": req.get("rootdir"),
         "disable_warnings": bool(req.get("disable_warnings", False)),
         "import_mode": req.get("import_mode"),
+        "no_src_path": bool(req.get("no_src_path", False)),
         "dist": req.get("dist"),
         "plugins": list(req.get("plugins") or []),
         "disable_plugin_autoload": (
@@ -18775,6 +20014,7 @@ def _serve_loop(
                 async_io_concurrency=spec_opts["async_io_concurrency"],
                 hermetic_async_files=spec_opts["hermetic_async_files"],
                 cov_context=spec_opts["cov_context"],
+                no_src_path=spec_opts["no_src_path"],
             )
             if col_err_resp is not None or pool is None:
                 if pool is not None:
@@ -19069,6 +20309,7 @@ def _serve_loop(
                         opts["rootdir"] or "",
                         opts["disable_warnings"],
                         opts["import_mode"] or "",
+                        bool(opts.get("no_src_path", False)),
                         opts["dist"] or "",
                         tuple(opts["plugins"]),
                         opts["disable_plugin_autoload"],
@@ -19207,6 +20448,7 @@ def _serve_loop(
                                 async_io_concurrency=opts["async_io_concurrency"],
                                 hermetic_async_files=opts["hermetic_async_files"],
                                 cov_context=opts["cov_context"],
+                                no_src_path=opts["no_src_path"],
                             )
                             if col_err_resp is not None:
                                 if "usage_error" in col_err_resp:
@@ -19433,6 +20675,7 @@ def _serve_loop(
                                     async_io_concurrency=opts["async_io_concurrency"],
                                     hermetic_async_files=opts["hermetic_async_files"],
                                     cov_context=opts["cov_context"],
+                                    no_src_path=opts["no_src_path"],
                                 )
                                 if (
                                     not plan["collection_failed"]
@@ -19728,6 +20971,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 async_io_concurrency=opts["async_io_concurrency"],
                 hermetic_async_files=opts["hermetic_async_files"],
                 cov_context=opts["cov_context"],
+                no_src_path=opts["no_src_path"],
             )
             if col_err_resp is not None:
                 if "usage_error" in col_err_resp:
@@ -19848,6 +21092,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 async_io_concurrency=opts["async_io_concurrency"],
                 hermetic_async_files=opts["hermetic_async_files"],
                 cov_context=opts["cov_context"],
+                no_src_path=opts["no_src_path"],
             )
             if use_spawn or _torch_cuda_initialized():
                 res = _execute_plan_spawned(

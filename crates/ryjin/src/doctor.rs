@@ -803,6 +803,7 @@ pub struct PlanReport {
     pub kleene_pruned_files: usize,
     pub zero_assert_files: usize,
     pub stateful_order_locked_files: usize,
+    pub stateful_order_locked_paths: Vec<String>,
     pub shards: Vec<PlanShard>,
 }
 
@@ -889,6 +890,9 @@ pub fn build_plan_report(root: &Path, cfg: &RunConfig) -> Result<PlanReport> {
         "auto (subinterp on 3.14+, fork/spawn on 3.11-3.13)".to_string()
     };
 
+    let mut locked_paths = audit.stateful_order_locked_files.clone();
+    locked_paths.sort();
+    locked_paths.dedup();
     Ok(PlanReport {
         backend,
         workers: crate::runner::compute_io_worker_scaling(cfg, &audit, None).0,
@@ -897,7 +901,8 @@ pub fn build_plan_report(root: &Path, cfg: &RunConfig) -> Result<PlanReport> {
         surviving_test_files: audit.surviving_test_files.len(),
         kleene_pruned_files: audit.pruned_by_kleene,
         zero_assert_files: audit.zero_assert_files.len(),
-        stateful_order_locked_files: audit.stateful_order_locked_files.len(),
+        stateful_order_locked_files: locked_paths.len(),
+        stateful_order_locked_paths: locked_paths,
         shards: buckets,
     })
 }
@@ -913,6 +918,26 @@ pub fn print_plan_report(rep: &PlanReport) {
         rep.zero_assert_files,
         rep.stateful_order_locked_files
     );
+    if !rep.stateful_order_locked_paths.is_empty() {
+        let preview: Vec<&str> = rep
+            .stateful_order_locked_paths
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect();
+        let extra = rep
+            .stateful_order_locked_paths
+            .len()
+            .saturating_sub(preview.len());
+        if extra > 0 {
+            println!(
+                "  order_locked files: {} (+{extra} more)",
+                preview.join(", ")
+            );
+        } else {
+            println!("  order_locked files: {}", preview.join(", "));
+        }
+    }
     if let Some((m, n)) = rep.shard {
         println!("  active shard: {m}/{n}");
     }
