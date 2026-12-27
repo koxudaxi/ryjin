@@ -1626,6 +1626,7 @@ def _request_layer_sock(
 def _parse_python_command(
     args: Any,
     cwd: Any = None,
+    env: Any = None,
 ) -> tuple[bool, bool, bool, bool, list[str], str, str, list[str]] | None:
     if not isinstance(args, (list, tuple)) or len(args) < 2:
         return None
@@ -1635,6 +1636,7 @@ def _parse_python_command(
     exe_s = os.fspath(exe)
     if not isinstance(exe_s, str):
         return None
+    eff_cwd = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
     if exe_s != sys.executable:
         base = os.path.basename(exe_s).lower()
         if not base.startswith(("python", "pypy")):
@@ -1642,7 +1644,15 @@ def _parse_python_command(
         try:
             resolved_exe = exe_s
             if not os.path.isabs(resolved_exe) and os.sep not in resolved_exe:
-                found = shutil.which(resolved_exe)
+                src_env = os.environ if env is None else env
+                raw_path = src_env.get("PATH", os.defpath)
+                if not isinstance(raw_path, str):
+                    return None
+                norm_entries = [
+                    p if os.path.isabs(p) else (eff_cwd if not p else os.path.join(eff_cwd, p))
+                    for p in raw_path.split(os.pathsep)
+                ] if raw_path else []
+                found = shutil.which(resolved_exe, path=os.pathsep.join(norm_entries)) if norm_entries else None
                 if not found:
                     return None
                 resolved_exe = found
@@ -1664,7 +1674,6 @@ def _parse_python_command(
     unbuffered = False
     dont_write_bytecode = False
     warnopts: list[str] = []
-    eff_cwd = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
@@ -1835,7 +1844,7 @@ class _ZygotePopen(_ORIG_POPEN):
             or pipesize != -1
             or stdout == subprocess.STDOUT
             or _called_from_asyncio_subprocess()
-        ) else _parse_python_command(args, cwd=cwd)
+        ) else _parse_python_command(args, cwd=cwd, env=env)
 
         use_sock: str | None = None
         has_external_pythonpath = False

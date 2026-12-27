@@ -115,12 +115,33 @@ def _file_mutates_session_fixtures(
     return mutates
 
 
+def _is_unraisable_warning_exc(exc: BaseException) -> bool:
+    if isinstance(exc, ResourceWarning):
+        return True
+    try:
+        import pytest as _pt
+
+        uw = getattr(_pt, "PytestUnraisableExceptionWarning", None)
+        if uw is not None and isinstance(exc, uw):
+            return True
+    except Exception:
+        pass
+    if type(exc).__name__ == "PytestUnraisableExceptionWarning":
+        return True
+    eg_cls = getattr(builtins, "BaseExceptionGroup", None)
+    if eg_cls is not None and isinstance(exc, eg_cls) and getattr(exc, "exceptions", ()):
+        return all(_is_unraisable_warning_exc(sub) for sub in exc.exceptions)
+    return False
+
+
 def _safe_unconfigure(cfg: Any) -> None:
     """Unconfigure pytest without letting GC-triggered unraisable warnings crash workers."""
     try:
         cfg._ensure_unconfigure()
     except BaseException as exc:
         if type(exc) is KeyboardInterrupt or isinstance(exc, SystemExit):
+            raise
+        if not _is_unraisable_warning_exc(exc):
             raise
 
 
@@ -3149,7 +3170,13 @@ def _scan_code_port_bytecode(co: types.CodeType) -> tuple[bool, bool]:
             else:
                 stack.append(unknown)
         elif op == "KW_NAMES":
-            pending_kwnames = argval if isinstance(argval, tuple) else None
+            if isinstance(argval, tuple):
+                pending_kwnames = argval
+            elif isinstance(instr.arg, int) and 0 <= instr.arg < len(co.co_consts):
+                const_kw = co.co_consts[instr.arg]
+                pending_kwnames = const_kw if isinstance(const_kw, tuple) else None
+            else:
+                pending_kwnames = None
         elif op in ("CALL_KW", "CALL_FUNCTION_KW"):
             kwnames = stack.pop() if stack else None
             if isinstance(kwnames, tuple) and kwnames and all(isinstance(k, str) for k in kwnames):
@@ -10497,6 +10524,31 @@ def _build_session_and_plan(
             tagged_units.sort(key=lambda u: len(u[1]), reverse=True)
             for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
                 tagged_units.append(("sym", idx, False))
+        elif shard_n <= 1 and randomly_seed is None:
+            merged_std = sorted(
+                idx
+                for ukind, upayload, _ in tagged_units
+                if ukind == "std"
+                for idx in upayload
+            )
+            ordered_units: list[tuple[str, Any, bool]] = []
+            sym_sorted = sorted(sym_units, key=lambda x: x[1])
+            s_pos = 0
+            cur_std: list[int] = []
+            for idx in merged_std:
+                while s_pos < len(sym_sorted) and sym_sorted[s_pos][1] < idx:
+                    if cur_std:
+                        ordered_units.append(("std", cur_std, False))
+                        cur_std = []
+                    ordered_units.append(("sym", sym_sorted[s_pos][1], False))
+                    s_pos += 1
+                cur_std.append(idx)
+            if cur_std:
+                ordered_units.append(("std", cur_std, False))
+            while s_pos < len(sym_sorted):
+                ordered_units.append(("sym", sym_sorted[s_pos][1], False))
+                s_pos += 1
+            tagged_units = ordered_units
         else:
             for _, idx, _ in sym_units:
                 tagged_units.append(("sym", idx, False))

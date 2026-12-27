@@ -105,7 +105,7 @@ jobs:
             repo: https://github.com/Kludex/starlette.git
             rev: a82d6354056b4a4e6454d95868677077b7fbb60d
             target: tests
-            extras: pytest anyio trio blockbuster "httpx2[zstd]" itsdangerous jinja2 opentelemetry-api opentelemetry-sdk python-multipart pyyaml httpx importlib-metadata
+            extras: pytest anyio trio blockbuster httpx2[zstd] itsdangerous jinja2 opentelemetry-api opentelemetry-sdk python-multipart pyyaml httpx importlib-metadata
           - name: aiosqlite
             repo: https://github.com/omnilib/aiosqlite.git
             rev: 9b127cecc7de843bf4f343b6da63b641866533fb
@@ -115,7 +115,7 @@ jobs:
             repo: https://github.com/fastapi/sqlmodel.git
             rev: ce0f15b0f0490f7d438baae4a5896de72c4b39a4
             target: tests
-            extras: pytest dirty-equals fastapi httpx aiosqlite greenlet
+            extras: pytest coverage dirty-equals fastapi httpx aiosqlite greenlet
           - name: django-rest-framework
             repo: https://github.com/encode/django-rest-framework.git
             rev: e95187f0ba209dc9fdd279276797a07be5c8ade2
@@ -167,6 +167,7 @@ jobs:
           IGNORE_PATH: ${{ matrix.ignore }}
           MARKEXPR: ${{ matrix.markexpr }}
         run: |
+          export PATH="$GITHUB_WORKSPACE/repo/.venv/bin:$PATH"
           args=(--ryjin ryjin-bin/ryjin --repo repo --python "$GITHUB_WORKSPACE/repo/.venv/bin/python" -n 4)
           if [ -n "$IGNORE_PATH" ]; then
             args+=(--ignore "$IGNORE_PATH")
