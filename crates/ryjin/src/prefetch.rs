@@ -1,15 +1,14 @@
 //! Best-effort background OS page-cache prefetch for cold runs and daemon startups.
 
+use crate::semantic_hazards::resolve_target_runtime_profile;
 use heki_ast::{parse_module, read_source};
 use heki_env::environment::{
     Choices, LibraryTypesConfig, ModuleInit, NativeExtension, Process, Root, Selection,
     dist_info_fingerprint, native_extensions, select,
 };
 use heki_env::pytest_plugins::{loaded_pytest_plugins, pytest_entry_points};
-use heki_env::{PythonVersion, RuntimeProfile};
 use heki_semantic::analyze_module_as;
 use rayon::prelude::*;
-use serde_json::Value;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -18,11 +17,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "prefetch_scoping.rs"]
+mod prefetch_scoping;
+
+pub use prefetch_scoping::{
+    active_pytest11_plugin_modules, collect_target_scoped_external_imports, compute_prewarm_cexts,
+    compute_prewarm_cexts_scoped,
+};
+
 const MAX_FILES: usize = 4_096;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
-const MAX_AST_SAMPLE: usize = 64;
 const SKIP_DIRS: [&str; 12] = [
     ".git",
     ".venv",
@@ -183,7 +189,7 @@ fn collect_candidates(
         && let Some(sp) = discover_site_packages(root, python)
     {
         let top_pc = sp.join("__pycache__");
-        for pkg in collect_external_packages(root, &py_files, cancel) {
+        for pkg in collect_external_packages(root, python, &py_files, cancel) {
             if cancel.load(Ordering::Relaxed) || files.len() >= MAX_FILES {
                 break;
             }
@@ -222,7 +228,12 @@ fn discover_site_packages(root: &Path, python: Option<&Path>) -> Option<PathBuf>
     None
 }
 
-fn collect_external_packages(root: &Path, py: &[PathBuf], cancel: &AtomicBool) -> BTreeSet<String> {
+fn collect_external_packages(
+    root: &Path,
+    python: Option<&Path>,
+    py: &[PathBuf],
+    cancel: &AtomicBool,
+) -> BTreeSet<String> {
     let warm = ["pytest", "_pytest", "pluggy", "iniconfig", "packaging"];
     let mut pkgs: BTreeSet<String> = warm.into_iter().map(Into::into).collect();
     let mut push = |from: bool, m: Option<&str>, n: &str| {
@@ -235,26 +246,16 @@ fn collect_external_packages(root: &Path, py: &[PathBuf], cancel: &AtomicBool) -
             pkgs.insert(h.into());
         }
     };
-    if let Ok(bytes) = std::fs::read(root.join(".ryjin_cache/dep_graph_v1.json"))
-        && let Ok(nodes) = serde_json::from_slice::<Vec<Value>>(&bytes)
-    {
-        for i in nodes
-            .iter()
-            .filter_map(|n| n["runtime_imports"].as_array())
-            .flatten()
-        {
-            if i["level"].as_u64().unwrap_or(0) == 0 {
-                push(
-                    i["is_from"].as_bool().unwrap_or(false),
-                    i["module"].as_str(),
-                    i["imported_name"].as_str().unwrap_or(""),
-                );
+    if let Some(snapshot) = prefetch_scoping::load_dep_graph_snapshot(root) {
+        for imp in snapshot.nodes.iter().flat_map(|n| n.runtime_imports.iter()) {
+            if imp.level == 0 {
+                push(imp.is_from, imp.module.as_deref(), &imp.imported_name);
             }
         }
         return pkgs;
     }
-    let profile = RuntimeProfile::from(PythonVersion::PY313);
-    for p in py.iter().take(MAX_AST_SAMPLE) {
+    let profile = resolve_target_runtime_profile(root, python);
+    for p in py {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -596,232 +597,6 @@ pub fn matches_single_phase_import(
     hits.sort();
     hits.dedup();
     hits
-}
-
-const PREWARM_CEXT_DENYLIST: &[&str] = &[
-    "pytest",
-    "_pytest",
-    "pluggy",
-    "ryjin",
-    "zygote_host",
-    "coverage",
-    "pytest_cov",
-    "time_machine",
-    "_time_machine",
-    "torch",
-    "tensorflow",
-    "jax",
-    "jaxlib",
-    "cupy",
-    "pycuda",
-    "playwright",
-    "grpc",
-    "grpclib",
-];
-
-const PREWARM_CEXT_COMPANIONS: &[(&str, &[&str])] = &[
-    ("pydantic", &["pydantic_core", "pydantic"]),
-    ("aiohttp", &["multidict", "yarl", "frozenlist", "propcache"]),
-    ("jsonschema", &["rpds"]),
-    ("jinja2", &["markupsafe"]),
-];
-
-fn is_valid_prewarm_ident(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes[0].is_ascii_alphabetic()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-}
-
-fn collect_first_party_top_names(root: &Path) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for base in [root.to_path_buf(), root.join("src")] {
-        let Ok(rd) = std::fs::read_dir(&base) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("py") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    out.insert(stem.to_string());
-                }
-            } else if ft.is_dir()
-                && path.join("__init__.py").is_file()
-                && let Some(name) = entry.file_name().to_str()
-            {
-                out.insert(name.to_string());
-            }
-        }
-    }
-    if let Ok(txt) = std::fs::read_to_string(root.join("pyproject.toml"))
-        && let Ok(doc) = toml::from_str::<toml::Table>(&txt)
-        && let Some(raw_name) = doc
-            .get("project")
-            .and_then(|v| v.get("name"))
-            .and_then(toml::Value::as_str)
-    {
-        let norm = raw_name.trim().replace('-', "_");
-        if !norm.is_empty() {
-            out.insert(norm.to_ascii_lowercase());
-            out.insert(norm);
-        }
-    }
-    out
-}
-
-fn collect_all_runtime_top_imports(root: &Path) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let cache_path = root.join(".ryjin_cache").join("dep_graph_v2.json");
-    if let Ok(bytes) = std::fs::read(&cache_path)
-        && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(nodes) = doc.get("nodes").and_then(Value::as_array)
-    {
-        for node in nodes {
-            if let Some(imps) = node.get("runtime_imports").and_then(Value::as_array) {
-                for imp in imps {
-                    if imp.get("level").and_then(Value::as_u64).unwrap_or(0) != 0 {
-                        continue;
-                    }
-                    let is_from = imp.get("is_from").and_then(Value::as_bool).unwrap_or(false);
-                    let module = imp.get("module").and_then(Value::as_str);
-                    let imported = imp
-                        .get("imported_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let target = if is_from {
-                        module
-                    } else {
-                        module.or(Some(imported))
-                    };
-                    if let Some(top) = target
-                        .and_then(|s| s.split('.').next())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        out.insert(top.to_string());
-                    }
-                }
-            }
-        }
-        return out;
-    }
-
-    let profile = RuntimeProfile::from(PythonVersion::PY313);
-    let py_files = crate::affected::discover_all_project_python_files(root);
-    let per_file: Vec<Vec<String>> = py_files
-        .par_iter()
-        .filter_map(|path| {
-            let src = read_source(path).ok()?;
-            let parsed = parse_module(&src).ok()?;
-            let sem = analyze_module_as(&parsed, &src, profile, None);
-            let mut mods = Vec::new();
-            for imp in &sem.imports {
-                if imp.level != 0 || imp.in_type_checking || sem.in_main_guard(imp.span.start) {
-                    continue;
-                }
-                let target = if imp.is_from {
-                    imp.module.as_deref()
-                } else {
-                    imp.module.as_deref().or(Some(imp.imported_name.as_str()))
-                };
-                if let Some(top) = target
-                    .and_then(|s| s.split('.').next())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    mods.push(top.to_string());
-                }
-            }
-            Some(mods)
-        })
-        .collect();
-    for mods in per_file {
-        out.extend(mods);
-    }
-    out
-}
-
-/// Discover safe third-party C-extension top-level packages imported by the repository
-/// so the host can pre-import them once before forking parallel workers.
-pub fn compute_prewarm_cexts(root: &Path, python: Option<&Path>) -> Vec<String> {
-    let (roots, _) = resolve_python_env_roots(root, python);
-    if roots.is_empty() {
-        return Vec::new();
-    }
-    let cache_dir = root.join(".ryjin_cache");
-    let cache_path = cache_dir.join("prewarm_cexts_v1.json");
-    let has_dep_graph = cache_dir.join("dep_graph_v2.json").is_file();
-    let dist_fp = if !has_dep_graph {
-        compute_dist_info_fingerprint(root, python)
-    } else {
-        None
-    };
-    if !has_dep_graph
-        && let Some(ref fp) = dist_fp
-        && let Ok(raw) = std::fs::read(&cache_path)
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
-        && val.get("dist_fp").and_then(serde_json::Value::as_str) == Some(fp.as_str())
-        && let Some(arr) = val.get("cexts").and_then(serde_json::Value::as_array)
-    {
-        return arr
-            .iter()
-            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-            .collect();
-    }
-    let native_ext_tops: BTreeSet<String> = native_extensions(&roots)
-        .into_iter()
-        .filter_map(|ext| {
-            ext.module
-                .split('.')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .collect();
-    if native_ext_tops.is_empty() {
-        return Vec::new();
-    }
-    let imported_top_mods = collect_all_runtime_top_imports(root);
-    if imported_top_mods.is_empty() {
-        return Vec::new();
-    }
-    let first_party = collect_first_party_top_names(root);
-    let mut candidates = BTreeSet::new();
-    for top in &native_ext_tops {
-        if imported_top_mods.contains(top) {
-            candidates.insert(top.clone());
-        }
-    }
-    for (wrapper, companions) in PREWARM_CEXT_COMPANIONS {
-        if imported_top_mods.contains(*wrapper) {
-            for comp in *companions {
-                if native_ext_tops.contains(*comp) {
-                    candidates.insert((*comp).to_string());
-                }
-            }
-        }
-    }
-    let result: Vec<String> = candidates
-        .into_iter()
-        .filter(|name| {
-            is_valid_prewarm_ident(name)
-                && !first_party.contains(name)
-                && !PREWARM_CEXT_DENYLIST.contains(&name.as_str())
-        })
-        .take(32)
-        .collect();
-    if !has_dep_graph
-        && cache_dir.is_dir()
-        && let Some(ref fp) = dist_fp
-    {
-        let payload = serde_json::json!({ "dist_fp": fp, "cexts": result });
-        let _ = std::fs::write(&cache_path, payload.to_string());
-    }
-    result
 }
 
 /// Discover `[pytest11]` entry points across active `site-packages` (via `heki_env::pytest_plugins`),

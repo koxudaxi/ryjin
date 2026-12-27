@@ -5,10 +5,16 @@
 //! Tier 2 (`DynamicLazy`): Flags files/tests using `pytest_generate_tests` or non-literal
 //! `parametrize` expressions so only those files trigger lazy worker collection.
 
+use crate::semantic_hazards::{
+    ModuleHazardFlags, analyze_module_hazards, extract_fixture_def_meta,
+    resolve_target_runtime_profile,
+};
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use heki_ast::raw_ast::{Decorator, Expr, Stmt, StmtClassDef, StmtFunctionDef};
 use heki_ast::{LineIndex, Ranged, parse_module, read_source};
+use heki_env::RuntimeProfile;
+use heki_semantic::analyze_module;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -306,10 +312,11 @@ pub fn collect_suite_with_config(
 ) -> Result<CollectionSummary> {
     let t0 = Instant::now();
     let files = discover_candidate_files_with_config(root, targets, python_files, testpaths);
+    let profile = resolve_target_runtime_profile(root, None);
 
     let mut parsed_files: Vec<FileCollection> = files
         .par_iter()
-        .filter_map(|path| analyze_test_file(root, path, keyword).ok())
+        .filter_map(|path| analyze_test_file(root, path, keyword, profile).ok())
         .filter(|fc| fc.is_conftest || !fc.tests.is_empty() || keyword.is_none())
         .collect();
 
@@ -359,7 +366,12 @@ pub fn collect_suite_with_config(
     })
 }
 
-fn analyze_test_file(root: &Path, path: &Path, keyword: Option<&str>) -> Result<FileCollection> {
+fn analyze_test_file(
+    root: &Path,
+    path: &Path,
+    keyword: Option<&str>,
+    profile: RuntimeProfile,
+) -> Result<FileCollection> {
     let source = read_source(path)?;
     let line_idx = LineIndex::from_source(&source);
     let rel_path = path
@@ -387,11 +399,17 @@ fn analyze_test_file(root: &Path, path: &Path, keyword: Option<&str>) -> Result<
     let mut fixtures = Vec::new();
     let mut has_dynamic_hook = false;
 
-    // Lightweight source-level check for global state mutation indicators (mirrors heki MUT/EFF premise scan)
-    let mut file_mutates_globals = source.contains("os.environ")
-        || source.contains("monkeypatch")
-        || source.contains("sys.modules")
-        || source.contains("time_machine");
+    let sem = analyze_module(&parsed, &source, profile);
+    let hazards = analyze_module_hazards(&parsed, &source, &sem);
+    let mut file_mutates_globals = hazards
+        .flags
+        .contains(ModuleHazardFlags::MUTATES_PROCESS_GLOBALS)
+        || hazards
+            .flags
+            .contains(ModuleHazardFlags::MUTATES_SYS_MODULES)
+        || hazards
+            .flags
+            .contains(ModuleHazardFlags::MUTATES_GLOBAL_STATE);
 
     for stmt in parsed.suite() {
         match stmt {
@@ -400,11 +418,16 @@ fn analyze_test_file(root: &Path, path: &Path, keyword: Option<&str>) -> Result<
                 if fname == "pytest_generate_tests" || fname == "pytest_collection_modifyitems" {
                     has_dynamic_hook = true;
                 }
-                if let Some(fix) = extract_fixture(f, &line_idx) {
-                    if fix.autouse && STATEFUL_FIXTURES.contains(&fix.name.as_str()) {
+                if let Some(meta) = extract_fixture_def_meta(f, &line_idx) {
+                    if meta.autouse && STATEFUL_FIXTURES.contains(&meta.name.as_str()) {
                         file_mutates_globals = true;
                     }
-                    fixtures.push(fix);
+                    fixtures.push(DiscoveredFixture {
+                        name: meta.name,
+                        scope: meta.scope,
+                        autouse: meta.autouse,
+                        line: meta.line,
+                    });
                 } else if !is_conftest && fname.starts_with("test_") {
                     let node_id = format!("{rel_path}::{fname}");
                     if keyword.is_none_or(|kw| node_id.contains(kw)) {
@@ -591,56 +614,6 @@ fn inspect_parametrize(expr: &Expr) -> Option<(Option<usize>, bool)> {
         Expr::Set(s) => Some((Some(s.elts.len()), false)),
         _ => Some((None, true)),
     }
-}
-
-fn extract_fixture(f: &StmtFunctionDef, line_idx: &LineIndex) -> Option<DiscoveredFixture> {
-    for dec in &f.decorator_list {
-        match &dec.expression {
-            Expr::Name(n) if n.id.as_str() == "fixture" => {
-                return Some(DiscoveredFixture {
-                    name: f.name.to_string(),
-                    scope: "function".to_string(),
-                    autouse: false,
-                    line: line_idx.line(f.range().start().to_u32()),
-                });
-            }
-            Expr::Attribute(attr) if attr.attr.as_str() == "fixture" => {
-                return Some(DiscoveredFixture {
-                    name: f.name.to_string(),
-                    scope: "function".to_string(),
-                    autouse: false,
-                    line: line_idx.line(f.range().start().to_u32()),
-                });
-            }
-            Expr::Call(call) if callee_ends_with(&call.func, "fixture") => {
-                let mut scope = "function".to_string();
-                let mut autouse = false;
-                for kw in &call.arguments.keywords {
-                    match kw.arg.as_ref().map(|a| a.as_str()) {
-                        Some("scope") => {
-                            if let Expr::StringLiteral(s) = &kw.value {
-                                scope = s.value.to_str().to_string();
-                            }
-                        }
-                        Some("autouse") => {
-                            if let Expr::BooleanLiteral(b) = &kw.value {
-                                autouse = b.value;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                return Some(DiscoveredFixture {
-                    name: f.name.to_string(),
-                    scope,
-                    autouse,
-                    line: line_idx.line(f.range().start().to_u32()),
-                });
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn callee_ends_with(func: &Expr, target: &str) -> bool {

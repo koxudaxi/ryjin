@@ -1,10 +1,14 @@
 //! Two-stage semantic AST fingerprinting and statement-bijection line/arc remapping
 //! for `--replay-cache`, built on `heki_semantic::semantic_fingerprint`.
 
+use crate::semantic_hazards::{
+    ModuleHazardFlags, NON_DETERMINISTIC_CALLS, analyze_module_hazards,
+    resolve_target_runtime_profile,
+};
 use heki_ast::raw_ast::{ExceptHandler, Expr, Stmt, StmtClassDef, StmtFunctionDef};
 use heki_ast::{LineIndex, ParsedModule, Ranged, parse_module, read_source};
 use heki_env::{PythonVersion, RuntimeProfile};
-use heki_semantic::{GuardKind, analyze_module, semantic_fingerprint};
+use heki_semantic::{GuardKind, SemanticModel, analyze_module, semantic_fingerprint};
 use ignore::WalkBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -46,6 +50,10 @@ pub struct ModuleFp {
     pub top_level_lines: Vec<u32>,
     pub unsafe_ast_shift: bool,
     pub symbols: BTreeMap<String, SymbolFp>,
+    #[serde(default)]
+    pub module_init_fp: String,
+    #[serde(default)]
+    pub uses_unmocked_nondeterminism: bool,
 }
 
 pub struct ModuleLineRemap {
@@ -95,11 +103,9 @@ fn end_line(line_idx: &LineIndex, node: &impl Ranged) -> u32 {
 
 fn dead_type_checking_lines(
     parsed: &ParsedModule,
-    source: &str,
+    model: &SemanticModel,
     line_idx: &LineIndex,
 ) -> FxHashSet<u32> {
-    let profile = RuntimeProfile::from(PythonVersion::PY315);
-    let model = analyze_module(parsed, source, profile);
     let mut lines = FxHashSet::default();
     for clause in model.dead_clauses(parsed) {
         if clause.kind != GuardKind::TypeChecking {
@@ -230,14 +236,13 @@ fn dedent_source(slice: &str) -> String {
     out
 }
 
-fn hash_semantic_snippet(src: &str, raw_fallback: bool) -> String {
+fn hash_semantic_snippet(src: &str, raw_fallback: bool, profile: RuntimeProfile) -> String {
     if raw_fallback {
         return blake3::hash(src.as_bytes()).to_hex().to_string();
     }
     let Ok(parsed) = parse_module(src) else {
         return blake3::hash(src.as_bytes()).to_hex().to_string();
     };
-    let profile = RuntimeProfile::from(PythonVersion::PY315);
     let model = analyze_module(&parsed, src, profile);
     semantic_fingerprint(&parsed, src, &model)
         .to_hex()
@@ -248,6 +253,7 @@ struct SymbolScanCtx<'a> {
     src: &'a str,
     line_idx: &'a LineIndex,
     dead_tc: &'a FxHashSet<u32>,
+    profile: RuntimeProfile,
     raw_fallback: bool,
     symbols: BTreeMap<String, SymbolFp>,
     dup_found: bool,
@@ -266,7 +272,7 @@ impl SymbolScanCtx<'_> {
         let def_end_ln = end_line(self.line_idx, f);
         let first_lineno = find_def_keyword_line(self.line_idx, self.src, def_start_ln, def_end_ln);
         let snippet = dedent_source(&self.src[start_off..end_off.min(self.src.len())]);
-        let body_fp = hash_semantic_snippet(&snippet, self.raw_fallback);
+        let body_fp = hash_semantic_snippet(&snippet, self.raw_fallback, self.profile);
 
         let mut live_stmt_lines = Vec::new();
         collect_live_stmt_lines(
@@ -340,29 +346,38 @@ impl SymbolScanCtx<'_> {
 }
 
 pub fn fingerprint_module_source(src: &str) -> ModuleFp {
+    fingerprint_module_source_with_profile(src, RuntimeProfile::from(PythonVersion::PY314))
+}
+
+pub fn fingerprint_module_source_with_profile(src: &str, profile: RuntimeProfile) -> ModuleFp {
     let file_hash = blake3::hash(src.as_bytes()).to_hex().to_string();
-    let unsafe_ast_shift = src.contains("__doc__")
-        || src.contains("doctest")
-        || src.contains("getsource")
-        || src.contains("getsourcelines")
-        || src.contains("linecache")
-        || src.contains("f_lineno")
-        || src.contains("co_firstlineno");
     let Ok(parsed) = parse_module(src) else {
         return ModuleFp {
             file_hash: file_hash.clone(),
-            top_level_fp: file_hash,
+            top_level_fp: file_hash.clone(),
             top_level_lines: Vec::new(),
             unsafe_ast_shift: true,
             symbols: BTreeMap::new(),
+            module_init_fp: file_hash,
+            uses_unmocked_nondeterminism: false,
         };
     };
+    let model = analyze_module(&parsed, src, profile);
+    let hazards = analyze_module_hazards(&parsed, src, &model);
+    let unsafe_ast_shift = hazards
+        .flags
+        .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
+    let uses_unmocked_nondeterminism = hazards
+        .flags
+        .contains(ModuleHazardFlags::USES_NON_DETERMINISTIC_CALLS)
+        && has_unmocked_nondeterminism_in_scopes(parsed.suite(), &model);
     let line_idx = LineIndex::from_source(src);
-    let dead_tc = dead_type_checking_lines(&parsed, src, &line_idx);
+    let dead_tc = dead_type_checking_lines(&parsed, &model, &line_idx);
     let mut scan = SymbolScanCtx {
         src,
         line_idx: &line_idx,
         dead_tc: &dead_tc,
+        profile,
         raw_fallback: unsafe_ast_shift,
         symbols: BTreeMap::new(),
         dup_found: false,
@@ -425,7 +440,7 @@ pub fn fingerprint_module_source(src: &str) -> ModuleFp {
     let top_level_fp = if unsafe_ast_shift || scan.dup_found {
         file_hash.clone()
     } else {
-        hash_semantic_snippet(&skeleton, false)
+        hash_semantic_snippet(&skeleton, false, profile)
     };
     ModuleFp {
         file_hash,
@@ -433,10 +448,20 @@ pub fn fingerprint_module_source(src: &str) -> ModuleFp {
         top_level_lines,
         unsafe_ast_shift: unsafe_ast_shift || scan.dup_found,
         symbols: scan.symbols,
+        module_init_fp: hazards.module_init_fp,
+        uses_unmocked_nondeterminism,
     }
 }
 
 pub fn scan_repo_module_fps(root: &Path) -> (BTreeMap<String, ModuleFp>, BTreeMap<String, String>) {
+    let profile = resolve_target_runtime_profile(root, None);
+    scan_repo_module_fps_with_profile(root, profile)
+}
+
+pub fn scan_repo_module_fps_with_profile(
+    root: &Path,
+    profile: RuntimeProfile,
+) -> (BTreeMap<String, ModuleFp>, BTreeMap<String, String>) {
     let mut fps = BTreeMap::new();
     let mut conftests = BTreeMap::new();
     let mut walker = WalkBuilder::new(root);
@@ -468,7 +493,7 @@ pub fn scan_repo_module_fps(root: &Path) -> (BTreeMap<String, ModuleFp>, BTreeMa
         let Ok(src) = read_source(path) else {
             continue;
         };
-        let fp = fingerprint_module_source(&src);
+        let fp = fingerprint_module_source_with_profile(&src, profile);
         if entry.file_name() == "conftest.py" {
             conftests.insert(rel.clone(), fp.file_hash.clone());
         }
@@ -508,6 +533,157 @@ pub fn hash_config_files(root: &Path, explicit_cfg: Option<&Path>) -> BTreeMap<S
         }
     }
     out
+}
+
+fn has_unmocked_nondeterminism_in_scopes(stmts: &[Stmt], sem: &SemanticModel) -> bool {
+    use heki_ast::raw_ast::visitor::{self, Visitor};
+
+    let mut base_aliases = FxHashMap::default();
+    for imp in &sem.imports {
+        if imp.level > 0 || imp.scope.0 != 0 || imp.in_type_checking {
+            continue;
+        }
+        let full = if imp.is_from {
+            match &imp.module {
+                Some(m) => format!("{m}.{}", imp.imported_name),
+                None => imp.imported_name.clone(),
+            }
+        } else {
+            imp.module
+                .clone()
+                .unwrap_or_else(|| imp.imported_name.clone())
+        };
+        if imp.has_alias || imp.is_from {
+            base_aliases.insert(imp.bound_name.clone(), full);
+        }
+    }
+
+    struct ScopeCheck<'a> {
+        aliases: &'a FxHashMap<String, String>,
+        nondet_calls: Vec<String>,
+        patched_targets: FxHashSet<String>,
+        time_mocked: bool,
+    }
+    impl ScopeCheck<'_> {
+        fn resolve(&self, expr: &Expr) -> Option<String> {
+            match expr {
+                Expr::Name(n) => Some(
+                    self.aliases
+                        .get(n.id.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| n.id.to_string()),
+                ),
+                Expr::Attribute(a) => Some(format!("{}.{}", self.resolve(&a.value)?, a.attr)),
+                _ => None,
+            }
+        }
+    }
+    impl<'a> Visitor<'a> for ScopeCheck<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(call) = expr
+                && let Some(dotted) = self.resolve(&call.func)
+            {
+                if NON_DETERMINISTIC_CALLS.contains(&dotted.as_str()) {
+                    self.nondet_calls.push(dotted.clone());
+                }
+                if dotted.starts_with("time_machine.")
+                    || dotted == "time_machine"
+                    || dotted.starts_with("freezegun.")
+                    || dotted == "freeze_time"
+                {
+                    self.time_mocked = true;
+                }
+                if matches!(dotted.as_str(), "monkeypatch.setattr" | "mock.patch") {
+                    if let Some(Expr::StringLiteral(s)) = call.arguments.args.first()
+                        && call.arguments.args.len() >= 2
+                    {
+                        self.patched_targets.insert(s.value.to_str().to_string());
+                    } else if call.arguments.args.len() >= 2
+                        && let Some(obj) = self.resolve(&call.arguments.args[0])
+                        && let Expr::StringLiteral(attr) = &call.arguments.args[1]
+                    {
+                        self.patched_targets
+                            .insert(format!("{obj}.{}", attr.value.to_str()));
+                    }
+                }
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+
+    fn scope_has_unmocked(
+        body: &[Stmt],
+        decorators: &[heki_ast::raw_ast::Decorator],
+        aliases: &FxHashMap<String, String>,
+    ) -> bool {
+        let mut sc = ScopeCheck {
+            aliases,
+            nondet_calls: Vec::new(),
+            patched_targets: FxHashSet::default(),
+            time_mocked: false,
+        };
+        for d in decorators {
+            if let Some(name) = sc.resolve(&d.expression)
+                && (name.contains("time_machine")
+                    || name.contains("freezegun")
+                    || name.ends_with("freeze_time"))
+            {
+                sc.time_mocked = true;
+            }
+            if let Expr::Call(c) = &d.expression
+                && let Some(name) = sc.resolve(&c.func)
+                && (name.contains("time_machine")
+                    || name.contains("freezegun")
+                    || name.ends_with("freeze_time"))
+            {
+                sc.time_mocked = true;
+            }
+        }
+        for s in body {
+            sc.visit_stmt(s);
+        }
+        sc.nondet_calls.iter().any(|c| {
+            let is_time_call = c.starts_with("time.") || c.starts_with("datetime.");
+            !(sc.patched_targets.contains(c) || (sc.time_mocked && is_time_call))
+        })
+    }
+
+    fn walk_scopes(
+        stmts: &[Stmt],
+        class_decs: &[heki_ast::raw_ast::Decorator],
+        aliases: &FxHashMap<String, String>,
+    ) -> bool {
+        for stmt in stmts {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    let mut decs = class_decs.to_vec();
+                    decs.extend(f.decorator_list.iter().cloned());
+                    if scope_has_unmocked(&f.body, &decs, aliases)
+                        || walk_scopes(&f.body, &[], aliases)
+                    {
+                        return true;
+                    }
+                }
+                Stmt::ClassDef(c) => {
+                    let mut decs = class_decs.to_vec();
+                    decs.extend(c.decorator_list.iter().cloned());
+                    if walk_scopes(&c.body, &decs, aliases) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    scope_has_unmocked(stmts, &[], &base_aliases) || walk_scopes(stmts, &[], &base_aliases)
 }
 
 pub fn build_line_remap(old: &ModuleFp, new: &ModuleFp) -> Option<ModuleLineRemap> {

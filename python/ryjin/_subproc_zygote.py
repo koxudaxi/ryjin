@@ -427,7 +427,133 @@ def _dist_requires_unsafe_instrumentation(dist_name: str) -> bool:
     return False
 
 
-def _discover_third_party_deps(root: Path) -> list[str]:
+def _parse_pkg_list_env(raw: str) -> list[str]:
+    text = raw.strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if isinstance(x, str) and x.strip()]
+        except Exception:
+            pass
+    parts: list[str] = []
+    for chunk in text.replace(os.pathsep, ",").split(","):
+        item = chunk.strip()
+        if item:
+            parts.append(item)
+    return parts
+
+
+def _extract_pkg_names_from_source(raw: str, root_real: str) -> set[str]:
+    out: set[str] = set()
+    s = raw.strip().replace("\\", "/")
+    if not s or s in (".", "./"):
+        return out
+    root_posix = root_real.replace("\\", "/").rstrip("/")
+    if root_posix and s.startswith(root_posix + "/"):
+        s = s[len(root_posix) + 1 :]
+    elif root_posix and s == root_posix:
+        return out
+    while s.startswith("./"):
+        s = s[2:]
+    if s.startswith("src/"):
+        s = s[4:]
+    s = s.rstrip("/")
+    if s.endswith(".py"):
+        s = s[:-3]
+    if not s or s == ".":
+        return out
+    candidates = [
+        s.split("/", 1)[0].split(".", 1)[0],
+        s.rsplit("/", 1)[-1].split(".", 1)[0],
+    ]
+    for cand in candidates:
+        c = cand.strip()
+        if c and c != ".":
+            norm = c.replace("-", "_")
+            out.add(c)
+            out.add(norm)
+            out.add(norm.lower())
+    return out
+
+
+def _collect_excluded_preimport_names(
+    root: Path,
+    cov_sources: list[str] | None = None,
+) -> set[str]:
+    root_real = os.path.realpath(str(root))
+    excluded: set[str] = set()
+    skip_dirs = {
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        "build",
+        "dist",
+        "node_modules",
+        "target",
+    }
+    for is_src, base in ((False, root), (True, root / "src")):
+        if not base.is_dir():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if (
+                not name
+                or name.startswith(".")
+                or name in skip_dirs
+                or name.endswith((".egg-info", ".dist-info"))
+            ):
+                continue
+            if entry.is_file() and name.endswith(".py"):
+                stem = entry.stem
+                if stem:
+                    excluded.add(stem)
+                    excluded.add(stem.lower())
+            elif entry.is_dir() and (is_src or (entry / "__init__.py").is_file()):
+                excluded.add(name)
+                excluded.add(name.lower())
+
+    pp = root / "pyproject.toml"
+    if pp.is_file():
+        try:
+            data = tomllib.loads(pp.read_text(encoding="utf-8"))
+            proj_name = (data.get("project") or {}).get("name")
+            if isinstance(proj_name, str) and proj_name.strip():
+                excluded.update(_extract_pkg_names_from_source(proj_name, root_real))
+            cov_cfg = ((data.get("tool") or {}).get("coverage") or {}).get("run") or {}
+            cov_src_cfg = cov_cfg.get("source")
+            if isinstance(cov_src_cfg, list):
+                for item in cov_src_cfg:
+                    if isinstance(item, str):
+                        excluded.update(_extract_pkg_names_from_source(item, root_real))
+            elif isinstance(cov_src_cfg, str):
+                excluded.update(_extract_pkg_names_from_source(cov_src_cfg, root_real))
+        except Exception:
+            pass
+
+    for env_key in ("RYJIN_SUBPROC_FIRST_PARTY", "RYJIN_COV_SOURCES"):
+        raw_env = os.environ.get(env_key, "")
+        for item in _parse_pkg_list_env(raw_env):
+            excluded.update(_extract_pkg_names_from_source(item, root_real))
+
+    for item in cov_sources or ():
+        if isinstance(item, str):
+            excluded.update(_extract_pkg_names_from_source(item, root_real))
+
+    return excluded
+
+
+def _discover_third_party_deps(
+    root: Path,
+    cov_sources: list[str] | None = None,
+) -> list[str]:
     pp = root / "pyproject.toml"
     if not pp.is_file():
         return []
@@ -436,6 +562,8 @@ def _discover_third_party_deps(root: Path) -> list[str]:
         deps = (data.get("project") or {}).get("dependencies") or []
     except Exception:
         return []
+    root_real = os.path.realpath(str(root))
+    excluded = _collect_excluded_preimport_names(root, cov_sources=cov_sources)
     mods: list[str] = []
     for raw in deps:
         if not isinstance(raw, str):
@@ -447,9 +575,12 @@ def _discover_third_party_deps(root: Path) -> list[str]:
         if (
             norm
             and norm.isidentifier()
+            and norm not in excluded
+            and norm.lower() not in excluded
             and norm not in _EXCLUDED_MODULE_PREFIXES
             and norm.lower() not in _UNSAFE_PREWARM_REQUIRES
             and not _dist_requires_unsafe_instrumentation(head)
+            and not _spec_resolves_inside_root(norm, root_real)
         ):
             mods.append(norm)
     seen: set[str] = set()
@@ -506,8 +637,10 @@ def _discover_project_preimports(
     root: Path,
     prewarm_cexts: list[str] | None = None,
     allow_project_scripts: bool = True,
+    cov_sources: list[str] | None = None,
 ) -> list[str]:
     root_real = os.path.realpath(str(root))
+    excluded = _collect_excluded_preimport_names(root, cov_sources=cov_sources)
     blocked_threaded: set[str] = set()
     try:
         cache_path = root / ".ryjin_cache" / "threaded_cexts_v1.json"
@@ -522,15 +655,24 @@ def _discover_project_preimports(
         if not isinstance(raw_m, str):
             continue
         m = raw_m.strip()
+        top = m.split(".", 1)[0]
         if (
             m
             and m not in blocked_threaded
-            and m.split(".", 1)[0] not in _EXCLUDED_MODULE_PREFIXES
+            and top not in excluded
+            and top.lower() not in excluded
+            and top not in _EXCLUDED_MODULE_PREFIXES
             and not _spec_resolves_inside_root(m, root_real)
         ):
             mods.append(m)
-    for dep_m in _discover_third_party_deps(root):
-        if dep_m not in blocked_threaded and not _spec_resolves_inside_root(dep_m, root_real):
+    for dep_m in _discover_third_party_deps(root, cov_sources=cov_sources):
+        top = dep_m.split(".", 1)[0]
+        if (
+            dep_m not in blocked_threaded
+            and top not in excluded
+            and top.lower() not in excluded
+            and not _spec_resolves_inside_root(dep_m, root_real)
+        ):
             mods.append(dep_m)
     if allow_project_scripts:
         pp = root / "pyproject.toml"
@@ -542,7 +684,13 @@ def _discover_project_preimports(
                     for target in scripts.values():
                         if isinstance(target, str):
                             mod = target.split(":", 1)[0].strip()
-                            if mod and mod.split(".", 1)[0] not in _EXCLUDED_MODULE_PREFIXES:
+                            top = mod.split(".", 1)[0]
+                            if (
+                                mod
+                                and top not in _EXCLUDED_MODULE_PREFIXES
+                                and top not in excluded
+                                and top.lower() not in excluded
+                            ):
                                 mods.append(mod)
             except Exception:
                 pass
@@ -1316,6 +1464,7 @@ def _server_main(
     root_dir: str,
     prewarm_cexts: list[str] | None = None,
     allow_project_scripts: bool = True,
+    cov_sources: list[str] | None = None,
 ) -> int:
     global _BOOT_SITECUSTOMIZE_FILE, _BOOT_USERCUSTOMIZE_FILE
     _BOOT_SITECUSTOMIZE_FILE = getattr(sys.modules.get("sitecustomize"), "__file__", None)
@@ -1335,17 +1484,24 @@ def _server_main(
         if _process_threads_count() != 1 or _has_open_inet_sockets():
             return 4
     elif deps_only:
+        root_path = Path(root_dir)
         root_real = os.path.realpath(root_dir)
         root_pre = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        excluded_tops = _collect_excluded_preimport_names(root_path, cov_sources=cov_sources)
         for mod_name in _discover_project_preimports(
-            Path(root_dir),
+            root_path,
             prewarm_cexts=prewarm_cexts,
             allow_project_scripts=False,
+            cov_sources=cov_sources,
         ):
             try:
                 before = set(sys.modules.keys())
                 importlib.import_module(mod_name)
                 for added in list(set(sys.modules.keys()) - before):
+                    added_top = added.split(".", 1)[0]
+                    if added_top in excluded_tops or added_top.lower() in excluded_tops:
+                        sys.modules.pop(added, None)
+                        continue
                     mobj = sys.modules.get(added)
                     mfile = getattr(mobj, "__file__", None)
                     if isinstance(mfile, str) and mfile:
@@ -1375,6 +1531,7 @@ def _server_main(
             root,
             prewarm_cexts=prewarm_cexts,
             allow_project_scripts=allow_project_scripts,
+            cov_sources=cov_sources,
         ):
             try:
                 mod = importlib.import_module(mod_name)
@@ -1672,11 +1829,13 @@ class SubprocZygoteManager:
         root: Path,
         enabled: bool = True,
         prewarm_cexts: list[str] | None = None,
+        cov_sources: list[str] | None = None,
     ) -> None:
         self.root = root
         self.enabled = bool(enabled and _IS_POSIX_SUPPORTED)
         self._owner_pid = os.getpid()
         self._prewarm_cexts: list[str] = [str(m).strip() for m in (prewarm_cexts or ()) if str(m).strip()]
+        self._cov_sources: list[str] = [str(s).strip() for s in (cov_sources or ()) if str(s).strip()]
         self._allow_project_scripts: bool = True
         self._project_layer_allow_scripts: bool | None = None
         self._dir: str | None = None
@@ -1767,6 +1926,8 @@ class SubprocZygoteManager:
         cmd.extend([os.path.realpath(__file__), "--server", layer, sock_path, str(life_r), str(self.root)])
         if self._prewarm_cexts:
             cmd.extend(["--prewarm-cexts", json.dumps(self._prewarm_cexts)])
+        if self._cov_sources:
+            cmd.extend(["--cov-sources", json.dumps(self._cov_sources)])
         if not eff_allow_scripts:
             cmd.append("--no-project-scripts")
         env = {
@@ -1842,10 +2003,13 @@ class SubprocZygoteManager:
         self,
         prewarm_cexts: list[str] | None = None,
         subproc_cov: bool = False,
+        cov_sources: list[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if prewarm_cexts is not None:
                 self._prewarm_cexts = [str(m).strip() for m in prewarm_cexts if str(m).strip()]
+            if cov_sources is not None:
+                self._cov_sources = [str(s).strip() for s in cov_sources if str(s).strip()]
             self._allow_project_scripts = not bool(subproc_cov)
             if not self.enabled:
                 return {"enabled": False}
@@ -2641,6 +2805,7 @@ def install_popen_hook(config: dict[str, Any] | None) -> None:
 
 if __name__ == "__main__" and len(sys.argv) >= 6 and sys.argv[1] == "--server":
     _cli_prewarm: list[str] = []
+    _cli_cov_sources: list[str] = []
     _cli_allow_scripts = True
     _arg_i = 6
     while _arg_i < len(sys.argv):
@@ -2652,6 +2817,14 @@ if __name__ == "__main__" and len(sys.argv) >= 6 and sys.argv[1] == "--server":
                     _cli_prewarm = [str(x) for x in _parsed_pw if isinstance(x, str) and x.strip()]
             except Exception:
                 _cli_prewarm = []
+            _arg_i += 2
+        elif _tok == "--cov-sources" and _arg_i + 1 < len(sys.argv):
+            try:
+                _parsed_cs = json.loads(sys.argv[_arg_i + 1])
+                if isinstance(_parsed_cs, list):
+                    _cli_cov_sources = [str(x) for x in _parsed_cs if isinstance(x, str) and x.strip()]
+            except Exception:
+                _cli_cov_sources = []
             _arg_i += 2
         elif _tok == "--no-project-scripts":
             _cli_allow_scripts = False
@@ -2666,5 +2839,6 @@ if __name__ == "__main__" and len(sys.argv) >= 6 and sys.argv[1] == "--server":
             sys.argv[5],
             prewarm_cexts=_cli_prewarm,
             allow_project_scripts=_cli_allow_scripts,
+            cov_sources=_cli_cov_sources,
         )
     )

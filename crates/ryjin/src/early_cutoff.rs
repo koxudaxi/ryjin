@@ -1,5 +1,8 @@
 //! Semantic early-cutoff hashing built on `heki_semantic::semantic_fingerprint`.
 
+use crate::semantic_hazards::{
+    ModuleHazardFlags, analyze_module_hazards, resolve_target_runtime_profile,
+};
 use anyhow::Result;
 use heki_ast::{parse_module, read_source};
 use heki_env::{PythonVersion, RuntimeProfile};
@@ -9,24 +12,33 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub fn semantic_hash_source_with_options(src: &str, doctest_active: bool) -> Result<String> {
-    if doctest_active
-        || src.contains("__doc__")
-        || src.contains("doctest")
-        || src.contains("getsource")
-        || src.contains("getsourcelines")
-        || src.contains("linecache")
-        || src.contains("f_lineno")
-        || src.contains("co_firstlineno")
-    {
+pub fn semantic_hash_source_with_profile(
+    src: &str,
+    doctest_active: bool,
+    profile: RuntimeProfile,
+) -> Result<String> {
+    if doctest_active {
         return Ok(blake3::hash(src.as_bytes()).to_hex().to_string());
     }
     let parsed = parse_module(src).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let profile = RuntimeProfile::from(PythonVersion::PY315);
     let model = analyze_module(&parsed, src, profile);
+    if analyze_module_hazards(&parsed, src, &model)
+        .flags
+        .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC)
+    {
+        return Ok(blake3::hash(src.as_bytes()).to_hex().to_string());
+    }
     Ok(semantic_fingerprint(&parsed, src, &model)
         .to_hex()
         .to_string())
+}
+
+pub fn semantic_hash_source_with_options(src: &str, doctest_active: bool) -> Result<String> {
+    semantic_hash_source_with_profile(
+        src,
+        doctest_active,
+        RuntimeProfile::from(PythonVersion::PY314),
+    )
 }
 
 pub fn semantic_hash_source(src: &str) -> Result<String> {
@@ -93,6 +105,7 @@ pub fn check_semantic_early_cutoff_scoped(
     doctest_active: bool,
 ) -> EarlyCutoffOutcome {
     let t0 = Instant::now();
+    let profile = resolve_target_runtime_profile(root, None);
     let cache = load_green_cache(root);
     let scoped = cache.scopes.get(scope_key);
     let mut semantically_changed = Vec::new();
@@ -114,7 +127,7 @@ pub fn check_semantic_early_cutoff_scoped(
             semantically_changed.push(cf.clone());
             continue;
         };
-        let Ok(new_hash) = semantic_hash_source_with_options(&src, doctest_active) else {
+        let Ok(new_hash) = semantic_hash_source_with_profile(&src, doctest_active, profile) else {
             semantically_changed.push(cf.clone());
             continue;
         };

@@ -8,9 +8,12 @@ and exact line/branch coverage slices without adding an extra `sys.monitoring` t
 from __future__ import annotations
 
 import builtins
+import hashlib
 import io
 import os
+import stat
 import subprocess
+import sys
 import types
 from typing import Any, Callable
 
@@ -49,10 +52,14 @@ def _path_cmp_key(path_str: str) -> str:
     return os.path.normcase(path_str) if os.name == "nt" else path_str
 
 
-def _hash_bytes(data: bytes) -> str | None:
-    if _blake3 is not None:
-        return _blake3.blake3(data).hexdigest()
-    return None
+def _hash_bytes(data: bytes) -> str:
+    b3 = _blake3
+    if b3 is not None and sys.modules.get("blake3", b3) is not None:
+        try:
+            return f"blake3:{b3.blake3(data).hexdigest()}"
+        except Exception:
+            pass
+    return f"blake2b:{hashlib.blake2b(data, digest_size=32).hexdigest()}"
 
 
 class CapsuleReplayRecorder:
@@ -142,11 +149,13 @@ class CapsuleReplayRecorder:
             return
         try:
             st = os.stat(raw)
-            with self._orig_builtin_open(raw, "rb") as f:
-                digest = _hash_bytes(f.read())
-            if digest is None:
+            if stat.S_ISDIR(st.st_mode):
+                return
+            if not stat.S_ISREG(st.st_mode):
                 self.hermetic = False
                 return
+            with self._orig_builtin_open(raw, "rb") as f:
+                digest = _hash_bytes(f.read())
             self.data_reads[rel] = {
                 "rel_path": rel,
                 "size": int(st.st_size),
@@ -187,8 +196,18 @@ class CapsuleReplayRecorder:
             return orig_io(file, mode, *args, **kwargs)
 
         def _wrap_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-            if flags & write_flags:
-                inspect_open(path, "w")
+            dir_fd = kwargs.get("dir_fd")
+            if dir_fd is not None:
+                try:
+                    raw_p = os.fsdecode(path)
+                except Exception:
+                    raw_p = ""
+                if not raw_p or not os.path.isabs(raw_p):
+                    self.hermetic = False
+                else:
+                    inspect_open(path, "w" if (flags & write_flags) else "r")
+            else:
+                inspect_open(path, "w" if (flags & write_flags) else "r")
             return orig_os_open(path, flags, *args, **kwargs)
 
         builtins.open = _wrap_bo  # type: ignore[assignment]

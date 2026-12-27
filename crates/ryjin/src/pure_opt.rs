@@ -300,7 +300,9 @@ pub fn stmt_contains_assert(stmts: &[Stmt]) -> bool {
 #[path = "pure_opt_hazards.rs"]
 mod hazards;
 
+#[cfg(test)]
 use hazards::classify_hazard_flags;
+use hazards::classify_hazard_flags_with_profile;
 
 fn collect_mark_names_from_expr(expr: &Expr, out: &mut FxHashSet<String>) {
     match expr {
@@ -620,6 +622,7 @@ pub fn audit_and_prune_test_files_scoped(
         None => crate::lastfailed::read_active_python_files(root)
             .unwrap_or_else(|| vec!["test_*.py".into(), "*_test.py".into()]),
     };
+    let runtime_profile = crate::semantic_hazards::resolve_target_runtime_profile(root, None);
     let audits: Vec<FileAudit> = all_py
         .par_iter()
         .filter_map(|path| {
@@ -725,7 +728,7 @@ pub fn audit_and_prune_test_files_scoped(
             // retained via `conftest_alters_collection` still receive accurate classification.
             let should_classify = is_test || is_conftest;
             let (proc_global_hazard, stateful_order_locked) = if should_classify {
-                classify_hazard_flags(&src, parsed.as_ref())
+                classify_hazard_flags_with_profile(&src, parsed.as_ref(), runtime_profile)
             } else {
                 (false, false)
             };
@@ -885,7 +888,7 @@ pub fn gss_partition_lengths(total_items: usize, workers: usize) -> Vec<usize> {
 pub use crate::early_cutoff::{
     EarlyCutoffOutcome, check_semantic_early_cutoff, check_semantic_early_cutoff_scoped,
     record_green_hashes, record_green_hashes_scoped, semantic_hash_source,
-    semantic_hash_source_with_options,
+    semantic_hash_source_with_options, semantic_hash_source_with_profile,
 };
 
 #[cfg(test)]
