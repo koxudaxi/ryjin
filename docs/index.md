@@ -116,7 +116,7 @@ Use the official composite GitHub Action to install the prebuilt wheel, cache `.
 run your suite in cold mode with parallel workers, coverage, and CI reports:
 
 ```yaml
-- uses: koxudaxi/ryjin@v0.3.0
+- uses: koxudaxi/ryjin@v0.4.0
   with:
     args: --cold -n auto --cov --cov-report=xml:coverage.xml --junitxml=junit.xml --ctrf=ctrf.json --reruns 1 --timeout 300
 ```
@@ -129,7 +129,7 @@ or zero affected tests):
 ```yaml
 repos:
   - repo: https://github.com/koxudaxi/ryjin-pre-commit
-    rev: v0.3.0
+    rev: v0.4.0
     hooks:
       - id: ryjin
 ```
