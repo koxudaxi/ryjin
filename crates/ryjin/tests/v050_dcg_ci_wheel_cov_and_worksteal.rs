@@ -334,10 +334,12 @@ def test_all_subproc_modes() -> None:
 fn worksteal_unlocks_sys_modules_file_and_plan_lists_locked_paths() {
     let repo = TempRepo::new("worksteal_unlock");
     let mut body = String::from(
-        "import os\nimport sys\nimport time\nfrom pathlib import Path\nfrom types import ModuleType\n\nPID_LOG = Path('pids.txt')\n\ndef _rec() -> None:\n    time.sleep(0.08)\n    with PID_LOG.open('a') as fh:\n        fh.write(f'{os.getpid()}\\n')\n\ndef test_mutates_sys_modules() -> None:\n    sys.modules['unbalanced_ws_mod'] = ModuleType('unbalanced_ws_mod')\n    _rec()\n",
+        "import sys\nimport time\nfrom pathlib import Path\nfrom types import ModuleType\n\nWORKER_LOG = Path('workers.txt')\n\ndef _rec(wid: str) -> None:\n    time.sleep(0.08)\n    with WORKER_LOG.open('a') as fh:\n        fh.write(f'{wid}\\n')\n\ndef test_mutates_sys_modules(worker_id: str) -> None:\n    sys.modules['unbalanced_ws_mod'] = ModuleType('unbalanced_ws_mod')\n    _rec(worker_id)\n",
     );
     for i in 0..8 {
-        body.push_str(&format!("\ndef test_item_{i}() -> None:\n    _rec()\n"));
+        body.push_str(&format!(
+            "\ndef test_item_{i}(worker_id: str) -> None:\n    _rec(worker_id)\n"
+        ));
     }
     repo.write("tests/test_ws.py", &body);
 
@@ -355,23 +357,23 @@ fn worksteal_unlocks_sys_modules_file_and_plan_lists_locked_paths() {
     );
 
     // Default `-n 2` (without `--dist=worksteal`) stays order-locked on 1 worker.
-    let _ = fs::remove_file(repo.path.join("pids.txt"));
+    let _ = fs::remove_file(repo.path.join("workers.txt"));
     let locked_run = repo.run(&["--cold", "-n", "2", "--python", &repo.python, "tests"]);
     assert_eq!(locked_run.status.code(), Some(0));
-    let locked_pids: std::collections::BTreeSet<String> =
-        fs::read_to_string(repo.path.join("pids.txt"))
+    let locked_workers: std::collections::BTreeSet<String> =
+        fs::read_to_string(repo.path.join("workers.txt"))
             .unwrap()
             .lines()
             .map(str::to_string)
             .collect();
     assert_eq!(
-        locked_pids.len(),
+        locked_workers.len(),
         1,
-        "default -n 2 should keep locked file on 1 worker: {locked_pids:?}"
+        "default -n 2 should keep locked file on 1 worker: {locked_workers:?}"
     );
 
     // Explicit `--dist=worksteal` unlocks the file across 2 workers.
-    let _ = fs::remove_file(repo.path.join("pids.txt"));
+    let _ = fs::remove_file(repo.path.join("workers.txt"));
     let ws_run = repo.run(&[
         "--cold",
         "-n",
@@ -382,16 +384,16 @@ fn worksteal_unlocks_sys_modules_file_and_plan_lists_locked_paths() {
         "tests",
     ]);
     assert_eq!(ws_run.status.code(), Some(0));
-    let ws_pids: std::collections::BTreeSet<String> =
-        fs::read_to_string(repo.path.join("pids.txt"))
+    let ws_workers: std::collections::BTreeSet<String> =
+        fs::read_to_string(repo.path.join("workers.txt"))
             .unwrap()
             .lines()
             .map(str::to_string)
             .collect();
     assert_eq!(
-        ws_pids.len(),
+        ws_workers.len(),
         2,
-        "expected --dist=worksteal to split locked file across 2 workers: {ws_pids:?}"
+        "expected --dist=worksteal to split locked file across 2 workers: {ws_workers:?}"
     );
 }
 
