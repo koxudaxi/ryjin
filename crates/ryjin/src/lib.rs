@@ -4,6 +4,7 @@ pub mod cli;
 pub mod cli_custom_opts;
 pub mod cli_flags;
 pub mod collector;
+pub mod cov_conditional;
 pub mod cov_config;
 pub mod cov_datafile;
 pub mod cov_defaults;

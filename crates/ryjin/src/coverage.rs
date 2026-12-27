@@ -285,12 +285,21 @@ impl StmtCollectCtx<'_> {
         skip_docstring: bool,
         in_excluded: bool,
         in_class_body: bool,
+        in_function: bool,
     ) {
         for (idx, stmt) in stmts.iter().enumerate() {
             if idx == 0
                 && skip_docstring
                 && let Stmt::Expr(e) = stmt
                 && matches!(&*e.value, Expr::StringLiteral(_))
+            {
+                continue;
+            }
+            // PEP 526: a bare value-less local annotation (`x: T`) inside a function emits no bytecode.
+            if in_function
+                && let Stmt::AnnAssign(a) = stmt
+                && a.value.is_none()
+                && a.simple
             {
                 continue;
             }
@@ -319,7 +328,7 @@ impl StmtCollectCtx<'_> {
                         h_end,
                         blk_excl,
                     );
-                    self.collect(&f.body, true, blk_excl, false);
+                    self.collect(&f.body, true, blk_excl, false, true);
                 }
                 Stmt::ClassDef(c) => {
                     let (h_start, h_end) = self
@@ -334,7 +343,7 @@ impl StmtCollectCtx<'_> {
                         h_end,
                         blk_excl,
                     );
-                    self.collect(&c.body, true, blk_excl, true);
+                    self.collect(&c.body, true, blk_excl, true, false);
                 }
                 Stmt::If(i) => {
                     let (h_start, h_end) = self
@@ -343,7 +352,7 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let if_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, if_excl);
-                    self.collect(&i.body, false, if_excl, false);
+                    self.collect(&i.body, false, if_excl, false, in_function);
                     for clause in &i.elif_else_clauses {
                         let (cl_start, cl_hdr_end) = self
                             .parsed
@@ -358,7 +367,7 @@ impl StmtCollectCtx<'_> {
                         if clause.test.is_some() {
                             self.record(cl_start, cl_start, cl_hdr_end, cl_excl);
                         }
-                        self.collect(&clause.body, false, cl_excl, false);
+                        self.collect(&clause.body, false, cl_excl, false, in_function);
                     }
                 }
                 Stmt::For(f) => {
@@ -368,8 +377,8 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, blk_excl);
-                    self.collect(&f.body, false, blk_excl, false);
-                    self.collect(&f.orelse, false, blk_excl, false);
+                    self.collect(&f.body, false, blk_excl, false, in_function);
+                    self.collect(&f.orelse, false, blk_excl, false, in_function);
                 }
                 Stmt::While(w) => {
                     let (h_start, h_end) = self
@@ -378,8 +387,8 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, blk_excl);
-                    self.collect(&w.body, false, blk_excl, false);
-                    self.collect(&w.orelse, false, blk_excl, false);
+                    self.collect(&w.body, false, blk_excl, false, in_function);
+                    self.collect(&w.orelse, false, blk_excl, false, in_function);
                 }
                 Stmt::With(w) => {
                     let (h_start, h_end) = self
@@ -388,7 +397,7 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, blk_excl);
-                    self.collect(&w.body, false, blk_excl, false);
+                    self.collect(&w.body, false, blk_excl, false, in_function);
                 }
                 Stmt::Try(t) => {
                     let (h_start, h_end) = self
@@ -397,7 +406,7 @@ impl StmtCollectCtx<'_> {
                         .unwrap_or((start_line, start_line));
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
                     self.record(start_line, h_start, h_end, blk_excl);
-                    self.collect(&t.body, false, blk_excl, false);
+                    self.collect(&t.body, false, blk_excl, false, in_function);
                     for h in &t.handlers {
                         let (eh_start, eh_hdr_end) = self
                             .parsed
@@ -409,10 +418,10 @@ impl StmtCollectCtx<'_> {
                         let ExceptHandler::ExceptHandler(eh) = h;
                         let eh_excl = blk_excl || self.excluded(eh_start, eh_hdr_end);
                         self.record(eh_start, eh_start, eh_hdr_end, eh_excl);
-                        self.collect(&eh.body, false, eh_excl, false);
+                        self.collect(&eh.body, false, eh_excl, false, in_function);
                     }
-                    self.collect(&t.orelse, false, blk_excl, false);
-                    self.collect(&t.finalbody, false, blk_excl, false);
+                    self.collect(&t.orelse, false, blk_excl, false, in_function);
+                    self.collect(&t.finalbody, false, blk_excl, false, in_function);
                 }
                 Stmt::Match(m) => {
                     let (h_start, h_end) = self
@@ -431,7 +440,7 @@ impl StmtCollectCtx<'_> {
                             });
                         let case_excl = blk_excl || self.excluded(cs, ch);
                         self.record(cs, cs, ch, case_excl);
-                        self.collect(&case.body, false, case_excl, false);
+                        self.collect(&case.body, false, case_excl, false, in_function);
                     }
                 }
                 _ => {
@@ -750,7 +759,7 @@ pub fn analyze_coverage_with_branches(
                 out_hits: FxHashSet::default(),
                 out_excluded: Vec::new(),
             };
-            ctx.collect(parsed.suite(), true, false, false);
+            ctx.collect(parsed.suite(), true, false, false, false);
             let mut exec_stmts = ctx.out_stmts;
             let hit_stmts = ctx.out_hits;
             exec_stmts.sort_unstable();

@@ -2834,6 +2834,7 @@ _FIXED_PORT_SERVER_NAMES = frozenset({
     "bind",
     "create_server",
     "make_server",
+    "run_simple",
     "HTTPServer",
     "ThreadingHTTPServer",
     "TCPServer",
@@ -2842,8 +2843,268 @@ _FIXED_PORT_SERVER_NAMES = frozenset({
     "ThreadingUDPServer",
     "WSGIServer",
     "DualStackServer",
+    "BaseServer",
+    "BaseWSGIServer",
+    "TCPSite",
+    "AppRunner",
     "socketserver",
 })
+
+_FIXED_PORT_SERVER_MRO_MATCHES = (
+    ("uvicorn.server", "Server"),
+    ("uvicorn.config", "Config"),
+    ("uvicorn.", "Server"),
+    ("uvicorn.", "Config"),
+    ("socketserver", "BaseServer"),
+    ("http.server", "HTTPServer"),
+    ("wsgiref.simple_server", "WSGIServer"),
+    ("aiohttp.web_runner", "TCPSite"),
+    ("aiohttp.web_runner", "AppRunner"),
+    ("aiohttp.web_runner", "BaseSite"),
+    ("tornado.httpserver", "HTTPServer"),
+    ("tornado.tcpserver", "TCPServer"),
+    ("werkzeug.serving", "BaseWSGIServer"),
+    ("hypercorn.config", "Config"),
+    ("hypercorn.", "Server"),
+    ("daphne.server", "Server"),
+    ("gunicorn.", "BaseApplication"),
+    ("granian.", "Granian"),
+)
+
+_FIXED_PORT_SERVER_CALLABLE_MODULES = (
+    "uvicorn.",
+    "hypercorn.",
+    "werkzeug.serving",
+    "wsgiref.simple_server",
+    "aiohttp.web",
+    "daphne.",
+    "granian.",
+)
+
+_FIXED_PORT_SERVER_CALLABLE_NAMES = frozenset({
+    "run",
+    "serve",
+    "make_server",
+    "run_simple",
+    "run_app",
+})
+
+_EPHEMERAL_PORT_ARG_NAMES = frozenset({
+    "unused_tcp_port",
+    "unused_tcp_port_factory",
+    "unused_udp_port",
+    "unused_udp_port_factory",
+    "unused_port",
+    "free_port",
+})
+
+
+def _type_is_network_server_or_config(cls: type) -> bool:
+    for base in getattr(cls, "__mro__", ()):
+        bmod = getattr(base, "__module__", "") or ""
+        bname = getattr(base, "__name__", "") or ""
+        for mod_pat, cls_name in _FIXED_PORT_SERVER_MRO_MATCHES:
+            if bname == cls_name and (
+                bmod == mod_pat or (mod_pat.endswith(".") and bmod.startswith(mod_pat))
+            ):
+                return True
+    return False
+
+
+def _is_fixed_port_bind_value(val: Any) -> bool:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return 1 <= val <= 65535
+    if (
+        isinstance(val, tuple)
+        and len(val) == 2
+        and isinstance(val[0], (str, bytes))
+        and isinstance(val[1], int)
+        and not isinstance(val[1], bool)
+    ):
+        return 1 <= val[1] <= 65535
+    if isinstance(val, str) and ":" in val:
+        tail = val.rsplit(":", 1)[1].strip()
+        if tail.isdigit():
+            p = int(tail)
+            return 1 <= p <= 65535
+        return False
+    if isinstance(val, (list, tuple)):
+        return any(_is_fixed_port_bind_value(elem) for elem in val)
+    return False
+
+
+def _is_ephemeral_bind_value(val: Any) -> bool:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val == 0
+    if (
+        isinstance(val, tuple)
+        and len(val) == 2
+        and isinstance(val[0], (str, bytes))
+        and isinstance(val[1], int)
+        and not isinstance(val[1], bool)
+    ):
+        return val[1] == 0
+    if isinstance(val, str) and ":" in val:
+        tail = val.rsplit(":", 1)[1].strip()
+        return tail == "0"
+    if isinstance(val, (list, tuple)):
+        return any(_is_ephemeral_bind_value(elem) for elem in val)
+    return False
+
+
+def _callable_has_default_fixed_port(callable_obj: Any) -> bool:
+    fn = getattr(callable_obj, "__init__", None) if isinstance(callable_obj, type) else callable_obj
+    fn = getattr(fn, "__func__", fn)
+    code = getattr(fn, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return False
+    defaults = getattr(fn, "__defaults__", None) or ()
+    varnames = getattr(code, "co_varnames", ()) or ()
+    offset = code.co_argcount - len(defaults)
+    for idx, dval in enumerate(defaults):
+        pos = offset + idx
+        if 0 <= pos < len(varnames) and varnames[pos] in ("port", "bind"):
+            if _is_fixed_port_bind_value(dval):
+                return True
+    kwdefaults = getattr(fn, "__kwdefaults__", None) or {}
+    for pname in ("port", "bind"):
+        if pname in kwdefaults and _is_fixed_port_bind_value(kwdefaults[pname]):
+            return True
+    return False
+
+
+def _scan_code_port_bytecode(co: types.CodeType) -> tuple[bool, bool]:
+    """Detect explicit fixed or ephemeral-zero port arguments in bytecode across Python 3.10-3.14+."""
+    explicit_fixed = False
+    ephemeral_zero = False
+    unknown = object()
+    stack: list[Any] = []
+    local_vals: dict[str, Any] = {}
+    pending_kwnames: tuple[Any, ...] | None = None
+
+    def _inspect_kw_pair(kname: Any, kval: Any) -> None:
+        nonlocal explicit_fixed, ephemeral_zero
+        if kname == "port":
+            if isinstance(kval, int) and not isinstance(kval, bool):
+                if kval == 0:
+                    ephemeral_zero = True
+                elif 1 <= kval <= 65535:
+                    explicit_fixed = True
+        elif kname == "bind":
+            if _is_ephemeral_bind_value(kval):
+                ephemeral_zero = True
+            elif _is_fixed_port_bind_value(kval):
+                explicit_fixed = True
+
+    try:
+        instrs = list(dis.get_instructions(co))
+    except Exception:
+        return False, False
+
+    for idx, instr in enumerate(instrs):
+        op = instr.opname
+        argval = instr.argval
+        if op in ("LOAD_CONST", "LOAD_SMALL_INT"):
+            stack.append(argval)
+        elif op in (
+            "LOAD_FAST",
+            "LOAD_FAST_BORROW",
+            "LOAD_FAST_CHECK",
+            "LOAD_FAST_AND_CLEAR",
+            "LOAD_NAME",
+            "LOAD_DEREF",
+        ):
+            stack.append(local_vals.get(argval, unknown) if isinstance(argval, str) else unknown)
+        elif op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
+            if isinstance(argval, tuple) and len(argval) == 2:
+                stack.append(local_vals.get(argval[0], unknown))
+                stack.append(local_vals.get(argval[1], unknown))
+            else:
+                stack.extend((unknown, unknown))
+        elif op in ("STORE_FAST", "STORE_NAME", "STORE_DEREF"):
+            val = stack.pop() if stack else unknown
+            if isinstance(argval, str):
+                if val is unknown:
+                    local_vals.pop(argval, None)
+                else:
+                    local_vals[argval] = val
+        elif op == "STORE_ATTR":
+            if len(stack) >= 2:
+                _obj = stack.pop()
+                val = stack.pop()
+                if argval in ("port", "bind"):
+                    _inspect_kw_pair(argval, val)
+            else:
+                stack.clear()
+        elif op in ("BUILD_TUPLE", "BUILD_LIST"):
+            count = instr.arg if isinstance(instr.arg, int) and instr.arg >= 0 else 0
+            if count > 0 and len(stack) >= count:
+                elems = tuple(stack[-count:])
+                del stack[-count:]
+                if op == "BUILD_TUPLE" and count == 2:
+                    host_elem, port_elem = elems
+                    if isinstance(port_elem, int) and not isinstance(port_elem, bool):
+                        if isinstance(host_elem, (str, bytes)):
+                            if port_elem == 0:
+                                ephemeral_zero = True
+                            elif 1 <= port_elem <= 65535:
+                                explicit_fixed = True
+                        elif port_elem == 0:
+                            next_op = instrs[idx + 1].opname if idx + 1 < len(instrs) else ""
+                            if next_op not in ("YIELD_VALUE", "RETURN_VALUE"):
+                                ephemeral_zero = True
+                stack.append(elems)
+            else:
+                stack.append(unknown)
+        elif op == "KW_NAMES":
+            pending_kwnames = argval if isinstance(argval, tuple) else None
+        elif op in ("CALL_KW", "CALL_FUNCTION_KW"):
+            kwnames = stack.pop() if stack else None
+            if isinstance(kwnames, tuple) and kwnames and all(isinstance(k, str) for k in kwnames):
+                tail = min(len(stack), len(kwnames))
+                if tail > 0:
+                    for kname, kval in zip(kwnames[-tail:], stack[-tail:]):
+                        _inspect_kw_pair(kname, kval)
+            argc = instr.arg if isinstance(instr.arg, int) and instr.arg >= 0 else 0
+            pop_n = min(len(stack), argc + 1)
+            if pop_n > 0:
+                del stack[-pop_n:]
+            stack.append(unknown)
+            pending_kwnames = None
+        elif op in ("CALL", "CALL_FUNCTION", "CALL_METHOD"):
+            if (
+                pending_kwnames is not None
+                and pending_kwnames
+                and all(isinstance(k, str) for k in pending_kwnames)
+            ):
+                tail = min(len(stack), len(pending_kwnames))
+                if tail > 0:
+                    for kname, kval in zip(pending_kwnames[-tail:], stack[-tail:]):
+                        _inspect_kw_pair(kname, kval)
+            argc = instr.arg if isinstance(instr.arg, int) and instr.arg >= 0 else 0
+            pop_n = min(len(stack), argc + 1)
+            if pop_n > 0:
+                del stack[-pop_n:]
+            stack.append(unknown)
+            pending_kwnames = None
+        elif op == "LOAD_GLOBAL":
+            stack.append(unknown)
+        elif op in ("LOAD_ATTR", "LOAD_SUPER_ATTR", "LOAD_METHOD"):
+            if stack:
+                stack[-1] = unknown
+            else:
+                stack.append(unknown)
+        elif op in ("POP_TOP", "RETURN_VALUE", "RETURN_CONST"):
+            if op == "POP_TOP" and stack:
+                stack.pop()
+            else:
+                stack.clear()
+            pending_kwnames = None
+        elif op.startswith(("JUMP_", "POP_JUMP_", "FOR_ITER", "END_")):
+            stack.clear()
+            pending_kwnames = None
+
+    return explicit_fixed, ephemeral_zero
 
 
 def _fn_has_fixed_port_server(fn: Any) -> bool:
@@ -2858,21 +3119,49 @@ def _fn_has_fixed_port_server(fn: Any) -> bool:
         (root_code, root_globals if isinstance(root_globals, dict) else {})
     ]
     has_server_name = False
-    has_fixed_port = False
+    has_explicit_fixed_port = False
+    has_default_fixed_port = False
     has_ephemeral_zero = False
 
+    root_arg_count = root_code.co_argcount + root_code.co_kwonlyargcount
+    for arg_name in (getattr(root_code, "co_varnames", ()) or ())[:root_arg_count]:
+        if arg_name in _EPHEMERAL_PORT_ARG_NAMES or ("unused" in arg_name and "port" in arg_name):
+            has_ephemeral_zero = True
+
     def _scan_val(val: Any, g_dict: dict[str, Any], depth: int, from_const: bool) -> None:
-        nonlocal has_fixed_port, has_ephemeral_zero
+        nonlocal has_server_name, has_explicit_fixed_port, has_default_fixed_port, has_ephemeral_zero
         if depth > 3:
             return
         if isinstance(val, types.CodeType):
             if id(val) not in seen_codes and len(seen_codes) + len(stack) < 16:
                 stack.append((val, g_dict))
             return
-        if isinstance(val, types.FunctionType):
+        if isinstance(val, type):
+            if _type_is_network_server_or_config(val):
+                has_server_name = True
+                if _callable_has_default_fixed_port(val):
+                    has_default_fixed_port = True
             if (
                 fn_module is not None
                 and getattr(val, "__module__", None) == fn_module
+                and id(val) not in seen_funcs
+            ):
+                seen_funcs.add(id(val))
+                if _callable_has_default_fixed_port(val):
+                    has_default_fixed_port = True
+                cls_dict = getattr(val, "__dict__", None) or {}
+                for mname in ("__init__", "run", "serve", "start", "startup", "bind"):
+                    raw_m = cls_dict.get(mname)
+                    if isinstance(raw_m, (staticmethod, classmethod)):
+                        raw_m = raw_m.__func__
+                    if isinstance(raw_m, types.FunctionType):
+                        _scan_val(raw_m, g_dict, depth + 1, False)
+            return
+        if isinstance(val, types.FunctionType):
+            vmod = getattr(val, "__module__", None) or ""
+            if (
+                fn_module is not None
+                and vmod == fn_module
                 and id(val) not in seen_funcs
                 and len(seen_codes) + len(stack) < 16
             ):
@@ -2890,6 +3179,13 @@ def _fn_has_fixed_port_server(fn: Any) -> bool:
                         _scan_val(cell.cell_contents, g_dict, depth + 1, False)
                     except ValueError:
                         pass
+            elif (
+                getattr(val, "__name__", "") in _FIXED_PORT_SERVER_CALLABLE_NAMES
+                and any(vmod.startswith(p) for p in _FIXED_PORT_SERVER_CALLABLE_MODULES)
+            ):
+                has_server_name = True
+                if _callable_has_default_fixed_port(val):
+                    has_default_fixed_port = True
             return
         if (
             isinstance(val, tuple)
@@ -2901,13 +3197,14 @@ def _fn_has_fixed_port_server(fn: Any) -> bool:
             if val[1] == 0:
                 has_ephemeral_zero = True
             elif 1 <= val[1] <= 65535:
-                has_fixed_port = True
+                has_explicit_fixed_port = True
             return
         if isinstance(val, int) and not isinstance(val, bool):
-            if not from_const and val == 0:
-                has_ephemeral_zero = True
-            elif 2 <= val <= 65535 or (val == 1 and not from_const):
-                has_fixed_port = True
+            if not from_const:
+                if val == 0:
+                    has_ephemeral_zero = True
+                elif 1 <= val <= 65535:
+                    has_explicit_fixed_port = True
             return
         if isinstance(val, (tuple, list, frozenset, set)):
             for elem in val:
@@ -2932,15 +3229,24 @@ def _fn_has_fixed_port_server(fn: Any) -> bool:
         names = getattr(co, "co_names", ()) or ()
         if any(n in _FIXED_PORT_SERVER_NAMES for n in names):
             has_server_name = True
+        bc_fixed, bc_zero = _scan_code_port_bytecode(co)
+        if bc_fixed:
+            has_explicit_fixed_port = True
+        if bc_zero:
+            has_ephemeral_zero = True
         for n in names:
             if n in g_dict:
                 _scan_val(g_dict[n], g_dict, 0, False)
         for c in getattr(co, "co_consts", ()) or ():
             _scan_val(c, g_dict, 0, True)
-        if has_server_name and has_fixed_port:
-            return True
 
-    return bool(has_server_name and (has_fixed_port or not has_ephemeral_zero))
+    if not has_server_name:
+        return False
+    if has_explicit_fixed_port:
+        return True
+    if has_ephemeral_zero:
+        return False
+    return bool(has_default_fixed_port or not has_ephemeral_zero)
 
 
 def _is_fixed_port_session_fixture(fd: Any) -> bool:

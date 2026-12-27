@@ -265,6 +265,8 @@ pub fn apply_covdefaults_plugins(
         }
         if name == "covdefaults" {
             resolved.covdefaults_enabled = true;
+        } else if name.eq_ignore_ascii_case("coverage_conditional_plugin") {
+            // Handled natively in cov_conditional.
         } else if !resolved.unknown_plugins.iter().any(|p| p == name) {
             resolved.unknown_plugins.push(name.to_string());
         }

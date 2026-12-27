@@ -627,7 +627,11 @@ pub fn run_doctor_compat(root: &Path, python: Option<&Path>) -> Result<DoctorCom
 
     let unsupported_cov_plugins: Vec<String> = discover_coverage_run_plugins(root)
         .into_iter()
-        .filter(|p| !p.trim().eq_ignore_ascii_case("covdefaults"))
+        .filter(|p| {
+            let trimmed = p.trim();
+            !trimmed.eq_ignore_ascii_case("covdefaults")
+                && !trimmed.eq_ignore_ascii_case("coverage_conditional_plugin")
+        })
         .collect();
     let has_pytest_cov = if unsupported_cov_plugins.is_empty() {
         true
