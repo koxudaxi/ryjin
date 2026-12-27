@@ -297,6 +297,12 @@ def test_starred_loop_cleanup() -> None:
     finally:
         for loaded_name in (*seeded, *racing):
             sys.modules.pop(loaded_name, None)
+"#,
+    );
+    repo.write(
+        "tests/test_finally_unmatched_pop.py",
+        r#"
+import sys
 
 def test_finally_static_pop_and_dynamic_setdefault() -> None:
     kept = {}
@@ -305,6 +311,12 @@ def test_finally_static_pop_and_dynamic_setdefault() -> None:
             sys.modules.setdefault(name, mod)
     finally:
         sys.modules.pop("ephem_literal", None)
+"#,
+    );
+    repo.write(
+        "tests/test_finally_copy_loop.py",
+        r#"
+import sys
 
 def test_finally_sys_modules_copy_loop() -> None:
     try:
@@ -346,7 +358,7 @@ def test_static_setdefault() -> None:
     );
     let val: Value = serde_json::from_slice(&plan.stdout).unwrap();
     let locked = val["stateful_order_locked_files"].as_u64().unwrap();
-    assert_eq!(locked, 2, "plan json: {val}");
+    assert_eq!(locked, 4, "plan json: {val}");
 }
 
 #[cfg(unix)]
@@ -408,8 +420,9 @@ def test_two_children_share_ml_cache() -> None:
             check=False,
         )
         assert p.returncode == 0, f"stdout={p.stdout} stderr={p.stderr}"
-    ml_files = list(Path(cache_dir).glob("ml_*.marshal"))
-    assert ml_files, "expected shared multiline header marshal cache files"
+    if hasattr(sys, "monitoring") and os.environ.get("RYJIN_FORCE_SETTRACE") != "1":
+        ml_files = list(Path(cache_dir).glob("ml_*.marshal"))
+        assert ml_files, "expected shared multiline header marshal cache files"
 "#,
     );
 

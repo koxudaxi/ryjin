@@ -18,6 +18,7 @@ import json
 import os
 import random
 import runpy
+import select
 import selectors
 import shutil
 import signal
@@ -827,10 +828,14 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     cov_paths_raw = str(req.get("cov_paths_json") or "")
     ml_cache_dir = str(req.get("cov_ml_cache_dir") or "")
     cov_rel_prefixes_raw = str(req.get("cov_rel_prefixes_json") or "")
+    cov_explicit_raw = str(req.get("cov_explicit_targets_json") or "")
     force_settrace = bool(req.get("force_settrace", False))
     active_test = str(req.get("active_test_file") or "")
     if not spool_dir or not src_root:
         return lambda: None
+    if getattr(sys, "_ryjin_subproc_cov_pid", None) == os.getpid():
+        return lambda: None
+    sys._ryjin_subproc_cov_pid = os.getpid()
 
     import marshal
     import re as _re
@@ -838,7 +843,20 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     root_real = os.path.realpath(src_root)
     root_posix = root_real.replace("\\", "/").rstrip("/")
     prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
-    excl_parts = {".venv", "venv", "site-packages", "_pytest", "pluggy"}
+    excl_parts = {".venv", "venv", "site-packages", "dist-packages", "_pytest", "pluggy"}
+    explicit_targets: list[tuple[str, str, bool]] = []
+    if cov_explicit_raw:
+        try:
+            parsed_exp = json.loads(cov_explicit_raw)
+            if isinstance(parsed_exp, list):
+                for item in parsed_exp:
+                    if isinstance(item, list) and len(item) >= 3:
+                        canon_p = os.path.realpath(str(item[0])).rstrip(os.sep)
+                        rel_key = str(item[1]).replace("\\", "/").rstrip("/")
+                        if canon_p and rel_key:
+                            explicit_targets.append((canon_p, rel_key, bool(item[2])))
+        except Exception:
+            explicit_targets = []
     cov_rel_prefixes: tuple[str, ...] = ()
     if cov_rel_prefixes_raw:
         try:
@@ -889,7 +907,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             cov_path_rules = []
 
     fast_reject_prefixes: tuple[str, ...] = ()
-    if not cov_path_rules:
+    if not cov_path_rules and not explicit_targets:
         rej: list[str] = []
         for p_raw in (sys.base_prefix, sys.exec_prefix):
             if not p_raw:
@@ -1147,6 +1165,28 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                     return cand
         return ""
 
+    def _match_explicit(real: str) -> str | None:
+        if not explicit_targets:
+            return None
+        for canon_p, rel_key, is_test_target in explicit_targets:
+            if real == canon_p:
+                return rel_key
+            c_pre = canon_p if canon_p.endswith(os.sep) else canon_p + os.sep
+            if real.startswith(c_pre):
+                sub = real[len(c_pre) :].replace("\\", "/")
+                if not is_test_target:
+                    sp = sub.split("/")
+                    sf = sp[-1]
+                    if (
+                        sf == "conftest.py"
+                        or (sf.startswith("test_") and sf.endswith(".py"))
+                        or sf.endswith("_test.py")
+                        or any(seg in ("tests", "testing") for seg in sp[:-1])
+                    ):
+                        return ""
+                return f"{rel_key}/{sub}"
+        return None
+
     def _to_rel(fn: str) -> str:
         cached = rel_cache.get(fn)
         if cached is not None:
@@ -1161,6 +1201,10 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         if real == self_file:
             rel_cache[fn] = ""
             return ""
+        exp_hit = _match_explicit(real)
+        if exp_hit is not None:
+            rel_cache[fn] = exp_hit
+            return exp_hit
         if real.startswith(prefix):
             rel = real[len(prefix) :].replace("\\", "/")
             parts = rel.split("/")
@@ -1189,6 +1233,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     tool_id = getattr(mon, "COVERAGE_ID", 1) if mon is not None else 1
     mon_ok = False
     used_settrace = False
+    cov_obj: Any = None
     if mon is not None:
         try:
             disable = mon.DISABLE
@@ -1303,7 +1348,20 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             mon_ok = True
         except Exception:
             mon_ok = False
-    if not mon_ok:
+    if not mon_ok and subproc_cov and not force_settrace:
+        try:
+            import coverage as _cov_mod
+
+            cov_obj = _cov_mod.Coverage(
+                data_file=None,
+                branch=subproc_branch,
+                config_file=False,
+                auto_data=False,
+            )
+            cov_obj.start()
+        except Exception:
+            cov_obj = None
+    if not mon_ok and cov_obj is None:
         def _st_trace(frame: Any, event: str, _arg: Any) -> Any:
             if event != "call" or frame.f_code.co_name == "__annotate__":
                 return None
@@ -1342,35 +1400,141 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         sys.settrace(_st_trace)
         used_settrace = True
 
+    flushed_pid = [0]
+
+    def _collect_cov_obj() -> None:
+        if cov_obj is None:
+            return
+        try:
+            cov_obj.stop()
+            data = cov_obj.get_data()
+            for mf in data.measured_files():
+                rel = _to_rel(mf)
+                if not rel:
+                    continue
+                reached.add(rel)
+                if cov_rel_prefixes and not any(
+                    rel == p or rel.startswith(p + "/") for p in cov_rel_prefixes
+                ):
+                    continue
+                if subproc_branch:
+                    raw_arcs = data.arcs(mf) or ()
+                    if raw_arcs:
+                        ls = lines.setdefault(rel, set())
+                        bs = branches.setdefault(rel, set())
+                        for a, b in raw_arcs:
+                            if a > 0:
+                                ls.add(int(a))
+                            if b > 0:
+                                ls.add(int(b))
+                            if a > 0 and a != b:
+                                bs.add((int(a), int(b)))
+                else:
+                    raw_lns = data.lines(mf) or ()
+                    if raw_lns:
+                        lines.setdefault(rel, set()).update(int(x) for x in raw_lns if x > 0)
+        except Exception:
+            pass
+
     def _flush() -> None:
-        if used_settrace:
-            sys.settrace(None)
-        if lines or reached or branches:
+        cur_pid = os.getpid()
+        if flushed_pid[0] == cur_pid:
+            return
+        _sig_blocked = False
+        _has_mask = hasattr(signal, "pthread_sigmask")
+        if _has_mask:
             try:
-                payload = marshal.dumps({
-                    "test_file": active_test,
-                    "lines": {k: tuple(sorted(v)) for k, v in lines.items()},
-                    "branches": {k: tuple(sorted(v)) for k, v in branches.items()},
-                    "reached": tuple(sorted(reached)),
-                })
-                base = os.path.join(spool_dir, f"spool_{os.getpid()}_{time.time_ns()}.marshal")
-                tmp = base + ".tmp"
-                with open(tmp, "wb") as f:
-                    f.write(payload)
-                os.replace(tmp, base)
+                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+                _sig_blocked = True
             except Exception:
                 pass
-        if mon_ok and mon is not None:
-            for co in code_refs:
+        try:
+            if flushed_pid[0] == cur_pid:
+                return
+            flushed_pid[0] = cur_pid
+            if used_settrace:
+                sys.settrace(None)
+            _collect_cov_obj()
+            if lines or reached or branches:
                 try:
-                    mon.set_local_events(tool_id, co, 0)
+                    payload = marshal.dumps({
+                        "test_file": active_test,
+                        "lines": {k: tuple(sorted(v)) for k, v in lines.items()},
+                        "branches": {k: tuple(sorted(v)) for k, v in branches.items()},
+                        "reached": tuple(sorted(reached)),
+                    })
+                    base = os.path.join(spool_dir, f"spool_{cur_pid}_{time.time_ns()}.marshal")
+                    tmp = base + ".tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(payload)
+                    os.replace(tmp, base)
                 except Exception:
                     pass
+            if mon_ok and mon is not None:
+                for co in code_refs:
+                    try:
+                        mon.set_local_events(tool_id, co, 0)
+                    except Exception:
+                        pass
+                try:
+                    mon.set_events(tool_id, 0)
+                    mon.free_tool_id(tool_id)
+                except Exception:
+                    pass
+        finally:
+            if _sig_blocked:
+                try:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+                except Exception:
+                    pass
+
+    def _after_fork_child() -> None:
+        lines.clear()
+        branches.clear()
+        reached.clear()
+        flushed_pid[0] = 0
+        sys._ryjin_subproc_cov_pid = os.getpid()
+        if cov_obj is not None:
             try:
-                mon.set_events(tool_id, 0)
-                mon.free_tool_id(tool_id)
+                cov_obj.erase()
+                cov_obj.start()
             except Exception:
                 pass
+
+    if hasattr(os, "register_at_fork"):
+        try:
+            os.register_at_fork(after_in_child=_after_fork_child)
+        except Exception:
+            pass
+
+    _orig_exit = os._exit
+    if not getattr(_orig_exit, "_ryjin_cov_wrapped", False):
+        def _wrapped_os_exit(code: int) -> Any:
+            try:
+                _flush()
+            except Exception:
+                pass
+            _orig_exit(code)
+
+        _wrapped_os_exit._ryjin_cov_wrapped = True  # type: ignore[attr-defined]
+        os._exit = _wrapped_os_exit
+
+    try:
+        if signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, None):
+            def _on_sigterm(_signum: int, _frame: Any) -> None:
+                try:
+                    _flush()
+                except Exception:
+                    pass
+                try:
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                except OSError:
+                    os._exit(143)
+
+            signal.signal(signal.SIGTERM, _on_sigterm)
+    except Exception:
+        pass
 
     return _flush
 
@@ -1629,21 +1793,19 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             else:
                 if not isolated:
                     sys.path.insert(0, os.path.dirname(os.path.realpath(script_abs)))
-                import importlib.machinery as _mach
-
-                loader: Any = _mach.SourceFileLoader("__main__", script_abs)
-                try:
-                    code = loader.get_code("__main__")
-                except Exception:
-                    loader = None
-                    raw_code = runpy._get_code_from_file(script_abs)
-                    code = raw_code[0] if isinstance(raw_code, tuple) else raw_code
+                # Read and compile directly so rewritten scripts never execute stale import `.pyc` files.
+                raw_code = (
+                    runpy._get_code_from_file("__main__", script_abs)
+                    if sys.version_info < (3, 12)
+                    else runpy._get_code_from_file(script_abs)
+                )
+                code = raw_code[0] if isinstance(raw_code, tuple) else raw_code
                 fresh_main.__dict__.update(
                     __name__="__main__",
                     __file__=script_abs,
                     __cached__=None,
                     __doc__=None,
-                    __loader__=loader,
+                    __loader__=None,
                     __package__=None,
                     __spec__=None,
                 )
@@ -2820,6 +2982,7 @@ class _ZygotePopen(_ORIG_POPEN):
                 "cov_paths_json": os.environ.get("RYJIN_COV_PATHS_JSON", ""),
                 "cov_ml_cache_dir": os.environ.get("RYJIN_COV_ML_CACHE_DIR", ""),
                 "cov_rel_prefixes_json": os.environ.get("RYJIN_COV_REL_PREFIXES_JSON", ""),
+                "cov_explicit_targets_json": os.environ.get("RYJIN_COV_EXPLICIT_TARGETS_JSON", ""),
                 "active_test_file": os.environ.get("RYJIN_ACTIVE_TEST_FILE", ""),
                 "force_settrace": os.environ.get("RYJIN_FORCE_SETTRACE", "0") == "1",
             }
@@ -2890,10 +3053,19 @@ class _ZygotePopen(_ORIG_POPEN):
         if sock is None:
             return self.returncode
         wait_t = 0.0 if timeout is None else max(0.0, timeout)
-        sel = selectors.DefaultSelector()
+        sel = None
         try:
-            sel.register(sock, selectors.EVENT_READ)
-            evs = sel.select(timeout=wait_t)
+            if wait_t == 0.0:
+                try:
+                    evs = select.select([sock], [], [], 0.0)[0]
+                except ValueError:
+                    sel = selectors.DefaultSelector()
+                    sel.register(sock, selectors.EVENT_READ)
+                    evs = sel.select(timeout=0.0)
+            else:
+                sel = selectors.DefaultSelector()
+                sel.register(sock, selectors.EVENT_READ)
+                evs = sel.select(timeout=wait_t)
             if not evs:
                 return None
             msg, _ = _recv_frame_fds(sock)
@@ -2902,7 +3074,8 @@ class _ZygotePopen(_ORIG_POPEN):
             if self.returncode is None:
                 self.returncode = -1
         finally:
-            sel.close()
+            if sel is not None:
+                sel.close()
         if self.returncode is not None:
             try:
                 sock.close()

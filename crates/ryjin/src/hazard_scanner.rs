@@ -528,7 +528,8 @@ impl<'a, 'm> Visitor<'a> for HazardScanner<'m> {
                                                     .for_iter_is_sys_modules
                                                     .contains(n.id.as_str())
                                             {
-                                                self.pending_dyn_writes.clear();
+                                                self.flags
+                                                    .insert(ModuleHazardFlags::MUTATES_SYS_MODULES);
                                             } else if let Expr::Name(n) = arg
                                                 && let Some(keys) =
                                                     self.for_iter_keys.get(n.id.as_str())
@@ -538,7 +539,13 @@ impl<'a, 'm> Visitor<'a> for HazardScanner<'m> {
                                                 }
                                             } else if let Some(k) = dyn_mod_key(arg) {
                                                 self.pending_dyn_writes.remove(&k);
+                                            } else {
+                                                self.flags
+                                                    .insert(ModuleHazardFlags::MUTATES_SYS_MODULES);
                                             }
+                                        } else {
+                                            self.flags
+                                                .insert(ModuleHazardFlags::MUTATES_SYS_MODULES);
                                         }
                                     } else if let Some(arg) = first_arg
                                         && !is_static_module_key(arg)
@@ -568,9 +575,14 @@ impl<'a, 'm> Visitor<'a> for HazardScanner<'m> {
                                     }
                                 } else if attr.attr.as_str() == "setdefault"
                                     && self.fn_depth > 0
-                                    && first_arg.is_some_and(|a| !is_static_module_key(a))
+                                    && let Some(arg) = first_arg
+                                    && !is_static_module_key(arg)
                                 {
-                                    // Dynamic `setdefault` never overwrites existing entries.
+                                    if let Some(k) = dyn_mod_key(arg) {
+                                        self.pending_dyn_writes.insert(k);
+                                    } else {
+                                        self.has_untrackable_dyn_write = true;
+                                    }
                                 } else {
                                     self.flags.insert(ModuleHazardFlags::MUTATES_SYS_MODULES);
                                 }

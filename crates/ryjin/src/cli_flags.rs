@@ -316,6 +316,10 @@ pub fn try_parse_extended_flag(
             cfg.no_subproc_zygote = true;
             return Ok(ExtendedFlagResult::Matched);
         }
+        "--no-src-path" => {
+            cfg.no_src_path = true;
+            return Ok(ExtendedFlagResult::Matched);
+        }
         "--replay-cache" => {
             cfg.replay_cache = true;
             return Ok(ExtendedFlagResult::Matched);
@@ -507,6 +511,7 @@ pub fn is_ryjin_only_bool_flag(arg: &str) -> bool {
             | "--require-tests"
             | "--no-fast-asgi"
             | "--no-subproc-zygote"
+            | "--no-src-path"
             | "--replay-cache"
     )
 }

@@ -201,24 +201,55 @@ pub fn resolve_python_with_source(root: &Path, explicit: Option<&Path>) -> (Path
         };
         return (resolved, "--python");
     }
+    let venv_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    let venv_is_pre_commit = venv_env.as_deref().is_some_and(is_pre_commit_env_path);
+    let venv_py_cand = venv_env
+        .as_deref()
+        .filter(|_| !venv_is_pre_commit)
+        .map(|venv| {
+            #[cfg(windows)]
+            {
+                venv.join("Scripts").join("python.exe")
+            }
+            #[cfg(not(windows))]
+            {
+                venv.join("bin").join("python")
+            }
+        })
+        .filter(|cand| is_executable_file(cand));
+    // Honor an actively activated `VIRTUAL_ENV` (e.g. tox/nox/virtualenv) ahead of `<root>/.venv`
+    // when it lives under `root` or matches the first Python binary directory on `PATH`.
+    if let (Some(venv), Some(cand)) = (venv_env.as_deref(), venv_py_cand.as_deref()) {
+        let abs_venv = std::path::absolute(venv).unwrap_or_else(|_| venv.to_path_buf());
+        let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let inside_root = abs_venv.starts_with(&abs_root);
+        let venv_bin_abs = cand.parent().and_then(|p| std::path::absolute(p).ok());
+        let path_first_matches = std::env::var_os("PATH").is_some_and(|raw| {
+            let py_names: &[&str] = if cfg!(windows) {
+                &["python.exe", "python3.exe"]
+            } else {
+                &["python", "python3"]
+            };
+            std::env::split_paths(&raw)
+                .find(|dir| py_names.iter().any(|n| is_executable_file(&dir.join(n))))
+                .and_then(|dir| std::path::absolute(&dir).ok())
+                .is_some_and(|first_dir| venv_bin_abs.as_deref() == Some(first_dir.as_path()))
+        });
+        if inside_root || path_first_matches {
+            return (
+                std::path::absolute(cand).unwrap_or_else(|_| cand.to_path_buf()),
+                "VIRTUAL_ENV",
+            );
+        }
+    }
     for cand in venv_candidates(root) {
         if is_executable_file(&cand) {
             return (std::path::absolute(&cand).unwrap_or(cand), ".venv");
         }
     }
 
-    let venv_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
-    let venv_is_pre_commit = venv_env.as_deref().is_some_and(is_pre_commit_env_path);
-    if let Some(venv) = venv_env.as_deref()
-        && !venv_is_pre_commit
-    {
-        #[cfg(windows)]
-        let cand = venv.join("Scripts").join("python.exe");
-        #[cfg(not(windows))]
-        let cand = venv.join("bin").join("python");
-        if is_executable_file(&cand) {
-            return (std::path::absolute(&cand).unwrap_or(cand), "VIRTUAL_ENV");
-        }
+    if let Some(cand) = venv_py_cand {
+        return (std::path::absolute(&cand).unwrap_or(cand), "VIRTUAL_ENV");
     }
 
     // Only walk ancestors up to an enclosing `[tool.uv.workspace]` root.

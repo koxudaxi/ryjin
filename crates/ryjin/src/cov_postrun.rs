@@ -55,6 +55,15 @@ pub fn run_post_test_coverage(
         coverage::load_and_merge_cov_cache(root, &mut raw_cov);
     }
     coverage::save_cov_cache(root, &raw_cov);
+    let total_raw_hits: usize = raw_cov.values().map(Vec::len).sum();
+    let executed = resp["executed"].as_u64().unwrap_or_else(|| {
+        resp["passed"].as_u64().unwrap_or(0)
+            + resp["failed"].as_u64().unwrap_or(0)
+            + resp["skipped"].as_u64().unwrap_or(0)
+    });
+    if executed > 0 && total_raw_hits == 0 {
+        eprintln!("CoverageWarning: No data was collected. (no-data-collected)");
+    }
     let collected_tests = runner::extract_collected_test_files(resp);
     let raw_branches = if cfg.cov_branch {
         coverage::extract_branch_arcs_from_response(resp)

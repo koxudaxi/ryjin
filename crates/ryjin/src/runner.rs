@@ -581,6 +581,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["hermetic_async_files"] = json!(audit.hermetic_async_files);
     req_payload["prewarm_cexts"] = json!(prewarm_cexts);
     req_payload["cov_context"] = json!(cfg.cov_context);
+    req_payload["no_src_path"] = json!(cfg.no_src_path);
     let dist_info_fp = prefetch::compute_dist_info_fingerprint(input.root, py_override);
     let single_phase_exts = if dispatched_backend == "auto" {
         let exts = prefetch::find_single_phase_extensions(input.root, py_override);

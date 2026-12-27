@@ -36,6 +36,7 @@ const PREWARM_CEXT_DENYLIST: &[&str] = &[
     "cupy",
     "pycuda",
     "playwright",
+    "watchfiles",
     "grpc",
     "grpclib",
 ];

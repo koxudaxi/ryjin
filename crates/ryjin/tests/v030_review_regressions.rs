@@ -860,7 +860,7 @@ fn branch_passthrough_constraints_implicit_cov_positional_and_llm_diagnostics() 
         "def test_other_fail():\n    assert False\n",
     );
 
-    // Unsupported native constraint `--shard` is rejected explicitly under branch passthrough.
+    // `[run] branch = true` now runs natively, so `--shard 1/2` succeeds without passthrough rejection.
     if has_module(&repo.python, "pytest_cov") {
         let sh = repo.run(&[
             "--cold",
@@ -869,17 +869,22 @@ fn branch_passthrough_constraints_implicit_cov_positional_and_llm_diagnostics() 
             "--cov",
             "--shard",
             "1/2",
+            "--llm",
             "--python",
             &repo.python,
         ]);
+        let sh_sum = parse_summary(&sh.stdout);
         assert!(
-            !sh.status.success(),
-            "branch passthrough must reject --shard explicitly"
-        );
-        assert!(
-            String::from_utf8_lossy(&sh.stderr).contains("--shard"),
-            "stderr={}",
+            sh_sum.get("passed").is_some() && sh_sum.get("failed").is_some(),
+            "native branch coverage with --shard 1/2 must execute cleanly: stdout={} stderr={}",
+            String::from_utf8_lossy(&sh.stdout),
             String::from_utf8_lossy(&sh.stderr)
+        );
+        assert_eq!(
+            sh_sum["passed"].as_u64().unwrap_or(0) + sh_sum["failed"].as_u64().unwrap_or(0),
+            1,
+            "expected shard 1/2 to execute 1 of 2 test files: stdout={}",
+            String::from_utf8_lossy(&sh.stdout)
         );
 
         // Implicit coverage flag `--cov-fail-under=100` activates pytest-cov explicitly.
