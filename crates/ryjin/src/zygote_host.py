@@ -1187,7 +1187,7 @@ class _ScopedCoverageController:
         active_test_rel = self.active_test_rel
 
         def _global_trace(frame: Any, event: str, _arg: Any) -> Any:
-            if event != "call":
+            if event != "call" or frame.f_code.co_name == "__annotate__":
                 return None
             in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(frame.f_code.co_filename)
             obs = self._replay_observer
@@ -1342,6 +1342,8 @@ class _ScopedCoverageController:
                 self._code_arc_sets[cid] = a
 
         def _on_py_start(code: types.CodeType, _offset: int) -> Any:
+            if code.co_name == "__annotate__":
+                return disable
             self.py_start_calls += 1
             in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
             obs = self._replay_observer
@@ -2466,6 +2468,8 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
             _mon.use_tool_id(_tool_id, "ryjin_subproc_cov")
             if _subproc_cov:
                 def _on_line(code, lineno):
+                    if code.co_name == "__annotate__":
+                        return _disable
                     rel = _to_rel(code.co_filename)
                     if rel:
                         _reached.add(rel)
@@ -2509,6 +2513,8 @@ if _spool_dir and _src_root and not _is_ryjin_spawn_worker:
                         return im
 
                     def _on_br(code, src_off, dst_off):
+                        if code.co_name == "__annotate__":
+                            return _disable
                         rel = _to_rel(code.co_filename)
                         if not rel:
                             return _disable
@@ -4343,6 +4349,7 @@ def _make_xdist_compat_plugin(
                     "workerid": self._worker_id,
                     "workercount": self._worker_count,
                     "testrunuid": self._testrun_uid,
+                    "follower_ident": f"test_{self._worker_id}",
                 }
 
         @pytest.fixture(scope="session")
@@ -4371,16 +4378,57 @@ def _apply_worker_xdist_identity(
     cfg._ryjin_worker_id = wid_label
     cfg._ryjin_testrun_uid = run_uid
     if requested_workers > 1:
+        follower_ident = f"test_{wid_label}"
         cfg.workerinput = {
             "workerid": wid_label,
             "workercount": requested_workers,
             "testrunuid": run_uid,
+            "follower_ident": follower_ident,
         }
-    elif hasattr(cfg, "workerinput"):
-        try:
-            delattr(cfg, "workerinput")
-        except Exception:
-            pass
+        _sa_prov = sys.modules.get("sqlalchemy.testing.provision")
+        if _sa_prov is not None:
+            _sa_prov.FOLLOWER_IDENT = follower_ident
+        else:
+            for _pb_name in ("sqlalchemy.testing.plugin.plugin_base", "sqla_plugin_base"):
+                _sa_pb = sys.modules.get(_pb_name)
+                if _sa_pb is not None and hasattr(_sa_pb, "configure_follower"):
+                    try:
+                        _sa_pb.configure_follower(follower_ident)
+                    except Exception:
+                        pass
+                    break
+        _sa_cfg = sys.modules.get("sqlalchemy.testing.config")
+        if _sa_cfg is not None:
+            _sa_cfg.ident = follower_ident
+            _sa_eng = sys.modules.get("sqlalchemy.testing.engines")
+            _sa_ns = sys.modules.get("sqlalchemy.testing")
+            if _sa_prov is not None and _sa_eng is not None and _sa_ns is not None:
+                try:
+                    for _sc in list(_sa_cfg.Config.all_configs()):
+                        _old_db = getattr(_sc, "db", None)
+                        if _old_db is None or getattr(_old_db, "name", None) != "sqlite":
+                            continue
+                        _new_url = _sa_prov.follower_url_from_main(_old_db.url, follower_ident)
+                        _opts = dict(getattr(_sc, "db_opts", None) or {})
+                        _new_eng = _sa_eng.testing_engine(_new_url, _opts)
+                        _sa_prov.post_configure_engine(_new_url, _new_eng, follower_ident)
+                        _sc.db = _new_eng
+                        if _sc is getattr(_sa_cfg, "_current", None):
+                            _sa_cfg.Config.set_as_current(_sc, _sa_ns)
+                except Exception:
+                    pass
+    else:
+        if hasattr(cfg, "workerinput"):
+            try:
+                delattr(cfg, "workerinput")
+            except Exception:
+                pass
+        _sa_prov = sys.modules.get("sqlalchemy.testing.provision")
+        if _sa_prov is not None:
+            _sa_prov.FOLLOWER_IDENT = None
+        _sa_cfg = sys.modules.get("sqlalchemy.testing.config")
+        if _sa_cfg is not None:
+            _sa_cfg.ident = None
     fm = getattr(sess, "_fixturemanager", None)
     if fm is not None:
         raw_fmap = getattr(fm, "_arg2node2fixturedefs", getattr(fm, "_arg2fixturedefs", {}))
@@ -9758,7 +9806,8 @@ def _build_session_and_plan(
     shard_n = shard[1] if shard is not None else 1
     w_eff = 1 if eff_dist == "no" else max(1, n_workers)
     use_fine_lpt = (
-        shard_n == 1
+        w_eff > 1
+        and shard_n == 1
         and randomly_seed is None
         and not mutating_inline_snapshot
         and not (syrupy_loaded and snapshot_update)
@@ -9998,9 +10047,14 @@ def _build_session_and_plan(
                 tagged_units.append(("std", free_std[pos : pos + csize], False))
                 pos += csize
 
-        tagged_units.sort(key=lambda u: len(u[1]), reverse=True)
-        for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
-            tagged_units.append(("sym", idx, False))
+        if w_eff > 1:
+            tagged_units.sort(key=lambda u: len(u[1]), reverse=True)
+            for _, idx, _ in sorted(sym_units, key=lambda x: -x[2]):
+                tagged_units.append(("sym", idx, False))
+        else:
+            for _, idx, _ in sym_units:
+                tagged_units.append(("sym", idx, False))
+            tagged_units.sort(key=lambda u: u[1][0] if u[0] == "std" else u[1])
         if ff_front_units:
             tagged_units = [(uk, up, True) for uk, up in ff_front_units] + tagged_units
 

@@ -641,6 +641,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             mon.use_tool_id(tool_id, "ryjin_subproc_cov")
             if subproc_cov:
                 def _on_line(code: Any, lineno: int) -> Any:
+                    if code.co_name == "__annotate__":
+                        return disable
                     rel = _to_rel(code.co_filename)
                     if rel:
                         reached.add(rel)
@@ -658,6 +660,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                     first_br: dict[tuple[int, int], int] = {}
 
                     def _on_br(code: Any, src_off: int, dst_off: int) -> Any:
+                        if code.co_name == "__annotate__":
+                            return disable
                         rel = _to_rel(code.co_filename)
                         if not rel:
                             return disable
@@ -697,7 +701,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             mon_ok = False
     if not mon_ok:
         def _st_trace(frame: Any, event: str, _arg: Any) -> Any:
-            if event != "call":
+            if event != "call" or frame.f_code.co_name == "__annotate__":
                 return None
             rel = _to_rel(frame.f_code.co_filename)
             if not rel:
@@ -1721,6 +1725,25 @@ def _fd_from_stdio_spec(spec: Any, is_stdin: bool) -> tuple[int, Any | None, int
     raise ValueError("unsupported stdio spec")
 
 
+def _called_from_asyncio_subprocess() -> bool:
+    """Return True when invoked from asyncio's Unix subprocess transport, which calls os.waitpid(pid)."""
+    try:
+        frame = sys._getframe(2)
+    except (AttributeError, ValueError):
+        return False
+    for _ in range(4):
+        if frame is None:
+            break
+        code = frame.f_code
+        if (
+            frame.f_globals.get("__name__") == "asyncio.unix_events"
+            or (code.co_name == "_start" and code.co_filename.endswith("unix_events.py"))
+        ):
+            return True
+        frame = frame.f_back
+    return False
+
+
 class _ZygotePopen(_ORIG_POPEN):
     def __init__(self, args: Any, bufsize: int = -1, executable: Any = None,
                  stdin: Any = None, stdout: Any = None, stderr: Any = None,
@@ -1749,6 +1772,7 @@ class _ZygotePopen(_ORIG_POPEN):
             or umask != -1
             or pipesize != -1
             or stdout == subprocess.STDOUT
+            or _called_from_asyncio_subprocess()
         ) else _parse_python_command(args, cwd=cwd)
 
         use_sock: str | None = None

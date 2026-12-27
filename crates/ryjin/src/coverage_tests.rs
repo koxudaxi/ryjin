@@ -115,3 +115,91 @@ fn multi_decorator_and_match_case_statement_counting_matches_coverage_py() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pep649_python314_skips_valueless_class_annotations_unless_future_enabled() {
+    let dir = std::env::temp_dir().join(format!("ryjin_cov_pep649_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("pkg")).unwrap();
+    std::fs::write(
+        dir.join("pkg").join("deferred.py"),
+        "class Model:\n    a: int\n    b: int = 1\n    if True:\n        c: str\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("pkg").join("future_ann.py"),
+        "from __future__ import annotations\nclass Model:\n    a: int\n    b: int = 1\n",
+    )
+    .unwrap();
+
+    let hits = FxHashMap::default();
+    let cfg314 = ResolvedCovConfig {
+        sources: vec!["pkg".to_string()],
+        python_version: Some((3, 14)),
+        ..ResolvedCovConfig::default()
+    };
+    let rep314 = analyze_coverage_with_branches(
+        &dir,
+        &hits,
+        &FxHashMap::default(),
+        &cfg314,
+        &FxHashSet::default(),
+    );
+    let deferred314 = rep314
+        .summary
+        .files
+        .iter()
+        .find(|f| f.rel_path == "pkg/deferred.py")
+        .unwrap();
+    assert_eq!(deferred314.executable_lines, vec![1, 3, 4, 5]);
+    let future314 = rep314
+        .summary
+        .files
+        .iter()
+        .find(|f| f.rel_path == "pkg/future_ann.py")
+        .unwrap();
+    assert_eq!(future314.executable_lines, vec![1, 2, 3, 4]);
+
+    let cfg313 = ResolvedCovConfig {
+        sources: vec!["pkg".to_string()],
+        python_version: Some((3, 13)),
+        ..ResolvedCovConfig::default()
+    };
+    let rep313 = analyze_coverage_with_branches(
+        &dir,
+        &hits,
+        &FxHashMap::default(),
+        &cfg313,
+        &FxHashSet::default(),
+    );
+    let deferred313 = rep313
+        .summary
+        .files
+        .iter()
+        .find(|f| f.rel_path == "pkg/deferred.py")
+        .unwrap();
+    assert_eq!(deferred313.executable_lines, vec![1, 2, 3, 4, 5]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_exclude_patterns_do_not_exclude_not_implemented_error() {
+    let dir = std::env::temp_dir().join(format!("ryjin_cov_nie_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("pkg")).unwrap();
+    std::fs::write(
+        dir.join("pkg").join("base.py"),
+        "class Base:\n    def hook(self):\n        raise NotImplementedError('override')\n",
+    )
+    .unwrap();
+
+    let mut hits = FxHashMap::default();
+    hits.insert("pkg/base.py".to_string(), vec![1, 2]);
+    let summary = build_coverage_summary(&dir, &hits, &["pkg".to_string()]);
+    assert_eq!(summary.files.len(), 1);
+    assert_eq!(summary.files[0].executable_lines, vec![1, 2, 3]);
+    assert_eq!(summary.files[0].missing_lines, vec![3]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

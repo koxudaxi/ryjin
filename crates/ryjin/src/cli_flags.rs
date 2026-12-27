@@ -279,9 +279,14 @@ pub fn try_parse_extended_flag(
             cfg.rootdir = Some(PathBuf::from(next_val(raw, i, arg)?));
             return Ok(ExtendedFlagResult::Matched);
         }
+        "--tb" | "-r" | "--color" | "--show-capture" => {
+            let _ = next_val(raw, i, arg)?;
+            return Ok(ExtendedFlagResult::Matched);
+        }
         "--reuse-db"
         | "--create-db"
         | "--nomigrations"
+        | "--no-migrations"
         | "--migrations"
         | "--fail-on-template-vars" => {
             cfg.extra_cli_args.push(arg.to_string());

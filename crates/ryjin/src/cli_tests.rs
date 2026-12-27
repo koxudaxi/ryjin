@@ -751,3 +751,31 @@ fn parse_run_args_handles_pyargs_natively_and_formats_usage_errors() {
         .expect("expected CliUsageError");
     assert_eq!(usage.0, "ERROR: file or directory not found: tests");
 }
+
+#[test]
+fn parse_run_args_accepts_space_separated_tb_reportchars_and_no_migrations() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let RunMode::Native(cfg) = parse_run_args(&s(&[
+        "--tb",
+        "native",
+        "-v",
+        "-r",
+        "sfxX",
+        "--color",
+        "auto",
+        "--show-capture",
+        "no",
+        "tests/",
+    ]))
+    .unwrap() else {
+        panic!("expected native mode for space-separated --tb/-r/--color/--show-capture");
+    };
+    assert_eq!(cfg.paths, vec!["tests/"]);
+
+    let RunMode::Native(drf) = parse_run_args(&s(&["--no-migrations", "tests/"])).unwrap() else {
+        panic!("expected native mode for --no-migrations");
+    };
+    assert!(drf.requires_process_isolation);
+    assert!(drf.extra_cli_args.iter().any(|a| a == "--no-migrations"));
+    assert_eq!(drf.paths, vec!["tests/"]);
+}

@@ -8,7 +8,6 @@ pub const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     r"(?i)pragma: no\s*cover",
     r"if (?:typing\.|t\.)?TYPE_CHECKING:",
     r"@(?:typing\.|t\.)?overload",
-    r"raise NotImplementedError",
     r"^\s*\.\.\.\s*$",
     r#"if __name__ == ['"]__main__['"]:"#,
 ];

@@ -197,6 +197,7 @@ omit = ["pkg/generated/*"]
 exclude_also = [
     "def __repr__",
     "if settings\\.DEBUG:",
+    "raise NotImplementedError",
 ]
 "#,
     );

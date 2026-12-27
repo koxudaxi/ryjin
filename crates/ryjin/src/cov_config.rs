@@ -21,6 +21,7 @@ pub struct ResolvedCovConfig {
     pub covdefaults_enabled: bool,
     pub explicit_branch_config: bool,
     pub unknown_plugins: Vec<String>,
+    pub python_version: Option<(u32, u32)>,
 }
 
 impl Default for ResolvedCovConfig {
@@ -39,6 +40,7 @@ impl Default for ResolvedCovConfig {
             covdefaults_enabled: false,
             explicit_branch_config: false,
             unknown_plugins: Vec::new(),
+            python_version: None,
         }
     }
 }
@@ -623,6 +625,7 @@ pub fn resolve_cov_config_with_python(
             .map(|s| normalize_cov_source(root, s))
             .collect(),
         fail_under: cli_fail_under,
+        python_version: crate::cov_defaults::detect_python_minor_version(root, python),
         ..ResolvedCovConfig::default()
     };
     let fill_sources = resolved.sources.is_empty();
