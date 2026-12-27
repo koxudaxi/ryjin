@@ -30,7 +30,9 @@ import threading
 import time
 import tomllib
 import traceback
+import types
 import warnings
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -318,6 +320,120 @@ def _code_inspects_sys_modules(code_str: str) -> bool:
         ):
             return True
     return False
+
+
+_FILE_HAZARD_CACHE: dict[tuple[str, int, int], tuple[bool, bool, bool]] = {}
+_MAX_HAZARD_SCAN_BYTES = 524_288
+
+
+def _file_entrypoint_hazards(file_path: str) -> tuple[bool, bool, bool]:
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return (False, False, False)
+    if st.st_size > _MAX_HAZARD_SCAN_BYTES or not os.path.isfile(file_path):
+        return (False, False, False)
+    key = (file_path, st.st_mtime_ns, st.st_size)
+    cached = _FILE_HAZARD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            src = fh.read()
+    except OSError:
+        return (False, False, False)
+    inspects_mod = _code_inspects_sys_modules(src)
+    uses_ppid = _code_needs_direct_spawn(src, need_fresh_hash_seed=False)
+    uses_hash = ("hash" in src) and (
+        not uses_ppid and _code_needs_direct_spawn(src, need_fresh_hash_seed=True)
+    )
+    res = (inspects_mod, uses_ppid, uses_hash)
+    if len(_FILE_HAZARD_CACHE) >= 2048:
+        _FILE_HAZARD_CACHE.clear()
+    _FILE_HAZARD_CACHE[key] = res
+    return res
+
+
+def _resolve_module_entry_files(
+    target: str,
+    eff_cwd: str,
+    eff_env: dict[str, str],
+    root_dir: str,
+    *,
+    ignore_env: bool,
+) -> list[str]:
+    if not target or not all(part.isidentifier() for part in target.split(".")):
+        return []
+    bases: list[str] = [eff_cwd]
+    if not ignore_env:
+        pp = eff_env.get("PYTHONPATH", "")
+        if pp:
+            for part in pp.split(os.pathsep):
+                if part:
+                    bases.append(part if os.path.isabs(part) else os.path.join(eff_cwd, part))
+    if root_dir:
+        bases.append(root_dir)
+        bases.append(os.path.join(root_dir, "src"))
+    rel_mod = target.replace(".", os.sep)
+    seen: set[str] = set()
+    for base in bases:
+        if not base or base in seen:
+            continue
+        seen.add(base)
+        py_file = os.path.join(base, f"{rel_mod}.py")
+        if os.path.isfile(py_file):
+            return [py_file]
+        pkg_dir = os.path.join(base, rel_mod)
+        pkg_main = os.path.join(pkg_dir, "__main__.py")
+        if os.path.isfile(pkg_main):
+            out = [pkg_main]
+            pkg_init = os.path.join(pkg_dir, "__init__.py")
+            if os.path.isfile(pkg_init):
+                out.append(pkg_init)
+            return out
+    return []
+
+
+def _entrypoint_hazards(
+    mode: str,
+    target: str,
+    eff_cwd: str,
+    eff_env: dict[str, str],
+    root_dir: str,
+    *,
+    isolated: bool,
+    ignore_env: bool,
+    need_fresh_hash_seed: bool,
+) -> tuple[bool, bool]:
+    if mode == "c":
+        is_mod = (not isolated) and _code_inspects_sys_modules(target)
+        need_sp = _code_needs_direct_spawn(target, need_fresh_hash_seed=need_fresh_hash_seed)
+        return (is_mod, need_sp)
+    if isolated:
+        return (False, False)
+    if mode == "script":
+        cand = target if os.path.isabs(target) else os.path.join(eff_cwd, target)
+        if os.path.isdir(cand):
+            cand = os.path.join(cand, "__main__.py")
+        files = [cand] if os.path.isfile(cand) else []
+    elif mode == "m":
+        files = _resolve_module_entry_files(
+            target, eff_cwd, eff_env, root_dir, ignore_env=ignore_env
+        )
+    else:
+        return (False, False)
+    inspects_mod = False
+    need_sp = False
+    for fp in files:
+        im, up, uh = _file_entrypoint_hazards(fp)
+        if im:
+            inspects_mod = True
+        if up or (need_fresh_hash_seed and uh):
+            need_sp = True
+        if inspects_mod and need_sp:
+            break
+    return (inspects_mod, need_sp)
+
 
 _ACTIVE_CONFIG: dict[str, Any] | None = None
 _INSTALLED = False
@@ -709,6 +825,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     subproc_cov = bool(req.get("subproc_cov", False))
     subproc_branch = bool(req.get("subproc_branch", False))
     cov_paths_raw = str(req.get("cov_paths_json") or "")
+    ml_cache_dir = str(req.get("cov_ml_cache_dir") or "")
+    cov_rel_prefixes_raw = str(req.get("cov_rel_prefixes_json") or "")
     force_settrace = bool(req.get("force_settrace", False))
     active_test = str(req.get("active_test_file") or "")
     if not spool_dir or not src_root:
@@ -721,6 +839,18 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     root_posix = root_real.replace("\\", "/").rstrip("/")
     prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
     excl_parts = {".venv", "venv", "site-packages", "_pytest", "pluggy"}
+    cov_rel_prefixes: tuple[str, ...] = ()
+    if cov_rel_prefixes_raw:
+        try:
+            parsed_prefixes = json.loads(cov_rel_prefixes_raw)
+            if isinstance(parsed_prefixes, list):
+                cov_rel_prefixes = tuple(
+                    str(p).replace("\\", "/").strip("/")
+                    for p in parsed_prefixes
+                    if isinstance(p, str) and p.strip("/")
+                )
+        except Exception:
+            cov_rel_prefixes = ()
     cov_path_rules: list[tuple[str, list[Any]]] = []
     if cov_paths_raw:
         try:
@@ -758,6 +888,23 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         except Exception:
             cov_path_rules = []
 
+    fast_reject_prefixes: tuple[str, ...] = ()
+    if not cov_path_rules:
+        rej: list[str] = []
+        for p_raw in (sys.base_prefix, sys.exec_prefix):
+            if not p_raw:
+                continue
+            pr = os.path.realpath(p_raw)
+            pr_sep = pr if pr.endswith(os.sep) else pr + os.sep
+            if not root_real.startswith(pr_sep) and root_real != pr:
+                rej.append(pr_sep)
+                if p_raw != pr:
+                    raw_sep = p_raw if p_raw.endswith(os.sep) else p_raw + os.sep
+                    rej.append(raw_sep)
+        for vname in (".venv", "venv"):
+            rej.append(os.path.join(root_real, vname) + os.sep)
+        fast_reject_prefixes = tuple(dict.fromkeys(rej))
+
     lines: dict[str, set[int]] = {}
     branches: dict[str, set[tuple[int, int]]] = {}
     reached: set[str] = set()
@@ -765,8 +912,11 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     off_cache: dict[int, dict[int, int]] = {}
     trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]] = {}
     ml_cache: dict[str, dict[int, int]] = {}
+    bound_ids: set[int] = set()
+    code_rel: dict[int, str] = {}
     code_refs: list[Any] = []
     self_file = os.path.realpath(__file__)
+    use_ml_disk = bool(ml_cache_dir and os.path.isdir(ml_cache_dir))
 
     import dis as _dis
 
@@ -813,7 +963,23 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         if ml is not None:
             return ml
         ml = {}
+        cache_fp = ""
         if fn and not fn.startswith("<"):
+            if use_ml_disk:
+                try:
+                    st = os.stat(fn)
+                    h = zlib.crc32(os.fsencode(fn)) & 0xFFFFFFFF
+                    cache_fp = os.path.join(
+                        ml_cache_dir, f"ml_{h:08x}_{st.st_mtime_ns}_{st.st_size}.marshal"
+                    )
+                    if os.path.isfile(cache_fp):
+                        with open(cache_fp, "rb") as cfh:
+                            loaded = marshal.loads(cfh.read())
+                        if isinstance(loaded, dict):
+                            ml_cache[fn] = loaded
+                            return loaded
+                except Exception:
+                    cache_fp = ""
             try:
                 import ast as _ast
 
@@ -907,6 +1073,17 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                             _mr(s, e)
 
                 _vis(tree.body)
+                if cache_fp:
+                    tmp_fp = f"{cache_fp}.{os.getpid()}.tmp"
+                    try:
+                        with open(tmp_fp, "wb") as cfh:
+                            cfh.write(marshal.dumps(ml))
+                        os.replace(tmp_fp, cache_fp)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_fp)
+                        except OSError:
+                            pass
             except Exception:
                 ml = {}
         ml_cache[fn] = ml
@@ -977,6 +1154,9 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         if not fn or fn.startswith("<"):
             rel_cache[fn] = ""
             return ""
+        if fast_reject_prefixes and fn.startswith(fast_reject_prefixes):
+            rel_cache[fn] = ""
+            return ""
         real = os.path.realpath(fn)
         if real == self_file:
             rel_cache[fn] = ""
@@ -1015,32 +1195,63 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             mon.restart_events()
             mon.use_tool_id(tool_id, "ryjin_subproc_cov")
             if subproc_cov:
-                def _on_line(code: Any, lineno: int) -> Any:
-                    if code.co_name == "__annotate__":
-                        return disable
-                    rel = _to_rel(code.co_filename)
-                    if rel:
-                        reached.add(rel)
-                        lines.setdefault(rel, set()).add(lineno)
-                    return disable
-
-                mon.register_callback(tool_id, mon.events.LINE, _on_line)
-                mask = mon.events.LINE
+                local_mask = mon.events.LINE
+                has_split = False
                 if subproc_branch:
                     has_split = (
                         os.environ.get("RYJIN_FORCE_LEGACY_BRANCH") != "1"
                         and hasattr(mon.events, "BRANCH_LEFT")
                         and hasattr(mon.events, "BRANCH_RIGHT")
                     )
+                    local_mask |= mon.events.PY_RETURN
+                    if has_split:
+                        local_mask |= mon.events.BRANCH_LEFT | mon.events.BRANCH_RIGHT
+                    elif hasattr(mon.events, "BRANCH"):
+                        local_mask |= mon.events.BRANCH
+
+                def _on_start_cov(code: Any, _off: int) -> Any:
+                    if code.co_name == "__annotate__":
+                        return disable
+                    rel = _to_rel(code.co_filename)
+                    if not rel:
+                        return disable
+                    reached.add(rel)
+                    if cov_rel_prefixes and not any(
+                        rel == p or rel.startswith(p + "/") for p in cov_rel_prefixes
+                    ):
+                        return disable
+                    cid = id(code)
+                    if cid not in bound_ids:
+                        bound_ids.add(cid)
+                        code_rel[cid] = rel
+                        code_refs.append(code)
+                        try:
+                            mon.set_local_events(tool_id, code, local_mask)
+                        except Exception:
+                            pass
+                    return disable
+
+                def _on_line(code: Any, lineno: int) -> Any:
+                    rel = code_rel.get(id(code))
+                    if rel is not None:
+                        s = lines.get(rel)
+                        if s is None:
+                            s = set()
+                            lines[rel] = s
+                        s.add(lineno)
+                    return disable
+
+                mon.register_callback(tool_id, mon.events.PY_START, _on_start_cov)
+                mon.register_callback(tool_id, mon.events.LINE, _on_line)
+                if subproc_branch:
                     first_br: dict[tuple[int, int], int] = {}
 
                     def _on_ret(code: Any, off: int, _retval: Any) -> Any:
-                        if code.co_name == "__annotate__":
+                        cid = id(code)
+                        rel = code_rel.get(cid)
+                        if rel is None:
                             return disable
-                        rel = _to_rel(code.co_filename)
-                        if not rel:
-                            return disable
-                        om = off_cache.get(id(code))
+                        om = off_cache.get(cid)
                         if om is not None:
                             fl = om.get(off)
                         else:
@@ -1054,35 +1265,32 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                         return disable
 
                     def _on_br(code: Any, src_off: int, dst_off: int) -> Any:
-                        if code.co_name == "__annotate__":
+                        cid = id(code)
+                        rel = code_rel.get(cid)
+                        if rel is None:
                             return disable
-                        rel = _to_rel(code.co_filename)
-                        if not rel:
-                            return disable
+                        if not has_split:
+                            key = (cid, src_off)
+                            first = first_br.get(key)
+                            if first == dst_off:
+                                return None
                         arc = _resolve_arc(code, src_off, dst_off)
                         if arc is not None:
                             branches.setdefault(rel, set()).add(arc)
                         if has_split:
                             return disable
-                        key = (id(code), src_off)
-                        first = first_br.get(key)
                         if first is None:
                             first_br[key] = dst_off
                             return None
-                        if first != dst_off:
-                            return disable
-                        return None
+                        return disable
 
                     mon.register_callback(tool_id, mon.events.PY_RETURN, _on_ret)
-                    mask |= mon.events.PY_RETURN
                     if has_split:
                         mon.register_callback(tool_id, mon.events.BRANCH_LEFT, _on_br)
                         mon.register_callback(tool_id, mon.events.BRANCH_RIGHT, _on_br)
-                        mask |= mon.events.BRANCH_LEFT | mon.events.BRANCH_RIGHT
                     elif hasattr(mon.events, "BRANCH"):
                         mon.register_callback(tool_id, mon.events.BRANCH, _on_br)
-                        mask |= mon.events.BRANCH
-                mon.set_events(tool_id, mask)
+                mon.set_events(tool_id, mon.events.PY_START)
             else:
                 def _on_start(code: Any, _off: int) -> Any:
                     rel = _to_rel(code.co_filename)
@@ -1153,6 +1361,11 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             except Exception:
                 pass
         if mon_ok and mon is not None:
+            for co in code_refs:
+                try:
+                    mon.set_local_events(tool_id, co, 0)
+                except Exception:
+                    pass
             try:
                 mon.set_events(tool_id, 0)
                 mon.free_tool_id(tool_id)
@@ -1211,6 +1424,9 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
         cwd = req.get("cwd")
         if cwd:
             os.chdir(str(cwd))
+        _mp_proc = sys.modules.get("multiprocessing.process")
+        if _mp_proc is not None and hasattr(_mp_proc, "ORIGINAL_DIR"):
+            _mp_proc.ORIGINAL_DIR = os.path.abspath(os.getcwd())
         umask_val = req.get("umask")
         if isinstance(umask_val, int) and umask_val >= 0:
             os.umask(umask_val)
@@ -1384,20 +1600,54 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                             f"{uc_err.__class__.__name__}: {uc_err}\n"
                         )
 
+        _orig_main = sys.modules.get("__main__")
+        fresh_main = types.ModuleType("__main__")
+        fresh_main.__builtins__ = __builtins__
+        sys.modules["__main__"] = fresh_main
+        # Keep __mp_main__ aligned with __main__ when multiprocessing was pre-imported before fork.
+        if "__mp_main__" in sys.modules or "multiprocessing" in sys.modules:
+            sys.modules["__mp_main__"] = fresh_main
         if mode == "c":
             if not isolated:
                 sys.path.insert(0, "")
-            ns: dict[str, Any] = {"__name__": "__main__", "__package__": None}
-            exec(compile(target, "<string>", "exec"), ns)
+            fresh_main.__doc__ = None
+            fresh_main.__package__ = None
+            fresh_main.__loader__ = getattr(_orig_main, "__loader__", None)
+            fresh_main.__spec__ = None
+            exec(compile(target, "<string>", "exec"), fresh_main.__dict__)
         elif mode == "m":
             if not isolated:
                 sys.path.insert(0, os.getcwd())
-            runpy.run_module(target, run_name="__main__", alter_sys=True)
+            runpy._run_module_as_main(target, alter_argv=True)
         else:
             script_abs = os.path.abspath(target)
-            if not isolated:
-                sys.path.insert(0, os.path.dirname(script_abs))
-            runpy.run_path(script_abs, run_name="__main__")
+            from pkgutil import get_importer as _get_importer
+
+            if _get_importer(script_abs) is not None:
+                sys.path.insert(0, script_abs)
+                runpy._run_module_as_main("__main__", alter_argv=False)
+            else:
+                if not isolated:
+                    sys.path.insert(0, os.path.dirname(os.path.realpath(script_abs)))
+                import importlib.machinery as _mach
+
+                loader: Any = _mach.SourceFileLoader("__main__", script_abs)
+                try:
+                    code = loader.get_code("__main__")
+                except Exception:
+                    loader = None
+                    raw_code = runpy._get_code_from_file(script_abs)
+                    code = raw_code[0] if isinstance(raw_code, tuple) else raw_code
+                fresh_main.__dict__.update(
+                    __name__="__main__",
+                    __file__=script_abs,
+                    __cached__=None,
+                    __doc__=None,
+                    __loader__=loader,
+                    __package__=None,
+                    __spec__=None,
+                )
+                exec(code, fresh_main.__dict__)
     except SystemExit as se:
         if se.code is None:
             exit_code = 0
@@ -2456,17 +2706,20 @@ class _ZygotePopen(_ORIG_POPEN):
                             or ignore_env
                             or eff_env.get("PYTHONHASHSEED") in (None, "", "random")
                         )
-                        is_sys_modules_probe = (
-                            not isolated
-                            and mode == "c"
-                            and _code_inspects_sys_modules(target)
+                        eff_cwd_hz = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
+                        is_sys_modules_probe, needs_direct_spawn = _entrypoint_hazards(
+                            mode,
+                            target,
+                            eff_cwd_hz,
+                            eff_env,
+                            str(cfg.get("root") or ""),
+                            isolated=isolated,
+                            ignore_env=ignore_env,
+                            need_fresh_hash_seed=need_fresh_hash_seed,
                         )
-                        if (
-                            mode == "c"
-                            and _code_needs_direct_spawn(
-                                target, need_fresh_hash_seed=need_fresh_hash_seed
-                            )
-                        ) or (is_sys_modules_probe and not (ignore_env and subproc_cov_active)):
+                        if needs_direct_spawn or (
+                            is_sys_modules_probe and not (ignore_env and subproc_cov_active)
+                        ):
                             parsed = None
                         else:
                             want_no_bc = bool(
@@ -2565,6 +2818,8 @@ class _ZygotePopen(_ORIG_POPEN):
                 "subproc_cov": os.environ.get("RYJIN_SUBPROC_COV", "0") == "1",
                 "subproc_branch": os.environ.get("RYJIN_SUBPROC_COV_BRANCH", "0") == "1",
                 "cov_paths_json": os.environ.get("RYJIN_COV_PATHS_JSON", ""),
+                "cov_ml_cache_dir": os.environ.get("RYJIN_COV_ML_CACHE_DIR", ""),
+                "cov_rel_prefixes_json": os.environ.get("RYJIN_COV_REL_PREFIXES_JSON", ""),
                 "active_test_file": os.environ.get("RYJIN_ACTIVE_TEST_FILE", ""),
                 "force_settrace": os.environ.get("RYJIN_FORCE_SETTRACE", "0") == "1",
             }
