@@ -509,6 +509,60 @@ fn worker_os_exit_crash_attributes_nodeid_runs_remaining_and_writes_junit() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn repeated_fork_worker_crashes_preserve_unclaimed_units() {
+    let repo = TempRepo::new("repeated_fork_crash");
+    for i in 0..4 {
+        repo.write(
+            &format!("tests/test_0{i}_crash.py"),
+            &format!("import os\n\ndef test_crash_{i}():\n    os._exit(3)\n"),
+        );
+    }
+    for i in 4..10 {
+        repo.write(
+            &format!("tests/test_0{i}_ok.py"),
+            &format!("def test_ok_{i}():\n    assert True\n"),
+        );
+    }
+
+    let out = repo.run(&[
+        "--cold",
+        "-n",
+        "2",
+        "--backend",
+        "fork",
+        "--llm",
+        "--junitxml=out.xml",
+        "--python",
+        &repo.python,
+        "tests",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit code 1 with 4 crashed tests: stdout={stdout} stderr={stderr}"
+    );
+    let sum = parse_summary(stdout.as_bytes());
+    assert_eq!(sum["failed"].as_u64(), Some(4), "summary={sum}");
+    assert_eq!(sum["passed"].as_u64(), Some(6), "summary={sum}");
+    let xml = fs::read_to_string(repo.path.join("out.xml")).expect("junit xml written");
+    for i in 0..4 {
+        assert!(
+            xml.contains(&format!("test_crash_{i}")),
+            "junit missing test_crash_{i}: {xml}"
+        );
+    }
+    for i in 4..10 {
+        assert!(
+            xml.contains(&format!("test_ok_{i}")),
+            "junit missing test_ok_{i}: {xml}"
+        );
+    }
+}
+
 #[test]
 fn native_branch_config_tmpdir_cleanup_and_trailing_summary_hygiene() {
     let _guard = COV_PTH_LOCK.lock().unwrap_or_else(|e| e.into_inner());

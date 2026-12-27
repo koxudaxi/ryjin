@@ -3603,6 +3603,43 @@ def _cleanup_cov_pth_files() -> None:
 atexit.register(_cleanup_cov_pth_files)
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # On Windows, os.kill(pid, 0) sends CTRL_C_EVENT instead of probing liveness.
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() != 87
+            try:
+                exit_code = wintypes.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
 def _sweep_stale_cov_pth_files(sp_dir: str) -> None:
     try:
         names = os.listdir(sp_dir)
@@ -3620,14 +3657,7 @@ def _sweep_stale_cov_pth_files(sp_dir: str) -> None:
             continue
         if owner_pid <= 0 or owner_pid == os.getpid():
             continue
-        alive = True
-        try:
-            os.kill(owner_pid, 0)
-        except ProcessLookupError:
-            alive = False
-        except OSError:
-            alive = True
-        if not alive:
+        if not _is_pid_alive(owner_pid):
             try:
                 os.unlink(os.path.join(sp_dir, name))
             except OSError:
@@ -5091,12 +5121,7 @@ def _sweep_dead_ryjin_tempdirs(min_age_sec: float = 5.0) -> int:
                     st = entry.stat(follow_symlinks=False)
                     if min_age_sec > 0.0 and (now - st.st_mtime) < min_age_sec:
                         continue
-                    try:
-                        os.kill(pid, 0)
-                        continue
-                    except ProcessLookupError:
-                        pass
-                    except (PermissionError, OverflowError, ValueError, OSError):
+                    if _is_pid_alive(pid):
                         continue
                     shutil.rmtree(entry.path, ignore_errors=True)
                     removed += 1
@@ -19009,8 +19034,10 @@ def _execute_plan_forked(
                     pending_rep_units: list[tuple[str, Any]] = []
                     pending_rep_nids = list(crashed_fork_nids)
                     unclaimed_added = False
-                    orig_plan_units = list(plan["units"])
-                    orig_plan_pinned = list(plan["pinned_w0"])
+                    saved_plan_units = list(plan["units"])
+                    saved_plan_pinned = list(plan["pinned_w0"])
+                    cur_rep_units = list(saved_plan_units)
+                    cur_rep_pinned = list(saved_plan_pinned)
                     max_f_respawns = min(8, max(1, len(all_items)))
                     rep_i = 0
 
@@ -19025,12 +19052,12 @@ def _execute_plan_forked(
                         while rep_i < max_f_respawns:
                             for cnid in pending_rep_nids:
                                 matched_tail: list[int] = []
-                                for pos_p, idx_p in enumerate(orig_plan_pinned):
+                                for pos_p, idx_p in enumerate(cur_rep_pinned):
                                     if all_items[idx_p].nodeid == cnid:
-                                        matched_tail = list(orig_plan_pinned[pos_p + 1 :])
+                                        matched_tail = list(cur_rep_pinned[pos_p + 1 :])
                                         break
                                 if not matched_tail:
-                                    for ukind_u, upayload_u in orig_plan_units:
+                                    for ukind_u, upayload_u in cur_rep_units:
                                         if ukind_u != "std":
                                             continue
                                         for pos_u, idx_u in enumerate(upayload_u):
@@ -19044,9 +19071,9 @@ def _execute_plan_forked(
                             pending_rep_nids = []
                             if not unclaimed_added:
                                 for _pf_u in crashed_prefetched_u:
-                                    if 0 <= _pf_u < len(orig_plan_units):
-                                        pending_rep_units.append(orig_plan_units[_pf_u])
-                                pending_rep_units.extend(orig_plan_units[cur_u_idx:])
+                                    if 0 <= _pf_u < len(saved_plan_units):
+                                        pending_rep_units.append(saved_plan_units[_pf_u])
+                                pending_rep_units.extend(saved_plan_units[cur_u_idx:])
                                 unclaimed_added = True
                             if not pending_rep_units or threading.active_count() != 1:
                                 break
@@ -19055,7 +19082,9 @@ def _execute_plan_forked(
                             rep_wf = os.path.join(tmp_dir, f"w{rep_w}.pkl")
                             rep_active = os.path.join(tmp_dir, f"active_w{rep_w}.txt")
                             rep_tc = os.path.join(tmp_dir, f"tc_w{rep_w}.jsonl") if emit_test_cases else None
-                            plan["units"] = list(pending_rep_units)
+                            cur_rep_units = list(pending_rep_units)
+                            cur_rep_pinned = []
+                            plan["units"] = list(cur_rep_units)
                             plan["pinned_w0"] = []
                             sys.stdout.flush()
                             sys.stderr.flush()
@@ -19146,11 +19175,11 @@ def _execute_plan_forked(
                                         _rf_nup = Path(f"{rep_active}.next_u")
                                         if _rf_nup.is_file():
                                             _rf_pidx = int(_rf_nup.read_text(encoding="ascii").strip())
-                                            if 0 <= _rf_pidx < len(plan["units"]):
-                                                pending_rep_units.append(plan["units"][_rf_pidx])
+                                            if 0 <= _rf_pidx < len(cur_rep_units):
+                                                pending_rep_units.extend(cur_rep_units[_rf_pidx:])
                                     except (OSError, ValueError):
                                         pass
-                                    for uk_r, up_r in orig_plan_units:
+                                    for uk_r, up_r in cur_rep_units:
                                         if uk_r != "std":
                                             continue
                                         for pos_r, idx_r in enumerate(up_r):
@@ -19159,7 +19188,6 @@ def _execute_plan_forked(
                                                 break
                                     if not pending_rep_nids and not pending_rep_units:
                                         break
-                                    orig_plan_units = list(plan["units"])
                                     continue
                                 worker_errors.append(
                                     f"worker {rep_w} (pid={rep_pid}) exited abnormally (code={rep_code}, signal={rep_sig}){rep_err}"
@@ -19189,8 +19217,8 @@ def _execute_plan_forked(
                             all_replay_capsules.extend(part_r.get("replay_capsules") or ())
                             break
                     finally:
-                        plan["units"] = orig_plan_units
-                        plan["pinned_w0"] = orig_plan_pinned
+                        plan["units"] = saved_plan_units
+                        plan["pinned_w0"] = saved_plan_pinned
 
                 spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
     finally:
