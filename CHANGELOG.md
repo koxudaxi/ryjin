@@ -4,6 +4,60 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - Unreleased
+
+### Added
+
+- Native `coverage_conditional_plugin` rule evaluation
+  (`[coverage:coverage_conditional_plugin.rules]`), direct Rust SQLite `.coverage` v7 data-file
+  writing, and bare `--cov [SOURCE]` positional coverage-source parsing matching `pytest-cov`.
+- File-slice shard hint support (`--test-part=path@k/n`) for large single-file suites and
+  function/slice-granularity binary `--replay-cache` storage with `blake2b` hash fallback,
+  read-only `os.open` tracking, semantic `conftest.py` fingerprinting, and a non-deterministic call
+  deny-list.
+- Active test nodeid timeout/hang diagnostics and automatic signal-handler cleanup for
+  `ryjin_run_*` temporary directories.
+- Four-suite automated pre-release benchmark runner (`scripts/update_benchmarks.py`) covering
+  `pypa/packaging`, `pallets/click`, `fastapi/fastapi`, and `encode/django-rest-framework`
+  alongside expanded parity verification across async I/O and enterprise database/ORM suites
+  (`anyio`, `starlette`, `httpx`, `uvicorn`, `aiosqlite`, `tortoise-orm`, `alembic`, `sqlmodel`).
+
+### Changed
+
+- Upgraded `heki_ast`, `heki_env` (`default-features = false`), and `heki_semantic` from
+  `v0.40.0` to `v0.42.0`, wiring `ModuleIdentity` semantic fingerprinting,
+  `LoadKind::PathFromFile` and `LoadKind::PatchTarget` dependency hints, `PytestModule` 3-valued
+  marker/keyword filtering (preserving external base-class mark inheritance), and target
+  `PythonVersion` resolution.
+- Upgraded `--affected` and `watch` selection to fail-closed precision: retained
+  `if TYPE_CHECKING:` import edges unless statically proven prunable, added `pytest_plugins`,
+  `mock.patch` / `monkeypatch.setattr`, and `__file__`-relative path edges, forwarded
+  pure-barrel `__init__.py` symbols with side-effect guards, added four-channel `conftest.py`
+  fixture-level invalidation, shared `dep_graph_v3.json` snapshots with `source_roots` validation,
+  and hoisted `effective_test_files` config parsing out of per-file parallel loops.
+- Replaced raw source-substring hazard checks across early cutoff, replay fingerprinting,
+  collection, static pruning, and `ryjin doctor` with AST and
+  `heki_semantic::ModuleHazardFlags` inspection, and scoped single-phase C-extension pre-checks
+  and third-party prewarming to the target transitive import closure.
+- Enabled worksteal splitting across workers for large single-file and dominant-module targets
+  when free of class/module-scoped fixtures and lifecycle hooks, and removed
+  `raise NotImplementedError` from implicit default coverage exclusions to match `coverage.py`
+  defaults.
+
+### Fixed
+
+- Fixed child-process fidelity in the POSIX subprocess fork-server for `PYTHONUNBUFFERED`,
+  inherited `umask`, `sys.orig_argv`, and per-child `PYTHONHASHSEED` randomization (including
+  `-I`), while detecting function-local `import` module state mutations in async I/O lane
+  classification.
+- Fixed `match`/`case` branch coverage, diverging annotation-only `if`/`elif`/`else`/`match`
+  branch decisions, PEP 649 deferred `__annotate__` coverage on Python 3.14+, scope-shadowed
+  `@overload` / `@abstractmethod` stub retention, and multi-module file-reload alias coverage
+  recording.
+- Fixed custom `pytest_runtestloop` plugin fallback, `--pyargs` package/module target resolution,
+  full-repo alphabetical directory collection order, fixed-port `uvicorn.config.Config`
+  session-fixture pinning to Worker 0, and `pytest-django` database isolation routing.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

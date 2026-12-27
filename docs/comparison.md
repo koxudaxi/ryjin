@@ -9,7 +9,7 @@ both with line coverage (`--cov`) and without coverage. Parity is verified first
 
 - **Hardware**: Apple M6 (12 cores, `-n auto` = 12 workers)
 - **Python**: CPython `3.14.10` (`macOS-27.2.1-arm64-arm-64bit-Mach-O`)
-- **`ryjin`**: `0.4.0` (`target/dist/ryjin`)
+- **`ryjin`**: `0.5.0` (`target/dist/ryjin`)
 - **Upstream tooling**: `pytest-xdist 3.9.0`, `pytest-cov 7.1.0`, `coverage 7.18.1` (`pytest 9.2.0` on `packaging`, `click` and `drf`; `pytest 9.1.1` on `fastapi`)
 - **Coverage mode**: Line-only coverage (`--cov-config=/dev/null` passed to both `ryjin` and `pytest-cov`)
 - **Filesystem warmup**: One untimed pass per tool runs before timing so OS page caches and bytecode are warm
@@ -47,10 +47,10 @@ daemon.
 
 | Suite | `ryjin --cov` (cold) | `pytest -n auto --cov` (`COVERAGE_CORE=sysmon`) | `pytest -n auto --cov` (`COVERAGE_CORE=ctrace`) | Cold speedup (vs `sysmon` / `ctrace`) | `ryjin --cov` (warm) | Warm speedup (vs `sysmon` / `ctrace`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pypa/packaging` | 5.40s | 11.92s | 18.12s | **2.2×** / 3.4× | **3.22s** | **3.7×** / 5.6× |
-| `pallets/click` | 1.29s | 2.88s | 3.92s | **2.2×** / 3.0× | **1.02s** | **2.8×** / 3.8× |
-| `fastapi/fastapi` | 8.15s | 14.38s | 15.77s | **1.8×** / 1.9× | **6.97s** | **2.1×** / 2.3× |
-| `encode/django-rest-framework` | 2.06s | 2.85s | 3.55s | **1.4×** / 1.7× | **1.43s** | **2.0×** / 2.5× |
+| `pypa/packaging` | 5.90s | 11.30s | 16.98s | **1.9×** / 2.9× | **3.13s** | **3.6×** / 5.4× |
+| `pallets/click` | 1.38s | 2.87s | 3.91s | **2.1×** / 2.8× | **1.03s** | **2.8×** / 3.8× |
+| `fastapi/fastapi` | 8.78s | 12.94s | 15.20s | **1.5×** / 1.7× | **6.95s** | **1.9×** / 2.2× |
+| `encode/django-rest-framework` | 2.19s | 2.93s | 3.70s | **1.3×** / 1.7× | **1.55s** | **1.9×** / 2.4× |
 
 ### Time breakdown: pure test execution vs. runner & coverage overhead
 
@@ -64,21 +64,21 @@ Each bar in the chart above splits total wall-clock time into two segments:
   and report merging.
 
 This highlights Amdahl's law across different test workloads. On matrix and CLI suites
-(`packaging`, `click`), runner and coverage overhead accounts for **82–94%** of `pytest`'s total
-wall-clock time. On `fastapi/fastapi`, the `6.02s` no-coverage pure-execution floor accounts for
-**86.4%** of `ryjin`'s warm `--cov` runtime (`6.97s`) — FastAPI, Pydantic V2, Starlette ASGI, and
+(`packaging`, `click`), runner and coverage overhead accounts for **81–94%** of `pytest`'s total
+wall-clock time. On `fastapi/fastapi`, the `6.03s` no-coverage pure-execution floor accounts for
+**86.8%** of `ryjin`'s warm `--cov` runtime (`6.95s`) — FastAPI, Pydantic V2, Starlette ASGI, and
 Trio test work dominates, while `ryjin` cuts the remaining runner and coverage overhead from
-`8.36s` (`sysmon`) / `9.75s` (`ctrace`) down to **`0.95s`** (**8.8×** / **10.3×** smaller).
-On `encode/django-rest-framework`, the `0.48s` pure-execution floor leaves **`0.95s`** of
-warm runner and coverage overhead vs. `2.37s` (`sysmon`) / `3.07s` (`ctrace`)
-(**2.5×** / **3.2×** smaller).
+`6.91s` (`sysmon`) / `9.17s` (`ctrace`) down to **`0.92s`** (**7.5×** / **10.0×** smaller).
+On `encode/django-rest-framework`, the `0.49s` pure-execution floor leaves **`1.06s`** of
+warm runner and coverage overhead vs. `2.44s` (`sysmon`) / `3.21s` (`ctrace`)
+(**2.3×** / **3.0×** smaller).
 
 | Suite | Pure test & fixture execution (12-worker floor) | `ryjin --cov` (warm) overhead | `ryjin --cov` (cold) overhead | `pytest --cov` (`sysmon`) overhead | `pytest --cov` (`ctrace`) overhead | Warm overhead reduction (vs `sysmon` / `ctrace`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pypa/packaging` | 2.09s | **1.13s** | 3.31s | 9.83s | 16.03s | **8.7×** / 14.2× |
-| `pallets/click` | 0.19s | **0.83s** | 1.10s | 2.69s | 3.73s | **3.2×** / 4.5× |
-| `fastapi/fastapi` | 6.02s | **0.95s** | 2.13s | 8.36s | 9.75s | **8.8×** / 10.3× |
-| `encode/django-rest-framework` | 0.48s | **0.95s** | 1.58s | 2.37s | 3.07s | **2.5×** / 3.2× |
+| `pypa/packaging` | 2.04s | **1.09s** | 3.86s | 9.26s | 14.94s | **8.5×** / 13.7× |
+| `pallets/click` | 0.18s | **0.85s** | 1.20s | 2.69s | 3.73s | **3.2×** / 4.4× |
+| `fastapi/fastapi` | 6.03s | **0.92s** | 2.75s | 6.91s | 9.17s | **7.5×** / 10.0× |
+| `encode/django-rest-framework` | 0.49s | **1.06s** | 1.70s | 2.44s | 3.21s | **2.3×** / 3.0× |
 
 ## Four-suite results without coverage (`-n auto`)
 
@@ -88,10 +88,10 @@ CPython `3.14.10`, `-o addopts=`, no `--cov` flag). On `pallets/click`, `pytest`
 
 | Suite | `ryjin` (cold) | `pytest -n auto` | Cold speedup | `ryjin` (warm) | Warm speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `pypa/packaging` | 5.33s | 11.47s | **2.2×** | **3.06s** | **3.7×** |
-| `pallets/click` | 1.23s | 2.69s | **2.2×** | **0.89s** | **3.0×** |
-| `fastapi/fastapi` | 8.00s | 13.32s | **1.7×** | **6.63s** | **2.0×** |
-| `encode/django-rest-framework` | 1.91s | 2.40s | **1.3×** | **1.28s** | **1.9×** |
+| `pypa/packaging` | 5.75s | 10.82s | **1.9×** | **3.01s** | **3.6×** |
+| `pallets/click` | 1.26s | 2.65s | **2.1×** | **0.92s** | **2.9×** |
+| `fastapi/fastapi` | 7.80s | 11.77s | **1.5×** | **6.80s** | **1.7×** |
+| `encode/django-rest-framework` | 2.05s | 2.44s | **1.2×** | **1.46s** | **1.7×** |
 
 ## Async I/O & enterprise database / ORM suites
 
@@ -130,7 +130,7 @@ Observed versions tested on the same machine against `pallets/click` (`-m "not s
 `2,698 passed, 27 skipped` baseline). Note that `rustest` (`Apex-Engineers-Inc/rustest`) is a
 Python test runner, distinct from the Rust `rstest` crate.
 
-| Capability | `ryjin 0.4.0` | `pytest + xdist + cov` | `rustest 1.1.4` | `pytest-rs 0.0.18` | `karva 0.0.1a14` |
+| Capability | `ryjin 0.5.0` | `pytest + xdist + cov` | `rustest 1.1.4` | `pytest-rs 0.0.18` | `karva 0.0.1a14` |
 | --- | --- | --- | --- | --- | --- |
 | `pluggy` & third-party `pytest` plugins | Yes (passthrough fallback for unknown flags) | Yes (reference implementation) | Partial | Partial | No (standalone runner) |
 | `pallets/click` (`-m "not stress"`) | `2,698 passed, 27 skipped` (`DIFFS = 0`) | `2,698 passed, 27 skipped` (reference) | `2,693 passed, 5 errors` (`test_shell_completion.py`, `test_utils/{test_KeepOpenFile,test_LazyFile}.py`) | `2,696 passed, 2 failed` (`test_light_imports`, `test_path_dash_no_byteswarning`) | `9 passed, 2 failed, 2 errors` (`No module named 'pytest'`) |
