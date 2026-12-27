@@ -121,32 +121,6 @@ fn collect_stmt_locals(stmts: &[Stmt], out: &mut FxHashSet<String>) {
             Stmt::ClassDef(c) => {
                 out.insert(c.name.to_string());
             }
-            Stmt::Import(im) => {
-                for alias in &im.names {
-                    let top = alias.name.split('.').next().unwrap_or("");
-                    if !matches!(top, "sys" | "os") {
-                        let bound = alias.asname.as_ref().map_or(top, |a| a.as_str());
-                        if !bound.is_empty() {
-                            out.insert(bound.to_string());
-                        }
-                    }
-                }
-            }
-            Stmt::ImportFrom(im) => {
-                let top_mod = im
-                    .module
-                    .as_deref()
-                    .and_then(|m| m.split('.').next())
-                    .unwrap_or("");
-                if im.level > 0 || !matches!(top_mod, "sys" | "os") {
-                    for alias in &im.names {
-                        if alias.name.as_str() != "*" {
-                            let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
-                            out.insert(bound.to_string());
-                        }
-                    }
-                }
-            }
             Stmt::Assign(a) => a.targets.iter().for_each(|t| collect_target_names(t, out)),
             Stmt::AnnAssign(a) => collect_target_names(&a.target, out),
             Stmt::AugAssign(a) => collect_target_names(&a.target, out),
@@ -929,6 +903,7 @@ fn collect_top_level_mod_vars(stmts: &[Stmt], out: &mut FxHashSet<String>) {
 struct ModStateMutVisitor {
     mod_vars: FxHashSet<String>,
     locals: FxHashSet<String>,
+    fn_imports: FxHashSet<String>,
     fn_depth: usize,
     mutated: bool,
 }
@@ -938,8 +913,10 @@ impl ModStateMutVisitor {
         match expr {
             Expr::Subscript(_) | Expr::Attribute(_) => {
                 self.fn_depth > 0
-                    && root_name(expr)
-                        .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+                    && root_name(expr).is_some_and(|n| {
+                        self.fn_imports.contains(n)
+                            || (self.mod_vars.contains(n) && !self.locals.contains(n))
+                    })
             }
             Expr::Tuple(t) => t.elts.iter().any(|e| self.is_mutated_mod_target(e)),
             Expr::List(l) => l.elts.iter().any(|e| self.is_mutated_mod_target(e)),
@@ -963,6 +940,7 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
                     }
                 }
                 let saved_locals = self.locals.clone();
+                let saved_imports = self.fn_imports.clone();
                 let saved_depth = self.fn_depth;
                 self.locals.extend(collect_bound_locals(f));
                 self.fn_depth += 1;
@@ -973,7 +951,34 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
                     }
                 }
                 self.locals = saved_locals;
+                self.fn_imports = saved_imports;
                 self.fn_depth = saved_depth;
+            }
+            Stmt::Import(im) if self.fn_depth > 0 => {
+                for alias in &im.names {
+                    let top = alias.name.split('.').next().unwrap_or("");
+                    if !matches!(top, "sys" | "os") {
+                        let bound = alias.asname.as_ref().map_or(top, |a| a.as_str());
+                        if !bound.is_empty() {
+                            self.fn_imports.insert(bound.to_string());
+                        }
+                    }
+                }
+            }
+            Stmt::ImportFrom(im) if self.fn_depth > 0 => {
+                let top_mod = im
+                    .module
+                    .as_deref()
+                    .and_then(|m| m.split('.').next())
+                    .unwrap_or("");
+                if im.level > 0 || !matches!(top_mod, "sys" | "os") {
+                    for alias in &im.names {
+                        if alias.name.as_str() != "*" {
+                            let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                            self.fn_imports.insert(bound.to_string());
+                        }
+                    }
+                }
             }
             Stmt::Assign(a) => {
                 if a.targets.iter().any(|t| self.is_mutated_mod_target(t)) {
@@ -1015,8 +1020,10 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
             if let Expr::Attribute(attr) = &*call.func
                 && has_word(INPLACE_MOD_MUT_METHODS, attr.attr.as_str())
                 && self.fn_depth > 0
-                && root_name(&attr.value)
-                    .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+                && root_name(&attr.value).is_some_and(|n| {
+                    self.fn_imports.contains(n)
+                        || (self.mod_vars.contains(n) && !self.locals.contains(n))
+                })
             {
                 self.mutated = true;
                 return;
@@ -1026,8 +1033,10 @@ impl<'a> visitor::Visitor<'a> for ModStateMutVisitor {
                 Expr::Name(n) if matches!(n.id.as_str(), "setattr" | "delattr")
             ) && self.fn_depth > 0
                 && call.arguments.args.first().is_some_and(|arg| {
-                    root_name(arg)
-                        .is_some_and(|n| self.mod_vars.contains(n) && !self.locals.contains(n))
+                    root_name(arg).is_some_and(|n| {
+                        self.fn_imports.contains(n)
+                            || (self.mod_vars.contains(n) && !self.locals.contains(n))
+                    })
                 })
             {
                 self.mutated = true;
@@ -1043,12 +1052,10 @@ pub(crate) fn suite_mutates_module_vars(stmts: &[Stmt]) -> bool {
     collect_top_level_mod_vars(stmts, &mut mod_vars);
     mod_vars.remove("pytestmark");
     mod_vars.remove("__all__");
-    if mod_vars.is_empty() {
-        return false;
-    }
     let mut v = ModStateMutVisitor {
         mod_vars,
         locals: FxHashSet::default(),
+        fn_imports: FxHashSet::default(),
         fn_depth: 0,
         mutated: false,
     };

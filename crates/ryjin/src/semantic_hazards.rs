@@ -149,25 +149,29 @@ fn detect_version_in_venv_dir(venv_dir: &Path) -> Option<PythonVersion> {
     detect_pyvenv_cfg_version(venv_dir).or_else(|| detect_unambiguous_lib_version(venv_dir))
 }
 
-/// Resolve the target environment's `PythonVersion` without calling `Path::canonicalize`
-/// on interpreter symlinks (preserving `.venv/bin/python` `pyvenv.cfg` discovery).
-pub fn resolve_target_python_version(root: &Path, python: Option<&Path>) -> PythonVersion {
+/// Resolve the target environment's `PythonVersion` when directly known from
+/// `pyvenv.cfg`, the interpreter binary name, library directories, or `heki_env::environment::select`
+/// without guessing from `requires-python` or a default fallback.
+pub fn resolve_known_target_python_version(
+    root: &Path,
+    python: Option<&Path>,
+) -> Option<PythonVersion> {
     let py = crate::daemon::resolve_python(root, python);
     if let Some(venv_dir) = py.parent().and_then(Path::parent)
         && let Some(ver) = detect_pyvenv_cfg_version(venv_dir)
     {
-        return ver;
+        return Some(ver);
     }
     if let Some(fname) = py.file_name().and_then(|s| s.to_str())
         && let Some(rest) = fname.strip_prefix("python3.")
         && let Some(ver) = parse_py_minor_str(&format!("3.{rest}"))
     {
-        return ver;
+        return Some(ver);
     }
     if let Some(venv_dir) = py.parent().and_then(Path::parent)
         && let Some(ver) = detect_unambiguous_lib_version(venv_dir)
     {
-        return ver;
+        return Some(ver);
     }
     let has_dir = py.parent().is_some_and(|p| !p.as_os_str().is_empty());
     if let Ok(Selection::Found(env)) = select(
@@ -178,8 +182,21 @@ pub fn resolve_target_python_version(root: &Path, python: Option<&Path>) -> Pyth
             discover: Some(true),
         },
         &Process::current(),
-    ) && let Some(ver) = detect_version_in_venv_dir(&env.dir)
+    ) && let Some(ver) = env
+        .version
+        .as_deref()
+        .and_then(parse_py_minor_str)
+        .or_else(|| detect_version_in_venv_dir(&env.dir))
     {
+        return Some(ver);
+    }
+    None
+}
+
+/// Resolve the target environment's `PythonVersion` without calling `Path::canonicalize`
+/// on interpreter symlinks (preserving `.venv/bin/python` `pyvenv.cfg` discovery).
+pub fn resolve_target_python_version(root: &Path, python: Option<&Path>) -> PythonVersion {
+    if let Some(ver) = resolve_known_target_python_version(root, python) {
         return ver;
     }
     if let Ok(txt) = std::fs::read_to_string(root.join("pyproject.toml"))

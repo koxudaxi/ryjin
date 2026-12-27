@@ -2,10 +2,12 @@
 //! and fan-in ranked third-party C-extension prewarm selection.
 
 use crate::semantic_hazards::{
-    analyze_module_hazards, resolve_target_python_version, resolve_target_runtime_profile,
+    analyze_module_hazards, resolve_known_target_python_version, resolve_target_runtime_profile,
 };
 use heki_ast::{parse_module, read_source};
-use heki_env::environment::{PythonBuild, dist_info_fingerprint, native_extensions_for};
+use heki_env::environment::{
+    PythonBuild, dist_info_fingerprint, native_extensions, native_extensions_for,
+};
 use heki_env::project_layout::{detect_project_source_roots, module_of_path};
 use heki_env::{PythonVersion, RuntimeProfile};
 use heki_semantic::{ModuleIdentity, analyze_module_as, resolve_relative_module};
@@ -47,6 +49,8 @@ const PREWARM_CEXT_COMPANIONS: &[(&str, &[&str])] = &[
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct DepGraphSnapshot {
+    #[serde(default)]
+    pub source_roots: Option<Vec<String>>,
     pub nodes: Vec<DepGraphNode>,
 }
 
@@ -80,17 +84,36 @@ pub(crate) struct DepGraphImport {
     pub prunable_tc: bool,
 }
 
-pub(crate) fn load_dep_graph_snapshot(root: &Path) -> Option<DepGraphSnapshot> {
-    let cache_dir = root.join(".ryjin_cache");
-    for fname in ["dep_graph_v3.json", "dep_graph_v2.json"] {
-        let path = cache_dir.join(fname);
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(snap) = serde_json::from_slice::<DepGraphSnapshot>(&bytes)
-        {
-            return Some(snap);
+pub(crate) fn load_dep_graph_snapshot(
+    root: &Path,
+    expected_source_roots: &[String],
+) -> Option<DepGraphSnapshot> {
+    let path = root.join(".ryjin_cache").join("dep_graph_v3.json");
+    let bytes = std::fs::read(&path).ok()?;
+    let snap = serde_json::from_slice::<DepGraphSnapshot>(&bytes).ok()?;
+    (snap.source_roots.as_deref() == Some(expected_source_roots)).then_some(snap)
+}
+
+pub(crate) fn all_module_names_for_rel_path(
+    rel_path: &str,
+    source_roots: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |m: String| {
+        if !m.is_empty() && !out.contains(&m) {
+            out.push(m);
+        }
+    };
+    if let Some((m, _)) = module_of_path(rel_path, source_roots) {
+        push_unique(m);
+    }
+    for sr in source_roots {
+        if let Some((m, _)) = module_of_path(rel_path, std::slice::from_ref(sr)) {
+            push_unique(m);
         }
     }
-    None
+    push_unique(module_name_from_rel_path(rel_path).0);
+    out
 }
 
 fn file_stamp(path: &Path) -> Option<(u128, u64)> {
@@ -446,16 +469,17 @@ pub fn collect_target_scoped_external_imports(
             .unwrap_or(p)
             .to_string_lossy()
             .replace('\\', "/");
-        let (mod_name, _) =
-            module_of_path(&rel, &source_roots).unwrap_or_else(|| module_name_from_rel_path(&rel));
         known_rels.insert(rel.clone());
-        if !mod_name.is_empty() {
-            mod_to_rels.entry(mod_name).or_default().push(rel);
+        for mod_name in all_module_names_for_rel_path(&rel, &source_roots) {
+            let entry = mod_to_rels.entry(mod_name).or_default();
+            if !entry.contains(&rel) {
+                entry.push(rel.clone());
+            }
         }
     }
 
     let mut cached_nodes: FxHashMap<String, DepGraphNode> = FxHashMap::default();
-    if let Some(snap) = load_dep_graph_snapshot(root) {
+    if let Some(snap) = load_dep_graph_snapshot(root, &source_roots) {
         for node in snap.nodes {
             let rel = node.rel_path.replace('\\', "/");
             let fresh = if node.mtime_ns == 0 && node.size == 0 {
@@ -672,11 +696,16 @@ fn cached_native_ext_tops(root: &Path, python: Option<&Path>) -> BTreeSet<String
     if roots.is_empty() {
         return BTreeSet::new();
     }
-    let py_ver = resolve_target_python_version(root, python);
+    let known_ver = resolve_known_target_python_version(root, python);
     let fp = dist_info_fingerprint(&roots).to_hex().to_string();
     let root_key: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
-    let cache_key = (fp, root_key, py_ver);
-    type TopsCache = Mutex<Option<((String, Vec<PathBuf>, PythonVersion), BTreeSet<String>)>>;
+    let cache_key = (fp, root_key, known_ver);
+    type TopsCache = Mutex<
+        Option<(
+            (String, Vec<PathBuf>, Option<PythonVersion>),
+            BTreeSet<String>,
+        )>,
+    >;
     static CACHE: OnceLock<TopsCache> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock()
@@ -685,11 +714,17 @@ fn cached_native_ext_tops(root: &Path, python: Option<&Path>) -> BTreeSet<String
     {
         return cached.clone();
     }
-    let build = PythonBuild {
-        version: py_ver,
-        free_threaded: None,
+    let exts = match known_ver {
+        Some(py_ver) => native_extensions_for(
+            &roots,
+            PythonBuild {
+                version: py_ver,
+                free_threaded: None,
+            },
+        ),
+        None => native_extensions(&roots),
     };
-    let tops: BTreeSet<String> = native_extensions_for(&roots, build)
+    let tops: BTreeSet<String> = exts
         .into_iter()
         .filter_map(|ext| {
             ext.module

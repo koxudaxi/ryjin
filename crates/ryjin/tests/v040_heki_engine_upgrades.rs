@@ -311,7 +311,7 @@ fn collector_pure_opt_io_lanes_and_doctor_use_semantic_pytest_and_hazard_models(
         r#"import socket
 import pytest
 
-@pytest.fixture("session")
+@pytest.fixture(scope="session")
 def fixed_port_srv():
     s = socket.socket()
     s.bind(("127.0.0.1", 9123))
@@ -356,7 +356,7 @@ def test_flip_debug():
     );
 
     // 1. Static collector discovers `WidgetChecks(unittest.TestCase)` without `Test` prefix
-    //    and positional `@pytest.fixture("session")`.
+    //    and `@pytest.fixture(scope="session")`.
     let col = collector::collect_suite(&repo.path, &[], None).unwrap();
     let ut_file = col
         .files
@@ -419,7 +419,7 @@ def test_flip_debug():
         vec!["tests/test_integration_api.py".to_string()]
     );
 
-    // 5. `doctor` detects positional `@pytest.fixture("session")` fixed port and ignores stale
+    // 5. `doctor` detects `@pytest.fixture(scope="session")` fixed port and ignores stale
     //    `.cpython-312` binary under Python 3.14.
     let doc = doctor::run_doctor_with_python(&repo.path, Some(&py)).unwrap();
     assert_eq!(
@@ -597,5 +597,204 @@ def f():
             .unwrap()
             .total_branches,
         0
+    );
+}
+
+#[test]
+fn review_regressions_external_bases_overlapping_roots_branches_shadowing_and_ext_filter() {
+    // 1. External class base inheritance is retained under `-m integration`, and local import
+    //    mutation inside an async test is excluded from `hermetic_async_files`.
+    let repo = TempRepo::new("rev_mark_io");
+    repo.write(
+        "ext_bases.py",
+        "import pytest\nclass Base:\n    pytestmark = pytest.mark.integration\n",
+    );
+    repo.write(
+        "tests/test_inherited.py",
+        "from ext_bases import Base\nclass TestSub(Base):\n    def test_x(self):\n        assert True\n",
+    );
+    repo.write("app_cfg.py", "DEBUG = False\n");
+    repo.write(
+        "tests/test_local_import_mut.py",
+        "import asyncio\nasync def test_mut():\n    import app_cfg\n    app_cfg.DEBUG = True\n    await asyncio.sleep(0)\n    assert app_cfg.DEBUG\n",
+    );
+    let audit = pure_opt::audit_and_prune_test_files(&repo.path, &[], None, Some("integration"));
+    assert!(
+        audit
+            .surviving_test_files
+            .contains(&"tests/test_inherited.py".to_string()),
+        "subclass of external base must not be pruned under -m integration: {audit:?}"
+    );
+    assert!(
+        !audit
+            .hermetic_async_files
+            .contains(&"tests/test_local_import_mut.py".to_string()),
+        "async test mutating function-local import must not be hermetic: {audit:?}"
+    );
+
+    // 2. Overlapping source roots preserve outer-root import identity and reject stale snapshots.
+    let ov = TempRepo::new("rev_overlap");
+    ov.write(
+        "pyproject.toml",
+        "[project]\nname = \"ov\"\nversion = \"0.1.0\"\n\n[tool.pytest.ini_options]\npythonpath = [\"src\", \"src/pkg\"]\n",
+    );
+    ov.write("src/pkg/__init__.py", "");
+    ov.write("src/pkg/engine.py", "def compute() -> int:\n    return 7\n");
+    ov.write(
+        "tests/test_outer.py",
+        "from pkg.engine import compute\ndef test_outer():\n    assert compute() == 7\n",
+    );
+    let aff =
+        affected::compute_affected_tests(&ov.path, &[PathBuf::from("src/pkg/engine.py")]).unwrap();
+    assert!(!aff.fallback_full_suite);
+    assert_eq!(aff.affected_test_files, vec!["tests/test_outer.py"]);
+
+    // Stale dep_graph_v3.json missing `source_roots` must be rejected by prefetch scoping.
+    let sc = TempRepo::new("rev_stale_snap");
+    sc.write(
+        "pyproject.toml",
+        "[build-system]\nbuild-backend = \"maturin\"\n\n[project]\nname = \"sc\"\nversion = \"0.1.0\"\n\n[tool.maturin]\npython-source = \"python\"\n",
+    );
+    sc.write("python/pkg/__init__.py", "");
+    sc.write("python/pkg/dep.py", "import json\nX = json.dumps({})\n");
+    sc.write(
+        "python/pkg/test_mod.py",
+        "from .dep import X\ndef test_x():\n    assert X\n",
+    );
+    let mod_meta = fs::metadata(sc.path.join("python/pkg/test_mod.py")).unwrap();
+    let mtime_ns = mod_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    sc.write(
+        ".ryjin_cache/dep_graph_v3.json",
+        &format!(
+            r#"{{"nodes":[{{"module_name":"python.pkg.test_mod","rel_path":"python/pkg/test_mod.py","mtime_ns":{mtime_ns},"size":{},"is_package":false,"is_conftest":false,"runtime_imports":[{{"module":"dep","imported_name":"X","level":1,"is_from":true,"prunable_tc":false}}]}}]}}"#,
+            mod_meta.len()
+        ),
+    );
+    let scoped = ryjin::prefetch::collect_target_scoped_external_imports(
+        &sc.path,
+        None,
+        &["python/pkg/test_mod.py".to_string()],
+        &[],
+    );
+    assert!(
+        scoped.contains_key("json"),
+        "stale snapshot without source_roots must not hide relative dep imports: {scoped:?}"
+    );
+
+    // 3. Unknown interpreter version with `requires-python = ">=3.11"` must not filter out py314 `.so`.
+    let ext_repo = TempRepo::new("rev_ext_guess");
+    #[cfg(windows)]
+    let (py, sp) = (
+        ext_repo.path.join(".venv/Scripts/python.exe"),
+        ext_repo.path.join(".venv/Lib/site-packages"),
+    );
+    #[cfg(not(windows))]
+    let (py, sp) = (
+        ext_repo.path.join(".venv/bin/python"),
+        ext_repo.path.join(".venv/lib/python3/site-packages"),
+    );
+    ext_repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"extdemo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n",
+    );
+    fs::create_dir_all(py.parent().unwrap()).unwrap();
+    fs::write(&py, "").unwrap();
+    write_minimal_elf_ext(
+        &sp.join("single_c314.cpython-314-x86_64-linux-gnu.so"),
+        "single_c314",
+        "PyModule_Create2",
+    );
+    let exts = ryjin::prefetch::find_single_phase_extensions(&ext_repo.path, Some(&py));
+    assert!(
+        exts.iter().any(|e| e.module == "single_c314"),
+        "unknown interpreter version must not guess requires-python lower bound: {exts:?}"
+    );
+
+    // 4. Shadowed `@overload` alias retains stub body; annotation-only `if`/`else`/`match` arms
+    //    keep distinct branch decisions while converging `if flag: hint: int / return 1` omits them.
+    let cov_repo = TempRepo::new("rev_cov_shadow_br");
+    cov_repo.write(
+        "sample.py",
+        "\
+from typing import overload as ov
+
+def make(ov):
+    @ov
+    def inner():
+        pass
+    return inner
+
+def ann_if_else(flag):
+    if flag:
+        hint: int
+    else:
+        return 2
+    return 1
+
+def ann_else(flag):
+    if flag:
+        return 2
+    else:
+        hint: int
+    return 1
+
+def ann_only_if(flag):
+    if flag:
+        hint: int
+    return 1
+
+def ann_match(x):
+    match x:
+        case 1:
+            hint: int
+        case _:
+            return 2
+    return 1
+",
+    );
+    let cfg = cov_config::ResolvedCovConfig {
+        sources: vec!["sample.py".to_string()],
+        branch_enabled: true,
+        python_version: Some((3, 13)),
+        ..Default::default()
+    };
+    let rep = coverage::analyze_coverage_with_branches(
+        &cov_repo.path,
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+        &cfg,
+        &FxHashSet::default(),
+    );
+    let fc = rep
+        .summary
+        .files
+        .iter()
+        .find(|f| f.rel_path == "sample.py")
+        .unwrap();
+    assert!(
+        fc.executable_lines.contains(&6),
+        "shadowed `@ov` must retain `pass` on line 6: {fc:?}"
+    );
+    let br = rep.file_branches.get("sample.py").unwrap();
+    assert_eq!(
+        br.total_branches, 6,
+        "expected 2 branches each for lines 10, 17, 30 and 0 for line 24: {br:?}"
+    );
+    for expected_from in [10u32, 17, 30] {
+        assert!(
+            br.missing_branches
+                .iter()
+                .any(|&(from, _)| from == expected_from),
+            "missing decision point on line {expected_from}: {br:?}"
+        );
+    }
+    assert!(
+        !br.missing_branches.iter().any(|&(from, _)| from == 24),
+        "converging annotation-only `if` on line 24 must have no branch: {br:?}"
     );
 }

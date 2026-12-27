@@ -1,11 +1,13 @@
 //! Best-effort background OS page-cache prefetch for cold runs and daemon startups.
 
-use crate::semantic_hazards::{resolve_target_python_version, resolve_target_runtime_profile};
+use crate::semantic_hazards::{
+    resolve_known_target_python_version, resolve_target_runtime_profile,
+};
 use heki_ast::{parse_module, read_source};
 use heki_env::PythonVersion;
 use heki_env::environment::{
     Choices, LibraryTypesConfig, ModuleInit, NativeExtension, Process, PythonBuild, Root,
-    Selection, dist_info_fingerprint, native_extensions_for, select,
+    Selection, dist_info_fingerprint, native_extensions, native_extensions_for, select,
 };
 use heki_env::pytest_plugins::{loaded_pytest_plugins, pytest_entry_points};
 use heki_semantic::analyze_module_as;
@@ -20,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "prefetch_scoping.rs"]
 mod prefetch_scoping;
+pub(crate) use prefetch_scoping::all_module_names_for_rel_path;
 
 pub use prefetch_scoping::{
     active_pytest11_plugin_modules, collect_target_scoped_external_imports, compute_prewarm_cexts,
@@ -247,7 +250,8 @@ fn collect_external_packages(
             pkgs.insert(h.into());
         }
     };
-    if let Some(snapshot) = prefetch_scoping::load_dep_graph_snapshot(root) {
+    let source_roots = heki_env::project_layout::detect_project_source_roots(root);
+    if let Some(snapshot) = prefetch_scoping::load_dep_graph_snapshot(root, &source_roots) {
         for imp in snapshot.nodes.iter().flat_map(|n| n.runtime_imports.iter()) {
             if imp.level == 0 {
                 push(imp.is_from, imp.module.as_deref(), &imp.imported_name);
@@ -559,11 +563,16 @@ pub fn find_single_phase_extensions(root: &Path, python: Option<&Path>) -> Vec<N
     if roots.is_empty() {
         return Vec::new();
     }
-    let py_ver = resolve_target_python_version(root, python);
+    let known_ver = resolve_known_target_python_version(root, python);
     let fp = dist_info_fingerprint(&roots).to_hex().to_string();
     let root_key: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
-    let cache_key = (fp, root_key, py_ver);
-    type ExtCache = Mutex<Option<((String, Vec<PathBuf>, PythonVersion), Vec<NativeExtension>)>>;
+    let cache_key = (fp, root_key, known_ver);
+    type ExtCache = Mutex<
+        Option<(
+            (String, Vec<PathBuf>, Option<PythonVersion>),
+            Vec<NativeExtension>,
+        )>,
+    >;
     static CACHE: OnceLock<ExtCache> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock()
@@ -572,11 +581,17 @@ pub fn find_single_phase_extensions(root: &Path, python: Option<&Path>) -> Vec<N
     {
         return cached.clone();
     }
-    let build = PythonBuild {
-        version: py_ver,
-        free_threaded: None,
+    let exts = match known_ver {
+        Some(py_ver) => native_extensions_for(
+            &roots,
+            PythonBuild {
+                version: py_ver,
+                free_threaded: None,
+            },
+        ),
+        None => native_extensions(&roots),
     };
-    let single_phase: Vec<NativeExtension> = native_extensions_for(&roots, build)
+    let single_phase: Vec<NativeExtension> = exts
         .into_iter()
         .filter(|ext| ext.init == ModuleInit::SinglePhase)
         .collect();

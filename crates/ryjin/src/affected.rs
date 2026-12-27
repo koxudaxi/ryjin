@@ -694,7 +694,7 @@ pub fn compute_affected_tests_scoped(
             testpaths: tp_owned.clone(),
             norecursedirs: norec_key,
             doctest_modules,
-            source_roots,
+            source_roots: source_roots.clone(),
             nodes: nodes.clone(),
         }) {
             let _ = std::fs::write(&cache_path, encoded);
@@ -709,6 +709,11 @@ pub fn compute_affected_tests_scoped(
     for (idx, node) in nodes.iter().enumerate() {
         mod_to_idx.insert(node.module_name.clone(), idx);
         path_to_idx.insert(node.rel_path.clone(), idx);
+    }
+    for (idx, node) in nodes.iter().enumerate() {
+        for alias in crate::prefetch::all_module_names_for_rel_path(&node.rel_path, &source_roots) {
+            mod_to_idx.entry(alias).or_insert(idx);
+        }
     }
 
     let mut queue = VecDeque::new();

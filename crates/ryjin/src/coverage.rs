@@ -245,11 +245,86 @@ fn imported_overload_symbols(suite: &[Stmt]) -> (FxHashSet<&str>, FxHashSet<&str
     (direct, modules)
 }
 
-fn is_overload_decorator(expr: &Expr, direct: &FxHashSet<&str>, modules: &FxHashSet<&str>) -> bool {
+fn collect_fn_param_names(f: &heki_ast::raw_ast::StmtFunctionDef, out: &mut FxHashSet<String>) {
+    let ps = &f.parameters;
+    for p in ps.posonlyargs.iter().chain(&ps.args).chain(&ps.kwonlyargs) {
+        out.insert(p.parameter.name.to_string());
+    }
+    if let Some(ref va) = ps.vararg {
+        out.insert(va.name.to_string());
+    }
+    if let Some(ref kw) = ps.kwarg {
+        out.insert(kw.name.to_string());
+    }
+}
+
+fn collect_scope_shadowed_names(stmts: &[Stmt], out: &mut FxHashSet<String>) {
+    use heki_ast::raw_ast::visitor::{self, Visitor};
+    struct ScopeBindings<'o>(&'o mut FxHashSet<String>);
+    impl<'a> Visitor<'a> for ScopeBindings<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    self.0.insert(f.name.to_string());
+                }
+                Stmt::ClassDef(c) => {
+                    self.0.insert(c.name.to_string());
+                }
+                Stmt::Import(im) => {
+                    for al in &im.names {
+                        let top = al.name.split('.').next().unwrap_or("");
+                        let bound = al.asname.as_ref().map_or(top, |a| a.as_str());
+                        if !bound.is_empty() {
+                            self.0.insert(bound.to_string());
+                        }
+                    }
+                }
+                Stmt::ImportFrom(im) => {
+                    for al in &im.names {
+                        if al.name.as_str() != "*" {
+                            self.0
+                                .insert(al.asname.as_ref().unwrap_or(&al.name).to_string());
+                        }
+                    }
+                }
+                _ => visitor::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_except_handler(&mut self, handler: &'a ExceptHandler) {
+            let ExceptHandler::ExceptHandler(eh) = handler;
+            if let Some(ref name) = eh.name {
+                self.0.insert(name.id.to_string());
+            }
+            visitor::walk_except_handler(self, handler);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(n) if n.ctx.is_store() => {
+                    self.0.insert(n.id.to_string());
+                }
+                Expr::Lambda(_)
+                | Expr::ListComp(_)
+                | Expr::SetComp(_)
+                | Expr::DictComp(_)
+                | Expr::Generator(_) => {}
+                _ => visitor::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut visitor = ScopeBindings(out);
+    stmts.iter().for_each(|s| visitor.visit_stmt(s));
+}
+
+fn is_overload_decorator(
+    expr: &Expr,
+    direct: &FxHashSet<&str>,
+    modules: &FxHashSet<&str>,
+    shadowed: &FxHashSet<String>,
+) -> bool {
     match expr {
-        Expr::Name(n) => direct.contains(n.id.as_str()),
+        Expr::Name(n) => !shadowed.contains(n.id.as_str()) && direct.contains(n.id.as_str()),
         Expr::Attribute(a) if a.attr.as_str() == "overload" => {
-            matches!(&*a.value, Expr::Name(n) if modules.contains(n.id.as_str()))
+            matches!(&*a.value, Expr::Name(n) if !shadowed.contains(n.id.as_str()) && modules.contains(n.id.as_str()))
         }
         _ => false,
     }
@@ -290,6 +365,7 @@ struct StmtCollectCtx<'a> {
     dead_tc_lines: &'a FxHashSet<u32>,
     overload_names: &'a FxHashSet<&'a str>,
     overload_modules: &'a FxHashSet<&'a str>,
+    shadowed: FxHashSet<String>,
     covered_hit_lines: &'a FxHashSet<u32>,
     deferred_class_annotations: bool,
     parenthesized_ann_elided: bool,
@@ -393,6 +469,7 @@ impl StmtCollectCtx<'_> {
                             &d.expression,
                             self.overload_names,
                             self.overload_modules,
+                            &self.shadowed,
                         )
                     });
                     let blk_excl = in_excluded || self.excluded(h_start, h_end);
@@ -405,7 +482,11 @@ impl StmtCollectCtx<'_> {
                         blk_excl,
                     );
                     if !(!blk_excl && is_overload && is_overload_stub_body(&f.body)) {
+                        let prev_shadowed = self.shadowed.clone();
+                        collect_fn_param_names(f, &mut self.shadowed);
+                        collect_scope_shadowed_names(&f.body, &mut self.shadowed);
                         self.collect(&f.body, true, blk_excl, false, true);
+                        self.shadowed = prev_shadowed;
                     }
                 }
                 Stmt::ClassDef(c) => {
@@ -422,7 +503,10 @@ impl StmtCollectCtx<'_> {
                         h_end,
                         blk_excl,
                     );
+                    let prev_shadowed = self.shadowed.clone();
+                    collect_scope_shadowed_names(&c.body, &mut self.shadowed);
                     self.collect(&c.body, true, blk_excl, true, false);
+                    self.shadowed = prev_shadowed;
                 }
                 Stmt::If(i) => {
                     let (h_start, h_end) = self
@@ -894,6 +978,7 @@ pub fn build_direct_cov_file_entries(
                 dead_tc_lines: &dead_tc_lines,
                 overload_names: &overload_names,
                 overload_modules: &overload_modules,
+                shadowed: FxHashSet::default(),
                 covered_hit_lines: &hit_set,
                 deferred_class_annotations,
                 parenthesized_ann_elided,
@@ -964,6 +1049,7 @@ pub fn analyze_coverage_with_branches(
                 dead_tc_lines: &dead_tc_lines,
                 overload_names: &overload_names,
                 overload_modules: &overload_modules,
+                shadowed: FxHashSet::default(),
                 covered_hit_lines: &hit_set,
                 deferred_class_annotations,
                 parenthesized_ann_elided,

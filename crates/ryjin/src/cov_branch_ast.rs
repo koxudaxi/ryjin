@@ -271,25 +271,29 @@ impl BranchCtx<'_> {
     fn clause_false_target(
         &self,
         clause: &heki_ast::raw_ast::ElifElseClause,
-    ) -> Option<BranchTarget> {
+    ) -> Option<Option<BranchTarget>> {
         let cs = self.line_idx.line(clause.range().start().to_u32());
         let ce = self.line_idx.line(clause.range().end().to_u32());
         let (_, ch) = self.node_hdr_lines(clause, clause.body.first(), cs, ce);
         if self.excluded(cs, ch) {
             return None;
         }
-        let (fs, fe, exp) = if clause.test.is_some() {
-            (cs, ch.max(cs), cs as i32)
+        let target = if clause.test.is_some() {
+            BranchTarget::InRange {
+                start_line: cs,
+                end_line: ch.max(cs),
+                expected_line: cs as i32,
+            }
         } else if let Some((es, ee)) = self.body_span(&clause.body) {
-            (cs.min(es), ee, es as i32)
+            BranchTarget::InRange {
+                start_line: cs.min(es),
+                end_line: ee,
+                expected_line: es as i32,
+            }
         } else {
-            (cs, ce, cs as i32)
+            return Some(None);
         };
-        Some(BranchTarget::InRange {
-            start_line: fs,
-            end_line: fe,
-            expected_line: exp,
-        })
+        Some(Some(target))
     }
 
     fn push_if(
@@ -300,33 +304,59 @@ impl BranchCtx<'_> {
         next_clause: Option<&heki_ast::raw_ast::ElifElseClause>,
         next_expected: i32,
     ) {
-        let Some((bs, be)) = self.body_span(body) else {
-            return;
+        let false_tgt = match next_clause {
+            Some(cl) => match self.clause_false_target(cl) {
+                Some(ft) => ft,
+                None => return,
+            },
+            None => None,
         };
-        let mut targets = vec![BranchTarget::InRange {
-            start_line: bs,
-            end_line: be,
-            expected_line: bs as i32,
-        }];
-        if let Some(cl) = next_clause {
-            if let Some(ft) = self.clause_false_target(cl) {
-                targets.push(ft);
-            }
-        } else {
-            targets.push(BranchTarget::OutsideRange {
-                excl_start: bs,
-                excl_end: be,
-                expected_line: next_expected,
-            });
-        }
-        if targets.len() >= 2 {
-            self.out.push(DecisionPoint {
-                decision_line,
-                from_start: decision_line,
-                from_end: hdr_end,
-                targets,
-            });
-        }
+        let targets = match (self.body_span(body), false_tgt) {
+            (Some((bs, be)), Some(ft)) => vec![
+                BranchTarget::InRange {
+                    start_line: bs,
+                    end_line: be,
+                    expected_line: bs as i32,
+                },
+                ft,
+            ],
+            (Some((bs, be)), None) => vec![
+                BranchTarget::InRange {
+                    start_line: bs,
+                    end_line: be,
+                    expected_line: bs as i32,
+                },
+                BranchTarget::OutsideRange {
+                    excl_start: bs,
+                    excl_end: be,
+                    expected_line: next_expected,
+                },
+            ],
+            (
+                None,
+                Some(
+                    ft @ BranchTarget::InRange {
+                        start_line: fs,
+                        end_line: fe,
+                        expected_line: fexp,
+                    },
+                ),
+            ) if fexp != next_expected => vec![
+                BranchTarget::OutsideRange {
+                    excl_start: fs,
+                    excl_end: fe,
+                    expected_line: next_expected,
+                },
+                ft,
+            ],
+            _ => return,
+        };
+        self.out.push(DecisionPoint {
+            decision_line,
+            from_start: decision_line,
+            from_end: hdr_end,
+            targets,
+        });
     }
 
     fn push_loop(
@@ -564,14 +594,9 @@ impl BranchCtx<'_> {
                         if !skip_match_br
                             && !self.no_branch(cs, ch)
                             && !is_irrefutable_match_case(case)
-                            && let Some((bs, be)) = self.body_span(&case.body)
                         {
-                            let mut targets = vec![BranchTarget::InRange {
-                                start_line: bs,
-                                end_line: be,
-                                expected_line: bs as i32,
-                            }];
-                            if let Some(next_case) = m.cases.get(ci + 1) {
+                            let mut next_excluded = false;
+                            let next_case_tgt = if let Some(next_case) = m.cases.get(ci + 1) {
                                 let ncs = self.line_idx.line(next_case.range().start().to_u32());
                                 let nce = self.line_idx.line(next_case.range().end().to_u32());
                                 let (_, nch) = self.node_hdr_lines(
@@ -580,26 +605,69 @@ impl BranchCtx<'_> {
                                     ncs,
                                     nce,
                                 );
-                                if !self.excluded(ncs, nch) {
+                                if self.excluded(ncs, nch) {
+                                    next_excluded = true;
+                                    None
+                                } else {
                                     let end = if is_irrefutable_match_case(next_case) {
                                         self.body_span(&next_case.body)
-                                            .map_or(nce, |(_, nbe)| nbe.max(nch))
+                                            .map_or(nce.max(nch), |(_, nbe)| nbe.max(nch))
                                     } else {
                                         nch.max(ncs)
                                     };
-                                    targets.push(BranchTarget::InRange {
+                                    Some(BranchTarget::InRange {
                                         start_line: ncs,
                                         end_line: end,
                                         expected_line: ncs as i32,
-                                    });
+                                    })
                                 }
                             } else {
-                                targets.push(BranchTarget::OutsideRange {
-                                    excl_start: bs,
-                                    excl_end: be,
-                                    expected_line: next_expected,
-                                });
-                            }
+                                None
+                            };
+                            let targets = if next_excluded {
+                                Vec::new()
+                            } else {
+                                match (self.body_span(&case.body), next_case_tgt) {
+                                    (Some((bs, be)), Some(nt)) => vec![
+                                        BranchTarget::InRange {
+                                            start_line: bs,
+                                            end_line: be,
+                                            expected_line: bs as i32,
+                                        },
+                                        nt,
+                                    ],
+                                    (Some((bs, be)), None) => vec![
+                                        BranchTarget::InRange {
+                                            start_line: bs,
+                                            end_line: be,
+                                            expected_line: bs as i32,
+                                        },
+                                        BranchTarget::OutsideRange {
+                                            excl_start: bs,
+                                            excl_end: be,
+                                            expected_line: next_expected,
+                                        },
+                                    ],
+                                    (
+                                        None,
+                                        Some(
+                                            nt @ BranchTarget::InRange {
+                                                start_line: ns,
+                                                end_line: ne,
+                                                expected_line: nexp,
+                                            },
+                                        ),
+                                    ) if nexp != next_expected => vec![
+                                        BranchTarget::OutsideRange {
+                                            excl_start: ns,
+                                            excl_end: ne,
+                                            expected_line: next_expected,
+                                        },
+                                        nt,
+                                    ],
+                                    _ => Vec::new(),
+                                }
+                            };
                             if targets.len() >= 2 {
                                 self.out.push(DecisionPoint {
                                     decision_line: cs,
