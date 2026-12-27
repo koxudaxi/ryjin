@@ -728,6 +728,96 @@ def func_b(y):
         "expected changed module-level constant to invalidate replay cache: {}",
         String::from_utf8_lossy(&i3.stdout)
     );
+
+    // Immediate same-size edit under plain --cold (without --replay-cache) must recompile.
+    let cold_repo = TempRepo::new("task4_cold_pyc");
+    cold_repo.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    cold_repo.write("pkg/__init__.py", "");
+    cold_repo.write("pkg/flags.py", "FLAG = 10\n");
+    cold_repo.write(
+        "tests/test_flag.py",
+        "from pkg.flags import FLAG\ndef test_flag():\n    assert FLAG == 10\n",
+    );
+    let c1 = cold_repo.run(&["--cold", "--python", &cold_repo.python, "--llm"]);
+    assert!(
+        c1.status.success(),
+        "c1 stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&c1.stdout),
+        String::from_utf8_lossy(&c1.stderr)
+    );
+    cold_repo.write("pkg/flags.py", "FLAG = 20\n");
+    let c2 = cold_repo.run(&["--cold", "--python", &cold_repo.python, "--llm"]);
+    assert!(
+        !c2.status.success(),
+        "expected immediate same-size edit under --cold to recompile stale bytecode: {}",
+        String::from_utf8_lossy(&c2.stdout)
+    );
+}
+
+#[test]
+fn unlink_subsecond_stale_pycs_preserves_older_valid_bytecode() {
+    let repo = TempRepo::new("subsec_pyc");
+    let pycache = repo.path.join("pkg/__pycache__");
+    fs::create_dir_all(&pycache).unwrap();
+
+    let make_hdr = |py_path: &Path| {
+        let meta = fs::metadata(py_path).unwrap();
+        let sec = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let size = (meta.len() & 0xFFFF_FFFF) as u32;
+        let mut buf = vec![0u8; 16];
+        buf[0..4].copy_from_slice(&[0xEE, 0x0D, 0x0D, 0x0A]);
+        buf[8..12].copy_from_slice(&sec.to_le_bytes());
+        buf[12..16].copy_from_slice(&size.to_le_bytes());
+        buf
+    };
+
+    let fresh_py = repo.path.join("pkg/fresh.py");
+    fs::write(&fresh_py, "VALUE = 2\n").unwrap();
+    let fresh_pyc = pycache.join("fresh.cpython-313.pyc");
+    fs::write(&fresh_pyc, make_hdr(&fresh_py)).unwrap();
+    let fresh_mtime = fs::metadata(&fresh_py).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&fresh_pyc)
+        .unwrap()
+        .set_modified(fresh_mtime + std::time::Duration::from_millis(500))
+        .unwrap();
+
+    let old_py = repo.path.join("pkg/old.py");
+    fs::write(&old_py, "VALUE = 1\n").unwrap();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    fs::File::options()
+        .write(true)
+        .open(&old_py)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let old_pyc = pycache.join("old.cpython-313.pyc");
+    fs::write(&old_pyc, make_hdr(&old_py)).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&old_pyc)
+        .unwrap()
+        .set_modified(old_time + std::time::Duration::from_secs(2))
+        .unwrap();
+
+    ryjin::prefetch::unlink_subsecond_stale_pycs(&repo.path);
+    assert!(
+        !fresh_pyc.exists(),
+        "expected sub-second matching timestamp/size .pyc to be removed"
+    );
+    assert!(
+        old_pyc.exists(),
+        "expected older valid .pyc to be preserved"
+    );
 }
 
 #[test]

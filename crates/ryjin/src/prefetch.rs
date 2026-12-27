@@ -948,6 +948,77 @@ pub fn has_collection_altering_autoload_plugins(
     false
 }
 
+/// Remove `.pyc` files whose source `.py` could have been edited within the same
+/// timestamp second with an identical byte size, preventing stale bytecode loads.
+pub fn unlink_subsecond_stale_pycs(root: &Path) {
+    let py_files = crate::affected::discover_all_project_python_files(root);
+    let dirs: BTreeSet<PathBuf> = py_files
+        .into_iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
+    if dirs.is_empty() {
+        return;
+    }
+    let now = std::time::SystemTime::now();
+    dirs.par_iter().for_each(|dir| {
+        let pycache = dir.join("__pycache__");
+        if !pycache.is_dir() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&pycache) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let pyc_path = entry.path();
+            let fname_os = entry.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            if !fname.ends_with(".pyc") {
+                continue;
+            }
+            let Some(stem) = fname.split('.').next().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let src_py = dir.join(format!("{stem}.py"));
+            let (Ok(py_meta), Ok(pyc_meta)) =
+                (std::fs::metadata(&src_py), std::fs::metadata(&pyc_path))
+            else {
+                continue;
+            };
+            let (Ok(py_mtime), Ok(pyc_mtime)) = (py_meta.modified(), pyc_meta.modified()) else {
+                continue;
+            };
+            let mut should_remove = py_mtime >= pyc_mtime;
+            if !should_remove
+                && pyc_meta.len() >= 16
+                && now.duration_since(py_mtime).unwrap_or_default()
+                    <= std::time::Duration::from_secs(1)
+                && let Ok(mut f) = File::open(&pyc_path)
+            {
+                let mut hdr = [0u8; 16];
+                if f.read_exact(&mut hdr).is_ok()
+                    && u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) == 0
+                {
+                    let pyc_hdr_sec = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                    let pyc_hdr_size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+                    let py_sec = py_mtime
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as u32;
+                    let py_size = (py_meta.len() & 0xFFFF_FFFF) as u32;
+                    if py_sec == pyc_hdr_sec && py_size == pyc_hdr_size {
+                        should_remove = true;
+                    }
+                }
+            }
+            if should_remove {
+                let _ = std::fs::remove_file(&pyc_path);
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

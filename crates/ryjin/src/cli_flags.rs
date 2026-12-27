@@ -32,10 +32,7 @@ pub fn parse_worker_spec(raw: &str) -> Result<(usize, bool)> {
             let n: usize = other
                 .parse()
                 .map_err(|_| usage_err(format!("invalid worker count `{other}` for -n")))?;
-            if n == 0 {
-                return Err(usage_err("invalid worker count `0` for -n: must be >= 1"));
-            }
-            Ok((n, false))
+            Ok((n.max(1), false))
         }
     }
 }

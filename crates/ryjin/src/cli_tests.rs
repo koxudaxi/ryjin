@@ -198,6 +198,22 @@ fn parse_run_args_handles_progress_quiet_and_default_workers() {
     };
     assert_eq!(cfg_sep.progress, crate::progress::ProgressMode::Never);
 
+    for zero_args in [
+        vec!["-n", "0"],
+        vec!["-n0"],
+        vec!["--workers=0"],
+        vec!["--numprocesses", "0"],
+    ] {
+        let RunMode::Native(zcfg) = parse_run_args(&s(&zero_args)).unwrap() else {
+            panic!("expected native mode for {zero_args:?}");
+        };
+        assert_eq!(zcfg.workers, 1, "expected 1 worker for {zero_args:?}");
+        assert!(
+            !zcfg.workers_auto,
+            "expected workers_auto=false for {zero_args:?}"
+        );
+    }
+
     assert!(parse_run_args(&s(&["--progress=bogus"])).is_err());
 
     let RunMode::Passthrough { pytest_args, .. } = parse_run_args(&s(&[

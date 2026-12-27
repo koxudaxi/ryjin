@@ -153,7 +153,8 @@ fn parse_worker_spec_tracks_auto_and_explicit_modes() {
     assert!(logical_n >= 1);
 
     assert_eq!(parse_worker_spec("3").unwrap(), (3, false));
-    assert!(parse_worker_spec("0").is_err());
+    assert_eq!(parse_worker_spec("0").unwrap(), (1, false));
+    assert!(parse_worker_spec("-1").is_err());
     assert!(parse_worker_spec("invalid").is_err());
 }
 
