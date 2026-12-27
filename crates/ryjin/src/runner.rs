@@ -497,7 +497,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["idle_ttl_sec"] = json!(cfg.daemon_ttl_sec);
     let run_cold = daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
     let starting_daemon = !run_cold && !daemon::endpoint_for(input.root, py_override).exists();
-    if run_cold || starting_daemon {
+    if run_cold {
         prefetch::unlink_subsecond_stale_pycs(input.root);
     }
     let _prefetch = (run_cold || starting_daemon).then(|| {

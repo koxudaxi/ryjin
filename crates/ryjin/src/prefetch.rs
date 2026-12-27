@@ -959,7 +959,6 @@ pub fn unlink_subsecond_stale_pycs(root: &Path) {
     if dirs.is_empty() {
         return;
     }
-    let now = std::time::SystemTime::now();
     dirs.par_iter().for_each(|dir| {
         let pycache = dir.join("__pycache__");
         if !pycache.is_dir() {
@@ -989,17 +988,26 @@ pub fn unlink_subsecond_stale_pycs(root: &Path) {
             let (Ok(py_mtime), Ok(pyc_mtime)) = (py_meta.modified(), pyc_meta.modified()) else {
                 continue;
             };
-            let mut should_remove = py_mtime >= pyc_mtime;
-            if !should_remove
-                && pyc_meta.len() >= 16
-                && now.duration_since(py_mtime).unwrap_or_default()
-                    <= std::time::Duration::from_secs(1)
-                && let Ok(mut f) = File::open(&pyc_path)
-            {
+            let source_not_older = py_mtime >= pyc_mtime;
+            let within_compile_race_window = !source_not_older
+                && pyc_mtime.duration_since(py_mtime).unwrap_or_default()
+                    <= std::time::Duration::from_secs(1);
+            if !source_not_older && !within_compile_race_window {
+                continue;
+            }
+            let mut should_remove = false;
+            if pyc_meta.len() < 16 {
+                should_remove = source_not_older;
+            } else if let Ok(mut f) = File::open(&pyc_path) {
                 let mut hdr = [0u8; 16];
-                if f.read_exact(&mut hdr).is_ok()
-                    && u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) == 0
-                {
+                if f.read_exact(&mut hdr).is_err() {
+                    should_remove = source_not_older;
+                } else if u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) != 0 {
+                    // Preserve PEP 552 hash-based bytecode so CPython validates its source hash.
+                    continue;
+                } else if source_not_older {
+                    should_remove = true;
+                } else {
                     let pyc_hdr_sec = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
                     let pyc_hdr_size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
                     let py_sec = py_mtime

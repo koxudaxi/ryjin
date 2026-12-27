@@ -749,6 +749,34 @@ def func_b(y):
         String::from_utf8_lossy(&c1.stderr)
     );
     cold_repo.write("pkg/flags.py", "FLAG = 20\n");
+    let pycache_dir = cold_repo.path.join("pkg/__pycache__");
+    let compiled_pyc = fs::read_dir(&pycache_dir)
+        .expect("expected pkg/__pycache__ after cold run")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("flags.") && n.ends_with(".pyc"))
+        })
+        .expect("expected compiled flags.*.pyc after cold run");
+    let hdr_bytes = fs::read(&compiled_pyc).unwrap();
+    assert!(hdr_bytes.len() >= 16, "expected 16-byte PEP 552 header");
+    let pyc_hdr_sec =
+        u32::from_le_bytes([hdr_bytes[8], hdr_bytes[9], hdr_bytes[10], hdr_bytes[11]]);
+    let hdr_base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(pyc_hdr_sec));
+    fs::File::options()
+        .write(true)
+        .open(cold_repo.path.join("pkg/flags.py"))
+        .unwrap()
+        .set_modified(hdr_base + std::time::Duration::from_millis(800))
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&compiled_pyc)
+        .unwrap()
+        .set_modified(hdr_base + std::time::Duration::from_millis(400))
+        .unwrap();
     let c2 = cold_repo.run(&["--cold", "--python", &cold_repo.python, "--llm"]);
     assert!(
         !c2.status.success(),
@@ -763,7 +791,7 @@ fn unlink_subsecond_stale_pycs_preserves_older_valid_bytecode() {
     let pycache = repo.path.join("pkg/__pycache__");
     fs::create_dir_all(&pycache).unwrap();
 
-    let make_hdr = |py_path: &Path| {
+    let make_hdr = |py_path: &Path, flags: u32| {
         let meta = fs::metadata(py_path).unwrap();
         let sec = meta
             .modified()
@@ -774,49 +802,79 @@ fn unlink_subsecond_stale_pycs_preserves_older_valid_bytecode() {
         let size = (meta.len() & 0xFFFF_FFFF) as u32;
         let mut buf = vec![0u8; 16];
         buf[0..4].copy_from_slice(&[0xEE, 0x0D, 0x0D, 0x0A]);
+        buf[4..8].copy_from_slice(&flags.to_le_bytes());
         buf[8..12].copy_from_slice(&sec.to_le_bytes());
         buf[12..16].copy_from_slice(&size.to_le_bytes());
         buf
     };
 
+    // Place all fixtures well in the past to verify staleness detection does not depend
+    // on when the next run starts and avoids scheduling flakiness.
+    let base_time = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+
     let fresh_py = repo.path.join("pkg/fresh.py");
     fs::write(&fresh_py, "VALUE = 2\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&fresh_py)
+        .unwrap()
+        .set_modified(base_time)
+        .unwrap();
     let fresh_pyc = pycache.join("fresh.cpython-313.pyc");
-    fs::write(&fresh_pyc, make_hdr(&fresh_py)).unwrap();
-    let fresh_mtime = fs::metadata(&fresh_py).unwrap().modified().unwrap();
+    fs::write(&fresh_pyc, make_hdr(&fresh_py, 0)).unwrap();
     fs::File::options()
         .write(true)
         .open(&fresh_pyc)
         .unwrap()
-        .set_modified(fresh_mtime + std::time::Duration::from_millis(500))
+        .set_modified(base_time + std::time::Duration::from_millis(500))
         .unwrap();
 
     let old_py = repo.path.join("pkg/old.py");
     fs::write(&old_py, "VALUE = 1\n").unwrap();
-    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
     fs::File::options()
         .write(true)
         .open(&old_py)
         .unwrap()
-        .set_modified(old_time)
+        .set_modified(base_time)
         .unwrap();
     let old_pyc = pycache.join("old.cpython-313.pyc");
-    fs::write(&old_pyc, make_hdr(&old_py)).unwrap();
+    fs::write(&old_pyc, make_hdr(&old_py, 0)).unwrap();
     fs::File::options()
         .write(true)
         .open(&old_pyc)
         .unwrap()
-        .set_modified(old_time + std::time::Duration::from_secs(2))
+        .set_modified(base_time + std::time::Duration::from_secs(2))
+        .unwrap();
+
+    let hashed_py = repo.path.join("pkg/hashed.py");
+    fs::write(&hashed_py, "VALUE = 3\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&hashed_py)
+        .unwrap()
+        .set_modified(base_time + std::time::Duration::from_secs(5))
+        .unwrap();
+    let hashed_pyc = pycache.join("hashed.cpython-313.pyc");
+    fs::write(&hashed_pyc, make_hdr(&hashed_py, 1)).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&hashed_pyc)
+        .unwrap()
+        .set_modified(base_time)
         .unwrap();
 
     ryjin::prefetch::unlink_subsecond_stale_pycs(&repo.path);
     assert!(
         !fresh_pyc.exists(),
-        "expected sub-second matching timestamp/size .pyc to be removed"
+        "expected sub-second matching timestamp/size .pyc to be removed even on delayed runs"
     );
     assert!(
         old_pyc.exists(),
         "expected older valid .pyc to be preserved"
+    );
+    assert!(
+        hashed_pyc.exists(),
+        "expected hash-based PEP 552 .pyc to be preserved"
     );
 }
 

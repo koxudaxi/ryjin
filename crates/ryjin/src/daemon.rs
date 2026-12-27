@@ -845,6 +845,7 @@ pub fn ensure_daemon_with_timeout(
         return Ok((ep, false, Some(status)));
     }
     let _ = std::fs::remove_file(ep.display_path());
+    crate::prefetch::unlink_subsecond_stale_pycs(root);
     let py = resolve_python(root, python);
     let script = script_path()?;
 
