@@ -365,6 +365,31 @@ pub fn prepare_replay_plan(
     let store = load_store(root);
     let config_hashes = fingerprint::hash_config_files(root, explicit_cfg);
     let (current_fps, conftest_hashes) = fingerprint::scan_repo_module_fps(root);
+    let mut changed_set: BTreeSet<PathBuf> = BTreeSet::new();
+    for scope in store.scopes.values() {
+        for (rel, fp) in &current_fps {
+            if scope
+                .module_fps
+                .get(rel)
+                .is_some_and(|old| old.file_hash != fp.file_hash)
+            {
+                changed_set.insert(PathBuf::from(rel));
+            }
+        }
+        for (rel, hash) in &conftest_hashes {
+            if scope
+                .conftest_hashes
+                .get(rel)
+                .is_some_and(|old| old != hash)
+            {
+                changed_set.insert(PathBuf::from(rel));
+            }
+        }
+    }
+    if !changed_set.is_empty() {
+        let changed_paths: Vec<PathBuf> = changed_set.into_iter().collect();
+        crate::affected::unlink_stale_pycs_for_paths(root, &changed_paths);
+    }
     let Some(scope) = store.scopes.get(&scope_key) else {
         return empty_plan(
             scope_key,
