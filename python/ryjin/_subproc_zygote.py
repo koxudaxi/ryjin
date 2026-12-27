@@ -35,6 +35,7 @@ from typing import Any
 
 _ORIG_POPEN = subprocess.Popen
 _CURRENT_PY_REAL = os.path.realpath(sys.executable)
+_CURRENT_PY_BIN_DIR = os.path.realpath(os.path.dirname(os.path.abspath(sys.executable)))
 _IS_POSIX_SUPPORTED = (
     os.name == "posix"
     and hasattr(os, "fork")
@@ -1610,12 +1611,23 @@ def _parse_python_command(
     exe_s = os.fspath(exe)
     if not isinstance(exe_s, str):
         return None
-    if exe_s != sys.executable and exe_s != _CURRENT_PY_REAL:
+    if exe_s != sys.executable:
         base = os.path.basename(exe_s).lower()
         if not base.startswith(("python", "pypy")):
             return None
         try:
-            if os.path.realpath(exe_s) != _CURRENT_PY_REAL:
+            resolved_exe = exe_s
+            if not os.path.isabs(resolved_exe) and os.sep not in resolved_exe:
+                found = shutil.which(resolved_exe)
+                if not found:
+                    return None
+                resolved_exe = found
+            if (
+                os.path.realpath(os.path.dirname(os.path.abspath(resolved_exe)))
+                != _CURRENT_PY_BIN_DIR
+            ):
+                return None
+            if os.path.realpath(resolved_exe) != _CURRENT_PY_REAL:
                 return None
         except OSError:
             return None
@@ -1744,6 +1756,31 @@ def _called_from_asyncio_subprocess() -> bool:
     return False
 
 
+def _in_running_async_loop() -> bool:
+    """Return True when called from an active asyncio or Trio event loop.
+
+    Async subprocess transports expect a direct OS child process (for SIGCHLD /
+    waitpid / kqueue reaping) and libraries like blockbuster forbid blocking
+    syscalls (getcwd, stat, AF_UNIX connect) on the event loop thread.
+    """
+    aio = sys.modules.get("asyncio")
+    if aio is not None:
+        get_loop = getattr(aio, "_get_running_loop", None)
+        if callable(get_loop) and get_loop() is not None:
+            return True
+    trio_run = sys.modules.get("trio._core._run")
+    if trio_run is not None:
+        ctx = getattr(trio_run, "GLOBAL_RUN_CONTEXT", None)
+        if ctx is not None and getattr(ctx, "runner", None) is not None:
+            return True
+    trio_threads = sys.modules.get("trio._threads")
+    if trio_threads is not None:
+        ptd = getattr(trio_threads, "PARENT_TASK_DATA", None)
+        if ptd is not None and getattr(ptd, "token", None) is not None:
+            return True
+    return False
+
+
 class _ZygotePopen(_ORIG_POPEN):
     def __init__(self, args: Any, bufsize: int = -1, executable: Any = None,
                  stdin: Any = None, stdout: Any = None, stderr: Any = None,
@@ -1759,6 +1796,7 @@ class _ZygotePopen(_ORIG_POPEN):
         parsed = None if (
             not cfg
             or not cfg.get("enabled")
+            or _in_running_async_loop()
             or shell
             or executable is not None
             or preexec_fn is not None

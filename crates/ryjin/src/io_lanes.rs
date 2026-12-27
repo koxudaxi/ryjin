@@ -43,7 +43,7 @@ fn sym_flags(sym: &str) -> u8 {
     bit(has_word(MOCK_NAMES, sym), F_MOCK)
         | bit(
             has_word(
-                "time_machine _time_machine tracemalloc faulthandler inline_snapshot patch stopall mocker",
+                "time_machine _time_machine tracemalloc faulthandler inline_snapshot patch stopall mocker open_signal_receiver to_interpreter to_process _interpreters interpreters",
                 sym,
             ),
             F_NH,
@@ -282,12 +282,12 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
         if let Expr::Call(call) = expr {
             let nh = self.canon(&call.func).is_some_and(|c| {
                 has_word(
-                    "__import__ importlib.import_module os.chdir os.umask os.putenv os.unsetenv signal.signal setattr delattr",
+                    "__import__ importlib.import_module os.chdir os.umask os.putenv os.unsetenv os.kill os.killpg signal.signal signal.raise_signal signal.alarm signal.setitimer signal.pthread_kill setattr delattr",
                     &c,
                 )
             }) || sym_of(&call.func).is_some_and(|n| {
                 has_word(
-                    "set_debug set_exception_handler set_task_factory set_event_loop set_event_loop_policy",
+                    "set_debug set_exception_handler set_task_factory set_event_loop set_event_loop_policy open_signal_receiver raise_signal",
                     n,
                 )
             }) || matches!(&*call.func, Expr::Attribute(a) if has_word(MUT_METHODS, a.attr.as_str()) && self.is_nonlocal_target(&a.value));
@@ -332,12 +332,24 @@ fn classify_import(level: u32, is_from: bool, module: Option<&str>, name: &str) 
             has_word(MOCK_NAMES, full.rsplit('.').next().unwrap_or("")),
             F_MOCK,
         );
+    let is_nh = full == "concurrent.interpreters"
+        || full.starts_with("concurrent.interpreters.")
+        || full == "_interpreters"
+        || full == "anyio.to_interpreter"
+        || full == "anyio.to_process"
+        || (is_from && full == "concurrent" && name == "interpreters")
+        || (is_from
+            && full == "anyio"
+            && matches!(
+                name,
+                "to_interpreter" | "to_process" | "open_signal_receiver"
+            ));
     let is_io = has_word(REAL_IO_MODS, top)
         || full == "urllib.request"
         || full.starts_with("urllib.request.")
         || (!is_from && full == "urllib.urlopen")
         || (is_from && full == "urllib" && matches!(name, "request" | "urlopen"));
-    f | bit(is_io, F_IO)
+    f | bit(is_io, F_IO) | bit(is_nh, F_NH)
 }
 
 fn resolve_repo_targets(

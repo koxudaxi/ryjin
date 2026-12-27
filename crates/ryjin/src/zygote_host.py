@@ -58,6 +58,98 @@ from typing import Any
 
 # Disjoint `sys.monitoring` tool slots (never overlap across features).
 DEBUGGER_TOOL_ID = 0
+
+
+def _file_mutates_session_fixtures(
+    path: Path, session_names: set[str], cache: dict[tuple[str, frozenset[str]], bool]
+) -> bool:
+    """Return True when a test file assigns to attributes or subscripts of a session fixture."""
+    if not session_names:
+        return False
+    key = (str(path), frozenset(session_names))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    mutates = False
+    try:
+        src = path.read_text(encoding="utf-8", errors="ignore")
+        if any(name in src for name in session_names):
+            tree = ast.parse(src)
+
+            def _root_id(node: ast.AST) -> str | None:
+                cur = node
+                while isinstance(cur, (ast.Attribute, ast.Subscript)):
+                    cur = cur.value
+                return cur.id if isinstance(cur, ast.Name) else None
+
+            def _target_mutates(node: ast.AST) -> bool:
+                if isinstance(node, (ast.Attribute, ast.Subscript)):
+                    rid = _root_id(node)
+                    return rid is not None and rid in session_names
+                if isinstance(node, (ast.Tuple, ast.List)):
+                    return any(_target_mutates(e) for e in node.elts)
+                if isinstance(node, ast.Starred):
+                    return _target_mutates(node.value)
+                return False
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    if any(_target_mutates(t) for t in node.targets):
+                        mutates = True
+                        break
+                elif isinstance(node, ast.AugAssign):
+                    if _target_mutates(node.target):
+                        mutates = True
+                        break
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    if _target_mutates(node.target):
+                        mutates = True
+                        break
+                elif isinstance(node, ast.Delete):
+                    if any(_target_mutates(t) for t in node.targets):
+                        mutates = True
+                        break
+    except Exception:
+        mutates = False
+    cache[key] = mutates
+    return mutates
+
+
+def _safe_unconfigure(cfg: Any) -> None:
+    """Unconfigure pytest without letting GC-triggered unraisable warnings crash workers."""
+    try:
+        cfg._ensure_unconfigure()
+    except BaseException as exc:
+        if type(exc) is KeyboardInterrupt or isinstance(exc, SystemExit):
+            raise
+
+
+def _raise_nofile_soft_limit(min_target: int = 65536) -> None:
+    """Raise POSIX `RLIMIT_NOFILE` soft limit to avoid EMFILE under high worker counts."""
+    try:
+        import resource as _resource
+    except ImportError:
+        return
+    if not hasattr(_resource, "RLIMIT_NOFILE"):
+        return
+    try:
+        soft, hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return
+    if soft == _resource.RLIM_INFINITY or soft >= min_target:
+        return
+    candidates = [min_target]
+    if min_target > 10240:
+        candidates.append(10240)
+    for target in candidates:
+        desired = target if hard == _resource.RLIM_INFINITY else min(target, hard)
+        if desired <= soft:
+            continue
+        try:
+            _resource.setrlimit(_resource.RLIMIT_NOFILE, (desired, hard))
+            return
+        except (OSError, ValueError):
+            continue
 PROBE_TOOL_ID = 3
 COVERAGE_TOOL_ID = getattr(getattr(sys, "monitoring", None), "COVERAGE_ID", 1)
 
@@ -4477,6 +4569,7 @@ class _RyjinBuiltinFlagsPlugin:
         benchmark_loaded: bool = False,
         split_loaded: bool = False,
         randomly_loaded: bool = False,
+        timeout_loaded: bool = False,
     ) -> None:
         self.ryjin_benchmark_disable = benchmark_disable
         self.ryjin_benchmark_skip = benchmark_skip
@@ -4486,6 +4579,7 @@ class _RyjinBuiltinFlagsPlugin:
         self.ryjin_benchmark_loaded = benchmark_loaded
         self.ryjin_split_loaded = split_loaded
         self.ryjin_randomly_loaded = randomly_loaded
+        self.ryjin_timeout_loaded = timeout_loaded
 
     def pytest_addoption(self, parser: Any) -> None:
         grp = parser.getgroup("ryjin_consolidated_plugins")
@@ -4507,10 +4601,13 @@ class _RyjinBuiltinFlagsPlugin:
             (("--reruns",), {"action": "store", "type": int, "default": 0, "dest": "ryjin_reruns"}),
             (("--reruns-delay",), {"action": "store", "type": float, "default": 0.0, "dest": "ryjin_reruns_delay"}),
             (("--only-rerun",), {"action": "append", "default": [], "dest": "ryjin_only_rerun"}),
-            (("--timeout",), {"action": "store", "default": None, "dest": "timeout"}),
-            (("--timeout-method",), {"action": "store", "default": None, "dest": "timeout_method"}),
-            (("--timeout-func-only",), {"action": "store_true", "default": None, "dest": "timeout_func_only"}),
         ]
+        if not self.ryjin_timeout_loaded:
+            specs.extend([
+                (("--timeout",), {"action": "store", "default": None, "dest": "timeout"}),
+                (("--timeout-method",), {"action": "store", "default": None, "dest": "timeout_method"}),
+                (("--timeout-func-only",), {"action": "store_true", "default": None, "dest": "timeout_func_only"}),
+            ])
         if not self.ryjin_split_loaded:
             specs.extend([
                 (("--splits",), {"action": "store", "default": None, "dest": "ryjin_splits"}),
@@ -4558,20 +4655,24 @@ class _RyjinBuiltinFlagsPlugin:
             except (ValueError, argparse.ArgumentError):
                 pass
 
-        for ini_name, ini_help, ini_type, ini_default in (
+        ini_specs: list[tuple[str, str, str, Any]] = [
             ("env", "environment variables to set (consolidated pytest-env)", "linelist", []),
             ("env_files", "dotenv files to load (consolidated pytest-dotenv)", "linelist", []),
             ("env_override_existing_values", "override existing environment variables from dotenv files", "bool", False),
-            ("timeout", "per-test execution timeout in seconds (consolidated pytest-timeout)", "string", None),
-            ("timeout_method", "timeout mechanism: signal or thread (consolidated pytest-timeout)", "string", None),
-            ("timeout_func_only", "apply timeout only to test call phase (consolidated pytest-timeout)", "bool", False),
             ("junit_family", "emit XML for schema: xunit1, xunit2, or legacy", "string", "xunit2"),
             ("junit_suite_name", "test suite name for JUnit XML output", "string", "pytest"),
             ("junit_logging", "write captured log messages to JUnit report", "string", "no"),
             ("junit_log_passing_tests", "write captured output for passing tests in JUnit report", "bool", True),
             ("junit_duration_report", "duration reporting mode for JUnit report", "string", "total"),
             ("junit_xunit1", "deprecated JUnit XML compatibility option", "bool", False),
-        ):
+        ]
+        if not self.ryjin_timeout_loaded:
+            ini_specs.extend([
+                ("timeout", "per-test execution timeout in seconds (consolidated pytest-timeout)", "string", None),
+                ("timeout_method", "timeout mechanism: signal or thread (consolidated pytest-timeout)", "string", None),
+                ("timeout_func_only", "apply timeout only to test call phase (consolidated pytest-timeout)", "bool", False),
+            ])
+        for ini_name, ini_help, ini_type, ini_default in ini_specs:
             try:
                 parser.addini(ini_name, ini_help, type=ini_type, default=ini_default)
             except ValueError:
@@ -5145,6 +5246,11 @@ def _fast_asgi_cached_portal() -> Any:
 def _patch_starlette_testclient(tc_mod: Any) -> bool:
     if tc_mod is None or getattr(tc_mod, "_ryjin_fast_asgi_patched", False):
         return bool(getattr(tc_mod, "_ryjin_fast_asgi_patched", False))
+    # Starlette's streaming TestClient (`_TestClientResponseStream`) enforces true backpressure,
+    # cancellation on response/client close, and non-blocking request reads incompatible with
+    # buffered single-loop interception.
+    if hasattr(tc_mod, "_TestClientResponseStream"):
+        return False
     tc_cls = getattr(tc_mod, "TestClient", None)
     tr_cls = getattr(tc_mod, "_TestClientTransport", None)
     if tc_cls is None or tr_cls is None:
@@ -6223,6 +6329,21 @@ def _discover_needed_plugins(
     if benchmark_only:
         boot_args.append("--benchmark-only")
 
+    _, ao_disabled_keys, _, ao_enabled_keys = _parse_plugin_directives(
+        root,
+        override_ini=override_ini,
+        config_file=config_file,
+        cli_plugins=None,
+    )
+    timeout_in_addopts = bool({"timeout", "pytest_timeout"} & ao_enabled_keys) and not bool(
+        {"timeout", "pytest_timeout"} & (ao_disabled_keys | disabled_keys)
+    )
+    timeout_loaded = False
+    if timeout_in_addopts:
+        try:
+            timeout_loaded = importlib.util.find_spec("pytest_timeout") is not None
+        except Exception:
+            timeout_loaded = False
     return boot_args, {
         "entrypoint_names": entrypoint_names,
         "terminal_disabled": bool({"terminal", "terminalreporter"} & disabled_keys),
@@ -6231,6 +6352,7 @@ def _discover_needed_plugins(
         "benchmark_loaded": benchmark_loaded,
         "split_loaded": split_loaded,
         "randomly_loaded": randomly_loaded,
+        "timeout_loaded": timeout_loaded,
         "process_isolation_reason": active_iso_reason,
     }
 
@@ -7957,9 +8079,9 @@ def _run_direct_item(
                     td_skip_msg = str(getattr(td_xf, "msg", None) or td_xf or "").removeprefix("reason: ")
                 if td_skip_sink is not None:
                     td_skip_sink.append("xfailed")
-            except KeyboardInterrupt:
-                raise
             except BaseException as td_e:
+                if type(td_e) is KeyboardInterrupt:
+                    raise
                 td_excs.append(td_e)
 
     def _run_all_sync_teardown() -> None:
@@ -7967,9 +8089,9 @@ def _run_direct_item(
         if t_direct:
             try:
                 _run_t_direct_hooks()
-            except KeyboardInterrupt:
-                raise
             except BaseException as td_e:
+                if type(td_e) is KeyboardInterrupt:
+                    raise
                 td_excs.append(td_e)
 
     def _do_sync_setup_and_call() -> None:
@@ -8045,9 +8167,9 @@ def _run_direct_item(
                 else:
                     t_call_end = t_now
                     record_phase_fn(t_now - t_call0, "call", it.nodeid)
-        except KeyboardInterrupt:
-            raise
         except BaseException as exc:
+            if type(exc) is KeyboardInterrupt:
+                raise
             call_outcome = "setup_error" if in_setup else "failed"
             direct_exc_short = f"{type(exc).__name__}: {exc}"
             t_now = time.perf_counter()
@@ -8089,9 +8211,9 @@ def _run_direct_item(
                             td_skip_msg = str(getattr(td_xf, "msg", None) or td_xf or "").removeprefix("reason: ")
                         if td_skip_sink is not None:
                             td_skip_sink.append("xfailed")
-                    except KeyboardInterrupt:
-                        raise
                     except BaseException as td_e:
+                        if type(td_e) is KeyboardInterrupt:
+                            raise
                         td_excs.append(td_e)
 
     def _run_async_item_full() -> None:
@@ -8236,9 +8358,9 @@ def _run_direct_item(
                 else:
                     t_call_end = t_now
                     record_phase_fn(t_now - t_call0, "call", it.nodeid)
-        except KeyboardInterrupt:
-            raise
         except BaseException as exc:
+            if type(exc) is KeyboardInterrupt:
+                raise
             if not fail_entries and call_outcome == "passed":
                 call_outcome = "setup_error" if in_setup else "failed"
                 direct_exc_short = f"{type(exc).__name__}: {exc}"
@@ -8290,11 +8412,11 @@ def _run_direct_item(
                                     pass
                     else:
                         _run_async_item_full()
-            except KeyboardInterrupt:
-                raise
             except TimeoutError as td_to:
                 td_excs.append(td_to)
             except BaseException as exc:
+                if type(exc) is KeyboardInterrupt:
+                    raise
                 if not fail_entries and call_outcome == "passed":
                     call_outcome = "setup_error" if in_setup else "failed"
                     direct_exc_short = f"{type(exc).__name__}: {exc}"
@@ -8335,9 +8457,9 @@ def _run_direct_item(
                             else:
                                 t_call_end = t_now
                                 record_phase_fn(t_now - t_call0, "call", it.nodeid)
-                    except KeyboardInterrupt:
-                        raise
                     except BaseException as exc:
+                        if type(exc) is KeyboardInterrupt:
+                            raise
                         if isinstance(exc, TimeoutError):
                             setup_or_call_timed_out = True
                         call_outcome = "setup_error" if in_setup else "failed"
@@ -8393,10 +8515,12 @@ def _run_direct_item(
                                             td_excs.append(td_to)
                             else:
                                 _run_all_sync_teardown()
-            except KeyboardInterrupt:
-                raise
             except TimeoutError as td_to:
                 td_excs.append(td_to)
+            except BaseException as td_exc_outer:
+                if type(td_exc_outer) is KeyboardInterrupt:
+                    raise
+                td_excs.append(td_exc_outer)
 
         if td_excs:
             td_exc = (
@@ -8536,6 +8660,35 @@ def _run_direct_async_batch(
     slot_t_s0: list[float] = [0.0] * n_slots
     slot_ready: list[bool] = [False] * n_slots
 
+    def _make_batch_fail_entry(
+        slot: int, exc: BaseException, stage: str, t_now: float
+    ) -> dict[str, Any]:
+        it = all_items[batch_indices[slot]]
+        t_s0 = slot_t_s0[slot]
+        tb = exc.__traceback__
+        extra_secrets = _collect_tb_secret_values(tb, root_real)
+        msg = (
+            _format_llm_traceback(type(exc), exc, tb, root_real)
+            if (llm and not llm_full_tb)
+            else "".join(traceback.format_exception(type(exc), exc, tb))
+        )
+        if stage == "setup":
+            msg = f"error_setup: {msg}"
+        fail_entry: dict[str, Any] = {
+            "node_id": it.nodeid,
+            "duration_ms": round((t_now - t_s0) * 1000.0, 2),
+            "stage": stage,
+            "exc_type": type(exc).__name__,
+            "hit_project_code": bool(slot_hits[slot][0] or _tb_hits_project_code(tb, root_real)),
+            "longrepr": msg,
+        }
+        if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
+            fail_entry["first_party_missing_symbol"] = True
+        if capture_locals:
+            fail_entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
+        _scrub_failure_entry(fail_entry, extra_secrets)
+        return fail_entry
+
     def _run_slot_sync_setup(slot: int) -> None:
         idx = batch_indices[slot]
         it = all_items[idx]
@@ -8586,36 +8739,11 @@ def _run_direct_async_batch(
             except XFailed:
                 t_now = time.perf_counter()
                 slot_results[slot] = ("xfailed", None, t_now - t_s0, None, (t_now - t_s0) * 1000.0)
-            except KeyboardInterrupt:
-                raise
             except BaseException as exc:
+                if type(exc) is KeyboardInterrupt:
+                    raise
                 t_now = time.perf_counter()
-                tb = exc.__traceback__
-                extra_secrets = _collect_tb_secret_values(tb, root_real)
-                msg = (
-                    _format_llm_traceback(type(exc), exc, tb, root_real)
-                    if (llm and not llm_full_tb)
-                    else "".join(traceback.format_exception(type(exc), exc, tb))
-                )
-                msg = f"error_setup: {msg}"
-                fail_entry = {
-                    "node_id": it.nodeid,
-                    "duration_ms": round((t_now - t_s0) * 1000.0, 2),
-                    "stage": "setup",
-                    "exc_type": type(exc).__name__,
-                    "hit_project_code": bool(slot_hits[slot][0] or _tb_hits_project_code(tb, root_real)),
-                    "longrepr": msg,
-                }
-                if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
-                    fail_entry["first_party_missing_symbol"] = True
-                if capture_locals:
-                    fail_entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
-                _scrub_failure_entry(fail_entry, extra_secrets)
-                if (
-                    created_tmps[slot] is not None
-                    and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
-                ):
-                    pass
+                fail_entry = _make_batch_fail_entry(slot, exc, "setup", t_now)
                 slot_results[slot] = ("setup_error", fail_entry, t_now - t_s0, None, (t_now - t_s0) * 1000.0)
 
     for slot in range(n_slots):
@@ -8651,11 +8779,11 @@ def _run_direct_async_batch(
             setup_dur_s: float | None = None
             call_dur_s: float | None = None
             t_c0: float | None = None
+            t_s0 = slot_t_s0[slot]
             warn_cm = _configured_warnings_context(cfg, item=None) if ctx_aware_warn else contextlib.nullcontext()
-            async with sem:
-                t_s0 = slot_t_s0[slot]
-                with warn_cm:
-                    try:
+            try:
+                async with sem:
+                    with warn_cm:
                         for fx_name, fx_kind, fx_fn, fx_deps in topo_steps:
                             if fx_kind == "async_val":
                                 fkw = {d: env_vals[d] for d in fx_deps}
@@ -8669,69 +8797,61 @@ def _run_direct_async_batch(
                         if not has_anyio_param:
                             _warn_if_return_not_none(res, it.nodeid)
                         call_dur_s = time.perf_counter() - t_c0
-                    except Skipped:
-                        outcome = "skipped"
-                        t_now = time.perf_counter()
-                        if t_c0 is None:
-                            setup_dur_s = t_now - t_s0
-                        else:
-                            call_dur_s = t_now - t_c0
-                    except XFailed:
-                        outcome = "xfailed"
-                        t_now = time.perf_counter()
-                        if t_c0 is None:
-                            setup_dur_s = t_now - t_s0
-                        else:
-                            call_dur_s = t_now - t_c0
-                    except KeyboardInterrupt:
-                        raise
-                    except BaseException as exc:
-                        outcome = "setup_error" if in_setup else "failed"
-                        t_now = time.perf_counter()
-                        if t_c0 is None:
-                            setup_dur_s = t_now - t_s0
-                        else:
-                            call_dur_s = t_now - t_c0
-                        tb = exc.__traceback__
-                        extra_secrets = _collect_tb_secret_values(tb, root_real)
-                        msg = (
-                            _format_llm_traceback(type(exc), exc, tb, root_real)
-                            if (llm and not llm_full_tb)
-                            else "".join(traceback.format_exception(type(exc), exc, tb))
-                        )
-                        stage = "setup" if in_setup else "call"
-                        if in_setup:
-                            msg = f"error_setup: {msg}"
-                        fail_entry = {
-                            "node_id": it.nodeid,
-                            "duration_ms": round((t_now - t_s0) * 1000.0, 2),
-                            "stage": stage,
-                            "exc_type": type(exc).__name__,
-                            "hit_project_code": bool(slot_hits[slot][0] or _tb_hits_project_code(tb, root_real)),
-                            "longrepr": msg,
-                        }
-                        if _is_first_party_missing_symbol(type(exc), exc, msg, root_real):
-                            fail_entry["first_party_missing_symbol"] = True
-                        if capture_locals:
-                            fail_entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
-                        _scrub_failure_entry(fail_entry, extra_secrets)
-                    finally:
-                        if (
-                            created_tmps[slot] is not None
-                            and fail_entry is None
-                            and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
-                        ):
-                            shutil.rmtree(created_tmps[slot], ignore_errors=True)
-                total_ms = (time.perf_counter() - t_s0) * 1000.0
-                slot_results[slot] = (outcome, fail_entry, setup_dur_s, call_dur_s, total_ms)
+            except Skipped:
+                outcome = "skipped"
+                t_now = time.perf_counter()
+                if t_c0 is None:
+                    setup_dur_s = t_now - t_s0
+                else:
+                    call_dur_s = t_now - t_c0
+            except XFailed:
+                outcome = "xfailed"
+                t_now = time.perf_counter()
+                if t_c0 is None:
+                    setup_dur_s = t_now - t_s0
+                else:
+                    call_dur_s = t_now - t_c0
+            except BaseException as exc:
+                if type(exc) is KeyboardInterrupt:
+                    raise
+                outcome = "setup_error" if in_setup else "failed"
+                t_now = time.perf_counter()
+                if t_c0 is None:
+                    setup_dur_s = t_now - t_s0
+                else:
+                    call_dur_s = t_now - t_c0
+                fail_entry = _make_batch_fail_entry(slot, exc, "setup" if in_setup else "call", t_now)
+            finally:
+                if (
+                    created_tmps[slot] is not None
+                    and fail_entry is None
+                    and getattr(cfg._tmp_path_factory, "_retention_policy", "all") == "failed"
+                ):
+                    shutil.rmtree(created_tmps[slot], ignore_errors=True)
+            total_ms = (time.perf_counter() - t_s0) * 1000.0
+            slot_results[slot] = (outcome, fail_entry, setup_dur_s, call_dur_s, total_ms)
 
+        ready_slots = [slot for slot in range(n_slots) if slot_ready[slot]]
         tasks = [
             loop.create_task(_slot_coro(slot), context=slot_ctxs[slot])
-            for slot in range(n_slots)
-            if slot_ready[slot]
+            for slot in ready_slots
         ]
         if tasks:
-            await asyncio.gather(*tasks)
+            gather_results = await asyncio.gather(*tasks, return_exceptions=True)
+            for slot, g_res in zip(ready_slots, gather_results):
+                if isinstance(g_res, BaseException):
+                    if type(g_res) is KeyboardInterrupt:
+                        raise g_res
+                    if slot_results[slot][1] is None:
+                        t_now = time.perf_counter()
+                        fe = _make_batch_fail_entry(slot, g_res, "call", t_now)
+                        slot_results[slot] = (
+                            "failed",
+                            fe,
+                            slot_results[slot][2],
+                            t_now - slot_t_s0[slot],
+                            (t_now - slot_t_s0[slot]) * 1000.0,
+                        )
 
     outer_warn_cm = (
         contextlib.nullcontext()
@@ -9194,6 +9314,7 @@ def _build_session_and_plan(
                         benchmark_loaded=bool(plugin_meta["benchmark_loaded"]),
                         split_loaded=bool(plugin_meta["split_loaded"]),
                         randomly_loaded=bool(plugin_meta["randomly_loaded"]),
+                        timeout_loaded=bool(plugin_meta.get("timeout_loaded", False)),
                     ),
                     _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid, worker_count=n_workers),
                 ],
@@ -9964,6 +10085,7 @@ def _build_session_and_plan(
 
     has_hypothesis = False
     used_custom_session_fixture = autouse_custom_session
+    session_mut_cache: dict[tuple[str, frozenset[str]], bool] = {}
     direct_single = [False] * len(all_items)
     direct_plans: list[Any] = [None] * len(all_items)
     item_retry_policies: list[tuple[int, float]] = [(0, 0.0)] * len(all_items)
@@ -10007,6 +10129,7 @@ def _build_session_and_plan(
             item_has_pkg = False
             item_has_mod = False
             item_has_cls = False
+            item_custom_session_names: set[str] = set()
             for fn_name in fnames:
                 fds = name2fds.get(fn_name)
                 if not fds:
@@ -10024,6 +10147,7 @@ def _build_session_and_plan(
                         and not _is_builtin_xdist_fixture_func(fd.func)
                     ):
                         used_custom_session_fixture = True
+                        item_custom_session_names.add(fn_name)
                         if _is_fixed_port_session_fixture(fd):
                             item_has_session = True
                 elif sc == "package":
@@ -10032,13 +10156,29 @@ def _build_session_and_plan(
                     item_has_mod = True
                 elif sc == "class":
                     item_has_cls = True
+            if (
+                not item_has_session
+                and not item_has_mod
+                and item_custom_session_names
+                and _file_mutates_session_fixtures(
+                    it.path, item_custom_session_names, session_mut_cache
+                )
+            ):
+                item_has_mod = True
             use_global_autouse = False
         else:
-            if non_autouse_session and (fnames & non_autouse_session):
+            item_custom_session_names = (fnames & non_autouse_session) if non_autouse_session else set()
+            if item_custom_session_names:
                 used_custom_session_fixture = True
             item_has_session = bool(fixed_port_session and (fnames & fixed_port_session))
             item_has_pkg = bool(has_autouse_pkg_fixture or (fnames & pkg_fixtures))
-            item_has_mod = bool(fnames & mod_fixtures)
+            item_has_mod = bool(fnames & mod_fixtures) or (
+                not item_has_session
+                and bool(item_custom_session_names)
+                and _file_mutates_session_fixtures(
+                    it.path, item_custom_session_names, session_mut_cache
+                )
+            )
             item_has_cls = bool(fnames & cls_fixtures)
             use_global_autouse = True
 
@@ -11758,7 +11898,38 @@ def _execute_shard_in_current_subinterp(
                             if n_new_fails > 0:
                                 _record_final_failure(n_new_fails)
                         else:
-                            cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                            try:
+                                cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                            except BaseException as _proto_exc:
+                                if type(_proto_exc) is KeyboardInterrupt:
+                                    raise
+                                if len(failures) == prev_fail_len:
+                                    tb_p = _proto_exc.__traceback__
+                                    msg_p = (
+                                        _format_llm_traceback(type(_proto_exc), _proto_exc, tb_p, root_real)
+                                        if (llm and not llm_full_tb)
+                                        else "".join(traceback.format_exception(type(_proto_exc), _proto_exc, tb_p))
+                                    )
+                                    fe_p = {
+                                        "node_id": it.nodeid,
+                                        "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
+                                        "stage": "call",
+                                        "exc_type": type(_proto_exc).__name__,
+                                        "hit_project_code": bool(
+                                            (item_hit_project and item_hit_project[0])
+                                            or _tb_hits_project_code(tb_p, root_real)
+                                        ),
+                                        "longrepr": msg_p,
+                                    }
+                                    _scrub_failure_entry(fe_p, _collect_tb_secret_values(tb_p, root_real))
+                                    failures.append(fe_p)
+                                    if prog_batcher is not None:
+                                        prog_batcher.record(failed=1, file=rel_it)
+                                    _record_final_failure(1)
+                                try:
+                                    sess._setupstate.teardown_exact(nxt)
+                                except BaseException:
+                                    pass
                     finally:
                         if restore_xdist_s:
                             os.environ["PYTEST_XDIST_WORKER"] = worker_id_label
@@ -11948,7 +12119,7 @@ def _execute_shard_in_current_subinterp(
                     )
                 except Exception:
                     terminal_summary_lines = []
-                cfg._ensure_unconfigure()
+                _safe_unconfigure(cfg)
 
     snapshot_updates = snap_mod._drain_records() if snap_mod is not None else []
     if snap_mod is not None:
@@ -12223,7 +12394,7 @@ try:
     _sess = _RYJIN_PLAN["sess"]
     _cfg.hook.pytest_sessionfinish(session=_sess, exitstatus=1 if _ryjin_last_failed else 0)
     if bool(_ryjin_unconfigure):
-        _cfg._ensure_unconfigure()
+        _zh._safe_unconfigure(_cfg)
     _ryjin_fin_q.put(json.dumps({"ok": True}))
 except BaseException as _exc:
     _ryjin_fin_q.put(json.dumps({"ok": False, "error": str(_exc)}))
@@ -12255,7 +12426,7 @@ try:
         else []
     )
     if bool(_args.get("unconfigure", False)):
-        _cfg._ensure_unconfigure()
+        _zh._safe_unconfigure(_cfg)
     _ryjin_sum_q.put(json.dumps({"ok": True, "header": _hdr, "summary": _sum}))
 except BaseException as _exc:
     _ryjin_sum_q.put(json.dumps({"ok": False, "header": [], "summary": [], "error": str(_exc)}))
@@ -13925,7 +14096,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             part["failures"].append(_make_sessionfinish_failure(_sf_exc))
         finally:
             try:
-                plan["cfg"]._ensure_unconfigure()
+                _safe_unconfigure(plan["cfg"])
             finally:
                 if serialize_finish:
                     try:
@@ -14095,6 +14266,7 @@ def _execute_plan_forked(
     cov_context: str | None = None,
     prewarm_cexts: list[str] | None = None,
 ) -> dict[str, Any]:
+    _raise_nofile_soft_limit()
     t_exec0 = time.perf_counter()
     root_real = os.path.realpath(str(root))
     global _COLLECTED_TEST_RELS
@@ -14428,6 +14600,22 @@ def _execute_plan_forked(
     shm.seek(0)
 
     tmp_dir = tempfile.mkdtemp(prefix="ryjin_run_")
+    short_worker_base: Path | None = None
+    if (
+        sys.platform == "darwin"
+        and parent_base is not None
+        and not getattr(getattr(cfg, "option", None), "basetemp", None)
+        and len(str(parent_base)) >= 75
+    ):
+        try:
+            short_worker_base = Path(tempfile.mkdtemp(prefix="ryj_", dir="/tmp")).resolve()
+            # Preserve the user's primary GID on macOS (`/tmp` defaults to group `wheel`).
+            try:
+                os.chown(short_worker_base, -1, os.getgid())
+            except OSError:
+                pass
+        except OSError:
+            short_worker_base = None
     lock_path = os.path.join(tmp_dir, "queue.lock")
     open(lock_path, "w").close()
     finish_lock_path = os.path.join(tmp_dir, "finish.lock")
@@ -14528,7 +14716,11 @@ def _execute_plan_forked(
                         lock_fd = lf.fileno()
 
                         if parent_base is not None and hasattr(cfg, "_tmp_path_factory"):
-                            wbase = parent_base / f"gw{w}"
+                            wbase = (
+                                (short_worker_base / f"w{w}")
+                                if short_worker_base is not None
+                                else (parent_base / f"gw{w}")
+                            )
                             wbase.mkdir(parents=True, exist_ok=True)
                             cfg._tmp_path_factory._basetemp = wbase
                             if hasattr(cfg, "_tmpdirhandler"):
@@ -15032,7 +15224,38 @@ def _execute_plan_forked(
                                                 if n_new_fails > 0:
                                                     _record_final_failure(n_new_fails)
                                             else:
-                                                cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                                                try:
+                                                    cfg.hook.pytest_runtest_protocol(item=it, nextitem=nxt)
+                                                except BaseException as _proto_exc:
+                                                    if type(_proto_exc) is KeyboardInterrupt:
+                                                        raise
+                                                    if len(failures) == prev_fail_len:
+                                                        tb_p = _proto_exc.__traceback__
+                                                        msg_p = (
+                                                            _format_llm_traceback(type(_proto_exc), _proto_exc, tb_p, root_real)
+                                                            if (llm and not llm_full_tb)
+                                                            else "".join(traceback.format_exception(type(_proto_exc), _proto_exc, tb_p))
+                                                        )
+                                                        fe_p = {
+                                                            "node_id": it.nodeid,
+                                                            "duration_ms": round((time.perf_counter() - t_it0) * 1000.0, 2),
+                                                            "stage": "call",
+                                                            "exc_type": type(_proto_exc).__name__,
+                                                            "hit_project_code": bool(
+                                                                (item_hit_project and item_hit_project[0])
+                                                                or _tb_hits_project_code(tb_p, root_real)
+                                                            ),
+                                                            "longrepr": msg_p,
+                                                        }
+                                                        _scrub_failure_entry(fe_p, _collect_tb_secret_values(tb_p, root_real))
+                                                        failures.append(fe_p)
+                                                        if prog_batcher is not None:
+                                                            prog_batcher.record(failed=1, file=rel_it)
+                                                        _record_final_failure(1)
+                                                    try:
+                                                        sess._setupstate.teardown_exact(nxt)
+                                                    except BaseException:
+                                                        pass
                                         finally:
                                             if restore_xdist:
                                                 os.environ["PYTEST_XDIST_WORKER"] = wid_label
@@ -15196,7 +15419,7 @@ def _execute_plan_forked(
                                     failures.append(_make_sessionfinish_failure(_sf_exc))
                                 finally:
                                     try:
-                                        cfg._ensure_unconfigure()
+                                        _safe_unconfigure(cfg)
                                     finally:
                                         fcntl.flock(flf.fileno(), fcntl.LOCK_UN)
                         else:
@@ -15207,7 +15430,7 @@ def _execute_plan_forked(
                             except BaseException as _sf_exc:
                                 failures.append(_make_sessionfinish_failure(_sf_exc))
                             finally:
-                                cfg._ensure_unconfigure()
+                                _safe_unconfigure(cfg)
                         child_snap_updates = snap_mod._drain_records() if snap_mod is not None else []
                         if snap_mod is not None:
                             snap_mod._set_update_mode(False)
@@ -15270,6 +15493,11 @@ def _execute_plan_forked(
                                 probe_mgr.uninstall()
                             except Exception:
                                 pass
+                        try:
+                            crash_txt = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+                            Path(f"{wf}.err").write_text(crash_txt, encoding="utf-8", errors="replace")
+                        except Exception:
+                            pass
                         try:
                             sys.stderr.write(f"ryjin worker {w} crashed: {exc}\n{traceback.format_exc()}\n")
                             sys.stderr.flush()
@@ -15354,18 +15582,36 @@ def _execute_plan_forked(
                 prog_reader = None
 
             if timed_out_resp is None:
+                def _read_worker_err_snippet(wf_path: str) -> str:
+                    err_p = Path(f"{wf_path}.err")
+                    if not err_p.is_file():
+                        return ""
+                    try:
+                        raw_err = err_p.read_text(encoding="utf-8", errors="replace").strip()
+                    except OSError:
+                        return ""
+                    if not raw_err:
+                        return ""
+                    lines = [ln for ln in raw_err.splitlines() if ln.strip()]
+                    head = " | ".join(lines[:6])
+                    if len(head) > 600:
+                        head = head[:597] + "..."
+                    return f": {head}"
+
                 for w, (pid, status, wf) in enumerate(zip(pids, statuses, w_files)):
                     if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
                         sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
                         code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else None
+                        err_detail = _read_worker_err_snippet(wf)
                         worker_errors.append(
-                            f"worker {w} (pid={pid}) exited abnormally (code={code}, signal={sig})"
+                            f"worker {w} (pid={pid}) exited abnormally (code={code}, signal={sig}){err_detail}"
                         )
                         continue
                     p_w = Path(wf)
                     if not p_w.is_file():
+                        err_detail = _read_worker_err_snippet(wf)
                         worker_errors.append(
-                            f"worker {w} (pid={pid}) exited without writing result file"
+                            f"worker {w} (pid={pid}) exited without writing result file{err_detail}"
                         )
                         continue
                     try:
@@ -15442,6 +15688,10 @@ def _execute_plan_forked(
                 Path(wf).unlink(missing_ok=True)
             except OSError:
                 pass
+            try:
+                Path(f"{wf}.err").unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             if os.path.exists(lock_path):
                 os.unlink(lock_path)
@@ -15451,6 +15701,8 @@ def _execute_plan_forked(
                 os.rmdir(tmp_dir)
         except OSError:
             pass
+        if short_worker_base is not None and not all_failures and not worker_errors:
+            shutil.rmtree(short_worker_base, ignore_errors=True)
         shm_aborted = bool(eff_maxfail > 0 and shm[8] != 0)
         shm.close()
 
@@ -16943,6 +17195,7 @@ def _serve_loop(
 
 
 def serve_daemon(sock_path: str, root_dir: str) -> None:
+    _raise_nofile_soft_limit()
     t_boot0 = time.perf_counter()
     root = Path(root_dir).resolve()
     if os.path.exists(sock_path):
@@ -16958,6 +17211,7 @@ def serve_daemon(sock_path: str, root_dir: str) -> None:
 
 
 def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
+    _raise_nofile_soft_limit()
     t_boot0 = time.perf_counter()
     root = Path(root_dir).resolve()
     token = os.environ.pop("RYJIN_RPC_TOKEN")
@@ -16983,6 +17237,7 @@ def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
 
 
 def run_cold_cli(root_dir: str, resp_path: str) -> None:
+    _raise_nofile_soft_limit()
     t0 = time.perf_counter()
     orig_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
     root = Path(root_dir).resolve()
