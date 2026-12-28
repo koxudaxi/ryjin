@@ -222,7 +222,10 @@ fn child_script_and_stderr_in_failed_report_work_for_direct_and_protocol_paths()
         return;
     }
     tmp.write("pyproject.toml", "[project]\nname = 'x'\nversion = '0'\n");
-    tmp.write("script.py", "# coding: utf-8\nprint('ok-script')\n");
+    tmp.write(
+        "script.py",
+        "# coding: utf-8\ndef f(x: int):\n    pass\nassert f.__annotations__['x'] is int\nprint('ok-script')\n",
+    );
     tmp.write(
         "tests/test_script_ok.py",
         "import subprocess, sys\nfrom pathlib import Path\n\ndef test_script():\n    out = subprocess.check_output([sys.executable, str(Path(__file__).parent.parent / 'script.py')], text=True)\n    assert out.strip() == 'ok-script'\n",
@@ -295,5 +298,83 @@ fn child_script_and_stderr_in_failed_report_work_for_direct_and_protocol_paths()
     assert!(
         fp_out.contains("the reason of the child"),
         "expected child stderr in protocol failure report:\n{fp_out}"
+    );
+}
+
+#[test]
+fn external_coverage_paths_alias_measured_in_main_and_subprocess() {
+    let tmp = TempDir::new("ext_cov_alias");
+    if !has_pytest_and_coverage(&tmp.python) {
+        return;
+    }
+    let repo_dir = tmp.path.join("repo");
+    let ext_dir = tmp.path.join("ext_installed");
+    fs::create_dir_all(repo_dir.join("src/epkg")).unwrap();
+    fs::create_dir_all(repo_dir.join("tests")).unwrap();
+    fs::create_dir_all(ext_dir.join("epkg")).unwrap();
+    let mod_src = "def in_main():\n    return 1\n\n\ndef in_child():\n    return 2\n";
+    fs::write(repo_dir.join("src/epkg/__init__.py"), "").unwrap();
+    fs::write(repo_dir.join("src/epkg/mod.py"), mod_src).unwrap();
+    fs::write(ext_dir.join("epkg/__init__.py"), "").unwrap();
+    fs::write(ext_dir.join("epkg/mod.py"), mod_src).unwrap();
+    let ext_real = fs::canonicalize(&ext_dir).unwrap_or_else(|_| ext_dir.clone());
+    let ext_raw = ext_real.to_string_lossy();
+    let ext_posix = ext_raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&ext_raw)
+        .replace('\\', "/");
+    fs::write(
+        repo_dir.join("pyproject.toml"),
+        format!(
+            "[project]\nname = 'epkg'\nversion = '1'\n\n[tool.coverage.paths]\nsource = ['src', '{ext_posix}']\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("tests/test_alias.py"),
+        format!(
+            "import os, subprocess, sys\nsys.path.insert(0, {ext_posix:?})\nfrom epkg import mod\n\ndef test_alias():\n    assert mod.in_main() == 1\n    env = dict(os.environ)\n    env['PYTHONPATH'] = {ext_posix:?}\n    subprocess.check_call([sys.executable, '-c', 'from epkg import mod; assert mod.in_child() == 2'], env=env)\n"
+        ),
+    )
+    .unwrap();
+
+    let cov_json = repo_dir.join("cov_alias.json");
+    let out = Command::new(TempDir::bin())
+        .arg("--root")
+        .arg(&repo_dir)
+        .args([
+            "--cold",
+            "-n",
+            "1",
+            "--python",
+            &tmp.python,
+            "--cov",
+            "src",
+            "--cov-fail-under=0",
+            &format!("--cov-report=json:{}", cov_json.display()),
+            "tests/test_alias.py",
+        ])
+        .output()
+        .expect("failed to run external alias coverage test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    let report: Value = serde_json::from_slice(&fs::read(&cov_json).unwrap()).unwrap();
+    let mod_entry = report["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.ends_with("epkg/mod.py"))
+        .map(|(_, v)| v)
+        .expect("expected epkg/mod.py in coverage report");
+    let exec_lines: Vec<u64> = mod_entry["executed_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    assert!(
+        exec_lines.contains(&2) && exec_lines.contains(&6),
+        "expected both main (line 2) and child (line 6) hits in epkg/mod.py, got {exec_lines:?}"
     );
 }

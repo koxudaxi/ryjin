@@ -260,8 +260,10 @@ pub(crate) fn resolve_python_with_source_inner(
             );
         }
     }
-    if let Some(co_py) = exe_venv_py {
-        return (co_py, "exe-venv");
+    if let Some(co_py) = exe_venv_py.as_ref()
+        && exe_venv_dir.is_some_and(daemon_mgmt::venv_has_pytest_installed)
+    {
+        return (co_py.clone(), "exe-venv");
     }
     for cand in venv_candidates(root) {
         if is_executable_file(&cand) {
@@ -286,6 +288,10 @@ pub(crate) fn resolve_python_with_source_inner(
             }
             break;
         }
+    }
+
+    if let Some(co_py) = exe_venv_py {
+        return (co_py, "exe-venv");
     }
 
     let path_has_pre_commit = std::env::var_os("PATH")

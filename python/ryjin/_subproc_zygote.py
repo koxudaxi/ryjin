@@ -870,9 +870,13 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         except Exception:
             cov_rel_prefixes = ()
     cov_path_rules: list[tuple[str, list[Any]]] = []
+    raw_cov_paths: list[Any] = []
     if cov_paths_raw:
         try:
-            for grp in json.loads(cov_paths_raw):
+            parsed_cov_paths = json.loads(cov_paths_raw)
+            if isinstance(parsed_cov_paths, list):
+                raw_cov_paths = parsed_cov_paths
+            for grp in raw_cov_paths:
                 if not isinstance(grp, list) or len(grp) < 2:
                     continue
                 cr = str(grp[0]).strip().replace("\\", "/").rstrip("/")
@@ -1373,15 +1377,65 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 "config_file": False,
                 "auto_data": False,
             }
-            if explicit_targets:
+            alias_dirs: list[str] = []
+            has_unanchored_alias = False
+            if raw_cov_paths:
+                import glob as _glob
+
+                for grp in raw_cov_paths:
+                    if not isinstance(grp, list) or len(grp) < 2:
+                        continue
+                    for ra in grp[1:]:
+                        al = str(ra).strip().replace("\\", "/").rstrip("/")
+                        while al.startswith("./"):
+                            al = al[2:]
+                        if not al:
+                            continue
+                        if al[0] in ("*", "?", "["):
+                            has_unanchored_alias = True
+                            continue
+                        cand = (
+                            al
+                            if os.path.isabs(al)
+                            else os.path.normpath(os.path.join(root_real, *al.split("/")))
+                        )
+                        matches = (
+                            sorted(_glob.glob(cand))
+                            if any(ch in cand for ch in ("*", "?", "["))
+                            else [cand]
+                        )
+                        for p in matches:
+                            if os.path.isdir(p):
+                                d = p
+                            elif os.path.isfile(p):
+                                d = os.path.dirname(p)
+                            else:
+                                continue
+                            if d and d not in alias_dirs:
+                                alias_dirs.append(d)
+            alias_needs_sp = any(
+                seg in ("site-packages", "dist-packages")
+                for d in alias_dirs
+                for seg in d.replace("\\", "/").split("/")
+            )
+            if explicit_targets or alias_needs_sp:
                 c_sources: list[str] = []
                 for cp, _, _ in explicit_targets:
                     d_src = os.path.dirname(cp) if os.path.isfile(cp) else cp
                     if d_src and d_src not in c_sources:
                         c_sources.append(d_src)
+                for ad in alias_dirs:
+                    if ad not in c_sources:
+                        c_sources.append(ad)
                 if root_real not in c_sources:
                     c_sources.append(root_real)
-                cov_kwargs["source"] = c_sources
+                needs_sp = any(
+                    seg in ("site-packages", "dist-packages")
+                    for d in c_sources
+                    for seg in d.replace("\\", "/").split("/")
+                )
+                if c_sources and not (has_unanchored_alias and not needs_sp):
+                    cov_kwargs["source"] = c_sources
             cov_obj = _cov_mod.Coverage(**cov_kwargs)
             cov_obj.start()
         except Exception:
@@ -1825,7 +1879,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                     code = _pkgutil.read_code(_sf)
                     if code is None:
                         _sf.seek(0)
-                        code = compile(_sf.read(), script_abs, "exec")
+                        code = compile(_sf.read(), script_abs, "exec", dont_inherit=True)
                 fresh_main.__dict__.update(
                     __name__="__main__",
                     __file__=script_abs,

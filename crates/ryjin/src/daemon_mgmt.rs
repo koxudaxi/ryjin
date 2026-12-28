@@ -925,14 +925,57 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
     }
 }
 
+pub(super) fn venv_has_pytest_installed(venv_dir: &Path) -> bool {
+    let pytest_bin = if cfg!(windows) {
+        venv_dir.join("Scripts").join("pytest.exe")
+    } else {
+        venv_dir.join("bin").join("pytest")
+    };
+    if super::is_executable_file(&pytest_bin) {
+        return true;
+    }
+    if cfg!(windows) {
+        return venv_dir
+            .join("Lib")
+            .join("site-packages")
+            .join("pytest")
+            .join("__init__.py")
+            .is_file();
+    }
+    for lib_name in ["lib", "lib64"] {
+        let Ok(entries) = std::fs::read_dir(venv_dir.join(lib_name)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("python")
+                && entry
+                    .path()
+                    .join("site-packages")
+                    .join("pytest")
+                    .join("__init__.py")
+                    .is_file()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn exe_colocated_venv_python(exe_override: Option<&Path>) -> Option<PathBuf> {
     let exe_cand = if let Some(p) = exe_override {
         p.to_path_buf()
-    } else if let Some(arg0) = std::env::args_os().next().map(PathBuf::from)
-        && super::has_path_component(&arg0)
-        && super::is_executable_file(&arg0)
-    {
-        arg0
+    } else if let Some(arg0) = std::env::args_os().next().map(PathBuf::from) {
+        if super::has_path_component(&arg0) && super::is_executable_file(&arg0) {
+            arg0
+        } else if !arg0.as_os_str().is_empty()
+            && let Some(found) = super::find_exe_in_path(&arg0, false)
+        {
+            found
+        } else {
+            std::env::current_exe().ok()?
+        }
     } else {
         std::env::current_exe().ok()?
     };
@@ -1011,7 +1054,7 @@ mod tests {
         ));
         let real_root = base.join("real_repo");
         let link_root = base.join("link_repo");
-        let make_venv = |dir: &Path| {
+        let make_venv = |dir: &Path, with_pytest: bool| {
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::write(dir.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
@@ -1021,11 +1064,17 @@ mod tests {
             let rj = bin.join("ryjin");
             std::fs::write(&rj, "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(&rj, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if with_pytest {
+                let pt = bin.join("pytest");
+                std::fs::write(&pt, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             (py, rj)
         };
-        let (root_py, _) = make_venv(&real_root.join(".venv"));
-        let (tox_py, tox_rj) = make_venv(&real_root.join(".tox/env"));
-        let (out_py, out_rj) = make_venv(&base.join("outside"));
+        let (root_py, _) = make_venv(&real_root.join(".venv"), true);
+        let (tox_py, tox_rj) = make_venv(&real_root.join(".tox/env"), true);
+        let (out_py, out_rj) = make_venv(&base.join("outside"), true);
+        let (_tool_py, tool_rj) = make_venv(&base.join("isolated_tool"), false);
         std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
 
         // Symlinked checkout with VIRTUAL_ENV pointing to real path selects `.tox/env`.
@@ -1038,7 +1087,7 @@ mod tests {
         assert_eq!(src, "VIRTUAL_ENV");
         assert_eq!(got, std::path::absolute(&tox_py).unwrap());
 
-        // Co-located executable venv wins over `<root>/.venv` even without VIRTUAL_ENV.
+        // Co-located executable venv with pytest wins over `<root>/.venv` even without VIRTUAL_ENV.
         let (got_out, src_out) =
             crate::daemon::resolve_python_with_source_inner(&real_root, None, None, Some(&out_rj));
         assert_eq!(src_out, "exe-venv");
@@ -1048,6 +1097,12 @@ mod tests {
             crate::daemon::resolve_python_with_source_inner(&real_root, None, None, Some(&tox_rj));
         assert_eq!(src_tox, "exe-venv");
         assert_eq!(got_tox, std::path::absolute(&tox_py).unwrap());
+
+        // Isolated tool venv without pytest falls back to `<root>/.venv`.
+        let (got_tool, src_tool) =
+            crate::daemon::resolve_python_with_source_inner(&real_root, None, None, Some(&tool_rj));
+        assert_eq!(src_tool, ".venv");
+        assert_eq!(got_tool, std::path::absolute(&root_py).unwrap());
 
         // Sanity: `<root>/.venv` is still selected when neither VIRTUAL_ENV nor exe-venv applies.
         let (got_root, src_root) = crate::daemon::resolve_python_with_source_inner(

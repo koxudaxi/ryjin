@@ -996,6 +996,52 @@ def _is_rel_in_explicit_cov_targets(
     return False
 
 
+def _expand_cov_path_alias_dirs(
+    root_real: str,
+    raw_cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None,
+) -> tuple[list[str], bool]:
+    """Expand anchored `[tool.coverage.paths]` alias entries into existing directories
+    so `coverage.py` keeps measuring external alias trees before path remapping."""
+    alias_dirs: list[str] = []
+    has_unanchored = False
+    if not raw_cov_paths:
+        return alias_dirs, has_unanchored
+    import glob as _glob
+
+    for grp in raw_cov_paths:
+        if not isinstance(grp, (list, tuple)) or len(grp) < 2:
+            continue
+        for ra in grp[1:]:
+            al = str(ra).strip().replace("\\", "/").rstrip("/")
+            while al.startswith("./"):
+                al = al[2:]
+            if not al:
+                continue
+            if al[0] in ("*", "?", "["):
+                has_unanchored = True
+                continue
+            cand = (
+                al
+                if os.path.isabs(al)
+                else os.path.normpath(os.path.join(root_real, *al.split("/")))
+            )
+            matches = (
+                sorted(_glob.glob(cand))
+                if any(ch in cand for ch in ("*", "?", "["))
+                else [cand]
+            )
+            for p in matches:
+                if os.path.isdir(p):
+                    d = p
+                elif os.path.isfile(p):
+                    d = os.path.dirname(p)
+                else:
+                    continue
+                if d and d not in alias_dirs:
+                    alias_dirs.append(d)
+    return alias_dirs, has_unanchored
+
+
 def _compile_cov_path_aliases(
     root_real: str, cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None
 ) -> list[tuple[str, list[re.Pattern[str]]]]:
@@ -1457,6 +1503,7 @@ class _ScopedCoverageController:
         self.root_key = _canonical_fs_key(self.root_real)
         self.prefix = self.root_key if self.root_key.endswith(os.sep) else self.root_key + os.sep
         self.cov_sources = list(cov_sources or ())
+        self._raw_cov_paths = list(cov_paths or ())
         self._compiled_cov_paths = _compile_cov_path_aliases(self.root_real, cov_paths)
         self._explicit_cov_targets = _compile_explicit_cov_fs_targets(
             self.root_real, self.cov_sources, self._compiled_cov_paths
@@ -1829,14 +1876,25 @@ class _ScopedCoverageController:
                 "config_file": False,
                 "auto_data": False,
             }
-            if c_sources:
+            if c_sources or self._raw_cov_paths:
                 # `coverage.py`'s `source=` accepts directories or import names, not individual file paths.
                 dir_sources: list[str] = []
                 for cs in c_sources:
                     d_src = os.path.dirname(cs) if os.path.isfile(cs) else cs
                     if d_src and d_src not in dir_sources:
                         dir_sources.append(d_src)
-                if dir_sources:
+                alias_dirs, has_unanchored_alias = _expand_cov_path_alias_dirs(
+                    self.root_real, self._raw_cov_paths
+                )
+                for ad in alias_dirs:
+                    if ad not in dir_sources:
+                        dir_sources.append(ad)
+                needs_site_packages = bool(c_pkgs) or any(
+                    seg in ("site-packages", "dist-packages")
+                    for d in dir_sources
+                    for seg in d.replace("\\", "/").split("/")
+                )
+                if dir_sources and not (has_unanchored_alias and not needs_site_packages):
                     cov_kwargs["source"] = dir_sources
             if c_pkgs:
                 cov_kwargs["source_pkgs"] = c_pkgs
@@ -3081,10 +3139,14 @@ if (
             _cov_rel_prefixes = ()
     _use_ml_disk = bool(_ml_cache_dir and os.path.isdir(_ml_cache_dir))
     _cov_path_rules = []
+    _raw_cov_paths = []
     if _cov_paths_raw:
         try:
             _re_flags = _re.IGNORECASE if os.name == "nt" else 0
-            for _grp in _json.loads(_cov_paths_raw):
+            _parsed_cov_paths = _json.loads(_cov_paths_raw)
+            if isinstance(_parsed_cov_paths, list):
+                _raw_cov_paths = _parsed_cov_paths
+            for _grp in _raw_cov_paths:
                 if not isinstance(_grp, list) or len(_grp) < 2:
                     continue
                 _cr = str(_grp[0]).strip().replace("\\", "/").rstrip("/")
@@ -3553,15 +3615,64 @@ if (
                 "config_file": False,
                 "auto_data": False,
             }
-            if _explicit_targets:
+            _alias_dirs = []
+            _has_unanchored_alias = False
+            if _raw_cov_paths:
+                import glob as _glob
+                for _grp in _raw_cov_paths:
+                    if not isinstance(_grp, list) or len(_grp) < 2:
+                        continue
+                    for _ra in _grp[1:]:
+                        _al = str(_ra).strip().replace("\\", "/").rstrip("/")
+                        while _al.startswith("./"):
+                            _al = _al[2:]
+                        if not _al:
+                            continue
+                        if _al[0] in ("*", "?", "["):
+                            _has_unanchored_alias = True
+                            continue
+                        _cand = (
+                            _al
+                            if os.path.isabs(_al)
+                            else os.path.normpath(os.path.join(_root_real, *_al.split("/")))
+                        )
+                        _matches = (
+                            sorted(_glob.glob(_cand))
+                            if any(_ch in _cand for _ch in ("*", "?", "["))
+                            else [_cand]
+                        )
+                        for _p in _matches:
+                            if os.path.isdir(_p):
+                                _d = _p
+                            elif os.path.isfile(_p):
+                                _d = os.path.dirname(_p)
+                            else:
+                                continue
+                            if _d and _d not in _alias_dirs:
+                                _alias_dirs.append(_d)
+            _alias_needs_sp = any(
+                _seg in ("site-packages", "dist-packages")
+                for _d in _alias_dirs
+                for _seg in _d.replace("\\", "/").split("/")
+            )
+            if _explicit_targets or _alias_needs_sp:
                 _c_sources = []
                 for _cp, _, _ in _explicit_targets:
                     _d_src = os.path.dirname(_cp) if os.path.isfile(_cp) else _cp
                     if _d_src and _d_src not in _c_sources:
                         _c_sources.append(_d_src)
+                for _ad in _alias_dirs:
+                    if _ad not in _c_sources:
+                        _c_sources.append(_ad)
                 if _root_real not in _c_sources:
                     _c_sources.append(_root_real)
-                _cov_kwargs["source"] = _c_sources
+                _needs_sp = any(
+                    _seg in ("site-packages", "dist-packages")
+                    for _d in _c_sources
+                    for _seg in _d.replace("\\", "/").split("/")
+                )
+                if _c_sources and not (_has_unanchored_alias and not _needs_sp):
+                    _cov_kwargs["source"] = _c_sources
             _cov_obj = _cov_mod.Coverage(**_cov_kwargs)
             _cov_obj.start()
         except Exception:
@@ -10101,18 +10212,30 @@ class _DirectFdCapture:
                 pass
 
     def read(self) -> tuple[str, str]:
+        limit = 1024 * 1024
+        marker = "... (earlier output truncated) ...\n"
         out_txt = ""
         err_txt = ""
         try:
-            if os.lseek(self._out_fd, 0, os.SEEK_CUR) > 0:
-                os.lseek(self._out_fd, 0, os.SEEK_SET)
-                out_txt = os.read(self._out_fd, 1024 * 1024).decode("utf-8", errors="replace")
+            size = os.fstat(self._out_fd).st_size
+            if size > 0:
+                if size > limit:
+                    os.lseek(self._out_fd, size - limit, os.SEEK_SET)
+                    out_txt = marker + os.read(self._out_fd, limit).decode("utf-8", errors="replace")
+                else:
+                    os.lseek(self._out_fd, 0, os.SEEK_SET)
+                    out_txt = os.read(self._out_fd, size).decode("utf-8", errors="replace")
         except OSError:
             pass
         try:
-            if os.lseek(self._err_fd, 0, os.SEEK_CUR) > 0:
-                os.lseek(self._err_fd, 0, os.SEEK_SET)
-                err_txt = os.read(self._err_fd, 1024 * 1024).decode("utf-8", errors="replace")
+            size = os.fstat(self._err_fd).st_size
+            if size > 0:
+                if size > limit:
+                    os.lseek(self._err_fd, size - limit, os.SEEK_SET)
+                    err_txt = marker + os.read(self._err_fd, limit).decode("utf-8", errors="replace")
+                else:
+                    os.lseek(self._err_fd, 0, os.SEEK_SET)
+                    err_txt = os.read(self._err_fd, size).decode("utf-8", errors="replace")
         except OSError:
             pass
         return out_txt, err_txt
@@ -14442,7 +14565,10 @@ def _execute_shard_in_current_subinterp(
                     if _tb_hits_project_code(tb, root_real):
                         entry["hit_project_code"] = True
                     if llm and not llm_full_tb:
+                        sec_txt = _format_report_sections(report, compact=True)
                         entry["longrepr"] = _format_llm_traceback(exc_type, exc_val, tb, root_real)
+                        if sec_txt:
+                            entry["longrepr"] = f"{entry['longrepr'].rstrip()}\n{sec_txt.rstrip()}"
                     if capture_locals:
                         entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
                 _scrub_failure_entry(entry, extra_secrets)
@@ -18563,7 +18689,10 @@ def _execute_plan_forked(
                                         if _tb_hits_project_code(tb, root_real):
                                             entry["hit_project_code"] = True
                                         if llm and not llm_full_tb:
+                                            sec_txt = _format_report_sections(report, compact=True)
                                             entry["longrepr"] = _format_llm_traceback(exc_type, exc_val, tb, root_real)
+                                            if sec_txt:
+                                                entry["longrepr"] = f"{entry['longrepr'].rstrip()}\n{sec_txt.rstrip()}"
                                         if capture_locals:
                                             entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
                                     _scrub_failure_entry(entry, extra_secrets)
