@@ -1008,3 +1008,74 @@ class TestSharedInstance:
     assert_eq!(resp["passed"].as_u64(), Some(1), "resp={resp}");
     assert_eq!(resp["failed"].as_u64(), Some(0), "resp={resp}");
 }
+
+#[cfg(unix)]
+#[test]
+fn direct_call_wrappers_see_funcargs_and_request_addfinalizer_falls_back() {
+    let repo = TempRepo::new("v054_funcargs_and_addfin");
+    let log_path = repo.path.join("wrapper_funcargs.log");
+    repo.write(
+        "conftest.py",
+        &format!(
+            r#"
+import pytest
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    res = yield
+    if "val" in item.fixturenames:
+        with open({log:?}, "a", encoding="utf-8") as fh:
+            fh.write(f"setup:{{item.funcargs['val']}}\n")
+    return res
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    if "val" in item.fixturenames:
+        with open({log:?}, "a", encoding="utf-8") as fh:
+            fh.write(f"call:{{item.funcargs['val']}}\n")
+    return (yield)
+"#,
+            log = log_path.to_string_lossy(),
+        ),
+    );
+    repo.write(
+        "tests/test_fa.py",
+        r#"
+import pytest
+
+@pytest.fixture
+def val():
+    return 7
+
+@pytest.fixture
+def with_addfin(request):
+    request.node.addfinalizer(lambda: None)
+    return 1
+
+def test_wrapper_reads_funcargs(val):
+    assert val == 7
+
+def test_addfinalizer_falls_back(with_addfin):
+    assert with_addfin == 1
+"#,
+    );
+
+    let resp = run_cold_host_rpc(
+        &repo,
+        &json!({
+            "cmd": "run",
+            "targets": ["tests/test_fa.py"],
+            "workers": 1,
+            "backend": "fork",
+            "emit_test_cases": true,
+            "disable_plugin_autoload": true,
+        }),
+        &[("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")],
+    );
+    assert_eq!(resp["passed"].as_u64(), Some(2), "resp={resp}");
+    assert_eq!(resp["failed"].as_u64(), Some(0), "resp={resp}");
+    assert_eq!(resp["direct_cases"].as_u64(), Some(1), "resp={resp}");
+    let logged = fs::read_to_string(&log_path).expect("expected wrapper log");
+    assert!(logged.contains("setup:7"), "logged={logged}");
+    assert!(logged.contains("call:7"), "logged={logged}");
+}

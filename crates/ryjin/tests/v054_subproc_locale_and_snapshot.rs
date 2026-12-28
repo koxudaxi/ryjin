@@ -109,6 +109,10 @@ def test_sys_modules_and_hash_ast_filters(tmp_path: Path) -> None:
     assert sz._code_inspects_sys_modules("import sys as s\nprint(len(s.modules))\n") is True
     assert sz._code_inspects_sys_modules("from sys import modules\nprint(len(modules))\n") is True
     assert sz._code_inspects_sys_modules("import sys\nprint(getattr(sys, 'modules'))\n") is True
+    assert (
+        sz._code_inspects_sys_modules('exec("import sys; print(\'socket\' in sys.modules)")\n')
+        is True
+    )
 
     assert sz._code_needs_direct_spawn("hash = 123\n", need_fresh_hash_seed=True) is False
     assert sz._code_needs_direct_spawn("hash: int = 123\n", need_fresh_hash_seed=True) is False

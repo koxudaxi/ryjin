@@ -9761,6 +9761,12 @@ def _func_uses_readonly_request_only(raw_fx_fn: Any) -> bool:
                 return
             self.generic_visit(node)
 
+        def _rooted_at_request(self, expr: ast.AST) -> bool:
+            cur: ast.AST = expr
+            while isinstance(cur, (ast.Attribute, ast.Subscript)):
+                cur = cur.value
+            return isinstance(cur, ast.Name) and cur.id == "request"
+
         def visit_Attribute(self, node: ast.Attribute) -> None:
             if not self.ok:
                 return
@@ -9771,6 +9777,20 @@ def _func_uses_readonly_request_only(raw_fx_fn: Any) -> bool:
                     or node.attr not in _READONLY_REQUEST_ATTRS
                 ):
                     self.ok = False
+                return
+            if self._rooted_at_request(node.value) and (
+                not isinstance(node.ctx, ast.Load)
+                or node.attr in ("addfinalizer", "add_marker", "teardown")
+            ):
+                self.ok = False
+                return
+            self.generic_visit(node)
+
+        def visit_Subscript(self, node: ast.Subscript) -> None:
+            if not self.ok:
+                return
+            if self._rooted_at_request(node.value) and not isinstance(node.ctx, ast.Load):
+                self.ok = False
                 return
             self.generic_visit(node)
 
@@ -11094,6 +11114,16 @@ def _run_direct_item(
     logreport_fns: tuple[tuple[Any, tuple[str, ...]], ...] = (
         tuple(direct_hook_bundle.get("logreport_fns") or ()) if direct_hook_bundle else ()
     )
+    has_item_hooks = bool(
+        protocol_wrappers
+        or setup_wrappers
+        or call_wrappers
+        or call_plains_pre
+        or call_plains_post
+        or teardown_wrappers
+        or s_direct
+        or t_direct
+    )
     params = it.callspec.params if hasattr(it, "callspec") else {}
     env_vals = dict(params)
     if has_anyio_param:
@@ -11467,6 +11497,25 @@ def _run_direct_item(
             _run_sync_finalizers_and_t_direct()
         _reconcile_teardown_wrapper_exc(td_started, td_enter_exc)
 
+    def _sync_item_funcargs() -> None:
+        if not has_item_hooks:
+            return
+        fa = getattr(it, "funcargs", None)
+        if isinstance(fa, dict):
+            fa.clear()
+            for a in item_argnames:
+                if a in env_vals:
+                    fa[a] = env_vals[a]
+        else:
+            it.funcargs = {a: env_vals[a] for a in item_argnames if a in env_vals}
+
+    def _get_call_kwargs() -> dict[str, Any]:
+        if has_item_hooks:
+            fa = getattr(it, "funcargs", None)
+            if isinstance(fa, dict):
+                return {a: fa[a] if a in fa else env_vals[a] for a in item_argnames}
+        return {a: env_vals[a] for a in item_argnames}
+
     def _do_sync_setup_and_call() -> None:
         nonlocal in_setup, t_call0, t_call_end, setup_logreport_emitted, call_logreport_emitted
         setup_started: list[tuple[Any, bool]] = []
@@ -11476,6 +11525,7 @@ def _run_direct_item(
         if setup_exc is None:
             try:
                 _run_sync_prefix_setup()
+                _sync_item_funcargs()
             except BaseException as exc:
                 setup_exc = exc
         if setup_started:
@@ -11499,7 +11549,7 @@ def _run_direct_item(
             try:
                 for cfn, cargs in reversed(call_plains_pre):
                     cfn(item=it) if "item" in cargs else cfn()
-                call_kwargs = {a: env_vals[a] for a in item_argnames}
+                call_kwargs = _get_call_kwargs()
                 target_fn = it.obj
                 with call_timeout_ctx:
                     if use_thread_timeout and t_func_only and t_sec is not None:
@@ -11553,6 +11603,7 @@ def _run_direct_item(
                             async_finalizers.append(("async_gen", fx_name, agen))
                         else:
                             env_vals[fx_name] = await fx_fn(**fkw)
+                    _sync_item_funcargs()
                 except BaseException as exc:
                     setup_exc = exc
                 if async_setup_started:
@@ -11578,7 +11629,7 @@ def _run_direct_item(
                 try:
                     for cfn, cargs in reversed(call_plains_pre):
                         cfn(item=it) if "item" in cargs else cfn()
-                    call_kwargs = {a: env_vals[a] for a in item_argnames}
+                    call_kwargs = _get_call_kwargs()
                     target_fn = it.obj
                     with call_timeout_ctx:
                         res = await target_fn(**call_kwargs)
@@ -11657,6 +11708,7 @@ def _run_direct_item(
             if sync_setup_exc is None:
                 try:
                     item_ctx.run(_run_sync_prefix_setup)
+                    _sync_item_funcargs()
                 except BaseException as exc:
                     sync_setup_exc = exc
             if sync_setup_exc is not None or not async_steps:
@@ -11688,7 +11740,7 @@ def _run_direct_item(
                     try:
                         for cfn, cargs in reversed(call_plains_pre):
                             item_ctx.run(lambda _f=cfn, _a=cargs: _f(item=it) if "item" in _a else _f())
-                        call_kwargs = {a: env_vals[a] for a in item_argnames}
+                        call_kwargs = _get_call_kwargs()
                         target_fn = it.obj
 
                         async def _await_call_only() -> Any:
@@ -12045,6 +12097,8 @@ def _run_direct_item(
                     )
         elif _proto_body_exc is not None:
             raise _proto_body_exc
+        if has_item_hooks and isinstance(getattr(it, "funcargs", None), dict):
+            it.funcargs.clear()
 
     if test_cases_out is not None:
         file_rel, classname, name = _split_nodeid_for_junit(it.nodeid, str(it.path), root_real)

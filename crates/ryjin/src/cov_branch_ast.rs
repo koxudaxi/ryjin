@@ -603,7 +603,6 @@ impl BranchCtx<'_> {
                     if self.excluded(start_line, hdr_end) {
                         continue;
                     }
-                    let skip_match_br = self.no_branch(start_line, hdr_end);
                     for (ci, case) in m.cases.iter().enumerate() {
                         let cs = self.line_idx.line(case.range().start().to_u32());
                         let ce = self.line_idx.line(case.range().end().to_u32());
@@ -612,7 +611,7 @@ impl BranchCtx<'_> {
                             continue;
                         }
                         if !is_irrefutable_match_case(case) {
-                            let excused = skip_match_br || self.no_branch(cs, ch);
+                            let excused = self.no_branch(cs, ch);
                             let mut next_excluded = false;
                             let next_case_tgt = if let Some(next_case) = m.cases.get(ci + 1) {
                                 let ncs = self.line_idx.line(next_case.range().start().to_u32());

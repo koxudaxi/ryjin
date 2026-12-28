@@ -336,6 +336,16 @@ def _code_inspects_sys_modules(code_str: str) -> bool:
         elif (
             isinstance(node, _ast.Call)
             and isinstance(node.func, _ast.Name)
+            and node.func.id in ("exec", "eval")
+            and node.args
+            and isinstance(node.args[0], _ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and _code_inspects_sys_modules(node.args[0].value)
+        ):
+            return True
+        elif (
+            isinstance(node, _ast.Call)
+            and isinstance(node.func, _ast.Name)
             and node.func.id == "getattr"
             and len(node.args) >= 2
             and isinstance(node.args[0], _ast.Name)
