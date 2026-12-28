@@ -2060,6 +2060,22 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                             f"{uc_err.__class__.__name__}: {uc_err}\n"
                         )
 
+        if (
+            not isolated
+            and not req.get("no_nested_zygote", False)
+            and isinstance(nested_ctrl := req.get("ctrl_sock"), str)
+            and nested_ctrl
+            and os.path.exists(nested_ctrl)
+        ):
+            install_popen_hook({
+                "enabled": True,
+                "root": str(req.get("root_dir") or ""),
+                "ctrl_sock": nested_ctrl,
+                "env_sensitive": dict(req.get("env_sensitive") or {}),
+                "prewarm_cexts": list(req.get("prewarm_cexts") or ()),
+                "subproc_cov": bool(req.get("nested_subproc_cov", False)),
+            })
+
         _orig_main = sys.modules.get("__main__")
         fresh_main = types.ModuleType("__main__")
         fresh_main.__builtins__ = __builtins__
@@ -3139,6 +3155,8 @@ class _ZygotePopen(_ORIG_POPEN):
         has_external_pythonpath = False
         external_pp_dirs: list[str] = []
         layer = "isolated"
+        propagate_ctrl_sock: str | None = None
+        propagate_sens: dict[str, Any] = {}
         if parsed is not None:
             isolated, ignore_env, unbuffered, dont_write_bytecode, no_user_site, safe_path, warnopts, mode, target, extra_args = parsed
             eff_env = dict(os.environ if env is None else env)
@@ -3240,6 +3258,9 @@ class _ZygotePopen(_ORIG_POPEN):
                             ):
                                 parsed = None
                                 use_sock = None
+                            elif not isolated and not is_sys_modules_probe:
+                                propagate_ctrl_sock = ctrl_sock
+                                propagate_sens = dict(sens)
 
         if parsed is None or use_sock is None:
             super().__init__(
@@ -3314,6 +3335,10 @@ class _ZygotePopen(_ORIG_POPEN):
                 "cov_explicit_targets_json": os.environ.get("RYJIN_COV_EXPLICIT_TARGETS_JSON", ""),
                 "active_test_file": os.environ.get("RYJIN_ACTIVE_TEST_FILE", ""),
                 "force_settrace": os.environ.get("RYJIN_FORCE_SETTRACE", "0") == "1",
+                "ctrl_sock": propagate_ctrl_sock or "",
+                "env_sensitive": propagate_sens if propagate_ctrl_sock else {},
+                "prewarm_cexts": list(cfg.get("prewarm_cexts") or ()) if propagate_ctrl_sock else [],
+                "nested_subproc_cov": bool(cfg.get("subproc_cov", False)) if propagate_ctrl_sock else False,
             }
             _send_frame_fds(sock, req, child_fds)
             for cfd in close_after:

@@ -4,7 +4,6 @@
 
 use crate::cli::RunConfig;
 use crate::pytest_config::ActivePytestSettings;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +20,7 @@ pub use fingerprint::{
 };
 
 const CACHE_FILE: &str = "replay_v1.json";
+const STORE_VERSION: u32 = 3;
 
 pub fn env_replay_enabled() -> bool {
     std::env::var("RYJIN_REPLAY_CACHE").ok().is_some_and(|v| {
@@ -105,6 +105,10 @@ struct ScopeEntry {
     config_hashes: BTreeMap<String, String>,
     conftest_hashes: BTreeMap<String, String>,
     collection_symbols: Vec<(String, String)>,
+    #[serde(default)]
+    collection_cov_lines: BTreeMap<String, Vec<u32>>,
+    #[serde(default)]
+    collection_branch_arcs: BTreeMap<String, Vec<[i64; 2]>>,
     module_fps: BTreeMap<String, ModuleFp>,
     capsules: BTreeMap<String, CapsuleRecord>,
 }
@@ -123,6 +127,8 @@ pub struct ReplayPlan {
     pub conftest_hashes: BTreeMap<String, String>,
     pub current_fps: BTreeMap<String, ModuleFp>,
     pub collection_symbols: Vec<(String, String)>,
+    pub collection_cov_lines: BTreeMap<String, Vec<u32>>,
+    pub collection_branch_arcs: BTreeMap<String, Vec<[i64; 2]>>,
     pub dirty_test_files: Vec<String>,
     pub partial_files: BTreeSet<String>,
     dirty_whole_files: Vec<String>,
@@ -141,9 +147,9 @@ fn load_store(root: &Path) -> ReplayStore {
     std::fs::read(cache_path(root))
         .ok()
         .and_then(|b| serde_json::from_slice::<ReplayStore>(&b).ok())
-        .filter(|s| s.version == 1)
+        .filter(|s| s.version == STORE_VERSION)
         .unwrap_or_else(|| ReplayStore {
-            version: 1,
+            version: STORE_VERSION,
             scopes: BTreeMap::new(),
         })
 }
@@ -173,11 +179,12 @@ pub fn compute_scope_key(
     selection_targets: Option<&[String]>,
 ) -> String {
     let mut h = blake3::Hasher::new();
+    let portable_rt = fingerprint::portable_runtime_identity(resolved_py);
     for s in [
         env!("CARGO_PKG_VERSION"),
-        &resolved_py.to_string_lossy(),
+        portable_rt.as_str(),
         dist_info_fp.unwrap_or(""),
-        &settings.scope_key,
+        &settings.portable_scope_key,
         if cfg.cov { "cov=1" } else { "cov=0" },
         if cfg.cov_branch { "br=1" } else { "br=0" },
         if cfg.no_fast_asgi { "fa=0" } else { "fa=1" },
@@ -251,6 +258,9 @@ pub fn compute_scope_key(
 }
 
 fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
+    if digest == "missing" {
+        return !p.exists();
+    }
     let Ok(meta) = std::fs::metadata(p) else {
         return false;
     };
@@ -270,54 +280,21 @@ fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
         .is_some_and(|bytes| fingerprint::verify_data_digest(&bytes, digest))
 }
 
-pub fn data_reads_fresh(root: &Path, reads: &[DataReadEntry]) -> bool {
-    reads
-        .iter()
-        .all(|e| file_entry_fresh(&root.join(&e.rel_path), e.size, e.mtime_ns, &e.blake3))
+fn data_reads_fresh_impl(root: &Path, reads: &[DataReadEntry]) -> bool {
+    if reads.len() >= 16 {
+        use rayon::prelude::*;
+        reads
+            .par_iter()
+            .all(|e| file_entry_fresh(&root.join(&e.rel_path), e.size, e.mtime_ns, &e.blake3))
+    } else {
+        reads
+            .iter()
+            .all(|e| file_entry_fresh(&root.join(&e.rel_path), e.size, e.mtime_ns, &e.blake3))
+    }
 }
 
-fn conftest_semantically_equal(
-    old_conftests: &BTreeMap<String, String>,
-    new_conftests: &BTreeMap<String, String>,
-    old_fps: &BTreeMap<String, ModuleFp>,
-    new_fps: &BTreeMap<String, ModuleFp>,
-) -> bool {
-    if old_conftests.len() != new_conftests.len() {
-        return false;
-    }
-    for (rel, new_hash) in new_conftests {
-        let Some(old_hash) = old_conftests.get(rel) else {
-            return false;
-        };
-        if old_hash == new_hash {
-            continue;
-        }
-        let (Some(old_fp), Some(new_fp)) = (old_fps.get(rel), new_fps.get(rel)) else {
-            return false;
-        };
-        if old_fp.unsafe_ast_shift
-            || new_fp.unsafe_ast_shift
-            || old_fp.module_init_fp.is_empty()
-            || new_fp.module_init_fp.is_empty()
-        {
-            return false;
-        }
-        if old_fp.module_init_fp != new_fp.module_init_fp {
-            return false;
-        }
-        if old_fp.symbols.len() != new_fp.symbols.len() {
-            return false;
-        }
-        for (qn, old_sym) in &old_fp.symbols {
-            let Some(new_sym) = new_fp.symbols.get(qn) else {
-                return false;
-            };
-            if old_sym.body_fp != new_sym.body_fp {
-                return false;
-            }
-        }
-    }
-    true
+pub fn data_reads_fresh(root: &Path, reads: &[DataReadEntry]) -> bool {
+    data_reads_fresh_impl(root, reads)
 }
 
 pub fn used_binaries_fresh(entries: &[UsedBinaryEntry], allowed_basenames: &[String]) -> bool {
@@ -334,11 +311,13 @@ pub fn used_binaries_fresh(entries: &[UsedBinaryEntry], allowed_basenames: &[Str
             && allowed_basenames
                 .iter()
                 .any(|a| a == &base || a == base_no_exe)
-            && file_entry_fresh(
-                Path::new(&entry.path),
+            && fingerprint::used_binary_fresh_portable(
+                &entry.path,
+                &base,
                 entry.size,
                 entry.mtime_ns,
                 &entry.blake3,
+                file_entry_fresh,
             )
     })
 }
@@ -362,12 +341,14 @@ fn try_remap_capsule(
     {
         return None;
     }
-    let test_new = new_fps.get(&cap.test_file)?;
-    if test_new.uses_unmocked_nondeterminism
-        || old_fps
-            .get(&cap.test_file)
-            .is_some_and(|m| m.uses_unmocked_nondeterminism)
-    {
+    if fingerprint::capsule_has_unmocked_nondeterminism(
+        &cap.test_file,
+        &cap.touched_modules,
+        &cap.touched_symbols,
+        old_fps,
+        new_fps,
+        conftest_rels,
+    ) {
         return None;
     }
     if !data_reads_fresh(root, &cap.data_reads)
@@ -377,9 +358,6 @@ fn try_remap_capsule(
     }
     for mrel in &cap.touched_modules {
         let (old_m, new_m) = (old_fps.get(mrel)?, new_fps.get(mrel)?);
-        if old_m.uses_unmocked_nondeterminism || new_m.uses_unmocked_nondeterminism {
-            return None;
-        }
         if old_m.top_level_fp != new_m.top_level_fp {
             return None;
         }
@@ -403,59 +381,16 @@ fn try_remap_capsule(
 
     let mut remapped = cap.clone();
     if run_cov {
-        let mut new_cov: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        let mut cache: FxHashMap<String, Option<ModuleLineRemap>> = FxHashMap::default();
-        for (mrel, lines) in &cap.cov_lines {
-            let (old_m, new_m) = (old_fps.get(mrel)?, new_fps.get(mrel)?);
-            if old_m.file_hash == new_m.file_hash {
-                new_cov.insert(mrel.clone(), lines.clone());
-                continue;
-            }
-            if old_m.top_level_fp != new_m.top_level_fp {
-                return None;
-            }
-            let rmap = cache
-                .entry(mrel.clone())
-                .or_insert_with(|| build_line_remap(old_m, new_m))
-                .as_ref()?;
-            let mut out = BTreeSet::new();
-            for &ol in lines {
-                out.insert(rmap.map_line(ol)?);
-            }
-            new_cov.insert(mrel.clone(), out.into_iter().collect());
-        }
+        let (new_cov, new_arcs) = fingerprint::remap_cov_maps(
+            &cap.cov_lines,
+            &cap.branch_arcs,
+            &cap.data_reads,
+            old_fps,
+            new_fps,
+            run_cov_branch,
+        )?;
         remapped.cov_lines = new_cov;
-
         if run_cov_branch {
-            let mut new_arcs: BTreeMap<String, Vec<[i64; 2]>> = BTreeMap::new();
-            for (mrel, arcs) in &cap.branch_arcs {
-                let (old_m, new_m) = (old_fps.get(mrel)?, new_fps.get(mrel)?);
-                if old_m.file_hash == new_m.file_hash {
-                    new_arcs.insert(mrel.clone(), arcs.clone());
-                    continue;
-                }
-                let rmap = cache
-                    .entry(mrel.clone())
-                    .or_insert_with(|| build_line_remap(old_m, new_m))
-                    .as_ref()?;
-                let mut out = BTreeSet::new();
-                for &[a, b] in arcs {
-                    let is_module_exit = b == -1
-                        && a > 0
-                        && old_m.top_level_lines.binary_search(&(a as u32)).is_ok()
-                        && !old_m
-                            .symbols
-                            .values()
-                            .any(|s| s.first_lineno == 1 && (a as u32) <= s.end_lineno);
-                    let nb = if is_module_exit {
-                        -1
-                    } else {
-                        rmap.map_arc_endpoint(b)?
-                    };
-                    out.insert([rmap.map_arc_endpoint(a)?, nb]);
-                }
-                new_arcs.insert(mrel.clone(), out.into_iter().collect());
-            }
             remapped.branch_arcs = new_arcs;
         }
     }
@@ -486,6 +421,8 @@ fn empty_plan(
         conftest_hashes,
         current_fps,
         collection_symbols: Vec::new(),
+        collection_cov_lines: BTreeMap::new(),
+        collection_branch_arcs: BTreeMap::new(),
         dirty_test_files,
         partial_files,
         dirty_whole_files: whole_candidates.to_vec(),
@@ -569,7 +506,7 @@ fn prepare_replay_plan_with_fps(
     }
     let scope_usable = store.scopes.get(&scope_key).is_some_and(|scope| {
         scope.config_hashes == config_hashes
-            && conftest_semantically_equal(
+            && fingerprint::conftest_semantically_equal(
                 &scope.conftest_hashes,
                 &conftest_hashes,
                 &scope.module_fps,
@@ -612,6 +549,32 @@ fn prepare_replay_plan_with_fps(
         );
     }
     let scope = &store.scopes[&scope_key];
+    let (collection_cov_lines, collection_branch_arcs) = if run_cov {
+        let Some(remapped) = fingerprint::remap_cov_maps(
+            &scope.collection_cov_lines,
+            &scope.collection_branch_arcs,
+            &[],
+            &scope.module_fps,
+            &current_fps,
+            run_cov_branch,
+        ) else {
+            return empty_plan(
+                scope_key,
+                run_cov,
+                run_cov_branch,
+                config_hashes,
+                conftest_hashes,
+                current_fps,
+                whole_candidates,
+                live_partial_targets,
+                partial_files,
+                store,
+            );
+        };
+        remapped
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
 
     let whole_set: BTreeSet<&str> = whole_candidates.iter().map(String::as_str).collect();
     let mut dirty_whole = Vec::new();
@@ -667,6 +630,8 @@ fn prepare_replay_plan_with_fps(
         conftest_hashes,
         current_fps,
         collection_symbols: scope.collection_symbols.clone(),
+        collection_cov_lines,
+        collection_branch_arcs,
         dirty_test_files,
         partial_files,
         dirty_whole_files: dirty_whole,
@@ -814,6 +779,20 @@ impl MergedSlice {
 
 pub fn synthesize_full_replay_response(plan: &ReplayPlan) -> Value {
     let mut merged = MergedSlice::default();
+    for (k, v) in &plan.collection_cov_lines {
+        merged
+            .cov
+            .entry(k.clone())
+            .or_default()
+            .extend(v.iter().copied());
+    }
+    for (k, v) in &plan.collection_branch_arcs {
+        merged
+            .branches
+            .entry(k.clone())
+            .or_default()
+            .extend(v.iter().copied());
+    }
     for cap in &plan.replayed_capsules {
         merged.absorb_capsule(cap);
     }
@@ -944,6 +923,14 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
             }
         }
     }
+    let col_cov = merge_sorted_map(
+        plan.collection_cov_lines,
+        fingerprint::parse_u32_map(resp.get("replay_import_cov")),
+    );
+    let col_branches = merge_sorted_map(
+        plan.collection_branch_arcs,
+        fingerprint::parse_arc_map(resp.get("replay_import_branches")),
+    );
     let dirty_whole_set: BTreeSet<&str> =
         plan.dirty_whole_files.iter().map(String::as_str).collect();
     let current_volatile_env = capture_volatile_replay_env();
@@ -1006,14 +993,24 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
         return;
     }
     let mut store = plan.store;
-    store.version = 1;
+    store.version = STORE_VERSION;
+    let pruned_fps = fingerprint::prune_unused_module_fps(
+        &plan.current_fps,
+        &plan.conftest_hashes,
+        &col_syms,
+        &col_cov,
+        &col_branches,
+        &new_capsules,
+    );
     store.scopes.insert(
         plan.scope_key,
         ScopeEntry {
             config_hashes: plan.config_hashes,
             conftest_hashes: plan.conftest_hashes,
             collection_symbols: col_syms.into_iter().collect(),
-            module_fps: plan.current_fps,
+            collection_cov_lines: col_cov,
+            collection_branch_arcs: col_branches,
+            module_fps: pruned_fps,
             capsules: new_capsules,
         },
     );

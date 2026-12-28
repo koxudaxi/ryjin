@@ -26,6 +26,7 @@ pub struct ActivePytestSettings {
     pub report_options: ConfiguredReportOptions,
     pub lastfailed_cfg: LastFailedConfig,
     pub scope_key: String,
+    pub portable_scope_key: String,
     pub allow_pytest9: bool,
 }
 
@@ -896,54 +897,70 @@ fn resolve_active_settings_inner(
     };
 
     let mut hasher = blake3::Hasher::new();
+    let mut portable_hasher = blake3::Hasher::new();
     if let Some(ref p) = active_config_path {
         hasher.update(p.to_string_lossy().as_bytes());
         hasher.update(b"\x1e");
+        let p_rel = p
+            .strip_prefix(root)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/"));
+        portable_hasher.update(p_rel.as_bytes());
+        portable_hasher.update(b"\x1e");
         if let Ok(bytes) = std::fs::read(p) {
             hasher.update(&bytes);
+            portable_hasher.update(&bytes);
         }
     }
     hasher.update(b"\0");
+    portable_hasher.update(b"\0");
     hasher.update(effective_rootdir.to_string_lossy().as_bytes());
+    let rd_rel = effective_rootdir
+        .strip_prefix(root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| effective_rootdir.to_string_lossy().replace('\\', "/"));
+    portable_hasher.update(rd_rel.as_bytes());
     hasher.update(b"\0");
+    portable_hasher.update(b"\0");
+    let mut tail_hasher = blake3::Hasher::new();
     for pf in &python_files {
-        hasher.update(pf.as_bytes());
-        hasher.update(b"\n");
+        tail_hasher.update(pf.as_bytes());
+        tail_hasher.update(b"\n");
     }
-    hasher.update(b"\0");
+    tail_hasher.update(b"\0");
     for nr in &norecursedirs_patterns {
-        hasher.update(nr.as_bytes());
-        hasher.update(b"\n");
+        tail_hasher.update(nr.as_bytes());
+        tail_hasher.update(b"\n");
     }
-    hasher.update(b"\0");
+    tail_hasher.update(b"\0");
     if let Some(ref tps) = testpaths {
         for tp in tps {
-            hasher.update(tp.as_bytes());
-            hasher.update(b"\n");
+            tail_hasher.update(tp.as_bytes());
+            tail_hasher.update(b"\n");
         }
     }
-    hasher.update(b"\0");
-    hasher.update(&[u8::from(doctest_active), u8::from(doctest_modules)]);
-    hasher.update(b"\0");
+    tail_hasher.update(b"\0");
+    tail_hasher.update(&[u8::from(doctest_active), u8::from(doctest_modules)]);
+    tail_hasher.update(b"\0");
     for tok in &addopts_tokens {
-        hasher.update(tok.as_bytes());
-        hasher.update(b"\x1f");
+        tail_hasher.update(tok.as_bytes());
+        tail_hasher.update(b"\x1f");
     }
-    hasher.update(b"\0");
+    tail_hasher.update(b"\0");
     for ov in cli_override_ini {
-        hasher.update(ov.as_bytes());
-        hasher.update(b"\x1f");
+        tail_hasher.update(ov.as_bytes());
+        tail_hasher.update(b"\x1f");
     }
-    hasher.update(b"\0");
+    tail_hasher.update(b"\0");
     let mut ri = 0usize;
     while ri < raw_cli_args.len() {
         let a = raw_cli_args[ri].as_str();
         if matches!(a, "-p" | "--rootdir" | "--import-mode" | "--doctest-glob") {
-            hasher.update(a.as_bytes());
-            hasher.update(b"\x1f");
+            tail_hasher.update(a.as_bytes());
+            tail_hasher.update(b"\x1f");
             if let Some(v) = raw_cli_args.get(ri + 1) {
-                hasher.update(v.as_bytes());
-                hasher.update(b"\x1f");
+                tail_hasher.update(v.as_bytes());
+                tail_hasher.update(b"\x1f");
             }
             ri += 2;
             continue;
@@ -953,21 +970,25 @@ fn resolve_active_settings_inner(
             || a.starts_with("--import-mode=")
             || a.starts_with("--doctest-")
         {
-            hasher.update(a.as_bytes());
-            hasher.update(b"\x1f");
+            tail_hasher.update(a.as_bytes());
+            tail_hasher.update(b"\x1f");
         }
         ri += 1;
     }
-    hasher.update(b"\0");
-    hasher.update(
+    tail_hasher.update(b"\0");
+    tail_hasher.update(
         std::env::var("PYTEST_PLUGINS")
             .unwrap_or_default()
             .as_bytes(),
     );
-    hasher.update(&[u8::from(
+    tail_hasher.update(&[u8::from(
         std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty()),
     )]);
+    let tail_digest = tail_hasher.finalize();
+    hasher.update(tail_digest.as_bytes());
+    portable_hasher.update(tail_digest.as_bytes());
     let scope_key = hasher.finalize().to_hex()[..16].to_string();
+    let portable_scope_key = portable_hasher.finalize().to_hex()[..16].to_string();
 
     ActivePytestSettings {
         active_config_path,
@@ -988,6 +1009,7 @@ fn resolve_active_settings_inner(
         report_options,
         lastfailed_cfg,
         scope_key,
+        portable_scope_key,
         allow_pytest9,
     }
 }
