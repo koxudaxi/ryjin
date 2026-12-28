@@ -601,6 +601,8 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     };
     req_payload["async_io_concurrency"] = json!(async_io_concurrency);
     req_payload["hermetic_async_files"] = json!(audit.hermetic_async_files);
+    req_payload["blocking_io_files"] = json!(audit.blocking_io_files);
+    req_payload["blocking_io_nodes"] = json!(audit.blocking_io_nodes);
     req_payload["subproc_files"] = json!(audit.subproc_files);
     req_payload["prewarm_cexts"] = json!(prewarm_cexts);
     req_payload["cov_context"] = json!(cfg.cov_context);

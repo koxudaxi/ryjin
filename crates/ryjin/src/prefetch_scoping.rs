@@ -14,7 +14,7 @@ use heki_semantic::{ModuleIdentity, analyze_module_as, resolve_relative_module};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -639,33 +639,37 @@ pub(crate) fn collect_target_scoped_external_imports_with_files(
         return fan_in;
     }
 
-    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut frontier: Vec<String> = Vec::new();
     let mut visited: FxHashSet<String> = FxHashSet::default();
     for s in seeds {
         if visited.insert(s.clone()) {
-            queue.push_back(s);
+            frontier.push(s);
         }
     }
-    while let Some(rel) = queue.pop_front() {
-        let node = match cached_nodes.get(&rel) {
-            Some(cached) => cached.clone(),
-            None => match parse_dep_node(root, &rel, &source_roots, profile) {
-                Some(parsed) => parsed,
-                None => continue,
-            },
-        };
-        let next_rels = record_node_external_imports(
-            &node,
-            &mod_to_rels,
-            &known_rels,
-            &first_party_tops,
-            &mut fan_in,
-        );
-        for next in next_rels {
-            if visited.insert(next.clone()) {
-                queue.push_back(next);
+    while !frontier.is_empty() {
+        let parsed_nodes: Vec<DepGraphNode> = frontier
+            .par_iter()
+            .filter_map(|rel| match cached_nodes.get(rel) {
+                Some(cached) => Some(cached.clone()),
+                None => parse_dep_node(root, rel, &source_roots, profile),
+            })
+            .collect();
+        let mut next_frontier = Vec::new();
+        for node in &parsed_nodes {
+            let next_rels = record_node_external_imports(
+                node,
+                &mod_to_rels,
+                &known_rels,
+                &first_party_tops,
+                &mut fan_in,
+            );
+            for next in next_rels {
+                if visited.insert(next.clone()) {
+                    next_frontier.push(next);
+                }
             }
         }
+        frontier = next_frontier;
     }
 
     fan_in
