@@ -78,9 +78,12 @@ _ENV_INTERPRETER_SENSITIVE = (
     "PYTHONDEVMODE",
     "PYTHONWARNDEFAULTENCODING",
     "PYTHONINTMAXSTRDIGITS",
+)
+_LOCALE_ENV_KEYS = (
     "LC_ALL",
     "LC_CTYPE",
     "LANG",
+    "PYTHONCOERCECLOCALE",
 )
 _SERVER_BOOT_STRIP_ENV = frozenset({
     "PYTHONPATH",
@@ -225,6 +228,25 @@ def _read_current_umask() -> int | None:
         return cur
 
 
+def _locale_env_compatible(eff_env: dict[str, str], sens: dict[str, Any]) -> bool:
+    if all(eff_env.get(k) == sens.get(k) for k in _LOCALE_ENV_KEYS):
+        return True
+    if eff_env.get("PYTHONCOERCECLOCALE") == "0" or sens.get("PYTHONCOERCECLOCALE") == "0":
+        return False
+    if (
+        sys.getfilesystemencoding().lower() in ("utf-8", "utf8")
+        and _DEFAULT_STDOUT_ENC.lower() in ("utf-8", "utf8")
+    ):
+        eff_loc = (
+            eff_env.get("LC_ALL")
+            or eff_env.get("LC_CTYPE")
+            or eff_env.get("LANG")
+            or ""
+        ).strip()
+        return eff_loc == "" or eff_loc.lower().endswith((".utf-8", ".utf8"))
+    return False
+
+
 def _code_needs_direct_spawn(code_str: str, *, need_fresh_hash_seed: bool) -> bool:
     check_ppid = "getppid" in code_str
     check_hash = need_fresh_hash_seed and ("hash" in code_str)
@@ -256,7 +278,11 @@ def _code_needs_direct_spawn(code_str: str, *, need_fresh_hash_seed: bool) -> bo
             ):
                 return True
         if check_hash:
-            if isinstance(node, _ast.Name) and node.id == "hash":
+            if (
+                isinstance(node, _ast.Name)
+                and node.id == "hash"
+                and isinstance(node.ctx, _ast.Load)
+            ):
                 return True
             if (
                 isinstance(node, _ast.Attribute)
@@ -284,8 +310,6 @@ def _code_needs_direct_spawn(code_str: str, *, need_fresh_hash_seed: bool) -> bo
 def _code_inspects_sys_modules(code_str: str) -> bool:
     if "modules" not in code_str:
         return False
-    if "sys.modules" in code_str:
-        return True
     import ast as _ast
 
     try:
@@ -820,6 +844,67 @@ def _discover_project_preimports(
     return out[:24]
 
 
+_COV_OPCODE_TABLES: tuple[
+    frozenset[int], frozenset[int], frozenset[int], frozenset[int], tuple[int, ...]
+] | None = None
+
+
+def _get_cov_opcode_tables() -> tuple[
+    frozenset[int], frozenset[int], frozenset[int], frozenset[int], tuple[int, ...]
+]:
+    global _COV_OPCODE_TABLES
+    if _COV_OPCODE_TABLES is not None:
+        return _COV_OPCODE_TABLES
+    import dis as _dis
+    import opcode as _opcode
+    from collections.abc import Mapping as _Mapping
+
+    jmp_ops = frozenset(
+        _dis.opmap[n]
+        for n in ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+        if n in _dis.opmap
+    )
+    ret_ops = frozenset(
+        _dis.opmap[n]
+        for n in ("RETURN_VALUE", "RETURN_CONST", "RETURN_GENERATOR")
+        if n in _dis.opmap
+    )
+    raise_ops = frozenset(
+        _dis.opmap[n]
+        for n in ("RAISE_VARARGS", "RERAISE")
+        if n in _dis.opmap
+    )
+    j_ops = frozenset(_dis.hasjrel) | frozenset(_dis.hasjabs)
+    ext_arg_op = _dis.opmap.get("EXTENDED_ARG", -1)
+    cache_op = _dis.opmap.get("CACHE", -1)
+    inline_caches = getattr(_opcode, "_inline_cache_entries", None)
+    opname = _dis.opname
+    step_list = [0] * 256
+    for op in range(256):
+        if op in ret_ops:
+            step_list[op] = -1
+        elif (
+            op in jmp_ops
+            or op in j_ops
+            or op in raise_ops
+            or op == ext_arg_op
+            or op == cache_op
+            or op >= len(opname)
+            or opname[op].startswith("<")
+        ):
+            step_list[op] = 0
+        else:
+            if isinstance(inline_caches, _Mapping):
+                ce = int(inline_caches.get(opname[op], inline_caches.get(op, 0)))
+            elif inline_caches is not None and op < len(inline_caches):
+                ce = int(inline_caches[op])
+            else:
+                ce = 0
+            step_list[op] = 2 + 2 * ce
+    _COV_OPCODE_TABLES = (jmp_ops, ret_ops, raise_ops, j_ops, tuple(step_list))
+    return _COV_OPCODE_TABLES
+
+
 def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     spool_dir = str(req.get("cov_spool_dir") or "")
     src_root = str(req.get("cov_src_root") or "")
@@ -832,9 +917,9 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     force_settrace = bool(req.get("force_settrace", False))
     active_test = str(req.get("active_test_file") or "")
     if not spool_dir or not src_root:
-        return lambda: None
+        return lambda exiting=False: None
     if getattr(sys, "_ryjin_subproc_cov_pid", None) == os.getpid():
-        return lambda: None
+        return lambda exiting=False: None
     sys._ryjin_subproc_cov_pid = os.getpid()
 
     import marshal
@@ -932,6 +1017,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     reached: set[str] = set()
     rel_cache: dict[str, str] = {}
     off_cache: dict[int, dict[int, int]] = {}
+    code_bytes_cache: dict[int, bytes] = {}
     trail_cache: dict[int, dict[int, tuple[int, int | None, int | None]]] = {}
     ml_cache: dict[str, dict[int, int]] = {}
     bound_ids: set[int] = set()
@@ -942,22 +1028,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
 
     import dis as _dis
 
-    _jmp_ops = frozenset(
-        _dis.opmap[n]
-        for n in ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
-        if n in _dis.opmap
-    )
-    _ret_ops = frozenset(
-        _dis.opmap[n]
-        for n in ("RETURN_VALUE", "RETURN_CONST", "RETURN_GENERATOR")
-        if n in _dis.opmap
-    )
-    _raise_ops = frozenset(
-        _dis.opmap[n]
-        for n in ("RAISE_VARARGS", "RERAISE")
-        if n in _dis.opmap
-    )
-    _j_ops = frozenset(_dis.hasjrel) | frozenset(_dis.hasjabs)
+    _jmp_ops, _ret_ops, _raise_ops, _j_ops, _step_size = _get_cov_opcode_tables()
 
     def _inst_map(co: Any) -> dict[int, tuple[int, int | None, int | None]]:
         cid = id(co)
@@ -977,7 +1048,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 jt = None
             im[inst.offset] = (inst.opcode, jt, nxt)
         trail_cache[cid] = im
-        code_refs.append(co)
+        if cid not in bound_ids:
+            code_refs.append(co)
         return im
 
     def _get_ml(fn: str) -> dict[int, int]:
@@ -1112,43 +1184,73 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         return ml
 
     def _resolve_arc(co: Any, src_off: int, dst_off: int) -> tuple[int, int] | None:
-        omap = _o2l(co)
+        cid = id(co)
+        omap = off_cache.get(cid)
+        if omap is None:
+            omap = _o2l(co)
         raw_fl = _lookup_line(omap, src_off)
         if raw_fl is None:
             return None
-        ml = _get_ml(co.co_filename)
-        fl = ml.get(raw_fl, raw_fl)
+        fn = co.co_filename
+        ml = ml_cache.get(fn)
+        if ml is None:
+            ml = _get_ml(fn)
+        fl = ml.get(raw_fl, raw_fl) if ml else raw_fl
         raw_tl = _lookup_line(omap, dst_off)
-        tl = ml.get(raw_tl, raw_tl) if raw_tl is not None else None
+        tl = (ml.get(raw_tl, raw_tl) if ml else raw_tl) if raw_tl is not None else None
         if tl is not None and tl != fl:
             return (fl, tl)
-        im = _inst_map(co)
-        if dst_off not in im:
-            return None
+        code_bytes = code_bytes_cache.get(cid)
+        if code_bytes is None:
+            code_bytes = co.co_code
+            code_bytes_cache[cid] = code_bytes
+        n_bytes = len(code_bytes)
+        cur_off = dst_off
         tl = None
-        cur: int | None = dst_off
-        seen: set[int] = set()
-        while cur is not None and cur not in seen:
-            seen.add(cur)
-            info = im.get(cur)
-            if info is None:
-                break
-            raw_l2 = _lookup_line(omap, cur)
+        need_inst_map = False
+        while 0 <= cur_off < n_bytes:
+            raw_l2 = _lookup_line(omap, cur_off)
             if raw_l2 is not None:
-                l2 = ml.get(raw_l2, raw_l2)
+                l2 = ml.get(raw_l2, raw_l2) if ml else raw_l2
                 if l2 != fl:
                     tl = l2
                     break
-            op, jt, nxt = info
-            if op in _jmp_ops and jt is not None:
-                cur = jt
+            step = _step_size[code_bytes[cur_off]]
+            if step > 0:
+                cur_off += step
                 continue
-            if op in _ret_ops:
+            if step == -1:
                 tl = -(co.co_firstlineno or 1)
                 break
-            if op in _raise_ops or jt is not None:
-                break
-            cur = nxt
+            need_inst_map = True
+            break
+        if need_inst_map:
+            im = _inst_map(co)
+            if cur_off not in im:
+                return None
+            cur: int | None = cur_off
+            seen: set[int] = set()
+            while cur is not None and cur not in seen:
+                seen.add(cur)
+                info = im.get(cur)
+                if info is None:
+                    break
+                raw_l2 = _lookup_line(omap, cur)
+                if raw_l2 is not None:
+                    l2 = ml.get(raw_l2, raw_l2) if ml else raw_l2
+                    if l2 != fl:
+                        tl = l2
+                        break
+                op, jt, nxt = info
+                if op in _jmp_ops and jt is not None:
+                    cur = jt
+                    continue
+                if op in _ret_ops:
+                    tl = -(co.co_firstlineno or 1)
+                    break
+                if op in _raise_ops or jt is not None:
+                    break
+                cur = nxt
         if tl is None or tl == fl:
             return None
         return (fl, tl)
@@ -1245,7 +1347,8 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 lns.append(ln)
         tbl = (tuple(starts), tuple(ends), tuple(lns))
         off_cache[cid] = tbl
-        code_refs.append(co)
+        if cid not in bound_ids:
+            code_refs.append(co)
         return tbl
 
     mon = None if force_settrace else getattr(sys, "monitoring", None)
@@ -1325,7 +1428,11 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                                     fl = ln
                                     break
                         if fl is not None:
-                            branches.setdefault(rel, set()).add((fl, -(code.co_firstlineno or 1)))
+                            bs = branches.get(rel)
+                            if bs is None:
+                                bs = set()
+                                branches[rel] = bs
+                            bs.add((fl, -(code.co_firstlineno or 1)))
                         return disable
 
                     def _on_br(code: Any, src_off: int, dst_off: int) -> Any:
@@ -1340,7 +1447,11 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                                 return None
                         arc = _resolve_arc(code, src_off, dst_off)
                         if arc is not None:
-                            branches.setdefault(rel, set()).add(arc)
+                            bs = branches.get(rel)
+                            if bs is None:
+                                bs = set()
+                                branches[rel] = bs
+                            bs.add(arc)
                         if has_split:
                             return disable
                         if first is None:
@@ -1519,7 +1630,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         except Exception:
             pass
 
-    def _flush() -> None:
+    def _flush(exiting: bool = False) -> None:
         cur_pid = os.getpid()
         if flushed_pid[0] == cur_pid:
             return
@@ -1554,11 +1665,12 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 except Exception:
                     pass
             if mon_ok and mon is not None:
-                for co in code_refs:
-                    try:
-                        mon.set_local_events(tool_id, co, 0)
-                    except Exception:
-                        pass
+                if not exiting:
+                    for co in code_refs:
+                        try:
+                            mon.set_local_events(tool_id, co, 0)
+                        except Exception:
+                            pass
                 try:
                     mon.set_events(tool_id, 0)
                     mon.free_tool_id(tool_id)
@@ -1594,7 +1706,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
     if not getattr(_orig_exit, "_ryjin_cov_wrapped", False):
         def _wrapped_os_exit(code: int) -> Any:
             try:
-                _flush()
+                _flush(True)
             except Exception:
                 pass
             _orig_exit(code)
@@ -1625,7 +1737,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
 def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int], isolated: bool) -> None:
     exit_code = 0
     unhandled_sigint = False
-    flush_cov = lambda: None
+    flush_cov: Any = lambda exiting=False: None
     try:
         in_fd, out_fd, err_fd = fds[0], fds[1], fds[2]
         os.dup2(in_fd, 0)
@@ -1933,7 +2045,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
         except Exception:
             pass
         try:
-            flush_cov()
+            flush_cov(True)
         except Exception:
             pass
         try:
@@ -2343,7 +2455,8 @@ class SubprocZygoteManager:
         self._ctrl_thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._base_env_sensitive = {
-            k: os.environ.get(k) for k in (*_ENV_INTERPRETER_SENSITIVE, "PYTHONHASHSEED")
+            k: os.environ.get(k)
+            for k in (*_ENV_INTERPRETER_SENSITIVE, *_LOCALE_ENV_KEYS, "PYTHONHASHSEED")
         }
 
     def _ensure_dir(self) -> str:
@@ -2913,7 +3026,10 @@ class _ZygotePopen(_ORIG_POPEN):
             else:
                 sens = cfg.get("env_sensitive") or {}
                 if not ignore_env:
-                    if any(eff_env.get(k) != sens.get(k) for k in _ENV_INTERPRETER_SENSITIVE):
+                    if (
+                        any(eff_env.get(k) != sens.get(k) for k in _ENV_INTERPRETER_SENSITIVE)
+                        or not _locale_env_compatible(eff_env, sens)
+                    ):
                         parsed = None
                     else:
                         child_hs = eff_env.get("PYTHONHASHSEED")
