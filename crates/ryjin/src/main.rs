@@ -782,7 +782,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         || session_exit_code.is_some_and(|c| c != 0)
     {
         "failed"
-    } else if no_tests_executed && (!runtestloop_handled || cfg.require_tests) {
+    } else if no_tests_executed && !runtestloop_handled {
         if affected_active {
             "no_affected_tests"
         } else {
@@ -855,7 +855,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
     if cov_fail_under_failed || diff_cov_fail_under_failed {
         std::process::exit(1);
     }
-    if no_tests_executed && ((!affected_active && !runtestloop_handled) || cfg.require_tests) {
+    if no_tests_executed && !runtestloop_handled && (!affected_active || cfg.require_tests) {
         std::process::exit(5);
     }
     Ok(())

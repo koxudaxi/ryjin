@@ -320,10 +320,53 @@ fn read_toml_subtract_omit(val: &toml::Value) -> Vec<String> {
     }
 }
 
+fn toml_paths_key_order(raw_text: &str, keys: &[&str]) -> Vec<String> {
+    let mut positions: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut section = String::new();
+    for (line_idx, raw_line) in raw_text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && !rest.starts_with('[')
+            && let Some(end) = rest.find(']')
+        {
+            section = rest[..end].trim().to_string();
+            continue;
+        }
+        let Some((lhs, _)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let lhs = lhs.trim();
+        let key = if section == "tool.coverage.paths" {
+            Some(lhs.trim_matches('"').trim_matches('\''))
+        } else if section == "tool.coverage" {
+            lhs.strip_prefix("paths.")
+                .map(|k| k.trim().trim_matches('"').trim_matches('\''))
+        } else {
+            None
+        };
+        if let Some(k) = key
+            && keys.contains(&k)
+        {
+            positions.entry(k).or_insert(line_idx);
+        }
+    }
+    let mut ordered: Vec<(usize, usize, &str)> = keys
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, &k)| (positions.get(k).copied().unwrap_or(usize::MAX), orig_idx, k))
+        .collect();
+    ordered.sort_by_key(|&(pos, orig_idx, _)| (pos, orig_idx));
+    ordered.into_iter().map(|(_, _, k)| k.to_string()).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_toml_cov_doc(
     root: &Path,
     full: &Path,
+    raw_text: &str,
     doc: &toml::Value,
     resolved: &mut ResolvedCovConfig,
     fill_sources: bool,
@@ -380,10 +423,14 @@ fn parse_toml_cov_doc(
         subtract_omit.extend(read_toml_subtract_omit(sub));
     }
     if let Some(paths_tbl) = cov_tbl.get("paths").and_then(toml::Value::as_table) {
-        for val in paths_tbl.values() {
-            let group = read_toml_string_list(val);
-            if group.len() >= 2 {
-                resolved.paths.push(group);
+        // Preserve declaration order from the TOML source because `toml::Table` iterates alphabetically.
+        let keys: Vec<&str> = paths_tbl.keys().map(String::as_str).collect();
+        for key in toml_paths_key_order(raw_text, &keys) {
+            if let Some(val) = paths_tbl.get(&key) {
+                let group = read_toml_string_list(val);
+                if group.len() >= 2 {
+                    resolved.paths.push(group);
+                }
             }
         }
     }
@@ -689,6 +736,7 @@ pub fn resolve_cov_config_with_python(
             parse_toml_cov_doc(
                 root,
                 &full,
+                &txt,
                 &doc,
                 &mut resolved,
                 fill_sources,
@@ -767,6 +815,7 @@ pub fn resolve_cov_config_with_python(
         parse_toml_cov_doc(
             root,
             &pp,
+            &txt,
             &doc,
             &mut resolved,
             fill_sources,
@@ -936,4 +985,23 @@ pub fn matches_cov_file_filters(
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_paths_key_order_preserves_declaration_order() {
+        let tbl = "[tool.coverage.paths]\nsource = [\"src\", \".tox/*/lib/python*/site-packages\"]\nother = [\".\", \"*/repo\"]\n";
+        assert_eq!(
+            toml_paths_key_order(tbl, &["other", "source"]),
+            vec!["source".to_string(), "other".to_string()]
+        );
+        let dotted = "[tool.coverage]\npaths.source = [\"src\", \".tox/*/lib/python*/site-packages\"]\npaths.other = [\".\", \"*/repo\"]\n";
+        assert_eq!(
+            toml_paths_key_order(dotted, &["other", "source"]),
+            vec!["source".to_string(), "other".to_string()]
+        );
+    }
 }

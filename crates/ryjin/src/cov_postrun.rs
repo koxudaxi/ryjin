@@ -87,6 +87,34 @@ pub fn run_post_test_coverage(
             }
         }
     }
+    if executed > 0 && total_raw_hits > 0 && eff_cov_cfg.sources.len() > 1 {
+        let source_roots = heki_env::project_layout::detect_project_source_roots(root);
+        for src in &eff_cov_cfg.sources {
+            let mut single_sources = vec![src.clone()];
+            if let Some(ovs) = eff_cov_cfg.resolved_source_overrides.get(src) {
+                for ov in ovs {
+                    if !single_sources.contains(ov) {
+                        single_sources.push(ov.clone());
+                    }
+                }
+            }
+            let any_hit = raw_cov.iter().any(|(k, lines)| {
+                !lines.is_empty()
+                    && coverage::is_source_file_in_scope_for_root(
+                        Some(root),
+                        k,
+                        &single_sources,
+                        &source_roots,
+                        &collected_tests,
+                    )
+            });
+            if !any_hit {
+                eprintln!(
+                    "CoverageWarning: No data was collected for source `{src}`. (no-data-collected)"
+                );
+            }
+        }
+    }
 
     if should_bypass_rust_cov_ast_report(
         &cfg.cov_reports,

@@ -190,6 +190,15 @@ fn has_uv_workspace_table(pyproject_toml: &str) -> bool {
 }
 
 pub fn resolve_python_with_source(root: &Path, explicit: Option<&Path>) -> (PathBuf, &'static str) {
+    resolve_python_with_source_inner(root, explicit, std::env::var_os("VIRTUAL_ENV"), None)
+}
+
+pub(crate) fn resolve_python_with_source_inner(
+    root: &Path,
+    explicit: Option<&Path>,
+    virtual_env: Option<std::ffi::OsString>,
+    exe_override: Option<&Path>,
+) -> (PathBuf, &'static str) {
     // CRITICAL: Never `canonicalize()` a `.venv/bin/python` symlink! CPython locates `../pyvenv.cfg`
     // relative to the un-dereferenced symlink path in `argv[0]`. Use `std::path::absolute` instead,
     // leaving bare executable names untouched for PATH lookup (checked before child env scrubbing
@@ -202,28 +211,33 @@ pub fn resolve_python_with_source(root: &Path, explicit: Option<&Path>) -> (Path
         };
         return (resolved, "--python");
     }
-    let venv_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    let venv_env = virtual_env.map(PathBuf::from);
     let venv_is_pre_commit = venv_env.as_deref().is_some_and(is_pre_commit_env_path);
     let venv_py_cand = venv_env
         .as_deref()
         .filter(|_| !venv_is_pre_commit)
         .map(|venv| {
-            #[cfg(windows)]
-            {
+            if cfg!(windows) {
                 venv.join("Scripts").join("python.exe")
-            }
-            #[cfg(not(windows))]
-            {
+            } else {
                 venv.join("bin").join("python")
             }
         })
         .filter(|cand| is_executable_file(cand));
-    // Honor an actively activated `VIRTUAL_ENV` (e.g. tox/nox/virtualenv) ahead of `<root>/.venv`
-    // when it lives under `root` or matches the first Python binary directory on `PATH`.
+    let exe_venv_py = daemon_mgmt::exe_colocated_venv_python(exe_override);
+    let exe_venv_dir = exe_venv_py
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent);
     if let (Some(venv), Some(cand)) = (venv_env.as_deref(), venv_py_cand.as_deref()) {
         let abs_venv = std::path::absolute(venv).unwrap_or_else(|_| venv.to_path_buf());
         let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-        let inside_root = abs_venv.starts_with(&abs_root);
+        // Canonicalize only for containment/equality checks; never dereference the returned symlink.
+        let inside_root = abs_venv.starts_with(&abs_root)
+            || std::fs::canonicalize(venv)
+                .ok()
+                .zip(std::fs::canonicalize(root).ok())
+                .is_some_and(|(cv, cr)| cv.starts_with(&cr));
         let venv_bin_abs = cand.parent().and_then(|p| std::path::absolute(p).ok());
         let path_first_matches = std::env::var_os("PATH").is_some_and(|raw| {
             let py_names: &[&str] = if cfg!(windows) {
@@ -234,14 +248,20 @@ pub fn resolve_python_with_source(root: &Path, explicit: Option<&Path>) -> (Path
             std::env::split_paths(&raw)
                 .find(|dir| py_names.iter().any(|n| is_executable_file(&dir.join(n))))
                 .and_then(|dir| std::path::absolute(&dir).ok())
-                .is_some_and(|first_dir| venv_bin_abs.as_deref() == Some(first_dir.as_path()))
+                .zip(venv_bin_abs.as_deref())
+                .is_some_and(|(first_dir, vb)| daemon_mgmt::dirs_match_canonical(&first_dir, vb))
         });
-        if inside_root || path_first_matches {
+        let matches_exe_venv =
+            exe_venv_dir.is_some_and(|ed| daemon_mgmt::dirs_match_canonical(&abs_venv, ed));
+        if inside_root || path_first_matches || matches_exe_venv {
             return (
                 std::path::absolute(cand).unwrap_or_else(|_| cand.to_path_buf()),
                 "VIRTUAL_ENV",
             );
         }
+    }
+    if let Some(co_py) = exe_venv_py {
+        return (co_py, "exe-venv");
     }
     for cand in venv_candidates(root) {
         if is_executable_file(&cand) {
