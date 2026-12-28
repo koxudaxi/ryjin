@@ -4,6 +4,46 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - Unreleased
+
+### Added
+
+- Detected external non-Python CLI subprocesses (`git`, `uv`, `tar`, `shell=True`,
+  `create_subprocess_*`) for `-n auto` I/O-lane worker scaling and exported `subproc_files`
+  from `pure_opt.rs` to `runner.rs`.
+
+### Changed
+
+- Expanded the direct-call fast path to support `wrapper=True` hooks,
+  `pytest_runtest_logreport` parity (preserving captured `stdout`/`stderr` sections and
+  `user_properties`), built-in `tmp_path_factory` / `pytestconfig`, AST-verified read-only
+  `request` usage, and Hypothesis coexistence.
+- Optimized post-collection planning (`path_rel_cache`, single-pass `xdist_group` grouping,
+  Rust-supplied `subproc_files`, coalesced small fast buckets) and branch coverage tracing
+  with a compact `co.co_code` non-jump fallthrough step table.
+- Accelerated child subprocess branch coverage with a `co.co_code` step table (avoiding
+  per-function `dis.get_instructions`) and skipped redundant pre-`os._exit`
+  `set_local_events(..., 0)` teardown loops in `flush_cov(True)`.
+- Accelerated the `ryjin.snapshot` hot path.
+
+### Fixed
+
+- Fixed the `0.5.2+` Python 3.11 CTracer regression where `[tool.coverage.paths]` entries
+  referencing `site-packages`/`dist-packages` enumerated thousands of unrelated files inside
+  every forked child via `Coverage._post_save_work()`, by narrowing aliases to active
+  `sys.path` package directories present in the canonical source tree, scoping subprocess
+  `source=` to `cov_rel_prefixes`, and flushing `collector.flush_data()` directly.
+- Fixed `# pragma: no branch` summary/JSON counting to match `coverage.py` (without letting a
+  `match`-header pragma excuse uncovered `case` decisions).
+- Fixed fork-server filtering in `_subproc_zygote.py` by replacing the raw docstring-matching
+  `sys.modules` substring check with AST inspection (including constant `exec`/`eval`
+  strings), restricting `hash` checks to `Load`-only references, and supporting UTF-8 /
+  PEP 538 compatible locale environments.
+- Fixed direct-call class tests to invoke `it.obj` directly so `request.function.__self__`
+  and `self` share the same instance (refreshed on reruns), synchronized `item.funcargs`
+  before wrapper access, and rejected mutating calls through `request`-rooted attributes
+  (such as `request.node.addfinalizer`).
+
 ## [0.5.3] - 2026-12-28
 
 ### Fixed
