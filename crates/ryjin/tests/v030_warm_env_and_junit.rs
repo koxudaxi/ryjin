@@ -221,10 +221,22 @@ def test_no_autoload_or_token_leak():
     assert "RYJIN_RPC_TOKEN" not in os.environ
 
 def test_child_pytest_sees_clean_autoload_env(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
     inner = tmp_path / "test_inner.py"
     inner.write_text("import os\ndef test_ok():\n    assert 'PYTEST_DISABLE_PLUGIN_AUTOLOAD' not in os.environ\n")
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--basetemp", str(tmp_path / "bt"), str(inner)],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--rootdir",
+            str(tmp_path),
+            "--basetemp",
+            str(tmp_path / "bt"),
+            str(inner),
+        ],
+        cwd=str(tmp_path),
         capture_output=True,
         text=True,
     )
