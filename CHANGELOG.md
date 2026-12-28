@@ -4,6 +4,22 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - Unreleased
+
+### Fixed
+
+- Preserved dot-prefixed `.tox/...` paths in `_normalize_rel_posix` instead of stripping the
+  leading dot with `.lstrip("./")`, fixing missing wheel coverage when `[tool.coverage.paths]`
+  is absent.
+- Returned root-relative paths from `_cov_target_rel_key` for in-root files when no
+  `[tool.coverage.paths]` remap group matches.
+- Resolved existing and absolute filesystem `--cov` targets (such as
+  `--cov <root>/.tox/.../site-packages/<pkg>`) in `_collect_cov_resolved_sources` so
+  `resolved_source_overrides` remaps them to canonical source paths.
+- Guarded `coverage.Coverage(...)`, `start()`, `stop()`, and `get_data()` with
+  `warnings.catch_warnings()` across all three Python 3.11 CTracer sites so
+  `filterwarnings = ["error"]` never lets `CoverageWarning` abort coverage collection.
+
 ## [0.5.2] - 2026-12-28
 
 ### Added
