@@ -4,6 +4,33 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] - Unreleased
+
+### Added
+
+- Added static AST blocking-I/O detection (`io_lanes_blocking.rs`) and an auxiliary
+  two-queue work-stealing lane in forked multi-worker runs so blocking network, local HTTP
+  server, database, and subprocess tests overlap with CPU-bound tests while preserving
+  `PYTEST_XDIST_WORKER_COUNT`.
+
+### Changed
+
+- Isolated per-worker `_tmp_path_factory._exit_stack` on fork and moved deferred
+  `basetemp` cleanup and builtin `pytest_unconfigure` execution outside `finish_lock` so
+  multi-worker teardown runs in parallel.
+- Precomputed `JUMP_FORWARD` / `JUMP_BACKWARD` bytecode strides in `_resolve_branch_arc`,
+  cached AST multiline maps across items (`_GLOBAL_ML_CACHE`), and batched SQLite `file`
+  and `arc` inserts in `cov_datafile.rs`.
+- Bypassed collection file-open wrapping in cold CLI runs, froze pre-fork GC generations
+  when Hypothesis is absent, and parallelized target-scoped import-closure BFS with Rayon.
+
+### Fixed
+
+- Drained `_pytest.unraisableexception` and `_pytest.threadexception` queues across
+  sync/async direct-call items, batched async items, and symbolic parametrized groups
+  (including setup and exception paths) so background thread and `__del__` exceptions fail
+  matching `pytest`.
+
 ## [0.5.5] - 2026-12-28
 
 ### Added
