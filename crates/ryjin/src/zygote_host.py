@@ -11081,6 +11081,75 @@ def _emit_direct_logreport(
             fn()
 
 
+def _get_async_exc_drainer(cfg: Any) -> tuple[Any, Any] | None:
+    """Return cached `(has_pending, drain)` callbacks for pytest's unraisable/thread queues."""
+    if cfg is None:
+        return None
+    cached = getattr(cfg, "_ryjin_async_exc_drainer", False)
+    if cached is not False:
+        return cached
+    ue_dq = None
+    ue_fn = None
+    te_dq = None
+    te_fn = None
+    stash = getattr(cfg, "stash", None)
+    if stash is not None:
+        try:
+            import _pytest.unraisableexception as _ue_mod
+
+            ue_dq = stash.get(_ue_mod.unraisable_exceptions, None)
+            if ue_dq is not None:
+                ue_fn = _ue_mod.collect_unraisable
+        except Exception:
+            ue_dq = None
+            ue_fn = None
+        try:
+            import _pytest.threadexception as _te_mod
+
+            te_dq = stash.get(_te_mod.thread_exceptions, None)
+            if te_dq is not None:
+                te_fn = _te_mod.collect_thread_exception
+        except Exception:
+            te_dq = None
+            te_fn = None
+    if ue_dq is None and te_dq is None:
+        pair: tuple[Any, Any] | None = None
+    elif ue_dq is not None and te_dq is not None and ue_fn is not None and te_fn is not None:
+        def _has_both() -> bool:
+            return bool(ue_dq or te_dq)
+
+        def _drain_both() -> None:
+            if ue_dq:
+                ue_fn(cfg)
+            if te_dq:
+                te_fn(cfg)
+
+        pair = (_has_both, _drain_both)
+    elif ue_dq is not None and ue_fn is not None:
+        def _has_ue() -> bool:
+            return bool(ue_dq)
+
+        def _drain_ue() -> None:
+            if ue_dq:
+                ue_fn(cfg)
+
+        pair = (_has_ue, _drain_ue)
+    else:
+        def _has_te() -> bool:
+            return bool(te_dq)
+
+        def _drain_te() -> None:
+            if te_dq and te_fn is not None:
+                te_fn(cfg)
+
+        pair = (_has_te, _drain_te)
+    try:
+        cfg._ryjin_async_exc_drainer = pair
+    except Exception:
+        pass
+    return pair
+
+
 def _run_direct_item(
     it: Any,
     direct_plan: tuple[Any, ...],
@@ -11176,6 +11245,9 @@ def _run_direct_item(
         or s_direct
         or t_direct
     )
+    async_exc_pair = _get_async_exc_drainer(cfg)
+    has_async_exc = async_exc_pair[0] if async_exc_pair is not None else None
+    drain_async_exc = async_exc_pair[1] if async_exc_pair is not None else None
     params = it.callspec.params if hasattr(it, "callspec") else {}
     env_vals = dict(params)
     if has_anyio_param:
@@ -11383,6 +11455,8 @@ def _run_direct_item(
             env_vals["pytestconfig"] = cfg
         for sfn, sargs in s_direct:
             sfn(item=it) if "item" in sargs else sfn()
+        if drain_async_exc is not None:
+            drain_async_exc()
         for s_name, s_fd, s_fn, s_deps in sess_autouse_steps:
             cached = getattr(s_fd, "cached_result", None)
             if cached is not None:
@@ -11537,6 +11611,13 @@ def _run_direct_item(
                 if type(td_e) is KeyboardInterrupt or isinstance(td_e, _PytestExit):
                     raise
                 td_excs.append(td_e)
+        if drain_async_exc is not None:
+            try:
+                drain_async_exc()
+            except BaseException as td_e:
+                if type(td_e) is KeyboardInterrupt or isinstance(td_e, _PytestExit):
+                    raise
+                td_excs.append(td_e)
 
     def _run_all_sync_teardown() -> None:
         td_started: list[tuple[Any, bool]] = []
@@ -11616,6 +11697,8 @@ def _run_direct_item(
                 _warn_if_return_not_none(res, it.nodeid)
                 for cfn, cargs in reversed(call_plains_post):
                     cfn(item=it) if "item" in cargs else cfn()
+                if drain_async_exc is not None:
+                    drain_async_exc()
             except BaseException as exc:
                 call_exc = exc
         if call_started:
@@ -11689,6 +11772,8 @@ def _run_direct_item(
                         _warn_if_return_not_none(res, it.nodeid)
                     for cfn, cargs in reversed(call_plains_post):
                         cfn(item=it) if "item" in cargs else cfn()
+                    if drain_async_exc is not None:
+                        drain_async_exc()
                 except BaseException as exc:
                     call_exc = exc
             if call_started:
@@ -11864,6 +11949,8 @@ def _run_direct_item(
                             _warn_if_return_not_none(res, it.nodeid)
                         for cfn, cargs in reversed(call_plains_post):
                             item_ctx.run(lambda _f=cfn, _a=cargs: _f(item=it) if "item" in _a else _f())
+                        if drain_async_exc is not None:
+                            item_ctx.run(drain_async_exc)
                     except BaseException as exc:
                         call_exc = exc
                 if call_started:
@@ -11933,7 +12020,9 @@ def _run_direct_item(
                     lambda: _enter_direct_wrappers(teardown_wrappers, {"item": it, "nextitem": nxt})
                 )
                 async_td_started.extend(_td_s)
-            if async_td_enter_exc is None and (sync_finalizers or t_direct):
+            if async_td_enter_exc is None and (
+                sync_finalizers or t_direct or (has_async_exc is not None and has_async_exc())
+            ):
                 item_ctx.run(_run_sync_finalizers_and_t_direct)
             if async_td_started or async_td_enter_exc is not None:
                 item_ctx.run(
@@ -11984,7 +12073,12 @@ def _run_direct_item(
                                             "setup" if in_setup else "call",
                                             t_setup0 if in_setup else (t_call0 or t_setup0),
                                         )
-                                    if sync_finalizers or t_direct or teardown_wrappers:
+                                    if (
+                                        sync_finalizers
+                                        or t_direct
+                                        or teardown_wrappers
+                                        or (has_async_exc is not None and has_async_exc())
+                                    ):
                                         if t_td0 is None:
                                             t_td0 = time.perf_counter()
                                         try:
@@ -12035,7 +12129,12 @@ def _run_direct_item(
                                     )
                             finally:
                                 t_td0 = time.perf_counter()
-                                if sync_finalizers or t_direct or teardown_wrappers:
+                                if (
+                                    sync_finalizers
+                                    or t_direct
+                                    or teardown_wrappers
+                                    or (has_async_exc is not None and has_async_exc())
+                                ):
                                     if td_deadline is not None and t_sec is not None:
                                         if setup_or_call_timed_out:
                                             try:
@@ -12363,6 +12462,9 @@ def _run_direct_async_batch(
         slot_ctxs[slot].run(_ACTIVE_SLOT_HIT_CV.set, slot_hits[slot])
         slot_ctxs[slot].run(_run_slot_sync_setup, slot)
 
+    batch_async_exc = _get_async_exc_drainer(cfg)
+    batch_drain = batch_async_exc[1] if batch_async_exc is not None else None
+
     async def _drive_batch() -> None:
         loop = asyncio.get_running_loop()
         sem = asyncio.Semaphore(max(1, eff_conc))
@@ -12414,6 +12516,8 @@ def _run_direct_async_batch(
                         res = await target_fn(**call_kwargs)
                         if not has_anyio_param:
                             _warn_if_return_not_none(res, it.nodeid)
+                        if batch_drain is not None:
+                            batch_drain()
                         call_dur_s = time.perf_counter() - t_c0
             except Skipped:
                 outcome = "skipped"
@@ -14816,6 +14920,8 @@ def _run_symbolic_group(
 
     vc_cfg = getattr(vc, "config", None)
     sym_warn_ctx = _configured_warnings_context(vc_cfg, item=vc)
+    sym_async_exc = _get_async_exc_drainer(vc_cfg)
+    sym_drain = sym_async_exc[1] if sym_async_exc is not None else None
     sym_t_sec, sym_t_method, _ = _resolve_item_timeout(vc, vc_cfg)
     sym_use_thread_to = sym_t_sec is not None and sym_t_sec > 0.0 and not _can_use_signal_timeout(sym_t_method)
 
@@ -14827,6 +14933,8 @@ def _run_symbolic_group(
                 invoke_fn()
         else:
             invoke_fn()
+        if sym_drain is not None:
+            sym_drain()
 
     def _check_ret(res: Any, idx_tuple: tuple[int, ...]) -> None:
         if res is not None:
@@ -15178,9 +15286,12 @@ def _run_symbolic_group(
                     case_exc_short = f"{type(exc).__name__}: {exc}"
                     case_fail_entry = rec_fail(global_idxs, exc)
                 finally:
-                    if t_call is not None:
+                    if t_call is not None or sym_drain is not None:
                         try:
-                            t_call()
+                            if t_call is not None:
+                                t_call()
+                            if sym_drain is not None:
+                                sym_drain()
                         except _PytestExit:
                             raise
                         except BaseException as td_exc:
