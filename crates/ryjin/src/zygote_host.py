@@ -1016,18 +1016,44 @@ def _is_rel_in_explicit_cov_targets(
 def _expand_cov_path_alias_dirs(
     root_real: str,
     raw_cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None,
+    active_sys_path: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[list[str], bool]:
     """Expand anchored `[tool.coverage.paths]` alias entries into existing directories
-    so `coverage.py` keeps measuring external alias trees before path remapping."""
+    so `coverage.py` keeps measuring external alias trees before path remapping.
+    For `site-packages`/`dist-packages` aliases, restrict matching to active `sys.path`
+    entries and narrow to top-level packages present in the canonical directory so
+    `coverage.py` never scans unrelated third-party distributions."""
     alias_dirs: list[str] = []
     has_unanchored = False
     if not raw_cov_paths:
         return alias_dirs, has_unanchored
     import glob as _glob
 
+    sys_entries = list(sys.path if active_sys_path is None else active_sys_path)
+    sp_entries: list[tuple[str, str, str]] = []
+    for sp in sys_entries:
+        if not sp or not os.path.isdir(sp):
+            continue
+        sp_norm = sp.replace("\\", "/").rstrip("/")
+        sp_real = os.path.realpath(sp).replace("\\", "/").rstrip("/")
+        base = os.path.basename(sp_real)
+        if base in ("site-packages", "dist-packages"):
+            sp_entries.append((sp, sp_norm, sp_real))
+    flags = re.IGNORECASE if os.name == "nt" else 0
+
     for grp in raw_cov_paths:
         if not isinstance(grp, (list, tuple)) or len(grp) < 2:
             continue
+        canon_raw = str(grp[0]).strip().replace("\\", "/").rstrip("/")
+        while canon_raw.startswith("./"):
+            canon_raw = canon_raw[2:]
+        if os.path.isabs(canon_raw):
+            canon_dir = os.path.normpath(canon_raw)
+        elif canon_raw in ("", "."):
+            canon_dir = root_real
+        else:
+            canon_dir = os.path.normpath(os.path.join(root_real, *canon_raw.split("/")))
+        canon_pkg_names: list[str] | None = None
         for ra in grp[1:]:
             al = str(ra).strip().replace("\\", "/").rstrip("/")
             while al.startswith("./"):
@@ -1036,6 +1062,46 @@ def _expand_cov_path_alias_dirs(
                 continue
             if al[0] in ("*", "?", "["):
                 has_unanchored = True
+                continue
+            is_sp_alias = (
+                al in ("site-packages", "dist-packages")
+                or al.endswith("/site-packages")
+                or al.endswith("/dist-packages")
+            )
+            if is_sp_alias:
+                body = "".join(
+                    ".*" if ch == "*" else ("." if ch == "?" else re.escape(ch))
+                    for ch in al
+                )
+                prefix_re = "^" if al.startswith("/") else "(?:^|/)"
+                try:
+                    sp_pat = re.compile(f"{prefix_re}{body}$", flags)
+                except re.error:
+                    continue
+                matched_sps: list[str] = []
+                for sp_raw, sp_norm, sp_real in sp_entries:
+                    if sp_pat.search(sp_norm) or sp_pat.search(sp_real):
+                        if sp_raw not in matched_sps:
+                            matched_sps.append(sp_raw)
+                if not matched_sps or not os.path.isdir(canon_dir):
+                    continue
+                if canon_pkg_names is None:
+                    names: list[str] = []
+                    try:
+                        for entry in os.listdir(canon_dir):
+                            if entry.startswith(".") or _is_excluded_rel_parts(entry):
+                                continue
+                            full_e = os.path.join(canon_dir, entry)
+                            if os.path.isdir(full_e) and entry not in names:
+                                names.append(entry)
+                    except OSError:
+                        pass
+                    canon_pkg_names = names
+                for sp_raw in matched_sps:
+                    for entry in canon_pkg_names:
+                        cand_sp = os.path.join(sp_raw, entry)
+                        if os.path.isdir(cand_sp) and cand_sp not in alias_dirs:
+                            alias_dirs.append(cand_sp)
                 continue
             cand = (
                 al
@@ -2006,7 +2072,21 @@ class _ScopedCoverageController:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 cov_obj.stop()
-                data = cov_obj.get_data()
+                collector = getattr(cov_obj, "_collector", None)
+                if (
+                    collector is not None
+                    and hasattr(collector, "flush_data")
+                    and hasattr(cov_obj, "_data")
+                ):
+                    cov_obj._init()
+                    cov_obj._init_data(suffix=None)
+                    cov_obj._post_init()
+                    collector.flush_data()
+                    data = cov_obj._data
+                    if data is None:
+                        data = cov_obj.get_data()
+                else:
+                    data = cov_obj.get_data()
             for mf in data.measured_files():
                 in_dir_cov, in_pkg_cov, _, rel = self._classify_full(mf)
                 if not (in_dir_cov or in_pkg_cov) or not rel:
@@ -3783,9 +3863,29 @@ if (
             _has_unanchored_alias = False
             if _raw_cov_paths:
                 import glob as _glob
+                _sp_entries = []
+                for _sp in sys.path:
+                    if not _sp or not os.path.isdir(_sp):
+                        continue
+                    _sp_norm = _sp.replace("\\", "/").rstrip("/")
+                    _sp_real = os.path.realpath(_sp).replace("\\", "/").rstrip("/")
+                    if os.path.basename(_sp_real) in ("site-packages", "dist-packages"):
+                        _sp_entries.append((_sp, _sp_norm, _sp_real))
+                _sp_flags = _re.IGNORECASE if os.name == "nt" else 0
+                _sp_excl = {"__pycache__", "tests", "test", "docs", "scripts", "node_modules"}
                 for _grp in _raw_cov_paths:
                     if not isinstance(_grp, list) or len(_grp) < 2:
                         continue
+                    _cr = str(_grp[0]).strip().replace("\\", "/").rstrip("/")
+                    while _cr.startswith("./"):
+                        _cr = _cr[2:]
+                    if os.path.isabs(_cr):
+                        _canon_dir = os.path.normpath(_cr)
+                    elif _cr in ("", "."):
+                        _canon_dir = _root_real
+                    else:
+                        _canon_dir = os.path.normpath(os.path.join(_root_real, *_cr.split("/")))
+                    _canon_pkgs = None
                     for _ra in _grp[1:]:
                         _al = str(_ra).strip().replace("\\", "/").rstrip("/")
                         while _al.startswith("./"):
@@ -3794,6 +3894,39 @@ if (
                             continue
                         if _al[0] in ("*", "?", "["):
                             _has_unanchored_alias = True
+                            continue
+                        if (
+                            _al in ("site-packages", "dist-packages")
+                            or _al.endswith("/site-packages")
+                            or _al.endswith("/dist-packages")
+                        ):
+                            _body = "".join(".*" if _c == "*" else ("." if _c == "?" else _re.escape(_c)) for _c in _al)
+                            _pre = "^" if _al.startswith("/") else "(?:^|/)"
+                            try:
+                                _sp_pat = _re.compile(f"{_pre}{_body}$", _sp_flags)
+                            except _re.error:
+                                continue
+                            _matched_sps = []
+                            for _sp_raw, _sp_norm, _sp_real in _sp_entries:
+                                if (_sp_pat.search(_sp_norm) or _sp_pat.search(_sp_real)) and _sp_raw not in _matched_sps:
+                                    _matched_sps.append(_sp_raw)
+                            if not _matched_sps or not os.path.isdir(_canon_dir):
+                                continue
+                            if _canon_pkgs is None:
+                                _canon_pkgs = []
+                                try:
+                                    for _ent in os.listdir(_canon_dir):
+                                        if _ent.startswith(".") or _ent in _sp_excl:
+                                            continue
+                                        if os.path.isdir(os.path.join(_canon_dir, _ent)) and _ent not in _canon_pkgs:
+                                            _canon_pkgs.append(_ent)
+                                except OSError:
+                                    pass
+                            for _sp_raw in _matched_sps:
+                                for _ent in _canon_pkgs:
+                                    _cand_sp = os.path.join(_sp_raw, _ent)
+                                    if os.path.isdir(_cand_sp) and _cand_sp not in _alias_dirs:
+                                        _alias_dirs.append(_cand_sp)
                             continue
                         _cand = (
                             _al
@@ -3828,7 +3961,17 @@ if (
                 for _ad in _alias_dirs:
                     if _ad not in _c_sources:
                         _c_sources.append(_ad)
-                if _root_real not in _c_sources:
+                if _cov_rel_prefixes:
+                    for _pref in _cov_rel_prefixes:
+                        _p_abs = os.path.normpath(os.path.join(_root_real, *_pref.split("/")))
+                        if os.path.isdir(_p_abs):
+                            if _p_abs not in _c_sources:
+                                _c_sources.append(_p_abs)
+                        elif os.path.isfile(_p_abs):
+                            _p_dir = os.path.dirname(_p_abs)
+                            if _p_dir and _p_dir not in _c_sources:
+                                _c_sources.append(_p_dir)
+                elif _root_real not in _c_sources:
                     _c_sources.append(_root_real)
                 _needs_sp = any(
                     _seg in ("site-packages", "dist-packages")
@@ -3898,12 +4041,25 @@ if (
             with _warnings.catch_warnings():
                 _warnings.simplefilter("ignore")
                 _cov_obj.stop()
-                _data = _cov_obj.get_data()
+                _collector = getattr(_cov_obj, "_collector", None)
+                if (
+                    _collector is not None
+                    and hasattr(_collector, "flush_data")
+                    and hasattr(_cov_obj, "_data")
+                ):
+                    _cov_obj._init()
+                    _cov_obj._init_data(suffix=None)
+                    _cov_obj._post_init()
+                    _collector.flush_data()
+                    _data = _cov_obj._data
+                    if _data is None:
+                        _data = _cov_obj.get_data()
+                else:
+                    _data = _cov_obj.get_data()
             for _mf in _data.measured_files():
                 _rel = _to_rel(_mf)
                 if not _rel:
                     continue
-                _reached.add(_rel)
                 if _cov_rel_prefixes and not any(
                     _rel == _p or _rel.startswith(_p + "/") for _p in _cov_rel_prefixes
                 ):
@@ -3911,6 +4067,7 @@ if (
                 if _subproc_branch:
                     _raw_arcs = _data.arcs(_mf) or ()
                     if _raw_arcs:
+                        _reached.add(_rel)
                         _ls = _lines.setdefault(_rel, set())
                         _bs = _branches.setdefault(_rel, set())
                         for _a, _b in _raw_arcs:
@@ -3923,6 +4080,7 @@ if (
                 else:
                     _raw_lns = _data.lines(_mf) or ()
                     if _raw_lns:
+                        _reached.add(_rel)
                         _lines.setdefault(_rel, set()).update(int(_x) for _x in _raw_lns if _x > 0)
         except Exception:
             pass
@@ -10825,6 +10983,7 @@ def _emit_direct_logreport(
     duration: float,
     longrepr: Any = None,
     wasxfail: str | None = None,
+    sections: list[tuple[str, str]] | None = None,
 ) -> None:
     if not logreport_fns:
         return
@@ -10837,7 +10996,9 @@ def _emit_direct_logreport(
         outcome=outcome,
         longrepr=longrepr,
         when=when,
+        sections=list(sections) if sections else [],
         duration=max(0.0, float(duration)),
+        user_properties=list(getattr(it, "user_properties", ()) or ()),
     )
     if wasxfail is not None:
         rep.wasxfail = wasxfail
@@ -10881,6 +11042,16 @@ def _run_direct_item(
     _reset_capture_bufs(devnull_out, devnull_err)
     if fd_cap is not None:
         fd_cap.reset()
+    if cls_p is not None:
+        # Refresh class instance on reruns while keeping `request.function` and `self` on the same object.
+        if getattr(it, "_ryjin_direct_used", False):
+            it._instance = it._getinstance()
+            it._obj = None
+        it._ryjin_direct_used = True
+    try:
+        cap_enabled = str(cfg.getvalue("capture") or "fd") != "no"
+    except Exception:
+        cap_enabled = True
     if sess._setupstate.stack:
         sess._setupstate.teardown_exact(sess)
     if item_hit_project is not None:
@@ -10962,58 +11133,7 @@ def _run_direct_item(
     td_deadline = (time.monotonic() + t_sec) if (use_thread_timeout and not t_func_only and t_sec is not None) else None
     thread_to_ctx = contextvars.copy_context() if (use_thread_timeout and not t_func_only) else None
 
-    def _emit_phase_report(
-        when: str,
-        outcome_kind: str,
-        dur_sec: float,
-        fe: dict[str, Any] | None = None,
-        skip_msg: str = "",
-    ) -> None:
-        if not logreport_fns:
-            return
-        if outcome_kind == "passed":
-            _emit_direct_logreport(logreport_fns, it, when, "passed", dur_sec)
-        elif outcome_kind == "xfailed":
-            _emit_direct_logreport(
-                logreport_fns,
-                it,
-                when,
-                "skipped",
-                dur_sec,
-                longrepr=skip_msg or None,
-                wasxfail=skip_msg,
-            )
-        elif outcome_kind == "skipped":
-            _emit_direct_logreport(
-                logreport_fns,
-                it,
-                when,
-                "skipped",
-                dur_sec,
-                longrepr=skip_msg or None,
-            )
-        else:
-            _emit_direct_logreport(
-                logreport_fns,
-                it,
-                when,
-                "failed",
-                dur_sec,
-                longrepr=(fe.get("longrepr") if fe is not None else None),
-            )
-
-    def _make_direct_fail_entry(exc: BaseException, stage: str, t_now: float) -> dict[str, Any]:
-        tb = exc.__traceback__
-        extra_secrets = _collect_tb_secret_values(tb, root_real)
-        msg = (
-            _format_llm_traceback(type(exc), exc, tb, root_real)
-            if (llm and not llm_full_tb)
-            else "".join(traceback.format_exception(type(exc), exc, tb))
-        )
-        if stage == "setup":
-            msg = f"error_setup: {msg}"
-        elif stage == "teardown":
-            msg = f"error_teardown: {msg}"
+    def _drain_phase_capture(stage: str) -> tuple[str, str, list[tuple[str, str]]]:
         if devnull_out is not None:
             devnull_out.flush()
         if devnull_err is not None:
@@ -11026,11 +11146,81 @@ def _run_direct_item(
                 cap_out += fd_out
             if fd_err:
                 cap_err += fd_err
+            fd_cap.reset()
+        _reset_capture_bufs(devnull_out, devnull_err)
         sec_items: list[tuple[str, str]] = []
-        if cap_out:
-            sec_items.append((f"Captured stdout {stage}", cap_out))
-        if cap_err:
-            sec_items.append((f"Captured stderr {stage}", cap_err))
+        if cap_enabled:
+            if cap_out:
+                sec_items.append((f"Captured stdout {stage}", cap_out))
+            if cap_err:
+                sec_items.append((f"Captured stderr {stage}", cap_err))
+        return cap_out, cap_err, sec_items
+
+    def _emit_phase_report(
+        when: str,
+        outcome_kind: str,
+        dur_sec: float,
+        fe: dict[str, Any] | None = None,
+        skip_msg: str = "",
+        sections: list[tuple[str, str]] | None = None,
+    ) -> None:
+        if not logreport_fns:
+            return
+        if sections is None:
+            _, _, sections = _drain_phase_capture(when)
+        if outcome_kind == "passed":
+            _emit_direct_logreport(logreport_fns, it, when, "passed", dur_sec, sections=sections)
+        elif outcome_kind == "xfailed":
+            _emit_direct_logreport(
+                logreport_fns,
+                it,
+                when,
+                "skipped",
+                dur_sec,
+                longrepr=skip_msg or None,
+                wasxfail=skip_msg,
+                sections=sections,
+            )
+        elif outcome_kind == "skipped":
+            _emit_direct_logreport(
+                logreport_fns,
+                it,
+                when,
+                "skipped",
+                dur_sec,
+                longrepr=skip_msg or None,
+                sections=sections,
+            )
+        else:
+            _emit_direct_logreport(
+                logreport_fns,
+                it,
+                when,
+                "failed",
+                dur_sec,
+                longrepr=(fe.get("longrepr") if fe is not None else None),
+                sections=sections,
+            )
+
+    def _make_direct_fail_entry(
+        exc: BaseException,
+        stage: str,
+        t_now: float,
+        sec_items: list[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        tb = exc.__traceback__
+        extra_secrets = _collect_tb_secret_values(tb, root_real)
+        msg = (
+            _format_llm_traceback(type(exc), exc, tb, root_real)
+            if (llm and not llm_full_tb)
+            else "".join(traceback.format_exception(type(exc), exc, tb))
+        )
+        if stage == "setup":
+            msg = f"error_setup: {msg}"
+        elif stage == "teardown":
+            msg = f"error_teardown: {msg}"
+        if sec_items is None:
+            _, _, sec_items = _drain_phase_capture(stage)
         if sec_items:
             sec_txt = _format_report_sections(
                 types.SimpleNamespace(sections=sec_items),
@@ -11068,21 +11258,24 @@ def _run_direct_item(
             call_outcome = "skipped"
             direct_skip_msg = str(getattr(exc, "msg", None) or exc or "")
             if not already_emitted:
-                _emit_phase_report(stage, "skipped", t_now - t_start, skip_msg=direct_skip_msg)
+                _, _, sec_items = _drain_phase_capture(stage)
+                _emit_phase_report(stage, "skipped", t_now - t_start, skip_msg=direct_skip_msg, sections=sec_items)
         elif isinstance(exc, XFailed):
             call_outcome = "xfailed"
             direct_skip_msg = str(getattr(exc, "msg", None) or exc or "").removeprefix("reason: ")
             if not already_emitted:
-                _emit_phase_report(stage, "xfailed", t_now - t_start, skip_msg=direct_skip_msg)
+                _, _, sec_items = _drain_phase_capture(stage)
+                _emit_phase_report(stage, "xfailed", t_now - t_start, skip_msg=direct_skip_msg, sections=sec_items)
         else:
             if isinstance(exc, TimeoutError):
                 setup_or_call_timed_out = True
             call_outcome = "setup_error" if stage == "setup" else "failed"
             direct_exc_short = f"{type(exc).__name__}: {exc}"
-            fe = _make_direct_fail_entry(exc, stage, t_now)
+            _, _, sec_items = _drain_phase_capture(stage)
+            fe = _make_direct_fail_entry(exc, stage, t_now, sec_items=sec_items)
             fail_entries.append(fe)
             if not already_emitted:
-                _emit_phase_report(stage, "failed", t_now - t_start, fe=fe)
+                _emit_phase_report(stage, "failed", t_now - t_start, fe=fe, sections=sec_items)
         if stage == "setup":
             setup_logreport_emitted = True
         else:
@@ -11307,7 +11500,7 @@ def _run_direct_item(
                 for cfn, cargs in reversed(call_plains_pre):
                     cfn(item=it) if "item" in cargs else cfn()
                 call_kwargs = {a: env_vals[a] for a in item_argnames}
-                target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
+                target_fn = it.obj
                 with call_timeout_ctx:
                     if use_thread_timeout and t_func_only and t_sec is not None:
                         res = _call_with_timeout(
@@ -11386,7 +11579,7 @@ def _run_direct_item(
                     for cfn, cargs in reversed(call_plains_pre):
                         cfn(item=it) if "item" in cargs else cfn()
                     call_kwargs = {a: env_vals[a] for a in item_argnames}
-                    target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
+                    target_fn = it.obj
                     with call_timeout_ctx:
                         res = await target_fn(**call_kwargs)
                     if not has_anyio_param:
@@ -11496,7 +11689,7 @@ def _run_direct_item(
                         for cfn, cargs in reversed(call_plains_pre):
                             item_ctx.run(lambda _f=cfn, _a=cargs: _f(item=it) if "item" in _a else _f())
                         call_kwargs = {a: env_vals[a] for a in item_argnames}
-                        target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
+                        target_fn = it.obj
 
                         async def _await_call_only() -> Any:
                             return await target_fn(**call_kwargs)
@@ -11787,6 +11980,9 @@ def _run_direct_item(
                         td_excs.append(td_exc_outer)
 
                 td_fe_cur: dict[str, Any] | None = None
+                td_sec_items: list[tuple[str, str]] | None = None
+                if td_excs or logreport_fns:
+                    _, _, td_sec_items = _drain_phase_capture("teardown")
                 if td_excs:
                     td_exc = (
                         td_excs[0]
@@ -11795,7 +11991,7 @@ def _run_direct_item(
                     )
                     if not direct_exc_short:
                         direct_exc_short = f"{type(td_exc).__name__}: {td_exc}"
-                    td_fe_cur = _make_direct_fail_entry(td_exc, "teardown", time.perf_counter())
+                    td_fe_cur = _make_direct_fail_entry(td_exc, "teardown", time.perf_counter(), sec_items=td_sec_items)
                     fail_entries.append(td_fe_cur)
                 if (
                     created_tmp is not None
@@ -11808,11 +12004,11 @@ def _run_direct_item(
                 if record_phase_fn is not None and t_td0 is not None:
                     record_phase_fn(td_dur, "teardown", it.nodeid)
                 if td_fe_cur is not None:
-                    _emit_phase_report("teardown", "failed", td_dur, fe=td_fe_cur)
+                    _emit_phase_report("teardown", "failed", td_dur, fe=td_fe_cur, sections=td_sec_items)
                 elif td_skip_outcome:
-                    _emit_phase_report("teardown", td_skip_outcome, td_dur, skip_msg=td_skip_msg)
+                    _emit_phase_report("teardown", td_skip_outcome, td_dur, skip_msg=td_skip_msg, sections=td_sec_items)
                 else:
-                    _emit_phase_report("teardown", "passed", td_dur)
+                    _emit_phase_report("teardown", "passed", td_dur, sections=td_sec_items)
         except BaseException as _body_exc:
             _proto_body_exc = _body_exc
 
@@ -12103,7 +12299,12 @@ def _run_direct_async_batch(
                         t_c0 = time.perf_counter()
                         setup_dur_s = t_c0 - t_s0
                         call_kwargs = {a: env_vals[a] for a in item_argnames}
-                        target_fn = getattr(cls_p.obj(), it.originalname) if cls_p is not None else it.obj
+                        if cls_p is not None:
+                            if getattr(it, "_ryjin_direct_used", False):
+                                it._instance = it._getinstance()
+                                it._obj = None
+                            it._ryjin_direct_used = True
+                        target_fn = it.obj
                         res = await target_fn(**call_kwargs)
                         if not has_anyio_param:
                             _warn_if_return_not_none(res, it.nodeid)

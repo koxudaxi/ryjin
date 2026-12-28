@@ -856,3 +856,155 @@ print("PARITY_AND_COALESCE_OK")
     );
     assert!(String::from_utf8_lossy(&py_out.stdout).contains("PARITY_AND_COALESCE_OK"));
 }
+
+#[cfg(unix)]
+#[test]
+fn direct_call_logreport_preserves_capture_and_user_properties() {
+    let repo = TempRepo::new("v054_logreport_capture");
+    let out_file = repo.path.join("captured_reports.json");
+    repo.write(
+        "conftest.py",
+        &format!(
+            r#"
+import json
+
+_RECORDS = []
+
+def pytest_runtest_setup(item):
+    if item.name == "test_pass_direct":
+        item.user_properties.append(("ticket", "R-123"))
+
+def pytest_runtest_logreport(report):
+    if report.when == "call":
+        _RECORDS.append({{
+            "nodeid": report.nodeid,
+            "outcome": report.outcome,
+            "capstdout": report.capstdout,
+            "capstderr": report.capstderr,
+            "user_properties": list(report.user_properties),
+        }})
+
+def pytest_sessionfinish(session):
+    with open({out:?}, "w", encoding="utf-8") as fh:
+        json.dump(_RECORDS, fh)
+"#,
+            out = out_file.to_string_lossy(),
+        ),
+    );
+    repo.write(
+        "tests/test_cap.py",
+        r#"
+import sys
+
+def test_pass_direct():
+    print("direct-output")
+    print("direct-err", file=sys.stderr)
+    assert True
+
+def test_fail_with_output():
+    print("fail-output")
+    assert False, "boom"
+"#,
+    );
+
+    let resp = run_cold_host_rpc(
+        &repo,
+        &json!({
+            "cmd": "run",
+            "targets": ["tests/test_cap.py"],
+            "workers": 1,
+            "backend": "fork",
+            "emit_test_cases": true,
+            "disable_plugin_autoload": true,
+        }),
+        &[("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")],
+    );
+    assert_eq!(resp["passed"].as_u64(), Some(1), "resp={resp}");
+    assert_eq!(resp["failed"].as_u64(), Some(1), "resp={resp}");
+    assert_eq!(resp["direct_cases"].as_u64(), Some(2), "resp={resp}");
+    let raw = fs::read_to_string(&out_file).expect("expected captured_reports.json");
+    let records: Value = serde_json::from_str(&raw).expect("valid json");
+    let arr = records.as_array().expect("json array");
+    let direct_rec = arr
+        .iter()
+        .find(|r| {
+            r["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_pass_direct")
+        })
+        .expect("direct pass record");
+    assert!(
+        direct_rec["capstdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("direct-output"),
+        "direct capstdout missing: {direct_rec}"
+    );
+    assert!(
+        direct_rec["capstderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("direct-err"),
+        "direct capstderr missing: {direct_rec}"
+    );
+    assert!(
+        direct_rec["user_properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|kv| kv[0] == "ticket" && kv[1] == "R-123"),
+        "direct user_properties missing: {direct_rec}"
+    );
+    let fail_rec = arr
+        .iter()
+        .find(|r| {
+            r["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_fail_with_output")
+        })
+        .expect("fail record");
+    assert!(
+        fail_rec["capstdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("fail-output"),
+        "fail capstdout missing: {fail_rec}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_call_class_test_shares_instance_with_request_function() {
+    let repo = TempRepo::new("v054_req_fn_instance");
+    repo.write(
+        "tests/test_cls_req.py",
+        r#"
+import pytest
+
+@pytest.fixture
+def init_self(request):
+    request.function.__self__.value = 42
+
+class TestSharedInstance:
+    def test_sees_fixture_attribute(self, init_self):
+        assert self.value == 42
+"#,
+    );
+
+    let resp = run_cold_host_rpc(
+        &repo,
+        &json!({
+            "cmd": "run",
+            "targets": ["tests/test_cls_req.py"],
+            "workers": 1,
+            "backend": "fork",
+            "emit_test_cases": true,
+            "disable_plugin_autoload": true,
+        }),
+        &[("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")],
+    );
+    assert_eq!(resp["passed"].as_u64(), Some(1), "resp={resp}");
+    assert_eq!(resp["failed"].as_u64(), Some(0), "resp={resp}");
+}

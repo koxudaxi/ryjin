@@ -1493,9 +1493,29 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             if raw_cov_paths:
                 import glob as _glob
 
+                sp_entries: list[tuple[str, str, str]] = []
+                for sp in sys.path:
+                    if not sp or not os.path.isdir(sp):
+                        continue
+                    sp_norm = sp.replace("\\", "/").rstrip("/")
+                    sp_real = os.path.realpath(sp).replace("\\", "/").rstrip("/")
+                    if os.path.basename(sp_real) in ("site-packages", "dist-packages"):
+                        sp_entries.append((sp, sp_norm, sp_real))
+                sp_flags = _re.IGNORECASE if os.name == "nt" else 0
+                sp_excl = {"__pycache__", "tests", "test", "docs", "scripts", "node_modules"}
                 for grp in raw_cov_paths:
                     if not isinstance(grp, list) or len(grp) < 2:
                         continue
+                    cr = str(grp[0]).strip().replace("\\", "/").rstrip("/")
+                    while cr.startswith("./"):
+                        cr = cr[2:]
+                    if os.path.isabs(cr):
+                        canon_dir = os.path.normpath(cr)
+                    elif cr in ("", "."):
+                        canon_dir = root_real
+                    else:
+                        canon_dir = os.path.normpath(os.path.join(root_real, *cr.split("/")))
+                    canon_pkgs: list[str] | None = None
                     for ra in grp[1:]:
                         al = str(ra).strip().replace("\\", "/").rstrip("/")
                         while al.startswith("./"):
@@ -1504,6 +1524,39 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                             continue
                         if al[0] in ("*", "?", "["):
                             has_unanchored_alias = True
+                            continue
+                        if (
+                            al in ("site-packages", "dist-packages")
+                            or al.endswith("/site-packages")
+                            or al.endswith("/dist-packages")
+                        ):
+                            body = "".join(".*" if c == "*" else ("." if c == "?" else _re.escape(c)) for c in al)
+                            pre = "^" if al.startswith("/") else "(?:^|/)"
+                            try:
+                                sp_pat = _re.compile(f"{pre}{body}$", sp_flags)
+                            except _re.error:
+                                continue
+                            matched_sps: list[str] = []
+                            for sp_raw, sp_norm, sp_real in sp_entries:
+                                if (sp_pat.search(sp_norm) or sp_pat.search(sp_real)) and sp_raw not in matched_sps:
+                                    matched_sps.append(sp_raw)
+                            if not matched_sps or not os.path.isdir(canon_dir):
+                                continue
+                            if canon_pkgs is None:
+                                canon_pkgs = []
+                                try:
+                                    for ent in os.listdir(canon_dir):
+                                        if ent.startswith(".") or ent in sp_excl:
+                                            continue
+                                        if os.path.isdir(os.path.join(canon_dir, ent)) and ent not in canon_pkgs:
+                                            canon_pkgs.append(ent)
+                                except OSError:
+                                    pass
+                            for sp_raw in matched_sps:
+                                for ent in canon_pkgs:
+                                    cand_sp = os.path.join(sp_raw, ent)
+                                    if os.path.isdir(cand_sp) and cand_sp not in alias_dirs:
+                                        alias_dirs.append(cand_sp)
                             continue
                         cand = (
                             al
@@ -1538,7 +1591,17 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 for ad in alias_dirs:
                     if ad not in c_sources:
                         c_sources.append(ad)
-                if root_real not in c_sources:
+                if cov_rel_prefixes:
+                    for pref in cov_rel_prefixes:
+                        p_abs = os.path.normpath(os.path.join(root_real, *pref.split("/")))
+                        if os.path.isdir(p_abs):
+                            if p_abs not in c_sources:
+                                c_sources.append(p_abs)
+                        elif os.path.isfile(p_abs):
+                            p_dir = os.path.dirname(p_abs)
+                            if p_dir and p_dir not in c_sources:
+                                c_sources.append(p_dir)
+                elif root_real not in c_sources:
                     c_sources.append(root_real)
                 needs_sp = any(
                     seg in ("site-packages", "dist-packages")
@@ -1601,12 +1664,25 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 cov_obj.stop()
-                data = cov_obj.get_data()
+                collector = getattr(cov_obj, "_collector", None)
+                if (
+                    collector is not None
+                    and hasattr(collector, "flush_data")
+                    and hasattr(cov_obj, "_data")
+                ):
+                    cov_obj._init()
+                    cov_obj._init_data(suffix=None)
+                    cov_obj._post_init()
+                    collector.flush_data()
+                    data = cov_obj._data
+                    if data is None:
+                        data = cov_obj.get_data()
+                else:
+                    data = cov_obj.get_data()
             for mf in data.measured_files():
                 rel = _to_rel(mf)
                 if not rel:
                     continue
-                reached.add(rel)
                 if cov_rel_prefixes and not any(
                     rel == p or rel.startswith(p + "/") for p in cov_rel_prefixes
                 ):
@@ -1614,6 +1690,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 if subproc_branch:
                     raw_arcs = data.arcs(mf) or ()
                     if raw_arcs:
+                        reached.add(rel)
                         ls = lines.setdefault(rel, set())
                         bs = branches.setdefault(rel, set())
                         for a, b in raw_arcs:
@@ -1626,6 +1703,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 else:
                     raw_lns = data.lines(mf) or ()
                     if raw_lns:
+                        reached.add(rel)
                         lines.setdefault(rel, set()).update(int(x) for x in raw_lns if x > 0)
         except Exception:
             pass
