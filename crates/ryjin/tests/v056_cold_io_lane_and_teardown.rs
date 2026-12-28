@@ -192,13 +192,12 @@ def test_http_wait(local_server, idx):
         let repo = TempRepo::new("sf_basetemp");
         repo.write(
             "pyproject.toml",
-            "[project]\nname = \"demo\"\nversion = \"0\"\n",
+            "[project]\nname = \"demo\"\nversion = \"0\"\n[tool.pytest.ini_options]\ntmp_path_retention_policy = \"failed\"\n",
         );
         repo.write(
             "tests/conftest.py",
             r#"
 import os
-import time
 from pathlib import Path
 
 LOG_PATH = Path(__file__).resolve().parent.parent / "sf_log.txt"
@@ -206,23 +205,30 @@ LOG_PATH = Path(__file__).resolve().parent.parent / "sf_log.txt"
 def pytest_sessionfinish(session, exitstatus):
     tpf = getattr(session.config, "_tmp_path_factory", None)
     base = tpf._basetemp if tpf is not None else None
-    seen_files = sorted(p.name for p in base.rglob("marker.txt")) if (base and base.is_dir()) else []
+    base_exists = int(bool(base and base.is_dir()))
+    seen_files = sorted(p.name for p in base.rglob("marker.txt")) if base_exists else []
     with LOG_PATH.open("a", encoding="utf-8") as fh:
-        fh.write(f"{os.getpid()}:{exitstatus}:{len(seen_files)}:{time.monotonic():.4f}\n")
+        fh.write(f"{os.getpid()}:{exitstatus}:{len(seen_files)}:{base_exists}:{base or ''}\n")
 "#,
         );
         repo.write(
             "tests/test_a.py",
             r#"
-def test_a(tmp_path):
-    (tmp_path / "marker.txt").write_text("a")
+import time
+
+def test_a(tmp_path_factory):
+    (tmp_path_factory.mktemp("s_a", numbered=False) / "marker.txt").write_text("a")
+    time.sleep(0.08)
 "#,
         );
         repo.write(
             "tests/test_b.py",
             r#"
-def test_b(tmp_path):
-    (tmp_path / "marker.txt").write_text("b")
+import time
+
+def test_b(tmp_path_factory):
+    (tmp_path_factory.mktemp("s_b", numbered=False) / "marker.txt").write_text("b")
+    time.sleep(0.08)
 "#,
         );
 
@@ -243,12 +249,34 @@ def test_b(tmp_path):
             2,
             "expected 2 worker sessionfinish lines: {log_txt}"
         );
-        assert!(
-            lines.iter().all(|ln| {
-                let parts: Vec<&str> = ln.split(':').collect();
-                parts.len() >= 3 && parts[1] == "0" && parts[2].parse::<usize>().unwrap_or(0) >= 1
-            }),
-            "each worker pytest_sessionfinish must still see its own tmp_path files: {log_txt}"
+        let mut total_seen = 0usize;
+        let mut base_paths = std::collections::BTreeSet::new();
+        for ln in &lines {
+            let parts: Vec<&str> = ln.splitn(5, ':').collect();
+            assert_eq!(parts.len(), 5, "unexpected sessionfinish log line: {ln}");
+            assert_eq!(parts[1], "0", "unexpected exitstatus: {log_txt}");
+            assert_eq!(
+                parts[3], "1",
+                "worker basetemp must exist during pytest_sessionfinish: {log_txt}"
+            );
+            let base_path = parts[4];
+            assert!(
+                !base_path.is_empty(),
+                "worker basetemp path must be non-empty: {log_txt}"
+            );
+            assert!(
+                base_paths.insert(base_path.to_string()),
+                "workers must use distinct basetemp paths: {log_txt}"
+            );
+            assert!(
+                !std::path::Path::new(base_path).exists(),
+                "deferred cleanup must remove worker basetemp {base_path} after exit"
+            );
+            total_seen += parts[2].parse::<usize>().unwrap_or(0);
+        }
+        assert_eq!(
+            total_seen, 2,
+            "all marker.txt files must stay intact during pytest_sessionfinish: {log_txt}"
         );
     }
 }
