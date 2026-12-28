@@ -357,6 +357,106 @@ def _code_inspects_sys_modules(code_str: str) -> bool:
     return False
 
 
+def _code_inspects_sys_flags(code_str: str) -> bool:
+    if "flags" not in code_str:
+        return False
+    import ast as _ast
+
+    try:
+        tree = _ast.parse(code_str)
+    except SyntaxError:
+        return False
+    sys_names = {"sys"}
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Import):
+            for alias in node.names:
+                if alias.name == "sys" and alias.asname:
+                    sys_names.add(alias.asname)
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.ImportFrom) and node.module == "sys":
+            if any(alias.name == "flags" for alias in node.names):
+                return True
+        elif (
+            isinstance(node, _ast.Attribute)
+            and node.attr == "flags"
+            and isinstance(node.value, _ast.Name)
+            and node.value.id in sys_names
+        ):
+            return True
+        elif (
+            isinstance(node, _ast.Call)
+            and isinstance(node.func, _ast.Name)
+            and node.func.id in ("exec", "eval")
+            and node.args
+            and isinstance(node.args[0], _ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and _code_inspects_sys_flags(node.args[0].value)
+        ):
+            return True
+        elif (
+            isinstance(node, _ast.Call)
+            and isinstance(node.func, _ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], _ast.Name)
+            and node.args[0].id in sys_names
+            and isinstance(node.args[1], _ast.Constant)
+            and node.args[1].value == "flags"
+        ):
+            return True
+    return False
+
+
+_FILE_FLAGS_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _file_inspects_sys_flags(file_path: str) -> bool:
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return True
+    if st.st_size > _MAX_HAZARD_SCAN_BYTES or not os.path.isfile(file_path):
+        return True
+    key = (file_path, st.st_mtime_ns, st.st_size)
+    cached = _FILE_FLAGS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            src = fh.read()
+    except OSError:
+        return True
+    res = _code_inspects_sys_flags(src)
+    if len(_FILE_FLAGS_CACHE) >= 2048:
+        _FILE_FLAGS_CACHE.clear()
+    _FILE_FLAGS_CACHE[key] = res
+    return res
+
+
+def _entrypoint_inspects_sys_flags(
+    mode: str,
+    target: str,
+    eff_cwd: str,
+    eff_env: dict[str, str],
+    root_dir: str,
+    *,
+    ignore_env: bool,
+) -> bool:
+    if mode == "c":
+        return _code_inspects_sys_flags(target)
+    if mode == "script":
+        cand = target if os.path.isabs(target) else os.path.join(eff_cwd, target)
+        if os.path.isdir(cand):
+            cand = os.path.join(cand, "__main__.py")
+        return _file_inspects_sys_flags(cand) if os.path.isfile(cand) else False
+    if mode == "m":
+        files = _resolve_module_entry_files(
+            target, eff_cwd, eff_env, root_dir, ignore_env=ignore_env
+        )
+        return any(_file_inspects_sys_flags(fp) for fp in files)
+    return True
+
+
 _FILE_HAZARD_CACHE: dict[tuple[str, int, int], tuple[bool, bool, bool]] = {}
 _MAX_HAZARD_SCAN_BYTES = 524_288
 
@@ -1887,6 +1987,8 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                 pass
 
         ignore_env = bool(req.get("ignore_env", False)) or isolated
+        no_user_site = bool(req.get("no_user_site", False)) or isolated
+        safe_path = bool(req.get("safe_path", False)) or isolated
         if ignore_env:
             sys.dont_write_bytecode = bool(req.get("dont_write_bytecode", False))
         else:
@@ -2028,7 +2130,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                         "Error in sitecustomize; set PYTHONVERBOSE for traceback:\n"
                         f"{sc_err.__class__.__name__}: {sc_err}\n"
                     )
-            if getattr(_site, "ENABLE_USER_SITE", False):
+            if not no_user_site and getattr(_site, "ENABLE_USER_SITE", False):
                 uc_spec = _machinery.PathFinder.find_spec("usercustomize", sys.path)
                 uc_origin = getattr(uc_spec, "origin", None)
                 if uc_spec is not None and uc_origin and uc_origin != _BOOT_USERCUSTOMIZE_FILE:
@@ -2055,7 +2157,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
         if "__mp_main__" in sys.modules or "multiprocessing" in sys.modules:
             sys.modules["__mp_main__"] = fresh_main
         if mode == "c":
-            if not isolated:
+            if not isolated and not safe_path:
                 sys.path.insert(0, "")
             fresh_main.__doc__ = None
             fresh_main.__package__ = None
@@ -2063,7 +2165,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             fresh_main.__spec__ = None
             exec(compile(target, "<string>", "exec"), fresh_main.__dict__)
         elif mode == "m":
-            if not isolated:
+            if not isolated and not safe_path:
                 sys.path.insert(0, os.getcwd())
             runpy._run_module_as_main(target, alter_argv=True)
         else:
@@ -2074,7 +2176,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                 sys.path.insert(0, script_abs)
                 runpy._run_module_as_main("__main__", alter_argv=False)
             else:
-                if not isolated:
+                if not isolated and not safe_path:
                     sys.path.insert(0, os.path.dirname(os.path.realpath(script_abs)))
                 # Read via public stdlib APIs so rewritten scripts execute fresh bytecode across Python 3.11-3.15+.
                 import pkgutil as _pkgutil
@@ -2883,7 +2985,7 @@ def _parse_python_command(
     args: Any,
     cwd: Any = None,
     env: Any = None,
-) -> tuple[bool, bool, bool, bool, list[str], str, str, list[str]] | None:
+) -> tuple[bool, bool, bool, bool, bool, bool, list[str], str, str, list[str]] | None:
     if not isinstance(args, (list, tuple)) or len(args) < 2:
         return None
     exe = args[0]
@@ -2929,6 +3031,8 @@ def _parse_python_command(
     ignore_env = False
     unbuffered = False
     dont_write_bytecode = False
+    no_user_site = False
+    safe_path = False
     warnopts: list[str] = []
     idx = 0
     while idx < len(tokens):
@@ -2936,6 +3040,8 @@ def _parse_python_command(
         if tok == "-I":
             isolated = True
             ignore_env = True
+            no_user_site = True
+            safe_path = True
             idx += 1
         elif tok == "-E":
             ignore_env = True
@@ -2945,6 +3051,12 @@ def _parse_python_command(
             idx += 1
         elif tok == "-B":
             dont_write_bytecode = True
+            idx += 1
+        elif tok == "-s":
+            no_user_site = True
+            idx += 1
+        elif tok == "-P":
+            safe_path = True
             idx += 1
         elif tok == "-W":
             if idx + 1 >= len(tokens):
@@ -2962,6 +3074,8 @@ def _parse_python_command(
                 ignore_env,
                 unbuffered,
                 dont_write_bytecode,
+                no_user_site,
+                safe_path,
                 warnopts,
                 "c",
                 tokens[idx + 1],
@@ -2978,6 +3092,8 @@ def _parse_python_command(
                 ignore_env,
                 unbuffered,
                 dont_write_bytecode,
+                no_user_site,
+                safe_path,
                 warnopts,
                 "m",
                 mod,
@@ -2994,6 +3110,8 @@ def _parse_python_command(
                 ignore_env,
                 unbuffered,
                 dont_write_bytecode,
+                no_user_site,
+                safe_path,
                 warnopts,
                 "script",
                 tok,
@@ -3107,11 +3225,27 @@ class _ZygotePopen(_ORIG_POPEN):
         external_pp_dirs: list[str] = []
         layer = "isolated"
         if parsed is not None:
-            isolated, ignore_env, unbuffered, dont_write_bytecode, warnopts, mode, target, extra_args = parsed
+            isolated, ignore_env, unbuffered, dont_write_bytecode, no_user_site, safe_path, warnopts, mode, target, extra_args = parsed
             eff_env = dict(os.environ if env is None else env)
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in eff_env.items()):
                 parsed = None
-            else:
+            elif no_user_site and not isolated:
+                import site as _site
+
+                if getattr(_site, "ENABLE_USER_SITE", False):
+                    parsed = None
+            if parsed is not None and (no_user_site or safe_path) and not isolated:
+                eff_cwd_fl = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
+                if _entrypoint_inspects_sys_flags(
+                    mode,
+                    target,
+                    eff_cwd_fl,
+                    eff_env,
+                    str(cfg.get("root") or ""),
+                    ignore_env=ignore_env,
+                ):
+                    parsed = None
+            if parsed is not None:
                 sens = cfg.get("env_sensitive") or {}
                 if not ignore_env:
                     if (
@@ -3215,7 +3349,7 @@ class _ZygotePopen(_ORIG_POPEN):
             )
             return
 
-        isolated, ignore_env, unbuffered, dont_write_bytecode, warnopts, mode, target, extra_args = parsed
+        isolated, ignore_env, unbuffered, dont_write_bytecode, no_user_site, safe_path, warnopts, mode, target, extra_args = parsed
         eff_env = {k: v for k, v in (os.environ if env is None else env).items() if k not in _INTERNAL_ENV_KEYS}
         rlimit_nofile: list[int] | None = None
         try:
@@ -3258,6 +3392,8 @@ class _ZygotePopen(_ORIG_POPEN):
                 "env": eff_env,
                 "layer": layer,
                 "ignore_env": ignore_env,
+                "no_user_site": no_user_site,
+                "safe_path": safe_path,
                 "unbuffered": unbuffered,
                 "dont_write_bytecode": dont_write_bytecode,
                 "warnopts": warnopts,

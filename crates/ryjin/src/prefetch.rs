@@ -22,7 +22,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "prefetch_scoping.rs"]
 mod prefetch_scoping;
-pub(crate) use prefetch_scoping::all_module_names_for_rel_path;
+pub(crate) use prefetch_scoping::{
+    all_module_names_for_rel_path, collect_target_scoped_external_imports_with_files,
+    compute_prewarm_cexts_from_fan_in,
+};
 
 pub use prefetch_scoping::{
     active_pytest11_plugin_modules, collect_target_scoped_external_imports, compute_prewarm_cexts,
@@ -749,8 +752,12 @@ pub fn has_collection_altering_autoload_plugins(
 /// timestamp second with an identical byte size, preventing stale bytecode loads.
 pub fn unlink_subsecond_stale_pycs(root: &Path) {
     let py_files = crate::affected::discover_all_project_python_files(root);
+    unlink_subsecond_stale_pycs_in_files(&py_files);
+}
+
+pub(crate) fn unlink_subsecond_stale_pycs_in_files(py_files: &[PathBuf]) {
     let dirs: BTreeSet<PathBuf> = py_files
-        .into_iter()
+        .iter()
         .filter_map(|p| p.parent().map(Path::to_path_buf))
         .collect();
     if dirs.is_empty() {

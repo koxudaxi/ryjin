@@ -1355,6 +1355,8 @@ _BRANCH_JUMP_OPCODES = frozenset(dis.hasjrel) | frozenset(dis.hasjabs)
 
 def _build_branch_step_size_table() -> tuple[int, ...]:
     """Precompute bytecode fallthrough strides for base opcodes (`-1` return, `0` fallback, `>0` byte step)."""
+    from collections.abc import Mapping
+
     ice = getattr(opcode, "_inline_cache_entries", None)
     if ice is None:
         return (0,) * 256
@@ -1384,7 +1386,7 @@ def _build_branch_step_size_table() -> tuple[int, ...]:
         if name.startswith("<") or dis.opmap.get(name) != op:
             steps[op] = 0
             continue
-        if isinstance(ice, dict):
+        if isinstance(ice, Mapping):
             cache_n = ice.get(name, ice.get(op, 0))
         else:
             if op >= len(ice):
@@ -3385,6 +3387,7 @@ if (
     _code_refs = []
     import dis as _dis
     import opcode as _opcode
+    from collections.abc import Mapping as _Mapping
     _jmp_ops = frozenset(
         _dis.opmap[n]
         for n in ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
@@ -3431,7 +3434,7 @@ if (
             if _opn.startswith("<") or _dis.opmap.get(_opn) != _op:
                 _steps_tmp[_op] = 0
                 continue
-            if isinstance(_ice, dict):
+            if isinstance(_ice, _Mapping):
                 _cn = _ice.get(_opn, _ice.get(_op, 0))
             else:
                 if _op >= len(_ice):
@@ -5623,7 +5626,11 @@ def _partition_fine_lpt_units(
             # Keep 2-16 hermetic async coroutines per chunk so one worker event loop multiplexes them.
             csz = max(2, min(16, (len(rem) + w_eff - 1) // w_eff))
         elif not has_measured and has_subproc_rem:
-            csz = max(1, min(4, (len(rem) + max(1, 2 * w_eff) - 1) // max(1, 2 * w_eff)))
+            csz = (
+                1
+                if len(rem) <= 256
+                else max(1, min(4, (len(rem) + max(1, 4 * w_eff) - 1) // max(1, 4 * w_eff)))
+            )
         elif est_ms >= 150.0 and mean_ms >= 80.0:
             csz = 1
         elif not has_measured:
@@ -6088,6 +6095,44 @@ def _restore_child_signal_handlers() -> None:
                 signal.signal(_s, signal.SIG_DFL)
             except (OSError, ValueError):
                 pass
+
+
+def _enter_isolated_worker_main() -> tuple[Any, Any, Any] | None:
+    """Replace zygote_host's `__main__` module with a file-less `__main__` matching pytest-xdist.
+
+    Without this, `multiprocessing.get_context("spawn")` sets `init_main_from_path` to the
+    embedded host script and re-imports it in every spawned child process.
+    """
+    cur_main = sys.modules.get("__main__")
+    if cur_main is None:
+        return None
+    cur_file = getattr(cur_main, "__file__", None)
+    if not isinstance(cur_file, str) or not cur_file:
+        return None
+    try:
+        if os.path.realpath(cur_file) != os.path.realpath(__file__):
+            return None
+    except OSError:
+        return None
+    clean_main = types.ModuleType("__main__")
+    clean_main.__builtins__ = __builtins__
+    clean_main.__package__ = None
+    clean_main.__spec__ = None
+    orig_mp_main = sys.modules.get("__mp_main__")
+    sys.modules["__main__"] = clean_main
+    if orig_mp_main is cur_main:
+        sys.modules["__mp_main__"] = clean_main
+    return (cur_main, orig_mp_main, clean_main)
+
+
+def _exit_isolated_worker_main(state: tuple[Any, Any, Any] | None) -> None:
+    if state is None:
+        return
+    cur_main, orig_mp_main, clean_main = state
+    if sys.modules.get("__main__") is clean_main:
+        sys.modules["__main__"] = cur_main
+    if orig_mp_main is cur_main and sys.modules.get("__mp_main__") is clean_main:
+        sys.modules["__mp_main__"] = orig_mp_main
 
 
 def _check_lifeline_eof() -> bool:
@@ -13972,6 +14017,7 @@ def _build_session_and_plan(
     direct_plans: list[Any] = [None] * len(all_items)
     item_retry_policies: list[tuple[int, float]] = [(0, 0.0)] * len(all_items)
     item_worksteal_unsplittable = [False] * len(all_items)
+    item_has_custom_session = [False] * len(all_items)
     item_xgroups: list[str | None] = [None] * len(all_items)
     sym_units: list[tuple[str, Any, int]] = []
     pinned_w0: list[int] = []
@@ -14088,6 +14134,7 @@ def _build_session_and_plan(
             )
             use_global_autouse = True
 
+        item_has_custom_session[idx] = bool(item_custom_session_names)
         xg_name = _xdist_group_name(it)
         item_xgroups[idx] = xg_name
         path_str = str(it.path)
@@ -14262,7 +14309,9 @@ def _build_session_and_plan(
             for sk in list(stateful_buckets.keys()):
                 if sk[0] == "xdist_group":
                     idxs = stateful_buckets[sk]
-                    if len(idxs) > 1 and not any(item_worksteal_unsplittable[i] for i in idxs):
+                    if len(idxs) > 1 and not any(
+                        item_worksteal_unsplittable[i] or item_has_custom_session[i] for i in idxs
+                    ):
                         stateless_cls_buckets[("worksteal_xgroup", sk[1])] = stateful_buckets.pop(sk)
     std_total = sum(len(v) for v in stateful_buckets.values()) + sum(len(v) for v in stateless_cls_buckets.values()) + len(free_std)
     dominant_thresh = (
@@ -15538,6 +15587,7 @@ def _execute_shard_in_current_subinterp(
     cov_context: str | None = None,
     active_status_path: str | None = None,
     tc_stream_path: str | None = None,
+    prefetch_next: bool | None = None,
 ) -> dict[str, Any]:
     """Runs inside a `PEP 734` sub-interpreter (or `inproc-serial` / `--dap`) with isolated
     `sys.monitoring` tool slots (`DEBUGGER=0`, `PROBE=3`, `COV=1`)."""
@@ -16238,13 +16288,18 @@ def _execute_shard_in_current_subinterp(
         except OSError:
             pass
 
+    _main_swap = _enter_isolated_worker_main()
+    _prefetch_next = (requested_workers <= 1) if prefetch_next is None else bool(prefetch_next)
     try:
         try:
             pending_u_idx: int | None = None
             if wid == 0 and pinned_w0 and not _check_abort():
-                pending_u_idx = work_q.get()
-                _set_sub_prefetched_u(pending_u_idx)
-                _run_file_unit(pinned_w0, _next_after_unit(pending_u_idx))
+                if _prefetch_next:
+                    pending_u_idx = work_q.get()
+                    _set_sub_prefetched_u(pending_u_idx)
+                    _run_file_unit(pinned_w0, _next_after_unit(pending_u_idx))
+                else:
+                    _run_file_unit(pinned_w0, sess)
                 if prog_batcher is not None:
                     prog_batcher.flush(force=True)
 
@@ -16257,8 +16312,13 @@ def _execute_shard_in_current_subinterp(
             _set_sub_prefetched_u(None)
 
             while curr_u_idx >= 0 and not _check_abort():
-                next_u_idx = work_q.get()
-                _set_sub_prefetched_u(next_u_idx)
+                if _prefetch_next:
+                    next_u_idx = work_q.get()
+                    _set_sub_prefetched_u(next_u_idx)
+                    unit_next_item = _next_after_unit(next_u_idx)
+                else:
+                    next_u_idx = -1
+                    unit_next_item = sess
                 if curr_u_idx < n_units:
                     ukind, upayload = units[curr_u_idx]
                     if ukind == "sym":
@@ -16315,7 +16375,7 @@ def _execute_shard_in_current_subinterp(
                                 file=rel_vc,
                             )
                     else:
-                        _run_file_unit(upayload, _next_after_unit(next_u_idx))
+                        _run_file_unit(upayload, unit_next_item)
                     if prog_batcher is not None:
                         prog_batcher.flush(force=True)
                     if devnull_out.tell():
@@ -16326,7 +16386,10 @@ def _execute_shard_in_current_subinterp(
                         devnull_err.truncate(0)
                 if _check_abort():
                     break
-                curr_u_idx = next_u_idx
+                if _prefetch_next:
+                    curr_u_idx = next_u_idx
+                else:
+                    curr_u_idx = work_q.get()
                 _set_sub_prefetched_u(None)
         finally:
             _flush_active_replay(sys.exc_info())
@@ -16400,6 +16463,7 @@ def _execute_shard_in_current_subinterp(
                 except Exception:
                     terminal_summary_lines = []
                 _safe_unconfigure(cfg)
+        _exit_isolated_worker_main(_main_swap)
 
     snapshot_updates = snap_mod._drain_records() if snap_mod is not None else []
     if snap_mod is not None:
@@ -19689,6 +19753,7 @@ def _execute_plan_forked(
                 pid = os.fork()
                 if pid == 0:
                     _restore_child_signal_handlers()
+                    _enter_isolated_worker_main()
                     if _USE_COLD_LIFELINE:
                         _redirect_worker_stderr(f"{wf}.child_stderr")
                     if sz_ctrl_fd is not None:
@@ -20392,17 +20457,13 @@ def _execute_plan_forked(
                         try:
                             try:
                                 if w == 0 and pinned_w0 and not _check_abort():
-                                    pending_u = claim_unit()
-                                    _set_prefetched_u(pending_u)
-                                    _run_file_unit_f(pinned_w0, next_after_unit(pending_u))
+                                    _run_file_unit_f(pinned_w0, sess)
                                     if prog_batcher is not None:
                                         prog_batcher.flush(force=True)
 
-                                curr_u = len(units) if _check_abort() else (claim_unit() if pending_u is None else pending_u)
                                 _set_prefetched_u(None)
+                                curr_u = len(units) if _check_abort() else claim_unit()
                                 while curr_u < len(units) and not _check_abort():
-                                    next_u = claim_unit()
-                                    _set_prefetched_u(next_u)
                                     ukind, upayload = units[curr_u]
                                     if ukind == "sym":
                                         _flush_active_replay_f()
@@ -20464,13 +20525,12 @@ def _execute_plan_forked(
                                                 devnull_err.seek(0)
                                                 devnull_err.truncate(0)
                                     else:
-                                        _run_file_unit_f(upayload, next_after_unit(next_u))
+                                        _run_file_unit_f(upayload, sess)
                                     if prog_batcher is not None:
                                         prog_batcher.flush(force=True)
                                     if _check_abort():
                                         break
-                                    curr_u = next_u
-                                    _set_prefetched_u(None)
+                                    curr_u = claim_unit()
                             finally:
                                 _flush_active_replay_f(sys.exc_info())
                         except _PytestExit as _exit_exc:
@@ -21015,6 +21075,7 @@ def _execute_plan_forked(
                                         cov_context=cov_context,
                                         active_status_path=rep_active,
                                         tc_stream_path=rep_tc,
+                                        prefetch_next=True,
                                     )
                                     Path(rep_wf).write_bytes(pickle.dumps(part_r))
                                     os._exit(0)

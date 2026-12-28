@@ -566,16 +566,36 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         &cfg.plugins,
         caller_disable_autoload,
     );
+    let run_cold =
+        has_external_pyargs_target || daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
     let need_prewarm_cexts = cfg!(unix)
         && ((dispatched_backend != "spawn" && effective_workers >= 2) || !no_subproc_zygote);
-    let prewarm_cexts = if need_prewarm_cexts {
-        prefetch::compute_prewarm_cexts_scoped(
+    let installed_single_phase_exts = if dispatched_backend == "auto" && effective_workers >= 2 {
+        prefetch::find_single_phase_extensions(input.root, py_override)
+    } else {
+        Vec::new()
+    };
+    let need_scoped_imports = need_prewarm_cexts || !installed_single_phase_exts.is_empty();
+    let all_project_py = (need_scoped_imports || run_cold)
+        .then(|| crate::affected::discover_all_project_python_files(input.root));
+    let scoped_ext_fan_in = need_scoped_imports.then(|| {
+        prefetch::collect_target_scoped_external_imports_with_files(
             input.root,
             py_override,
             &effective_targets,
-            input.cov_sources,
             &plugin_mods,
+            all_project_py.as_deref().unwrap_or(&[]),
         )
+    });
+    let prewarm_cexts = if need_prewarm_cexts {
+        scoped_ext_fan_in.as_ref().map_or_else(Vec::new, |fan_in| {
+            prefetch::compute_prewarm_cexts_from_fan_in(
+                input.root,
+                py_override,
+                input.cov_sources,
+                fan_in,
+            )
+        })
     } else {
         Vec::new()
     };
@@ -586,21 +606,12 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["cov_context"] = json!(cfg.cov_context);
     req_payload["no_src_path"] = json!(cfg.no_src_path);
     let dist_info_fp = prefetch::compute_dist_info_fingerprint(input.root, py_override);
-    let single_phase_exts = if dispatched_backend == "auto" && effective_workers >= 2 {
-        let exts = prefetch::find_single_phase_extensions(input.root, py_override);
-        if !exts.is_empty() {
-            let scoped_imports: Vec<String> = prefetch::collect_target_scoped_external_imports(
-                input.root,
-                py_override,
-                &effective_targets,
-                &plugin_mods,
-            )
-            .into_keys()
-            .collect();
-            prefetch::matches_single_phase_import(&scoped_imports, &exts)
-        } else {
-            Vec::new()
-        }
+    let single_phase_exts = if !installed_single_phase_exts.is_empty() {
+        let scoped_imports: Vec<String> = scoped_ext_fan_in
+            .as_ref()
+            .map(|fan_in| fan_in.keys().cloned().collect())
+            .unwrap_or_default();
+        prefetch::matches_single_phase_import(&scoped_imports, &installed_single_phase_exts)
     } else {
         Vec::new()
     };
@@ -614,11 +625,9 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["no_subproc_zygote"] = json!(no_subproc_zygote);
     req_payload["replay_record"] = json!(input.replay_record);
     req_payload["idle_ttl_sec"] = json!(cfg.daemon_ttl_sec);
-    let run_cold =
-        has_external_pyargs_target || daemon::daemon_mgmt::effective_cold_mode(input.root, cfg);
     let starting_daemon = !run_cold && !daemon::endpoint_for(input.root, py_override).exists();
     if run_cold {
-        prefetch::unlink_subsecond_stale_pycs(input.root);
+        prefetch::unlink_subsecond_stale_pycs_in_files(all_project_py.as_deref().unwrap_or(&[]));
     }
     let _prefetch = (run_cold || starting_daemon).then(|| {
         prefetch::spawn_cold_page_cache_prefetch(input.root, py_override, &effective_targets)
