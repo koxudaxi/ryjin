@@ -429,10 +429,13 @@ def test_4(pytestconfig, testrun_uid):
     }
 
     // Warm daemon transitions `-n 4` -> `-n 1` -> `-n 2` must refresh collection-time env cleanly.
+    // Pass `--basetemp` so async post-response standby prewarm does not race with `clear_logs()`.
     for n in [4usize, 1, 2] {
         clear_logs(&repo);
         let n_str = n.to_string();
-        let out = repo.run(&["--warm", "-n", &n_str, "tests"]);
+        let bt = repo.path.join(format!("bt_warm_{n}"));
+        let bt_str = bt.to_string_lossy().to_string();
+        let out = repo.run(&["--warm", "-n", &n_str, "--basetemp", &bt_str, "tests"]);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
