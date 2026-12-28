@@ -1830,7 +1830,14 @@ class _ScopedCoverageController:
                 "auto_data": False,
             }
             if c_sources:
-                cov_kwargs["source"] = c_sources
+                # `coverage.py`'s `source=` accepts directories or import names, not individual file paths.
+                dir_sources: list[str] = []
+                for cs in c_sources:
+                    d_src = os.path.dirname(cs) if os.path.isfile(cs) else cs
+                    if d_src and d_src not in dir_sources:
+                        dir_sources.append(d_src)
+                if dir_sources:
+                    cov_kwargs["source"] = dir_sources
             if c_pkgs:
                 cov_kwargs["source_pkgs"] = c_pkgs
             cov_obj = _cov_mod.Coverage(**cov_kwargs)
@@ -3547,7 +3554,11 @@ if (
                 "auto_data": False,
             }
             if _explicit_targets:
-                _c_sources = [_cp for _cp, _, _ in _explicit_targets]
+                _c_sources = []
+                for _cp, _, _ in _explicit_targets:
+                    _d_src = os.path.dirname(_cp) if os.path.isfile(_cp) else _cp
+                    if _d_src and _d_src not in _c_sources:
+                        _c_sources.append(_d_src)
                 if _root_real not in _c_sources:
                     _c_sources.append(_root_real)
                 _cov_kwargs["source"] = _c_sources

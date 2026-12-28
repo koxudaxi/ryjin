@@ -1374,7 +1374,11 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 "auto_data": False,
             }
             if explicit_targets:
-                c_sources = [cp for cp, _, _ in explicit_targets]
+                c_sources: list[str] = []
+                for cp, _, _ in explicit_targets:
+                    d_src = os.path.dirname(cp) if os.path.isfile(cp) else cp
+                    if d_src and d_src not in c_sources:
+                        c_sources.append(d_src)
                 if root_real not in c_sources:
                     c_sources.append(root_real)
                 cov_kwargs["source"] = c_sources
