@@ -416,9 +416,9 @@ def fake_run(cmd, check=False):
     return subprocess.CompletedProcess(cmd, 0)
 
 with patch.object(ryjin.subprocess, "run", side_effect=fake_run):
-    assert ryjin.main(["--version"], binary="/bin/echo") == 0
-    assert ryjin.main(["tests/test_ok.py"], binary="/bin/echo") == 0
-    assert ryjin.main(["--python", "/custom/py", "tests/test_ok.py"], binary="/bin/echo") == 0
+    assert ryjin.main(["--version"], binary=sys.executable) == 0
+    assert ryjin.main(["tests/test_ok.py"], binary=sys.executable) == 0
+    assert ryjin.main(["--python", "/custom/py", "tests/test_ok.py"], binary=sys.executable) == 0
 
 assert "--python" not in seen[0], seen[0]
 assert seen[1][1:3] == ["--python", os.path.abspath(sys.executable)], seen[1]
