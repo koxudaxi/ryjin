@@ -786,9 +786,89 @@ def _is_explicit_test_cov_source(norm: str) -> bool:
     return False
 
 
+def _resolve_cov_package_fs_paths(norm: str) -> list[str]:
+    """Resolve a bare package or module specifier via `importlib.util.find_spec`
+    without importing the target package before coverage instrumentation starts."""
+    pkg = norm.replace("/", ".").strip(".")
+    if not pkg:
+        return []
+    parts = [p for p in pkg.split(".") if p]
+    if not parts:
+        return []
+    top = parts[0]
+    try:
+        spec = importlib.util.find_spec(top)
+    except Exception:
+        spec = None
+    found: list[str] = []
+    if spec is not None:
+        if len(parts) == 1:
+            locs = getattr(spec, "submodule_search_locations", None) or ()
+            for loc in locs:
+                if loc and os.path.exists(loc):
+                    found.append(os.path.abspath(loc))
+            if not found:
+                origin = getattr(spec, "origin", None)
+                if origin and origin not in ("built-in", "frozen") and os.path.exists(origin):
+                    found.append(os.path.abspath(origin))
+        else:
+            locs = getattr(spec, "submodule_search_locations", None) or ()
+            for loc in locs:
+                if not loc:
+                    continue
+                sub_base = os.path.join(loc, *parts[1:])
+                if os.path.exists(sub_base):
+                    found.append(os.path.abspath(sub_base))
+                if os.path.isfile(sub_base + ".py"):
+                    found.append(os.path.abspath(sub_base + ".py"))
+            if not found and top in sys.modules:
+                try:
+                    sub_spec = importlib.util.find_spec(pkg)
+                except Exception:
+                    sub_spec = None
+                if sub_spec is not None:
+                    sub_locs = getattr(sub_spec, "submodule_search_locations", None) or ()
+                    for loc in sub_locs:
+                        if loc and os.path.exists(loc):
+                            found.append(os.path.abspath(loc))
+                    if not found:
+                        origin = getattr(sub_spec, "origin", None)
+                        if origin and origin not in ("built-in", "frozen") and os.path.exists(origin):
+                            found.append(os.path.abspath(origin))
+    deduped: list[str] = []
+    for p in found:
+        if p not in deduped:
+            deduped.append(p)
+    return deduped
+
+
+def _cov_target_rel_key(
+    cpath: str,
+    canon: str,
+    root_clean: str,
+    root_pre: str,
+    compiled_cov_paths: list[tuple[str, list[re.Pattern[str]]]] | None = None,
+) -> str:
+    if canon.startswith(root_pre):
+        rel = canon[len(root_pre) :].replace("\\", "/").rstrip("/")
+        if not _is_excluded_rel_parts(rel):
+            return rel
+    if compiled_cov_paths:
+        # Check the un-dereferenced path before `canon` so symlinked `.tox` virtualenvs still match `[tool.coverage.paths]`.
+        remapped = _remap_cov_path_to_rel(
+            cpath, root_clean, compiled_cov_paths, allow_dir=True
+        ) or _remap_cov_path_to_rel(
+            canon, root_clean, compiled_cov_paths, allow_dir=True
+        )
+        if remapped:
+            return remapped.replace("\\", "/").rstrip("/")
+    return canon.replace("\\", "/").rstrip("/")
+
+
 def _compile_explicit_cov_fs_targets(
     root_real: str,
     cov_sources: list[str] | tuple[str, ...] | None,
+    compiled_cov_paths: list[tuple[str, list[re.Pattern[str]]]] | None = None,
 ) -> tuple[tuple[str, str, bool], ...]:
     if not cov_sources:
         return ()
@@ -811,23 +891,78 @@ def _compile_explicit_cov_fs_targets(
             if os.path.isabs(raw)
             else os.path.normpath(os.path.join(root_clean, *norm.split("/")))
         )
-        if not os.path.exists(cand):
-            continue
-        canon = _canonical_fs_key(cand).rstrip(os.sep)
-        if not canon or canon == root_key.rstrip(os.sep):
-            continue
-        if canon.startswith(root_pre):
-            rel_key = canon[len(root_pre) :].replace("\\", "/").rstrip("/")
+        from_pkg_spec = False
+        if os.path.exists(cand):
+            cand_paths = [cand]
+        elif not os.path.isabs(raw):
+            cand_paths = _resolve_cov_package_fs_paths(norm)
+            from_pkg_spec = True
         else:
-            rel_key = canon.replace("\\", "/").rstrip("/")
-        if not rel_key or rel_key == ".":
-            continue
-        key = (canon, rel_key)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append((canon, rel_key, _is_explicit_test_cov_source(norm)))
+            cand_paths = []
+        is_test_src = _is_explicit_test_cov_source(norm)
+        for cpath in cand_paths:
+            canon = _canonical_fs_key(cpath).rstrip(os.sep)
+            if not canon or canon == root_key.rstrip(os.sep):
+                continue
+            if from_pkg_spec and canon.startswith(root_pre):
+                in_root_rel = canon[len(root_pre) :].replace("\\", "/").rstrip("/")
+                if not _is_excluded_rel_parts(in_root_rel):
+                    continue
+            rel_key = _cov_target_rel_key(
+                cpath, canon, root_clean, root_pre, compiled_cov_paths
+            )
+            if not rel_key or rel_key == ".":
+                continue
+            key = (canon, rel_key)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((canon, rel_key, is_test_src))
     return tuple(out)
+
+
+def _collect_cov_resolved_sources(
+    root_real: str,
+    cov_sources: list[str] | tuple[str, ...] | None,
+    cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
+) -> dict[str, list[str]]:
+    if not cov_sources:
+        return {}
+    root_clean = _strip_win_verbatim_path(root_real)
+    root_key = _canonical_fs_key(root_clean)
+    root_pre = root_key if root_key.endswith(os.sep) else root_key + os.sep
+    compiled = _compile_cov_path_aliases(root_clean, cov_paths)
+    resolved: dict[str, list[str]] = {}
+    for cs in cov_sources:
+        raw = str(cs).strip()
+        if not raw or os.path.isabs(raw):
+            continue
+        norm = raw.replace("\\", "/").rstrip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm in ("", "."):
+            continue
+        cand = os.path.normpath(os.path.join(root_clean, *norm.split("/")))
+        if os.path.exists(cand):
+            continue
+        pkg_paths = _resolve_cov_package_fs_paths(norm)
+        if not pkg_paths:
+            continue
+        rel_keys: list[str] = []
+        for cpath in pkg_paths:
+            canon = _canonical_fs_key(cpath).rstrip(os.sep)
+            if not canon or canon == root_key.rstrip(os.sep):
+                continue
+            if canon.startswith(root_pre):
+                in_root_rel = canon[len(root_pre) :].replace("\\", "/").rstrip("/")
+                if not _is_excluded_rel_parts(in_root_rel):
+                    continue
+            rk = _cov_target_rel_key(cpath, canon, root_clean, root_pre, compiled)
+            if rk and rk != "." and rk not in rel_keys:
+                rel_keys.append(rk)
+        if rel_keys:
+            resolved[cs] = rel_keys
+    return resolved
 
 
 def _match_explicit_cov_target(
@@ -915,6 +1050,7 @@ def _remap_cov_path_to_rel(
     real_path: str,
     root_real: str,
     compiled_paths: list[tuple[str, list[re.Pattern[str]]]],
+    allow_dir: bool = False,
 ) -> str | None:
     if not compiled_paths:
         return None
@@ -930,7 +1066,7 @@ def _remap_cov_path_to_rel(
             if not cand_rel:
                 continue
             cand_abs = os.path.join(root_real, *cand_rel.split("/"))
-            if os.path.isfile(cand_abs):
+            if os.path.exists(cand_abs) if allow_dir else os.path.isfile(cand_abs):
                 return cand_rel
     return None
 
@@ -1320,8 +1456,10 @@ class _ScopedCoverageController:
         self.root_key = _canonical_fs_key(self.root_real)
         self.prefix = self.root_key if self.root_key.endswith(os.sep) else self.root_key + os.sep
         self.cov_sources = list(cov_sources or ())
-        self._explicit_cov_targets = _compile_explicit_cov_fs_targets(self.root_real, self.cov_sources)
         self._compiled_cov_paths = _compile_cov_path_aliases(self.root_real, cov_paths)
+        self._explicit_cov_targets = _compile_explicit_cov_fs_targets(
+            self.root_real, self.cov_sources, self._compiled_cov_paths
+        )
         self.enable_cov = bool(enable_cov)
         self.cov_branch = bool(enable_cov and cov_branch)
         self.track_dyn_reach = bool(track_dyn_reach)
@@ -2899,9 +3037,9 @@ if (
             _parsed_pre = _json.loads(_cov_rel_prefixes_raw)
             if isinstance(_parsed_pre, list):
                 _cov_rel_prefixes = tuple(
-                    str(_p).replace("\\", "/").strip("/")
+                    str(_p).replace("\\", "/").rstrip("/")
                     for _p in _parsed_pre
-                    if isinstance(_p, str) and _p.strip("/")
+                    if isinstance(_p, str) and _p.replace("\\", "/").rstrip("/")
                 )
         except Exception:
             _cov_rel_prefixes = ()
@@ -3736,7 +3874,10 @@ class _SubprocessSpoolEnv:
         self.cov_branch = bool(enable_cov and cov_branch)
         self.cov_paths = [list(g) for g in (cov_paths or ())]
         self.cov_sources = [str(s) for s in (cov_sources or ())]
-        self.explicit_targets = _compile_explicit_cov_fs_targets(self.root_real, self.cov_sources)
+        self._compiled_cov_paths = _compile_cov_path_aliases(self.root_real, self.cov_paths)
+        self.explicit_targets = _compile_explicit_cov_fs_targets(
+            self.root_real, self.cov_sources, self._compiled_cov_paths
+        )
         self.active = active
         self.spool_root: str | None = None
         self.spools_dir: str | None = None
@@ -3758,6 +3899,10 @@ class _SubprocessSpoolEnv:
         os.makedirs(boot_dir, exist_ok=True)
         cov_paths_json = json.dumps(self.cov_paths) if self.cov_paths else ""
         rel_prefixes = _resolve_cov_rel_prefixes(self.root_real, self.cov_sources)
+        if rel_prefixes and self.explicit_targets:
+            for _cp, rk, _it in self.explicit_targets:
+                if rk and rk not in rel_prefixes:
+                    rel_prefixes.append(rk)
         rel_prefixes_json = json.dumps(rel_prefixes) if rel_prefixes else ""
         explicit_json = (
             json.dumps([[cp, rk, it] for cp, rk, it in self.explicit_targets])
@@ -3900,8 +4045,10 @@ def _normalize_cov_hits(
     raw_cov: dict[str, set[int]],
     root_real: str,
     cov_sources: list[str] | tuple[str, ...] | None = None,
+    cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
 ) -> dict[str, list[int]]:
-    explicit_targets = _compile_explicit_cov_fs_targets(root_real, cov_sources)
+    compiled_paths = _compile_cov_path_aliases(root_real, cov_paths)
+    explicit_targets = _compile_explicit_cov_fs_targets(root_real, cov_sources, compiled_paths)
     merged: dict[str, set[int]] = {}
     for raw_fn, lines in raw_cov.items():
         if not lines:
@@ -3920,8 +4067,10 @@ def _normalize_branch_arcs(
     raw_arcs: dict[str, set[tuple[int, int]]],
     root_real: str,
     cov_sources: list[str] | tuple[str, ...] | None = None,
+    cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
 ) -> dict[str, list[list[int]]]:
-    explicit_targets = _compile_explicit_cov_fs_targets(root_real, cov_sources)
+    compiled_paths = _compile_cov_path_aliases(root_real, cov_paths)
+    explicit_targets = _compile_explicit_cov_fs_targets(root_real, cov_sources, compiled_paths)
     merged: dict[str, set[tuple[int, int]]] = {}
     for raw_fn, arcs in raw_arcs.items():
         if not arcs:
@@ -11849,13 +11998,13 @@ def _build_session_and_plan(
     finally:
         builtins.open = orig_builtin_open  # type: ignore[assignment]
         io.open = orig_io_open  # type: ignore[assignment]
-        if import_cov_ctrl is not None:
-            if replay_record:
-                for _mod in list(sys.modules.values()):
-                    if isinstance(_mf := getattr(_mod, "__file__", None), str) and _mf:
-                        _, _, _mrel = import_cov_ctrl._classify(_mf)
-                        if _mrel:
-                            collection_symbols.add((_mrel, "<module>"))
+        if import_cov_ctrl is not None and replay_record:
+            for _mod in list(sys.modules.values()):
+                if isinstance(_mf := getattr(_mod, "__file__", None), str) and _mf:
+                    _, _, _mrel = import_cov_ctrl._classify(_mf)
+                    if _mrel:
+                        collection_symbols.add((_mrel, "<module>"))
+        if import_cov_ctrl is not None and not _built_ok:
             import_cov_ctrl.uninstall()
         if cfg is not None and detector_plugin is not None:
             try:
@@ -11878,197 +12027,201 @@ def _build_session_and_plan(
 
     collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 2)
 
-    # Propagate single-phase C-extension ImportError so the caller can fall back to the fork backend.
-    if subinterp_cext_errors:
-        raise ImportError(subinterp_cext_errors[0])
-
-    # Halt immediately on collection errors unless --continue-on-collection-errors is set.
-    if sess.testsfailed and not cfg.getvalue("continue_on_collection_errors"):
-        return {
-            "collection_failed": True,
-            "collect_failures": collect_failures,
-            "cfg": cfg,
-            "sess": sess,
-            "collect_ms": collect_ms,
-            "eff_maxfail": eff_maxfail,
-        }
-
-    root_real = os.path.realpath(str(root))
-    global _ACTIVE_PYTHON_FILES, _COLLECTED_TEST_RELS
     try:
-        cfg_py_files = tuple(str(p) for p in (cfg.getini("python_files") or ()) if str(p).strip())
-    except Exception:
-        cfg_py_files = ()
-    _ACTIVE_PYTHON_FILES = cfg_py_files or ("test_*.py", "*_test.py")
+        # Propagate single-phase C-extension ImportError so the caller can fall back to the fork backend.
+        if subinterp_cext_errors:
+            raise ImportError(subinterp_cext_errors[0])
 
-    def _is_doctest_item(it: Any) -> bool:
-        mod = type(it).__module__ or ""
-        return mod == "_pytest.doctest" or type(it).__name__.startswith("Doctest")
-
-    _COLLECTED_TEST_RELS = {
-        _normalize_rel_posix(str(it.path), root_real)
-        for it in sess.items
-        if not _is_doctest_item(it)
-    }
-    lf_set = set(lf_nodeids or ())
-    lf_file_set = {nid.replace("\\", "/") for nid in lf_set if "::" not in nid}
-
-    def _item_in_lf(it: Any) -> bool:
-        if not lf_set:
-            return False
-        return (
-            it.nodeid in lf_set
-            or _normalize_rel_posix(str(it.path), root_real) in lf_file_set
-        )
-
-    if lf_active and lf_set:
-        previously_failed = [it for it in sess.items if _item_in_lf(it)]
-        previously_passed = [it for it in sess.items if not _item_in_lf(it)]
-        if previously_failed:
-            cfg.hook.pytest_deselected(items=previously_passed)
-            sess.items[:] = previously_failed
-
-    all_runtestloop_impls = _get_hook_impls(cfg, "pytest_runtestloop")
-    custom_runtestloop_impls = [
-        impl
-        for impl in all_runtestloop_impls
-        if not _is_builtin_safe_hookimpl(impl)
-    ]
-    if in_subinterpreter and custom_runtestloop_impls:
-        return {
-            "collection_failed": False,
-            "has_custom_runtestloop": True,
-            "cfg": cfg,
-            "sess": sess,
-            "collect_ms": collect_ms,
-            "eff_maxfail": eff_maxfail,
-        }
-    rtl_wrapper_finishers: list[Any] = []
-    if run_custom_runtestloop and not in_subinterpreter and custom_runtestloop_impls:
-        rtl_wrappers = [
-            impl
-            for impl in custom_runtestloop_impls
-            if impl.hookwrapper or impl.wrapper
-        ]
-        non_wrapper_runtestloop_impls = [
-            impl
-            for impl in all_runtestloop_impls
-            if not impl.hookwrapper and not impl.wrapper
-        ]
-        runtestloop_handled = False
-        runtestloop_failures: list[dict[str, Any]] = []
-        started_rtl_wrappers: list[tuple[Any, Any]] = []
-        rtl_exc_obj: BaseException | None = None
-        rtl_result_val: Any = None
-        try:
-            # Start wrappers in Pluggy call order (outermost first).
-            for wimpl in reversed(rtl_wrappers):
-                gen = _call_hookimpl_with_avail(wimpl, {"session": sess})
-                next(gen)
-                started_rtl_wrappers.append((wimpl, gen))
-            # Respect Pluggy first-result ordering: stop at pytest's builtin loop so trylast hooks do not preempt it.
-            for impl in reversed(non_wrapper_runtestloop_impls):
-                if _is_builtin_safe_hookimpl(impl):
-                    break
-                res_rtl = _call_hookimpl_with_avail(impl, {"session": sess})
-                if res_rtl is not None:
-                    runtestloop_handled = True
-                    rtl_result_val = res_rtl
-                    break
-        except BaseException as rtl_exc:
-            if _is_pytest_usage_error(rtl_exc) or isinstance(rtl_exc, (KeyboardInterrupt, SystemExit)):
-                _safe_unconfigure(cfg)
-                raise
-            rtl_exc_obj = rtl_exc
-            runtestloop_handled = True
-
-        def _drive_rtl_wrappers(
-            wrappers: list[tuple[Any, Any]],
-            res_val: Any,
-            exc_val: BaseException | None,
-        ) -> tuple[Any, BaseException | None]:
-            import pluggy as _pluggy_mod
-
-            cur_res = res_val
-            cur_exc = exc_val
-            for wimpl, gen in reversed(wrappers):
-                try:
-                    if wimpl.hookwrapper:
-                        outcome = _pluggy_mod.Result(cur_res, cur_exc)
-                        try:
-                            gen.send(outcome)
-                        except StopIteration:
-                            cur_exc = outcome.exception
-                            cur_res = None if cur_exc is not None else outcome.get_result()
-                    else:
-                        try:
-                            if cur_exc is not None:
-                                cur_res = gen.throw(cur_exc)
-                            else:
-                                cur_res = gen.send(cur_res)
-                            cur_exc = None
-                        except StopIteration as stop:
-                            cur_res = stop.value
-                            cur_exc = None
-                except BaseException as w_exc:
-                    cur_exc = w_exc
-                    cur_res = None
-            return cur_res, cur_exc
-
-        if runtestloop_handled:
-            if started_rtl_wrappers:
-                rtl_result_val, rtl_exc_obj = _drive_rtl_wrappers(
-                    started_rtl_wrappers, rtl_result_val, rtl_exc_obj
-                )
-            if rtl_exc_obj is not None:
-                if _is_pytest_usage_error(rtl_exc_obj) or isinstance(
-                    rtl_exc_obj, (KeyboardInterrupt, SystemExit)
-                ):
-                    _safe_unconfigure(cfg)
-                    raise rtl_exc_obj
-                sess.testsfailed = int(getattr(sess, "testsfailed", 0) or 0) + 1
-                tb_rtl = "".join(
-                    traceback.format_exception(
-                        type(rtl_exc_obj), rtl_exc_obj, rtl_exc_obj.__traceback__
-                    )
-                )
-                runtestloop_failures.append(
-                    {
-                        "node_id": "<pytest_runtestloop>",
-                        "longrepr": _scrub_secrets_in_text(
-                            tb_rtl,
-                            _collect_exc_secret_values(rtl_exc_obj, root_real),
-                        ),
-                    }
-                )
-            report_header_lines = (
-                _collect_report_header_lines(cfg, root_real)
-                if _has_conftest_hook(cfg, "pytest_report_header", root_real)
-                else []
-            )
+        # Halt immediately on collection errors unless --continue-on-collection-errors is set.
+        if sess.testsfailed and not cfg.getvalue("continue_on_collection_errors"):
             return {
-                "collection_failed": False,
-                "runtestloop_handled": True,
-                "has_custom_runtestloop": True,
-                "runtestloop_failures": runtestloop_failures,
+                "collection_failed": True,
+                "collect_failures": collect_failures,
                 "cfg": cfg,
                 "sess": sess,
-                "all_items": list(sess.items),
-                "units": [],
-                "pinned_w0": [],
-                "report_header_lines": report_header_lines,
                 "collect_ms": collect_ms,
                 "eff_maxfail": eff_maxfail,
-                "collected_test_files": sorted(_COLLECTED_TEST_RELS),
-                "import_cov": {k: set(v) for k, v in import_cov.items()},
-                "import_branches": {k: set(v) for k, v in import_branches.items()},
-                "collect_skipped_cases": collect_skipped_cases,
             }
-        if started_rtl_wrappers:
-            _saved_wrappers = list(started_rtl_wrappers)
-            rtl_wrapper_finishers.append(
-                lambda: _drive_rtl_wrappers(_saved_wrappers, True, None)
+
+        root_real = os.path.realpath(str(root))
+        global _ACTIVE_PYTHON_FILES, _COLLECTED_TEST_RELS
+        try:
+            cfg_py_files = tuple(str(p) for p in (cfg.getini("python_files") or ()) if str(p).strip())
+        except Exception:
+            cfg_py_files = ()
+        _ACTIVE_PYTHON_FILES = cfg_py_files or ("test_*.py", "*_test.py")
+
+        def _is_doctest_item(it: Any) -> bool:
+            mod = type(it).__module__ or ""
+            return mod == "_pytest.doctest" or type(it).__name__.startswith("Doctest")
+
+        _COLLECTED_TEST_RELS = {
+            _normalize_rel_posix(str(it.path), root_real)
+            for it in sess.items
+            if not _is_doctest_item(it)
+        }
+        lf_set = set(lf_nodeids or ())
+        lf_file_set = {nid.replace("\\", "/") for nid in lf_set if "::" not in nid}
+
+        def _item_in_lf(it: Any) -> bool:
+            if not lf_set:
+                return False
+            return (
+                it.nodeid in lf_set
+                or _normalize_rel_posix(str(it.path), root_real) in lf_file_set
             )
+
+        if lf_active and lf_set:
+            previously_failed = [it for it in sess.items if _item_in_lf(it)]
+            previously_passed = [it for it in sess.items if not _item_in_lf(it)]
+            if previously_failed:
+                cfg.hook.pytest_deselected(items=previously_passed)
+                sess.items[:] = previously_failed
+
+        all_runtestloop_impls = _get_hook_impls(cfg, "pytest_runtestloop")
+        custom_runtestloop_impls = [
+            impl
+            for impl in all_runtestloop_impls
+            if not _is_builtin_safe_hookimpl(impl)
+        ]
+        if in_subinterpreter and custom_runtestloop_impls:
+            return {
+                "collection_failed": False,
+                "has_custom_runtestloop": True,
+                "cfg": cfg,
+                "sess": sess,
+                "collect_ms": collect_ms,
+                "eff_maxfail": eff_maxfail,
+            }
+        rtl_wrapper_finishers: list[Any] = []
+        if run_custom_runtestloop and not in_subinterpreter and custom_runtestloop_impls:
+            rtl_wrappers = [
+                impl
+                for impl in custom_runtestloop_impls
+                if impl.hookwrapper or impl.wrapper
+            ]
+            non_wrapper_runtestloop_impls = [
+                impl
+                for impl in all_runtestloop_impls
+                if not impl.hookwrapper and not impl.wrapper
+            ]
+            runtestloop_handled = False
+            runtestloop_failures: list[dict[str, Any]] = []
+            started_rtl_wrappers: list[tuple[Any, Any]] = []
+            rtl_exc_obj: BaseException | None = None
+            rtl_result_val: Any = None
+            try:
+                # Start wrappers in Pluggy call order (outermost first).
+                for wimpl in reversed(rtl_wrappers):
+                    gen = _call_hookimpl_with_avail(wimpl, {"session": sess})
+                    next(gen)
+                    started_rtl_wrappers.append((wimpl, gen))
+                # Respect Pluggy first-result ordering: stop at pytest's builtin loop so trylast hooks do not preempt it.
+                for impl in reversed(non_wrapper_runtestloop_impls):
+                    if _is_builtin_safe_hookimpl(impl):
+                        break
+                    res_rtl = _call_hookimpl_with_avail(impl, {"session": sess})
+                    if res_rtl is not None:
+                        runtestloop_handled = True
+                        rtl_result_val = res_rtl
+                        break
+            except BaseException as rtl_exc:
+                if _is_pytest_usage_error(rtl_exc) or isinstance(rtl_exc, (KeyboardInterrupt, SystemExit)):
+                    _safe_unconfigure(cfg)
+                    raise
+                rtl_exc_obj = rtl_exc
+                runtestloop_handled = True
+
+            def _drive_rtl_wrappers(
+                wrappers: list[tuple[Any, Any]],
+                res_val: Any,
+                exc_val: BaseException | None,
+            ) -> tuple[Any, BaseException | None]:
+                import pluggy as _pluggy_mod
+
+                cur_res = res_val
+                cur_exc = exc_val
+                for wimpl, gen in reversed(wrappers):
+                    try:
+                        if wimpl.hookwrapper:
+                            outcome = _pluggy_mod.Result(cur_res, cur_exc)
+                            try:
+                                gen.send(outcome)
+                            except StopIteration:
+                                cur_exc = outcome.exception
+                                cur_res = None if cur_exc is not None else outcome.get_result()
+                        else:
+                            try:
+                                if cur_exc is not None:
+                                    cur_res = gen.throw(cur_exc)
+                                else:
+                                    cur_res = gen.send(cur_res)
+                                cur_exc = None
+                            except StopIteration as stop:
+                                cur_res = stop.value
+                                cur_exc = None
+                    except BaseException as w_exc:
+                        cur_exc = w_exc
+                        cur_res = None
+                return cur_res, cur_exc
+
+            if runtestloop_handled:
+                if started_rtl_wrappers:
+                    rtl_result_val, rtl_exc_obj = _drive_rtl_wrappers(
+                        started_rtl_wrappers, rtl_result_val, rtl_exc_obj
+                    )
+                if rtl_exc_obj is not None:
+                    if _is_pytest_usage_error(rtl_exc_obj) or isinstance(
+                        rtl_exc_obj, (KeyboardInterrupt, SystemExit)
+                    ):
+                        _safe_unconfigure(cfg)
+                        raise rtl_exc_obj
+                    sess.testsfailed = int(getattr(sess, "testsfailed", 0) or 0) + 1
+                    tb_rtl = "".join(
+                        traceback.format_exception(
+                            type(rtl_exc_obj), rtl_exc_obj, rtl_exc_obj.__traceback__
+                        )
+                    )
+                    runtestloop_failures.append(
+                        {
+                            "node_id": "<pytest_runtestloop>",
+                            "longrepr": _scrub_secrets_in_text(
+                                tb_rtl,
+                                _collect_exc_secret_values(rtl_exc_obj, root_real),
+                            ),
+                        }
+                    )
+                report_header_lines = (
+                    _collect_report_header_lines(cfg, root_real)
+                    if _has_conftest_hook(cfg, "pytest_report_header", root_real)
+                    else []
+                )
+                return {
+                    "collection_failed": False,
+                    "runtestloop_handled": True,
+                    "has_custom_runtestloop": True,
+                    "runtestloop_failures": runtestloop_failures,
+                    "cfg": cfg,
+                    "sess": sess,
+                    "all_items": list(sess.items),
+                    "units": [],
+                    "pinned_w0": [],
+                    "report_header_lines": report_header_lines,
+                    "collect_ms": collect_ms,
+                    "eff_maxfail": eff_maxfail,
+                    "collected_test_files": sorted(_COLLECTED_TEST_RELS),
+                    "import_cov": {k: set(v) for k, v in import_cov.items()},
+                    "import_branches": {k: set(v) for k, v in import_branches.items()},
+                    "collect_skipped_cases": collect_skipped_cases,
+                }
+            if started_rtl_wrappers:
+                _saved_wrappers = list(started_rtl_wrappers)
+                rtl_wrapper_finishers.append(
+                    lambda: _drive_rtl_wrappers(_saved_wrappers, True, None)
+                )
+    finally:
+        if import_cov_ctrl is not None:
+            import_cov_ctrl.uninstall()
 
     # Re-audit hooks after collection so conftest-defined hooks are always observed.
     if not has_hyp_plugin:
@@ -15386,12 +15539,13 @@ class SubInterpreterPlanPool:
                     summary_lines_0 = list(smeta0.get("summary") or ())
             if finalize_and_close and not process_exiting:
                 self.close()
-            cov_file_lines_0 = _normalize_cov_hits(self.import_cov, self.root_real, cov_sources_tup) if enable_cov else {}
+            cov_file_lines_0 = _normalize_cov_hits(self.import_cov, self.root_real, cov_sources, cov_paths) if enable_cov else {}
             branch_arcs_0 = (
-                _normalize_branch_arcs(self.import_branches, self.root_real, cov_sources_tup)
+                _normalize_branch_arcs(self.import_branches, self.root_real, cov_sources, cov_paths)
                 if (enable_cov and cov_branch)
                 else {}
             )
+            cov_resolved_0 = _collect_cov_resolved_sources(self.root_real, cov_sources, cov_paths) if enable_cov else {}
             return {
                 "ok": True,
                 "backend_used": "pep734-subinterp",
@@ -15406,6 +15560,7 @@ class SubInterpreterPlanPool:
                 "cov_lines_hit": sum(len(v) for v in cov_file_lines_0.values()),
                 "cov_file_lines": cov_file_lines_0,
                 "branch_arcs": branch_arcs_0,
+                "cov_resolved_sources": cov_resolved_0,
                 "dyn_reach": {},
                 "file_durations_ms": {},
                 "reruns": 0,
@@ -15793,12 +15948,13 @@ class SubInterpreterPlanPool:
         if finalize_and_close and not process_exiting:
             self.close()
 
-        cov_file_lines = _normalize_cov_hits(merged_cov, self.root_real, cov_sources_tup) if enable_cov else {}
+        cov_file_lines = _normalize_cov_hits(merged_cov, self.root_real, cov_sources_tup, cov_paths_tup) if enable_cov else {}
         branch_arcs_out = (
-            _normalize_branch_arcs(merged_branches, self.root_real, cov_sources_tup)
+            _normalize_branch_arcs(merged_branches, self.root_real, cov_sources_tup, cov_paths_tup)
             if (enable_cov and cov_branch)
             else {}
         )
+        cov_resolved_out = _collect_cov_resolved_sources(self.root_real, cov_sources_tup, cov_paths_tup) if enable_cov else {}
         dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
         probes_out = _finalize_probes(all_probes, max_hits)
         durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
@@ -15828,6 +15984,7 @@ class SubInterpreterPlanPool:
             "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
             "cov_file_lines": cov_file_lines,
             "branch_arcs": branch_arcs_out,
+            "cov_resolved_sources": cov_resolved_out,
             "dyn_reach": dyn_reach_out,
             "file_durations_ms": durations_out,
             "reruns": tot_reruns,
@@ -15908,6 +16065,46 @@ def _read_exact_buf(conn: socket.socket, buf: bytearray, n: int) -> bytes:
     return out
 
 
+def _run_rtl_finishers_with_cov(
+    finishers: list[Any],
+    *,
+    root_real: str,
+    enable_cov: bool,
+    cov_sources: list[str] | tuple[str, ...] | None,
+    cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None,
+    cov_branch: bool,
+    merged_cov: dict[str, set[int]],
+    merged_branches: dict[str, set[tuple[int, int]]],
+) -> None:
+    if not finishers:
+        return
+    fin_ctrl: _ScopedCoverageController | None = None
+    if enable_cov:
+        fin_ctrl = _ScopedCoverageController(
+            root_real=root_real,
+            cov_sources=list(cov_sources or ()),
+            enable_cov=True,
+            track_dyn_reach=False,
+            active_test_rel=[""],
+            cov_hits=merged_cov,
+            dyn_reach={},
+            track_project_hit=False,
+            cov_branch=cov_branch,
+            branch_arcs=merged_branches,
+            cov_paths=cov_paths,
+        )
+        fin_ctrl.install()
+    try:
+        for _rtl_fin in finishers:
+            try:
+                _rtl_fin()
+            except Exception:
+                pass
+    finally:
+        if fin_ctrl is not None:
+            fin_ctrl.uninstall()
+
+
 def _finish_runtestloop_handled_plan(
     plan: dict[str, Any],
     *,
@@ -15920,6 +16117,8 @@ def _finish_runtestloop_handled_plan(
     plan_hit: bool = False,
     llm: bool = False,
     llm_full_tb: bool = False,
+    cov_sources: list[str] | tuple[str, ...] | None = None,
+    cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     cfg = plan["cfg"]
@@ -15976,12 +16175,13 @@ def _finish_runtestloop_handled_plan(
             "plan_hit": plan_hit,
         },
     )
-    cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real) if enable_cov else {}
+    cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real, cov_sources, cov_paths) if enable_cov else {}
     br_arcs_0 = (
-        _normalize_branch_arcs(plan.get("import_branches") or {}, root_real)
+        _normalize_branch_arcs(plan.get("import_branches") or {}, root_real, cov_sources, cov_paths)
         if (enable_cov and cov_branch)
         else {}
     )
+    cov_resolved_0 = _collect_cov_resolved_sources(root_real, cov_sources, cov_paths) if enable_cov else {}
     n_items = len(getattr(sess, "items", ()) or ())
     return {
         "ok": True,
@@ -16001,6 +16201,7 @@ def _finish_runtestloop_handled_plan(
         "cov_lines_hit": sum(len(v) for v in cov_lines_0.values()),
         "cov_file_lines": cov_lines_0,
         "branch_arcs": br_arcs_0,
+        "cov_resolved_sources": cov_resolved_0,
         "dyn_reach": {},
         "file_durations_ms": {},
         "reruns": 0,
@@ -16059,6 +16260,8 @@ def _execute_plan_spawned(
             plan_hit=plan_hit,
             llm=bool(opts.get("llm", False)),
             llm_full_tb=bool(opts.get("llm_full_tb", False)),
+            cov_sources=opts.get("cov_sources"),
+            cov_paths=opts.get("cov_paths"),
         )
 
     cfg = plan["cfg"]
@@ -16070,11 +16273,16 @@ def _execute_plan_spawned(
     tr = cfg.pluginmanager.get_plugin("terminalreporter")
     if tr is not None:
         cfg.pluginmanager.unregister(tr)
-    for _rtl_fin in plan.pop("rtl_wrapper_finishers", ()):
-        try:
-            _rtl_fin()
-        except Exception:
-            pass
+    _run_rtl_finishers_with_cov(
+        list(plan.pop("rtl_wrapper_finishers", ())),
+        root_real=root_real,
+        enable_cov=bool(opts.get("enable_cov", False)),
+        cov_sources=opts.get("cov_sources"),
+        cov_paths=opts.get("cov_paths"),
+        cov_branch=bool(opts.get("cov_branch", False)),
+        merged_cov=plan.setdefault("import_cov", {}),
+        merged_branches=plan.setdefault("import_branches", {}),
+    )
     cfg.hook.pytest_sessionfinish(session=sess, exitstatus=0)
 
     if not units and not pinned_w0:
@@ -16094,12 +16302,15 @@ def _execute_plan_spawned(
         cfg._ensure_unconfigure()
         enable_cov_0 = bool(opts.get("enable_cov", False))
         cov_branch_0 = bool(opts.get("cov_branch", False))
-        cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real) if enable_cov_0 else {}
+        cov_sources_0 = opts.get("cov_sources")
+        cov_paths_0 = opts.get("cov_paths")
+        cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real, cov_sources_0, cov_paths_0) if enable_cov_0 else {}
         br_arcs_0 = (
-            _normalize_branch_arcs(plan.get("import_branches") or {}, root_real)
+            _normalize_branch_arcs(plan.get("import_branches") or {}, root_real, cov_sources_0, cov_paths_0)
             if (enable_cov_0 and cov_branch_0)
             else {}
         )
+        cov_resolved_0 = _collect_cov_resolved_sources(root_real, cov_sources_0, cov_paths_0) if enable_cov_0 else {}
         return {
             "ok": True,
             "backend_used": backend_label,
@@ -16114,6 +16325,7 @@ def _execute_plan_spawned(
             "cov_lines_hit": sum(len(v) for v in cov_lines_0.values()),
             "cov_file_lines": cov_lines_0,
             "branch_arcs": br_arcs_0,
+            "cov_resolved_sources": cov_resolved_0,
             "dyn_reach": {},
             "file_durations_ms": {},
             "reruns": 0,
@@ -16759,9 +16971,16 @@ def _execute_plan_spawned(
             "workers_used": actual_workers,
         }
 
-    cov_file_lines = _normalize_cov_hits(merged_cov, root_real, opts.get("cov_sources")) if enable_cov else {}
+    cov_file_lines = _normalize_cov_hits(merged_cov, root_real, opts.get("cov_sources"), opts.get("cov_paths")) if enable_cov else {}
     branch_arcs_out = (
-        _normalize_branch_arcs(merged_branches, root_real, opts.get("cov_sources")) if (enable_cov and cov_branch) else {}
+        _normalize_branch_arcs(merged_branches, root_real, opts.get("cov_sources"), opts.get("cov_paths"))
+        if (enable_cov and cov_branch)
+        else {}
+    )
+    cov_resolved_out = (
+        _collect_cov_resolved_sources(root_real, opts.get("cov_sources"), opts.get("cov_paths"))
+        if enable_cov
+        else {}
     )
     dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
     probes_out = _finalize_probes(all_probes, max_hits)
@@ -16805,6 +17024,7 @@ def _execute_plan_spawned(
         "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
         "cov_file_lines": cov_file_lines,
         "branch_arcs": branch_arcs_out,
+        "cov_resolved_sources": cov_resolved_out,
         "dyn_reach": dyn_reach_out,
         "file_durations_ms": durations_out,
         "reruns": tot_reruns,
@@ -17355,6 +17575,8 @@ def _execute_plan_forked(
             plan_hit=plan_hit,
             llm=llm,
             llm_full_tb=llm_full_tb,
+            cov_sources=cov_sources,
+            cov_paths=cov_paths,
         )
 
     from _pytest.outcomes import Exit as _PytestExit, Skipped, XFailed
@@ -17389,12 +17611,13 @@ def _execute_plan_forked(
                 "plan_hit": plan_hit,
             },
         )
-        cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real, cov_sources) if enable_cov else {}
+        cov_lines_0 = _normalize_cov_hits(plan.get("import_cov") or {}, root_real, cov_sources, cov_paths) if enable_cov else {}
         br_arcs_0 = (
-            _normalize_branch_arcs(plan.get("import_branches") or {}, root_real, cov_sources)
+            _normalize_branch_arcs(plan.get("import_branches") or {}, root_real, cov_sources, cov_paths)
             if (enable_cov and cov_branch)
             else {}
         )
+        cov_resolved_0 = _collect_cov_resolved_sources(root_real, cov_sources, cov_paths) if enable_cov else {}
         return {
             "ok": True,
             "backend_used": backend_label,
@@ -17409,6 +17632,7 @@ def _execute_plan_forked(
             "cov_lines_hit": sum(len(v) for v in cov_lines_0.values()),
             "cov_file_lines": cov_lines_0,
             "branch_arcs": br_arcs_0,
+            "cov_resolved_sources": cov_resolved_0,
             "dyn_reach": {},
             "file_durations_ms": {},
             "reruns": 0,
@@ -17629,11 +17853,16 @@ def _execute_plan_forked(
                     k: set(v) for k, v in (part.get("dyn_reach") or {}).items()
                 }
                 spool_env.merge_into(merged_cov_s, merged_reach_s, merged_branches_s if cov_branch else None)
-                for _rtl_fin in plan.pop("rtl_wrapper_finishers", ()):
-                    try:
-                        _rtl_fin()
-                    except Exception:
-                        pass
+                _run_rtl_finishers_with_cov(
+                    list(plan.pop("rtl_wrapper_finishers", ())),
+                    root_real=root_real,
+                    enable_cov=enable_cov,
+                    cov_sources=cov_sources,
+                    cov_paths=cov_paths,
+                    cov_branch=cov_branch,
+                    merged_cov=merged_cov_s,
+                    merged_branches=merged_branches_s,
+                )
                 if subproc_zygote_mgr is not None:
                     subproc_zygote_mgr.stop_control_loop()
         finally:
@@ -17642,12 +17871,13 @@ def _execute_plan_forked(
             _HOST_CTX.active_tmp_dirs.discard(serial_tmp)
             shutil.rmtree(serial_tmp, ignore_errors=True)
 
-        cov_file_lines_s = _normalize_cov_hits(merged_cov_s, root_real, cov_sources) if enable_cov else {}
+        cov_file_lines_s = _normalize_cov_hits(merged_cov_s, root_real, cov_sources, cov_paths) if enable_cov else {}
         branch_arcs_s = (
-            _normalize_branch_arcs(merged_branches_s, root_real, cov_sources)
+            _normalize_branch_arcs(merged_branches_s, root_real, cov_sources, cov_paths)
             if (enable_cov and cov_branch)
             else {}
         )
+        cov_resolved_s = _collect_cov_resolved_sources(root_real, cov_sources, cov_paths) if enable_cov else {}
         dyn_reach_s = _normalize_dyn_reach(merged_reach_s)
         durations_s = {k: round(v, 2) for k, v in sorted((part.get("file_durations_ms") or {}).items())}
         probes_s = _finalize_probes(list(part.get("probes") or ()), max_hits)
@@ -17665,6 +17895,7 @@ def _execute_plan_forked(
             "cov_lines_hit": sum(len(v) for v in cov_file_lines_s.values()),
             "cov_file_lines": cov_file_lines_s,
             "branch_arcs": branch_arcs_s,
+            "cov_resolved_sources": cov_resolved_s,
             "dyn_reach": dyn_reach_s,
             "file_durations_ms": durations_s,
             "reruns": int(part.get("reruns", 0)),
@@ -19248,11 +19479,16 @@ def _execute_plan_forked(
         shm_aborted = bool(eff_maxfail > 0 and shm[8] != 0)
         shm.close()
 
-    for _rtl_fin in plan.pop("rtl_wrapper_finishers", ()):
-        try:
-            _rtl_fin()
-        except Exception:
-            pass
+    _run_rtl_finishers_with_cov(
+        list(plan.pop("rtl_wrapper_finishers", ())),
+        root_real=root_real,
+        enable_cov=enable_cov,
+        cov_sources=cov_sources,
+        cov_paths=cov_paths,
+        cov_branch=cov_branch,
+        merged_cov=merged_cov,
+        merged_branches=merged_branches,
+    )
 
     if timed_out_resp is not None:
         return timed_out_resp
@@ -19265,10 +19501,11 @@ def _execute_plan_forked(
             "workers_used": actual_workers,
         }
 
-    cov_file_lines = _normalize_cov_hits(merged_cov, root_real, cov_sources) if enable_cov else {}
+    cov_file_lines = _normalize_cov_hits(merged_cov, root_real, cov_sources, cov_paths) if enable_cov else {}
     branch_arcs_out = (
-        _normalize_branch_arcs(merged_branches, root_real, cov_sources) if (enable_cov and cov_branch) else {}
+        _normalize_branch_arcs(merged_branches, root_real, cov_sources, cov_paths) if (enable_cov and cov_branch) else {}
     )
+    cov_resolved_out = _collect_cov_resolved_sources(root_real, cov_sources, cov_paths) if enable_cov else {}
     dyn_reach_out = _normalize_dyn_reach(merged_dyn_reach)
     probes_out = _finalize_probes(all_probes, max_hits)
     durations_out = {k: round(v, 2) for k, v in sorted(merged_durations.items())}
@@ -19307,6 +19544,7 @@ def _execute_plan_forked(
         "cov_lines_hit": sum(len(v) for v in cov_file_lines.values()),
         "cov_file_lines": cov_file_lines,
         "branch_arcs": branch_arcs_out,
+        "cov_resolved_sources": cov_resolved_out,
         "dyn_reach": dyn_reach_out,
         "file_durations_ms": durations_out,
         "reruns": tot_reruns,

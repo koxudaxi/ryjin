@@ -22,6 +22,7 @@ pub struct ResolvedCovConfig {
     pub explicit_branch_config: bool,
     pub unknown_plugins: Vec<String>,
     pub python_version: Option<(u32, u32)>,
+    pub resolved_source_overrides: FxHashMap<String, Vec<String>>,
 }
 
 impl Default for ResolvedCovConfig {
@@ -41,6 +42,7 @@ impl Default for ResolvedCovConfig {
             explicit_branch_config: false,
             unknown_plugins: Vec::new(),
             python_version: None,
+            resolved_source_overrides: FxHashMap::default(),
         }
     }
 }

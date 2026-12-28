@@ -19,6 +19,7 @@ pub mod daemon_mgmt;
 
 pub const ZYGOTE_HOST_PY: &str = include_str!("zygote_host.py");
 pub const RYJIN_INIT_PY: &str = include_str!("../../../python/ryjin/__init__.py");
+pub const RYJIN_MAIN_PY: &str = include_str!("../../../python/ryjin/__main__.py");
 pub const RYJIN_SNAPSHOT_PY: &str = include_str!("../../../python/ryjin/snapshot.py");
 pub const RYJIN_PYDANTIC_AI_PY: &str = include_str!("../../../python/ryjin/pydantic_ai.py");
 pub const RYJIN_PASSTHROUGH_LLM_PY: &str =
@@ -367,6 +368,7 @@ pub fn script_path() -> Result<PathBuf> {
     for part in [
         ZYGOTE_HOST_PY,
         RYJIN_INIT_PY,
+        RYJIN_MAIN_PY,
         RYJIN_SNAPSHOT_PY,
         RYJIN_PYDANTIC_AI_PY,
         RYJIN_PASSTHROUGH_LLM_PY,
@@ -387,6 +389,7 @@ pub fn script_path() -> Result<PathBuf> {
     let p = dir.join("zygote_host.py");
     write_file_if_changed(&dir, &p, ZYGOTE_HOST_PY)?;
     write_file_if_changed(&pkg_dir, &pkg_dir.join("__init__.py"), RYJIN_INIT_PY)?;
+    write_file_if_changed(&pkg_dir, &pkg_dir.join("__main__.py"), RYJIN_MAIN_PY)?;
     write_file_if_changed(&pkg_dir, &pkg_dir.join("snapshot.py"), RYJIN_SNAPSHOT_PY)?;
     write_file_if_changed(
         &pkg_dir,

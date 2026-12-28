@@ -4,14 +4,32 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from .snapshot import snapshot
 
 __version__ = "0.5.1"
 
-__all__ = ["__version__", "find_ryjin_binary", "snapshot"]
+__all__ = ["__version__", "find_ryjin_binary", "main", "snapshot"]
+
+_KNOWN_SUBCOMMANDS = frozenset(
+    {
+        "collect",
+        "affected",
+        "daemon",
+        "doctor",
+        "plan",
+        "watch",
+        "dev",
+        "attach",
+        "init",
+        "run",
+        "help",
+    }
+)
 
 
 def _candidate_names() -> tuple[str, ...]:
@@ -77,3 +95,45 @@ def find_ryjin_binary(binary: str | None = None) -> str:
         "Could not locate the `ryjin` executable. Install `ryjin` in this "
         "environment, add it to PATH, or set the RYJIN_BIN environment variable."
     )
+
+
+def _has_python_flag(argv: Sequence[str]) -> bool:
+    for tok in argv:
+        if tok == "--":
+            return False
+        if tok == "--python" or tok.startswith("--python="):
+            return True
+    return False
+
+
+def main(args: Sequence[str] | None = None, *, binary: str | None = None) -> int:
+    """Invoke the `ryjin` CLI binary and return its exit code.
+
+    When running tests without an explicit `--python` flag, forwards the
+    current `sys.executable` via `os.path.abspath` (preserving virtualenv
+    symlinks so CPython finds `pyvenv.cfg`).
+    """
+    argv = list(sys.argv[1:]) if args is None else list(args)
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--root":
+            idx += 2
+            continue
+        if tok.startswith("--root="):
+            idx += 1
+            continue
+        break
+
+    first = argv[idx] if idx < len(argv) else None
+    is_run = first is None or first == "run" or (
+        first not in _KNOWN_SUBCOMMANDS and first not in ("--version", "-V", "--help", "-h")
+    )
+    if is_run and not _has_python_flag(argv):
+        py_path = os.path.abspath(sys.executable)
+        insert_at = idx + 1 if first == "run" else idx
+        argv[insert_at:insert_at] = ["--python", py_path]
+
+    exe = find_ryjin_binary(binary)
+    proc = subprocess.run([exe, *argv], check=False)
+    return int(proc.returncode)

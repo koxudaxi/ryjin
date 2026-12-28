@@ -863,9 +863,9 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
             parsed_prefixes = json.loads(cov_rel_prefixes_raw)
             if isinstance(parsed_prefixes, list):
                 cov_rel_prefixes = tuple(
-                    str(p).replace("\\", "/").strip("/")
+                    str(p).replace("\\", "/").rstrip("/")
                     for p in parsed_prefixes
-                    if isinstance(p, str) and p.strip("/")
+                    if isinstance(p, str) and p.replace("\\", "/").rstrip("/")
                 )
         except Exception:
             cov_rel_prefixes = ()
