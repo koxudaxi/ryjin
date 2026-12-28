@@ -175,12 +175,21 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
         .clone()
         .or_else(|| snapshot::extract_inline_snapshot_from_tokens(&settings.addopts_tokens));
     if let Some(mode) = effective_inline_snapshot.as_deref()
-        && cfg_eff.workers > 1
         && mode
             .split(',')
             .any(|m| matches!(m.trim(), "create" | "fix" | "update"))
     {
-        eprintln!("ryjin: note: running with workers=1 for mutating --inline-snapshot={mode}");
+        if cfg_eff.workers_explicit && cfg_eff.workers > 1 {
+            eprintln!("ryjin: note: running with workers=1 for mutating --inline-snapshot={mode}");
+        }
+        cfg_eff.workers = 1;
+        cfg_eff.workers_auto = false;
+    } else if !cfg_eff.workers_explicit
+        && cfg_eff.paths.len() == 1
+        && cfg_eff.paths[0].contains("::")
+    {
+        cfg_eff.workers = 1;
+        cfg_eff.workers_auto = false;
     }
     if effective_inline_snapshot
         .as_deref()
@@ -664,6 +673,10 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                             true,
                         );
                     }
+                }
+                runner::SuiteRunOutcome::PostConfigureUsageError(msg) => {
+                    emit_reports(&[], t_wall.elapsed().as_secs_f64() * 1000.0)?;
+                    return Err(cli::cli_addopts::pytest_usage_err(&msg));
                 }
                 runner::SuiteRunOutcome::Executed {
                     mut resp,

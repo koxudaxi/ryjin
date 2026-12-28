@@ -884,11 +884,16 @@ pub fn classify_surviving_test_files(
         }
     }
     summary.hermetic_async_files.sort();
-    let (blocking_io_files, blocking_io_nodes) =
-        blocking::collect_blocking_io_targets(root, surviving_test_files, az.runtime_profile);
-    summary.blocking_io_files = blocking_io_files;
-    summary.blocking_io_nodes = blocking_io_nodes;
     summary
+}
+
+pub fn collect_blocking_io_targets_for_root(
+    root: &Path,
+    surviving_test_files: &[String],
+    python_override: Option<&Path>,
+) -> (Vec<String>, Vec<String>) {
+    let profile = resolve_target_runtime_profile(root, python_override);
+    blocking::collect_blocking_io_targets(root, surviving_test_files, profile)
 }
 
 const INPLACE_MOD_MUT_METHODS: &str = "append extend insert pop popitem remove clear update \

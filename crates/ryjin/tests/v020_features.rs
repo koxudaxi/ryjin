@@ -319,10 +319,10 @@ fn flaky_reruns_fixture_reset_only_rerun_and_llm_compact_counts() {
             .iter()
             .find(|e| e["t"] == "summary")
             .unwrap_or_else(|| panic!("missing summary for backend={backend}: {evs:?}"));
-        assert_eq!(sum["passed"], 2, "backend={backend} sum={sum}");
-        assert_eq!(sum["failed"], 1, "backend={backend} sum={sum}");
-        assert_eq!(sum["reruns"], 2, "backend={backend} sum={sum}");
-        assert_eq!(sum["flaky"], 2, "backend={backend} sum={sum}");
+        assert_eq!(sum["passed"], 2, "backend={backend} sum={sum} evs={evs:?}");
+        assert_eq!(sum["failed"], 1, "backend={backend} sum={sum} evs={evs:?}");
+        assert_eq!(sum["reruns"], 2, "backend={backend} sum={sum} evs={evs:?}");
+        assert_eq!(sum["flaky"], 2, "backend={backend} sum={sum} evs={evs:?}");
 
         // Function fixture ran & tore down twice; non-matching FatalError ran only once.
         assert_eq!(

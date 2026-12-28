@@ -37,6 +37,25 @@ pub fn parse_worker_spec(raw: &str) -> Result<(usize, bool)> {
     }
 }
 
+pub fn apply_worker_spec(cfg: &mut RunConfig, raw: &str) -> Result<()> {
+    (cfg.workers, cfg.workers_auto) = parse_worker_spec(raw)?;
+    cfg.workers_explicit = true;
+    Ok(())
+}
+
+pub fn parse_io_workers_spec(raw: &str) -> Result<Option<usize>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "off" | "none" | "false" | "0" => Ok(Some(0)),
+        other => {
+            let n: usize = other
+                .parse()
+                .map_err(|_| usage_err(format!("invalid --io-workers `{raw}`")))?;
+            Ok(Some(n.min(16)))
+        }
+    }
+}
+
 pub fn parse_import_mode(raw: &str) -> Result<String> {
     let v = raw.trim();
     if matches!(v, "prepend" | "append" | "importlib") {
@@ -308,6 +327,14 @@ pub fn try_parse_extended_flag(
             cfg.disable_plugin_autoload = true;
             return Ok(ExtendedFlagResult::Matched);
         }
+        "--no-io-workers" => {
+            cfg.io_workers = Some(0);
+            return Ok(ExtendedFlagResult::Matched);
+        }
+        "--io-workers" => {
+            cfg.io_workers = parse_io_workers_spec(next_val(raw, i, arg)?)?;
+            return Ok(ExtendedFlagResult::Matched);
+        }
         "--no-fast-asgi" => {
             cfg.no_fast_asgi = true;
             return Ok(ExtendedFlagResult::Matched);
@@ -405,6 +432,8 @@ pub fn try_parse_extended_flag(
         cfg.extra_cli_args.push(arg.to_string());
     } else if let Some(v) = arg.strip_prefix("--daemon-ttl=") {
         cfg.daemon_ttl_sec = Some(parse_daemon_ttl(v)?);
+    } else if let Some(v) = arg.strip_prefix("--io-workers=") {
+        cfg.io_workers = parse_io_workers_spec(v)?;
     } else if let Some(v) = arg.strip_prefix("--import-mode=") {
         cfg.import_mode = Some(parse_import_mode(v)?);
     } else if let Some(v) = arg.strip_prefix("--ignore-glob=") {
@@ -493,6 +522,7 @@ pub fn is_ryjin_only_flag_with_value(arg: &str) -> bool {
             | "--progress"
             | "--diff-cov-fail-under"
             | "--daemon-ttl"
+            | "--io-workers"
     )
 }
 
@@ -512,6 +542,7 @@ pub fn is_ryjin_only_bool_flag(arg: &str) -> bool {
             | "--no-fast-asgi"
             | "--no-subproc-zygote"
             | "--no-src-path"
+            | "--no-io-workers"
             | "--replay-cache"
     )
 }
@@ -571,6 +602,7 @@ fn is_known_value_taking_flag(arg: &str) -> bool {
             | "--progress"
             | "--diff-cov-fail-under"
             | "--daemon-ttl"
+            | "--io-workers"
             | "--ds"
             | "--dc"
             | "--asyncio-mode"

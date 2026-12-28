@@ -1135,6 +1135,9 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             error_context: &err_ctx,
         })?;
         let SuiteRunOutcome::Executed { resp: part, .. } = outcome else {
+            if let SuiteRunOutcome::PostConfigureUsageError(msg) = outcome {
+                return Err(crate::cli::cli_addopts::pytest_usage_err(&msg));
+            }
             continue;
         };
         let m_dyn = runner::extract_dyn_reach(&part);

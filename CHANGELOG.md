@@ -4,6 +4,38 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.7] - Unreleased
+
+### Added
+
+- Added `--io-workers <N|auto|off>`, `--no-io-workers`, and `RYJIN_NO_IO_WORKERS=1` to
+  control or disable auxiliary blocking-I/O workers explicitly.
+
+### Changed
+
+- Excluded CPU-bound `subprocess` and `asyncio.create_subprocess_*` tests from auxiliary
+  blocking-I/O worker selection, capped default auxiliary workers to spare CPU cores
+  (`max(0, available_cpus - workers)`), and skipped blocking-I/O pre-scanning when
+  auxiliary workers cannot spawn so 4-core `-n auto` CI runners never oversubscribe CPU
+  or memory.
+- Defaulted single explicit `file.py::node` targets (when `-n` is omitted) and mutating
+  `--inline-snapshot=create|fix|update` runs to single-worker serial execution (`workers=1`)
+  matching `pytest`.
+
+### Fixed
+
+- Set and restored `PYTEST_XDIST_WORKER_COUNT` and `PYTEST_XDIST_TESTRUNUID` during
+  collection across all backends while preserving controller identity (`PYTEST_XDIST_WORKER`
+  unset) during shared pre-fork collection, and bounded auxiliary blocking-I/O worker IDs
+  within `gw1..gw{N-1}` with a per-slot `flock` barrier preventing `pytest_sessionfinish`
+  overlap.
+- Propagated `PYTEST_XDIST_*` and `workerinput` static exclusions across `conftest.py`
+  imports, multi-hop first-party helper modules, module-level bindings, function-local
+  imports, and `getfixturevalue` at symbol granularity.
+- Stripped internal `zygote_host.py` frames from non-`--llm` failure tracebacks and
+  wrote empty JUnit XML and CTRF reports when post-configure collection raises
+  `pytest.UsageError` (such as nonexistent test node targets).
+
 ## [0.5.6] - 2026-12-28
 
 ### Added
