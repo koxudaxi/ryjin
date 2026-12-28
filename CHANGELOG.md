@@ -4,6 +4,47 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - Unreleased
+
+### Added
+
+- `--no-src-path` flag (`RYJIN_NO_SRC_PATH=1`) to skip prepending `<root>/src` ahead of
+  installed wheels, plus `stateful_order_locked_paths` visibility in `ryjin plan --json` and
+  human plan previews.
+- Self-gating `.pth` subprocess coverage hook (`zzz_ryjin_cov_<pid>_<uid>.pth`) with
+  `SIGTERM`-safe atomic spool flushing, `os._exit` / `SIGTERM` / `os.register_at_fork` hooks,
+  and Python 3.11 in-memory `coverage.Coverage` (`CTracer`) fast paths.
+- Mid-test worker crash (`os._exit` / signal) nodeid attribution, partial JUnit case salvage,
+  lookahead and unclaimed-queue preservation across repeated respawns, and single-threaded
+  replacement worker recovery for `fork` and `spawn` backends.
+
+### Changed
+
+- Upgraded `heki_ast`, `heki_env` (`default-features = false`), and `heki_semantic` from
+  `v0.42.0` to `v0.43.0`.
+- Unlocked heuristic `stateful_order_locked_files` under `--dist=worksteal` and `--dist=load`
+  (when unseeded, single-shard, and non-mutating) while preserving class/module/package fixtures
+  and `xdist_group` affinity, and unlocked balanced `sys.modules` cleanup loops in the static
+  hazard scanner.
+- Enabled native branch coverage execution for `[tool.coverage.run] branch = true` without
+  silent pytest passthrough, preferred active non-pre-commit `VIRTUAL_ENV` interpreters, and
+  emitted explicit notes for remaining pytest passthrough and single-worker mutating
+  `--inline-snapshot` runs.
+
+### Fixed
+
+- Fixed non-editable wheel vs. `<root>/src` `sys.path` precedence (ignoring data-only PEP 420
+  namespace directories), installed-wheel and absolute-path `--cov` source scoping, and
+  `CoverageWarning: No data was collected. (no-data-collected)` reporting.
+- Fixed POSIX subprocess fork-server `__main__` / `__mp_main__` and
+  `multiprocessing.process.ORIGINAL_DIR` synchronization, script/module `sys.modules` probe
+  bypass, `watchfiles` prewarming denylist, and zero-allocation `poll()` when timeout is zero.
+- Fixed subprocess branch coverage hot paths via `PY_START` + `set_local_events` and shared
+  multiline header `.marshal` caching, registered `numprocesses` / `inline_snapshot` options
+  and `PYTEST_XDIST_TESTRUNUID` on the builtin flags plugin, tightened macOS `/tmp` socket
+  shortening cleanup, and used Windows-safe `OpenProcess` PID liveness checks in stale temp
+  and `.pth` cleanup.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added
