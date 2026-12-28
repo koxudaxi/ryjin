@@ -121,10 +121,12 @@ fn replay_ignores_venv_reads_tracks_missing_and_tests_data_py_files() {
         "pyproject.toml",
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
     );
+    repo.write(".venv/pyvenv.cfg", "home = /usr/bin\n");
     repo.write(
         ".venv/lib/python3.14/site-packages/demo_pkg-1.0.dist-info/entry_points.txt",
         "[console_scripts]\n",
     );
+    repo.write("tests/env/config.json", "{\"mode\": \"a\"}\n");
     repo.write("tests/data/fixture_mod.py", "VALUE = 42\n");
     let count_log = std::env::temp_dir().join(format!(
         "ryjin_v055_replay_exec_count_{}.log",
@@ -147,6 +149,8 @@ def test_reads_venv_missing_and_data_py() -> None:
     assert ep.read_text(encoding="utf-8").startswith("[console_scripts]")
     missing_ep = ROOT / ".venv/lib/python3.14/site-packages/missing-1.0.dist-info/entry_points.txt"
     assert not missing_ep.exists()
+    env_cfg = (ROOT / "tests/env/config.json").read_text(encoding="utf-8")
+    assert "mode" in env_cfg
     opt = ROOT / "optional.toml"
     if opt.exists():
         assert "present" in opt.read_text(encoding="utf-8")
@@ -220,6 +224,20 @@ def test_reads_venv_missing_and_data_py() -> None:
         String::from_utf8_lossy(&r4.stderr)
     );
     assert_eq!(fs::read_to_string(&count_log).unwrap().lines().count(), 3);
+
+    // Edit ordinary data under tests/env/: MUST invalidate because tests/env has no pyvenv.cfg.
+    repo.write("tests/env/config.json", "{\"mode\": \"b\"}\n");
+    let r5 = repo.run_at(
+        &repo.path,
+        &["--cold", "--replay-cache", "-n", "1", "tests"],
+        &[],
+    );
+    assert!(
+        r5.status.success(),
+        "run5 failed: {}",
+        String::from_utf8_lossy(&r5.stderr)
+    );
+    assert_eq!(fs::read_to_string(&count_log).unwrap().lines().count(), 4);
     let _ = fs::remove_file(&count_log);
 }
 
@@ -445,7 +463,13 @@ import time_machine
 import pytest
 from datetime import datetime
 
-def record_timing() -> float:
+_STATS: list[float] = []
+
+def record_timing() -> None:
+    t0 = time.perf_counter()
+    _STATS.append(time.perf_counter() - t0)
+
+def elapsed() -> float:
     t0 = time.perf_counter()
     return time.perf_counter() - t0
 
@@ -468,6 +492,21 @@ def freeze_all():
 def ticking_clock():
     with time_machine.travel("2025-01-01", tick=True):
         yield
+
+@pytest.fixture(autouse=True)
+def conditional_freeze(request):
+    if request.node.get_closest_marker("frozen"):
+        with time_machine.travel("2025-01-01", tick=False):
+            yield
+    else:
+        yield
+
+@pytest.fixture(autouse=True)
+def early_return_freeze(request):
+    if not request.node.get_closest_marker("frozen"):
+        return
+    with time_machine.travel("2025-01-01", tick=False):
+        yield
 "#,
     );
     assert!(fp.uses_unmocked_nondeterminism);
@@ -478,6 +517,8 @@ def ticking_clock():
             .nondet_timer_assert_symbols
             .contains("record_timing")
     );
+    assert!(fp.nondet.nondet_timer_assert_symbols.contains("elapsed"));
+    assert!(!fp.nondet.nondet_timer_symbols.contains("elapsed"));
     assert!(
         fp.nondet
             .nondet_timer_assert_symbols
@@ -495,6 +536,16 @@ def ticking_clock():
             .autouse_time_freeze_fixtures
             .contains("ticking_clock")
     );
+    assert!(
+        !fp.nondet
+            .autouse_time_freeze_fixtures
+            .contains("conditional_freeze")
+    );
+    assert!(
+        !fp.nondet
+            .autouse_time_freeze_fixtures
+            .contains("early_return_freeze")
+    );
 }
 
 #[test]
@@ -510,7 +561,13 @@ fn replay_symbol_scoped_nondet_allows_telemetry_and_denies_timers_and_rng() {
 import random
 import time
 
-def record_timing() -> float:
+_STATS: list[float] = []
+
+def record_timing() -> None:
+    t0 = time.perf_counter()
+    _STATS.append(time.perf_counter() - t0)
+
+def elapsed() -> float:
     t0 = time.perf_counter()
     return time.perf_counter() - t0
 
@@ -528,7 +585,17 @@ def unused_rng() -> float:
 from conftest import record_timing
 
 def test_det() -> None:
-    assert isinstance(record_timing(), float)
+    record_timing()
+    assert 2 + 2 == 4
+"#,
+    );
+    repo.write(
+        "tests/test_returned_timer.py",
+        r#"
+from conftest import elapsed
+
+def test_returned_timer() -> None:
+    assert elapsed() >= 0.0
 "#,
     );
     repo.write(
@@ -588,10 +655,10 @@ def test_rng_call() -> None:
         .find(|l| l.contains("\"t\":\"summary\""))
         .expect("missing llm summary line");
     let sum: serde_json::Value = serde_json::from_str(summary_line).unwrap();
-    assert_eq!(sum["passed"], 4, "summary={sum}");
+    assert_eq!(sum["passed"], 5, "summary={sum}");
     assert_eq!(sum["failed"], 0, "summary={sum}");
     assert_eq!(sum["replay_hits"], 1, "summary={sum}");
-    assert_eq!(sum["replay_misses"], 3, "summary={sum}");
+    assert_eq!(sum["replay_misses"], 4, "summary={sum}");
 }
 
 #[test]

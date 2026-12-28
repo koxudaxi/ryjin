@@ -176,6 +176,26 @@ class CapsuleReplayRecorder:
         self._saved_bound_code_ids: Any = None
         self._saved_legacy_first_dst: Any = None
         self._saved_observer: Any = None
+        self._venv_root_cache: dict[str, bool] = {}
+
+    def _is_inside_venv_or_pkg_metadata(self, rel: str) -> bool:
+        parts = rel.split("/")
+        if any(
+            p in (".tox", ".nox", "site-packages", "dist-packages", ".eggs")
+            or p.endswith((".dist-info", ".egg-info"))
+            for p in parts
+        ):
+            return True
+        cur = self.root_real
+        for part in parts[:-1]:
+            cur = os.path.join(cur, part)
+            cached = self._venv_root_cache.get(cur)
+            if cached is None:
+                cached = os.path.isfile(os.path.join(cur, "pyvenv.cfg"))
+                self._venv_root_cache[cur] = cached
+            if cached:
+                return True
+        return False
 
     def _is_inside_writable_temp(self, real: str) -> bool:
         real_cmp = _path_cmp_key(real)
@@ -479,13 +499,7 @@ class CapsuleReplayRecorder:
         if self._is_inside_writable_temp(real):
             return
         rel = real[len(self.root_prefix) :].replace("\\", "/")
-        parts = rel.split("/")
-        if any(
-            p in (".venv", "venv", "env", ".tox", ".nox", "site-packages", "dist-packages", ".eggs")
-            or p.startswith(".venv")
-            or p.endswith((".dist-info", ".egg-info"))
-            for p in parts
-        ):
+        if self._is_inside_venv_or_pkg_metadata(rel):
             return
         if rel in self.data_reads:
             return
