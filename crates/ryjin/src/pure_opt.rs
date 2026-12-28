@@ -411,6 +411,8 @@ pub struct PruneAuditSummary {
     pub sync_io_test_count: usize,
     pub non_hermetic_async_io_test_count: usize,
     pub hermetic_async_files: Vec<String>,
+    pub blocking_io_files: Vec<String>,
+    pub blocking_io_nodes: Vec<String>,
     pub subproc_files: Vec<String>,
 }
 
@@ -903,6 +905,8 @@ pub fn audit_and_prune_test_files_scoped(
             sync_io_test_count: io_lanes.sync_io_test_count,
             non_hermetic_async_io_test_count: io_lanes.non_hermetic_async_io_test_count,
             hermetic_async_files: io_lanes.hermetic_async_files,
+            blocking_io_files: io_lanes.blocking_io_files,
+            blocking_io_nodes: io_lanes.blocking_io_nodes,
             subproc_files,
         };
     }
@@ -925,6 +929,8 @@ pub fn audit_and_prune_test_files_scoped(
         sync_io_test_count: io_lanes.sync_io_test_count,
         non_hermetic_async_io_test_count: io_lanes.non_hermetic_async_io_test_count,
         hermetic_async_files: io_lanes.hermetic_async_files,
+        blocking_io_files: io_lanes.blocking_io_files,
+        blocking_io_nodes: io_lanes.blocking_io_nodes,
         subproc_files,
     }
 }

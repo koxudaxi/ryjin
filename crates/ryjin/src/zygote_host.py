@@ -1360,28 +1360,37 @@ _BRANCH_RAISE_OPCODES = frozenset(
 _BRANCH_JUMP_OPCODES = frozenset(dis.hasjrel) | frozenset(dis.hasjabs)
 
 
-def _build_branch_step_size_table() -> tuple[int, ...]:
-    """Precompute bytecode fallthrough strides for base opcodes (`-1` return, `0` fallback, `>0` byte step)."""
+def _build_branch_step_tables() -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Precompute bytecode fallthrough strides and jump strides.
+
+    Step values: `>0` linear byte stride, `-1` return, `-2` stop immediately
+    (conditional jump or raise), `-3` `JUMP_FORWARD`, `-4` `JUMP_BACKWARD*`,
+    `0` fallback to `dis.get_instructions`.
+    """
     from collections.abc import Mapping
 
     ice = getattr(opcode, "_inline_cache_entries", None)
     if ice is None:
-        return (0,) * 256
+        return (0,) * 256, (2,) * 256
     min_inst = getattr(opcode, "MIN_INSTRUMENTED_OPCODE", 256)
     spec_ops = set(getattr(opcode, "_specialized_opmap", {}).values())
     has_exc = set(getattr(dis, "hasexc", ()))
     ext_arg = dis.opmap.get("EXTENDED_ARG", -1)
     cache_op = dis.opmap.get("CACHE", -1)
+    jf_op = dis.opmap.get("JUMP_FORWARD", -1)
+    jb_ops = {
+        dis.opmap[n]
+        for n in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+        if n in dis.opmap
+    }
     steps = [0] * 256
+    jstrides = [2] * 256
     for op in range(256):
         if op in _BRANCH_RETURN_OPCODES:
             steps[op] = -1
             continue
         if (
-            op in _BRANCH_JUMP_OPCODES
-            or op in _BRANCH_RAISE_OPCODES
-            or op in has_exc
-            or op == ext_arg
+            op == ext_arg
             or op == cache_op
             or op >= min_inst
             or op in spec_ops
@@ -1400,11 +1409,30 @@ def _build_branch_step_size_table() -> tuple[int, ...]:
                 steps[op] = 0
                 continue
             cache_n = ice[op]
-        steps[op] = 2 + 2 * int(cache_n)
-    return tuple(steps)
+        stride = 2 + 2 * int(cache_n)
+        if op == jf_op:
+            steps[op] = -3
+            jstrides[op] = stride
+            continue
+        if op in jb_ops:
+            steps[op] = -4
+            jstrides[op] = stride
+            continue
+        if op in _BRANCH_JUMP_OPCODES or op in _BRANCH_RAISE_OPCODES:
+            steps[op] = -2
+            continue
+        if op in has_exc:
+            steps[op] = 0
+            continue
+        steps[op] = stride
+    return tuple(steps), tuple(jstrides)
 
 
-_BRANCH_STEP_SIZE: tuple[int, ...] = _build_branch_step_size_table()
+def _build_branch_step_size_table() -> tuple[int, ...]:
+    return _build_branch_step_tables()[0]
+
+
+_BRANCH_STEP_SIZE, _BRANCH_JUMP_STRIDE = _build_branch_step_tables()
 
 
 def _code_inst_map(
@@ -1537,11 +1565,29 @@ def _build_multiline_map(filename: str) -> dict[int, int]:
     return ml
 
 
+_GLOBAL_ML_CACHE: dict[str, tuple[int, int, dict[int, int]]] = {}
+
+
 def _file_multiline_map(filename: str, cache: dict[str, dict[int, int]]) -> dict[int, int]:
     ml = cache.get(filename)
-    if ml is None:
-        ml = _build_multiline_map(filename)
-        cache[filename] = ml
+    if ml is not None:
+        return ml
+    if filename and not filename.startswith("<"):
+        try:
+            st = os.stat(filename)
+            gentry = _GLOBAL_ML_CACHE.get(filename)
+            if gentry is not None and gentry[0] == st.st_size and gentry[1] == st.st_mtime_ns:
+                ml = gentry[2]
+                cache[filename] = ml
+                return ml
+            ml = _build_multiline_map(filename)
+            cache[filename] = ml
+            _GLOBAL_ML_CACHE[filename] = (st.st_size, st.st_mtime_ns, ml)
+            return ml
+        except OSError:
+            pass
+    ml = _build_multiline_map(filename)
+    cache[filename] = ml
     return ml
 
 
@@ -1590,19 +1636,35 @@ def _resolve_branch_arc(
     tl = None
     cur: int | None = dst_off
     need_inst_map = False
+    seen_fast: set[int] | None = None
     while cur is not None and 0 <= cur < n_bytes:
+        if seen_fast is not None:
+            if cur in seen_fast:
+                break
+            seen_fast.add(cur)
         raw_l2 = omap.get(cur)
         if raw_l2 is not None:
             l2 = ml.get(raw_l2, raw_l2)
             if l2 != fl:
                 tl = l2
                 break
-        step = _BRANCH_STEP_SIZE[co_bytes[cur]]
+        op_cur = co_bytes[cur]
+        step = _BRANCH_STEP_SIZE[op_cur]
         if step > 0:
             cur += step
-        elif step < 0:
+        elif step == -1:
             tl = -(code.co_firstlineno or 1)
             break
+        elif step == -2:
+            break
+        elif step == -3:
+            if seen_fast is None:
+                seen_fast = {cur}
+            cur = cur + _BRANCH_JUMP_STRIDE[op_cur] + 2 * co_bytes[cur + 1]
+        elif step == -4:
+            if seen_fast is None:
+                seen_fast = {cur}
+            cur = cur + _BRANCH_JUMP_STRIDE[op_cur] - 2 * co_bytes[cur + 1]
         else:
             need_inst_map = True
             break
@@ -1692,6 +1754,7 @@ class _ScopedCoverageController:
         self._py_cov: Any = None
         # Key CodeType maps by id(code) with pinned refs because CPython's CodeType.__eq__/__hash__ ignores co_filename.
         self._bound_code_ids: set[int] = set()
+        self._proj_cov_code_ids: set[int] = set()
         self._bound_code_refs: list[types.CodeType] = []
         self._code_hit_sets: dict[int, set[int]] = {}
         self._code_arc_sets: dict[int, set[tuple[int, int]]] = {}
@@ -2242,12 +2305,22 @@ class _ScopedCoverageController:
             if code.co_name == "__annotate__":
                 return disable
             self.py_start_calls += 1
-            in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
             obs = self._replay_observer
+            cid = id(code)
+            if (
+                obs is None
+                and enable_cov
+                and not track_dyn_reach
+                and item_hit_project is not None
+                and item_hit_project[0]
+                and _ACTIVE_SLOT_HIT_CV.get() is None
+                and cid in self._proj_cov_code_ids
+            ):
+                return None
+            in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
             if obs is not None and rel:
                 obs(code, rel)
             in_cov = in_dir_cov
-            cid = id(code)
             if not in_cov and in_pkg_cov and cid not in self._bound_code_ids:
                 if rel in traced_pkg_files:
                     in_cov = True
@@ -2267,6 +2340,8 @@ class _ScopedCoverageController:
                 return disable
             if in_cov and cid not in self._bound_code_ids:
                 _bind_code(code, rel)
+                if in_proj:
+                    self._proj_cov_code_ids.add(cid)
             if in_proj:
                 slot_box = _ACTIVE_SLOT_HIT_CV.get()
                 if slot_box is not None:
@@ -2400,6 +2475,7 @@ class _ScopedCoverageController:
             except Exception:
                 pass
         self._bound_code_ids.clear()
+        self._proj_cov_code_ids.clear()
         self._bound_code_refs.clear()
         self._code_hit_sets.clear()
         self._code_arc_sets.clear()
@@ -5456,6 +5532,79 @@ def _load_ci_shard_weight_hints(
         return {}, {}, {}
     _CI_SHARD_WEIGHTS_CACHE[cache_key] = (mtime_ns, hint_file_ms, hint_fn_ms, hint_slow_node_ms)
     return hint_file_ms, hint_fn_ms, hint_slow_node_ms
+
+
+def _base_node_func_key(rel_it: str, nodeid: str) -> str:
+    after_file = nodeid.split("::", 1)[1] if "::" in nodeid else ""
+    base_rest = after_file.split("[", 1)[0]
+    return f"{rel_it}::{base_rest}" if base_rest else rel_it
+
+
+def _split_cpu_and_io_units(
+    units: list[tuple[str, Any]],
+    all_items: list[Any],
+    item_paths_rel: list[str],
+    item_nodeids: list[str],
+    item_worksteal_unsplittable: list[bool],
+    item_has_custom_session: list[bool],
+    locked_rel_set: set[str],
+    blocking_file_set: frozenset[str],
+    blocking_node_set: frozenset[str],
+    w_eff: int,
+) -> tuple[list[tuple[str, Any]], int]:
+    if w_eff < 2 or (not blocking_file_set and not blocking_node_set):
+        return units, len(units)
+    cpu_units: list[tuple[str, Any]] = []
+    io_units: list[tuple[str, Any]] = []
+    for ukind, upayload in units:
+        is_io = False
+        if ukind == "std" and upayload:
+            is_io = True
+            for i in upayload:
+                rel_i = item_paths_rel[i]
+                if (
+                    item_worksteal_unsplittable[i]
+                    or item_has_custom_session[i]
+                    or rel_i in locked_rel_set
+                ):
+                    is_io = False
+                    break
+                it_i = all_items[i]
+                if "worker_id" in getattr(it_i, "fixturenames", ()):
+                    is_io = False
+                    break
+                fi_i = getattr(it_i, "_fixtureinfo", None)
+                if fi_i is not None and "worker_id" in getattr(fi_i, "names_closure", ()):
+                    is_io = False
+                    break
+                if (
+                    rel_i not in blocking_file_set
+                    and _base_node_func_key(rel_i, item_nodeids[i]) not in blocking_node_set
+                ):
+                    is_io = False
+                    break
+        if is_io:
+            io_units.append((ukind, upayload))
+        else:
+            cpu_units.append((ukind, upayload))
+    if len(cpu_units) >= w_eff and len(io_units) >= 2:
+        return cpu_units + io_units, len(cpu_units)
+    return units, len(units)
+
+
+def _read_available_mem_mib_linux() -> int | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open("/proc/meminfo", encoding="ascii", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) // 1024
+    except Exception:
+        return None
+    return None
 
 
 def _partition_fine_lpt_units(
@@ -11081,6 +11230,90 @@ def _emit_direct_logreport(
             fn()
 
 
+def _get_async_exc_drainer(cfg: Any) -> tuple[Any, Any] | None:
+    """Return cached `(has_pending, drain)` callbacks for pytest's unraisable/thread queues."""
+    if cfg is None:
+        return None
+    cached = getattr(cfg, "_ryjin_async_exc_drainer", False)
+    if cached is not False:
+        return cached
+    ue_dq = None
+    ue_fn = None
+    te_dq = None
+    te_fn = None
+    stash = getattr(cfg, "stash", None)
+    if stash is not None:
+        try:
+            import _pytest.unraisableexception as _ue_mod
+
+            ue_dq = stash.get(_ue_mod.unraisable_exceptions, None)
+            if ue_dq is not None:
+                ue_fn = _ue_mod.collect_unraisable
+        except Exception:
+            ue_dq = None
+            ue_fn = None
+        try:
+            import _pytest.threadexception as _te_mod
+
+            te_dq = stash.get(_te_mod.thread_exceptions, None)
+            if te_dq is not None:
+                te_fn = _te_mod.collect_thread_exception
+        except Exception:
+            te_dq = None
+            te_fn = None
+    if ue_dq is None and te_dq is None:
+        pair: tuple[Any, Any] | None = None
+    elif ue_dq is not None and te_dq is not None and ue_fn is not None and te_fn is not None:
+        def _has_both() -> bool:
+            return bool(ue_dq or te_dq)
+
+        def _drain_both() -> None:
+            errs: list[BaseException] = []
+            if ue_dq:
+                try:
+                    ue_fn(cfg)
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except BaseException as exc:
+                    errs.append(exc)
+            if te_dq:
+                try:
+                    te_fn(cfg)
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except BaseException as exc:
+                    errs.append(exc)
+            if len(errs) == 1:
+                raise errs[0]
+            if errs:
+                raise BaseExceptionGroup("multiple async test exceptions", errs)
+
+        pair = (_has_both, _drain_both)
+    elif ue_dq is not None and ue_fn is not None:
+        def _has_ue() -> bool:
+            return bool(ue_dq)
+
+        def _drain_ue() -> None:
+            if ue_dq:
+                ue_fn(cfg)
+
+        pair = (_has_ue, _drain_ue)
+    else:
+        def _has_te() -> bool:
+            return bool(te_dq)
+
+        def _drain_te() -> None:
+            if te_dq and te_fn is not None:
+                te_fn(cfg)
+
+        pair = (_has_te, _drain_te)
+    try:
+        cfg._ryjin_async_exc_drainer = pair
+    except Exception:
+        pass
+    return pair
+
+
 def _run_direct_item(
     it: Any,
     direct_plan: tuple[Any, ...],
@@ -11176,6 +11409,9 @@ def _run_direct_item(
         or s_direct
         or t_direct
     )
+    async_exc_pair = _get_async_exc_drainer(cfg)
+    has_async_exc = async_exc_pair[0] if async_exc_pair is not None else None
+    drain_async_exc = async_exc_pair[1] if async_exc_pair is not None else None
     params = it.callspec.params if hasattr(it, "callspec") else {}
     env_vals = dict(params)
     if has_anyio_param:
@@ -11537,6 +11773,13 @@ def _run_direct_item(
                 if type(td_e) is KeyboardInterrupt or isinstance(td_e, _PytestExit):
                     raise
                 td_excs.append(td_e)
+        if drain_async_exc is not None:
+            try:
+                drain_async_exc()
+            except BaseException as td_e:
+                if type(td_e) is KeyboardInterrupt or isinstance(td_e, _PytestExit):
+                    raise
+                td_excs.append(td_e)
 
     def _run_all_sync_teardown() -> None:
         td_started: list[tuple[Any, bool]] = []
@@ -11578,6 +11821,8 @@ def _run_direct_item(
             try:
                 _run_sync_prefix_setup()
                 _sync_item_funcargs()
+                if drain_async_exc is not None:
+                    drain_async_exc()
             except BaseException as exc:
                 setup_exc = exc
         if setup_started:
@@ -11616,6 +11861,8 @@ def _run_direct_item(
                 _warn_if_return_not_none(res, it.nodeid)
                 for cfn, cargs in reversed(call_plains_post):
                     cfn(item=it) if "item" in cargs else cfn()
+                if drain_async_exc is not None:
+                    drain_async_exc()
             except BaseException as exc:
                 call_exc = exc
         if call_started:
@@ -11656,6 +11903,8 @@ def _run_direct_item(
                         else:
                             env_vals[fx_name] = await fx_fn(**fkw)
                     _sync_item_funcargs()
+                    if drain_async_exc is not None:
+                        drain_async_exc()
                 except BaseException as exc:
                     setup_exc = exc
                 if async_setup_started:
@@ -11689,6 +11938,8 @@ def _run_direct_item(
                         _warn_if_return_not_none(res, it.nodeid)
                     for cfn, cargs in reversed(call_plains_post):
                         cfn(item=it) if "item" in cargs else cfn()
+                    if drain_async_exc is not None:
+                        drain_async_exc()
                 except BaseException as exc:
                     call_exc = exc
             if call_started:
@@ -11761,6 +12012,8 @@ def _run_direct_item(
                 try:
                     item_ctx.run(_run_sync_prefix_setup)
                     _sync_item_funcargs()
+                    if not async_steps and drain_async_exc is not None:
+                        item_ctx.run(drain_async_exc)
                 except BaseException as exc:
                     sync_setup_exc = exc
             if sync_setup_exc is not None or not async_steps:
@@ -11864,6 +12117,8 @@ def _run_direct_item(
                             _warn_if_return_not_none(res, it.nodeid)
                         for cfn, cargs in reversed(call_plains_post):
                             item_ctx.run(lambda _f=cfn, _a=cargs: _f(item=it) if "item" in _a else _f())
+                        if drain_async_exc is not None:
+                            item_ctx.run(drain_async_exc)
                     except BaseException as exc:
                         call_exc = exc
                 if call_started:
@@ -11933,7 +12188,9 @@ def _run_direct_item(
                     lambda: _enter_direct_wrappers(teardown_wrappers, {"item": it, "nextitem": nxt})
                 )
                 async_td_started.extend(_td_s)
-            if async_td_enter_exc is None and (sync_finalizers or t_direct):
+            if async_td_enter_exc is None and (
+                sync_finalizers or t_direct or (has_async_exc is not None and has_async_exc())
+            ):
                 item_ctx.run(_run_sync_finalizers_and_t_direct)
             if async_td_started or async_td_enter_exc is not None:
                 item_ctx.run(
@@ -11984,7 +12241,12 @@ def _run_direct_item(
                                             "setup" if in_setup else "call",
                                             t_setup0 if in_setup else (t_call0 or t_setup0),
                                         )
-                                    if sync_finalizers or t_direct or teardown_wrappers:
+                                    if (
+                                        sync_finalizers
+                                        or t_direct
+                                        or teardown_wrappers
+                                        or (has_async_exc is not None and has_async_exc())
+                                    ):
                                         if t_td0 is None:
                                             t_td0 = time.perf_counter()
                                         try:
@@ -12035,7 +12297,12 @@ def _run_direct_item(
                                     )
                             finally:
                                 t_td0 = time.perf_counter()
-                                if sync_finalizers or t_direct or teardown_wrappers:
+                                if (
+                                    sync_finalizers
+                                    or t_direct
+                                    or teardown_wrappers
+                                    or (has_async_exc is not None and has_async_exc())
+                                ):
                                     if td_deadline is not None and t_sec is not None:
                                         if setup_or_call_timed_out:
                                             try:
@@ -12363,6 +12630,9 @@ def _run_direct_async_batch(
         slot_ctxs[slot].run(_ACTIVE_SLOT_HIT_CV.set, slot_hits[slot])
         slot_ctxs[slot].run(_run_slot_sync_setup, slot)
 
+    batch_async_exc = _get_async_exc_drainer(cfg)
+    batch_drain = batch_async_exc[1] if batch_async_exc is not None else None
+
     async def _drive_batch() -> None:
         loop = asyncio.get_running_loop()
         sem = asyncio.Semaphore(max(1, eff_conc))
@@ -12414,6 +12684,8 @@ def _run_direct_async_batch(
                         res = await target_fn(**call_kwargs)
                         if not has_anyio_param:
                             _warn_if_return_not_none(res, it.nodeid)
+                        if batch_drain is not None:
+                            batch_drain()
                         call_dur_s = time.perf_counter() - t_c0
             except Skipped:
                 outcome = "skipped"
@@ -12641,6 +12913,9 @@ def _build_session_and_plan(
     run_custom_runtestloop: bool = True,
     no_src_path: bool = False,
     subproc_files: list[str] | None = None,
+    track_collection_data_files: bool = True,
+    blocking_io_files: list[str] | None = None,
+    blocking_io_nodes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Collect once in a fresh Session and build the fixture-scope execution plan."""
     t_col0 = time.perf_counter()
@@ -12914,8 +13189,9 @@ def _build_session_and_plan(
         _record_collection_data_file(file, mode)
         return orig_io_open(file, mode, *args, **kwargs)
 
-    builtins.open = _tracked_open  # type: ignore[assignment]
-    io.open = _tracked_open  # type: ignore[assignment]
+    if track_collection_data_files:
+        builtins.open = _tracked_open  # type: ignore[assignment]
+        io.open = _tracked_open  # type: ignore[assignment]
 
     orig_genfunctions = PyCollector._genfunctions
     orig_py_collect_file = _py_mod.pytest_collect_file
@@ -13514,8 +13790,9 @@ def _build_session_and_plan(
         cfg.hook.pytest_collection(session=sess)
         _built_ok = True
     finally:
-        builtins.open = orig_builtin_open  # type: ignore[assignment]
-        io.open = orig_io_open  # type: ignore[assignment]
+        if track_collection_data_files:
+            builtins.open = orig_builtin_open  # type: ignore[assignment]
+            io.open = orig_io_open  # type: ignore[assignment]
         if import_cov_ctrl is not None and replay_record:
             for _mod in list(sys.modules.values()):
                 if isinstance(_mf := getattr(_mod, "__file__", None), str) and _mf:
@@ -14668,6 +14945,10 @@ def _build_session_and_plan(
 
     has_conftest_report_header = _has_conftest_hook(cfg, "pytest_report_header", root_real)
     has_conftest_terminal_summary = _has_conftest_hook(cfg, "pytest_terminal_summary", root_real)
+    has_custom_unconfigure = any(
+        not _is_builtin_safe_hookimpl(impl)
+        for impl in _get_hook_impls(cfg, "pytest_unconfigure")
+    )
     report_header_lines = (
         _collect_report_header_lines(cfg, root_real) if has_conftest_report_header else []
     )
@@ -14696,6 +14977,30 @@ def _build_session_and_plan(
         for _sk in _u_scopes:
             scope_unit_counts[_sk] = scope_unit_counts.get(_sk, 0) + 1
     has_shared_scope_units = any(cnt >= 2 for cnt in scope_unit_counts.values())
+    blocking_file_set = _norm_hermetic_paths(blocking_io_files)
+    blocking_node_set = frozenset(str(x) for x in (blocking_io_nodes or ()) if x)
+    io_split_ctx: dict[str, Any] | None = None
+    if (
+        use_fine_lpt
+        and w_eff >= 2
+        and eff_maxfail == 0
+        and not has_shared_scope_units
+        and (blocking_file_set or blocking_node_set)
+    ):
+        io_split_ctx = {
+            "all_items": all_items,
+            "item_paths_rel": item_paths_rel,
+            "item_nodeids": item_nodeids,
+            "item_worksteal_unsplittable": item_worksteal_unsplittable,
+            "item_has_custom_session": item_has_custom_session,
+            "locked_rel_set": locked_rel_set,
+            "blocking_file_set": blocking_file_set,
+            "blocking_node_set": blocking_node_set,
+            "w_eff": w_eff,
+        }
+        units, io_unit_start = _split_cpu_and_io_units(units=units, **io_split_ctx)
+    else:
+        io_unit_start = len(units)
 
     return {
         "collection_failed": False,
@@ -14704,6 +15009,8 @@ def _build_session_and_plan(
         "parent_base": parent_base,
         "all_items": all_items,
         "units": units,
+        "io_unit_start": io_unit_start,
+        "_io_split_ctx": io_split_ctx,
         "pinned_w0": pinned_w0,
         "has_shared_scope_units": has_shared_scope_units,
         "direct_single": direct_single,
@@ -14727,6 +15034,7 @@ def _build_session_and_plan(
         "rtl_wrapper_finishers": rtl_wrapper_finishers,
         "has_conftest_report_header": has_conftest_report_header,
         "has_conftest_terminal_summary": has_conftest_terminal_summary,
+        "has_custom_unconfigure": has_custom_unconfigure,
         "report_header_lines": report_header_lines,
         "mutating_inline_snapshot": mutating_inline_snapshot,
         "can_reuse_subinterp_plan": can_reuse_subinterp_plan,
@@ -14816,17 +15124,36 @@ def _run_symbolic_group(
 
     vc_cfg = getattr(vc, "config", None)
     sym_warn_ctx = _configured_warnings_context(vc_cfg, item=vc)
+    sym_async_exc = _get_async_exc_drainer(vc_cfg)
+    sym_drain = sym_async_exc[1] if sym_async_exc is not None else None
     sym_t_sec, sym_t_method, _ = _resolve_item_timeout(vc, vc_cfg)
     sym_use_thread_to = sym_t_sec is not None and sym_t_sec > 0.0 and not _can_use_signal_timeout(sym_t_method)
 
     def _run_sym_call(invoke_fn: Any) -> None:
-        if sym_use_thread_to and sym_t_sec is not None:
-            _call_with_timeout(sym_t_sec, sym_t_method, invoke_fn, display_sec=sym_t_sec)
-        elif sym_t_sec is not None and sym_t_sec > 0.0:
-            with _item_timeout_guard(sym_t_sec, sym_t_method):
+        primary_exc: BaseException | None = None
+        try:
+            if sym_use_thread_to and sym_t_sec is not None:
+                _call_with_timeout(sym_t_sec, sym_t_method, invoke_fn, display_sec=sym_t_sec)
+            elif sym_t_sec is not None and sym_t_sec > 0.0:
+                with _item_timeout_guard(sym_t_sec, sym_t_method):
+                    invoke_fn()
+            else:
                 invoke_fn()
-        else:
-            invoke_fn()
+        except BaseException as exc:
+            primary_exc = exc
+            raise
+        finally:
+            if sym_drain is not None:
+                if primary_exc is None:
+                    sym_drain()
+                else:
+                    try:
+                        sym_drain()
+                    except (KeyboardInterrupt, SystemExit):
+                        raise
+                    except BaseException as drain_exc:
+                        if isinstance(primary_exc, (Skipped, XFailed)):
+                            raise drain_exc from None
 
     def _check_ret(res: Any, idx_tuple: tuple[int, ...]) -> None:
         if res is not None:
@@ -15178,9 +15505,12 @@ def _run_symbolic_group(
                     case_exc_short = f"{type(exc).__name__}: {exc}"
                     case_fail_entry = rec_fail(global_idxs, exc)
                 finally:
-                    if t_call is not None:
+                    if t_call is not None or sym_drain is not None:
                         try:
-                            t_call()
+                            if t_call is not None:
+                                t_call()
+                            if sym_drain is not None:
+                                sym_drain()
                         except _PytestExit:
                             raise
                         except BaseException as td_exc:
@@ -19713,6 +20043,26 @@ def _execute_plan_forked(
         if plan.get("cap_workers_one", False)
         else max(1, min(n_workers, max(1, len(units) + (1 if pinned_w0 else 0))))
     )
+    raw_io_start = int(plan.get("io_unit_start", len(units)))
+    io_unit_start = max(0, min(len(units), raw_io_start))
+    n_cpu_units = io_unit_start
+    n_io_units = len(units) - io_unit_start
+    aux_io_workers = 0
+    if (
+        actual_workers >= 2
+        and n_cpu_units >= actual_workers
+        and n_io_units >= 2
+        and eff_maxfail == 0
+        and not plan.get("has_shared_scope_units", False)
+    ):
+        avail_mib = _read_available_mem_mib_linux()
+        if avail_mib is None or avail_mib >= 2048:
+            aux_io_workers = min(4, actual_workers, n_io_units)
+    if aux_io_workers == 0:
+        io_unit_start = len(units)
+        n_cpu_units = len(units)
+        n_io_units = 0
+    total_workers = actual_workers + aux_io_workers
     _safe_emit(
         emit_progress,
         {
@@ -19724,21 +20074,23 @@ def _execute_plan_forked(
         },
     )
     shm = mmap.mmap(-1, 64)
-    # Layout: 0..4 next unit index, 4..8 shared failure count, 8 abort flag byte.
-    shm.write(b"\x00" * 12)
+    # Layout: 0..4 next cpu unit, 4..8 shared failure count, 8 maxfail byte, 9 exit byte, 16..20 next io unit.
+    shm.write(b"\x00" * 20)
+    shm.seek(16)
+    shm.write(struct.pack("i", io_unit_start))
     shm.seek(0)
 
     tmp_dir = tempfile.mkdtemp(prefix=f"ryjin_run_{os.getpid()}_")
     _HOST_CTX.active_tmp_dirs.add(tmp_dir)
     active_status_paths = {
-        w: os.path.join(tmp_dir, f"active_w{w}.txt") for w in range(actual_workers)
+        w: os.path.join(tmp_dir, f"active_w{w}.txt") for w in range(total_workers)
     }
     active_next_u_paths = {
-        w: os.path.join(tmp_dir, f"next_u_w{w}.txt") for w in range(actual_workers)
+        w: os.path.join(tmp_dir, f"next_u_w{w}.txt") for w in range(total_workers)
     }
     tc_stream_paths = {
         w: (os.path.join(tmp_dir, f"tc_w{w}.jsonl") if emit_test_cases else None)
-        for w in range(actual_workers)
+        for w in range(total_workers)
     }
     _HOST_CTX.active_status_paths.update(active_status_paths)
     short_worker_base: Path | None = None
@@ -19809,16 +20161,26 @@ def _execute_plan_forked(
     prog_w_fd = -1
     prog_reader: threading.Thread | None = None
 
+    _froze_gc = False
     try:
         with spool_env:
             if emit_progress is not None:
                 prog_r_fd, prog_w_fd = os.pipe()
 
+            if (
+                total_workers >= 2
+                and not plan.get("has_hypothesis", False)
+                and hasattr(gc, "freeze")
+            ):
+                gc.collect(0)
+                gc.freeze()
+                _froze_gc = True
+
             sys.stdout.flush()
             sys.stderr.flush()
             sz_ctrl_fd = subproc_zygote_mgr.ctrl_fileno() if subproc_zygote_mgr is not None else None
 
-            for w in range(actual_workers):
+            for w in range(total_workers):
                 wf = os.path.join(tmp_dir, f"w{w}.pkl")
                 w_files.append(wf)
                 pid = os.fork()
@@ -19865,6 +20227,7 @@ def _execute_plan_forked(
                         lf = open(lock_path, "r+")
                         lock_fd = lf.fileno()
 
+                        _worker_basetemp: Path | None = None
                         if parent_base is not None and hasattr(cfg, "_tmp_path_factory"):
                             wbase = (
                                 (short_worker_base / f"w{w}")
@@ -19872,7 +20235,9 @@ def _execute_plan_forked(
                                 else (parent_base / f"gw{w}")
                             )
                             wbase.mkdir(parents=True, exist_ok=True)
+                            _worker_basetemp = wbase
                             cfg._tmp_path_factory._basetemp = wbase
+                            cfg._tmp_path_factory._exit_stack = contextlib.ExitStack()
                             if hasattr(cfg, "_tmpdirhandler"):
                                 cfg._tmpdirhandler._basetemp = wbase
 
@@ -20029,6 +20394,8 @@ def _execute_plan_forked(
                                 if nxt >= eff_maxfail:
                                     shm[8] = 1
                                     shm.seek(0)
+                                    shm.write(struct.pack("i", n_cpu_units))
+                                    shm.seek(16)
                                     shm.write(struct.pack("i", len(units)))
                                     maxfail_reached = True
                             finally:
@@ -20147,12 +20514,28 @@ def _execute_plan_forked(
                                 return len(units)
                             fcntl.flock(lock_fd, fcntl.LOCK_EX)
                             try:
+                                if w >= actual_workers:
+                                    shm.seek(16)
+                                    io_idx = struct.unpack("i", shm.read(4))[0]
+                                    if io_idx < len(units):
+                                        shm.seek(16)
+                                        shm.write(struct.pack("i", io_idx + 1))
+                                        return io_idx
+                                    return len(units)
                                 shm.seek(0)
                                 u_idx = struct.unpack("i", shm.read(4))[0]
-                                if u_idx < len(units):
+                                if u_idx < n_cpu_units:
                                     shm.seek(0)
                                     shm.write(struct.pack("i", u_idx + 1))
-                                return u_idx
+                                    return u_idx
+                                if n_io_units > 0:
+                                    shm.seek(16)
+                                    io_idx = struct.unpack("i", shm.read(4))[0]
+                                    if io_idx < len(units):
+                                        shm.seek(16)
+                                        shm.write(struct.pack("i", io_idx + 1))
+                                        return io_idx
+                                return len(units)
                             finally:
                                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
 
@@ -20645,6 +21028,8 @@ def _execute_plan_forked(
                             fcntl.flock(lock_fd, fcntl.LOCK_EX)
                             try:
                                 shm.seek(0)
+                                shm.write(struct.pack("i", n_cpu_units))
+                                shm.seek(16)
                                 shm.write(struct.pack("i", len(units)))
                             finally:
                                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -20680,9 +21065,22 @@ def _execute_plan_forked(
                         else:
                             collected_probes = []
                         if serialize_finish:
+                            _tpf = getattr(cfg, "_tmp_path_factory", None)
+                            _run_unconf_outside = not plan.get("has_custom_unconfigure", False)
+                            _defer_wbase_rm = (
+                                _worker_basetemp is not None
+                                and _tpf is not None
+                                and getattr(_tpf, "_given_basetemp", None) is None
+                                and _run_unconf_outside
+                            )
+                            _orig_ret_policy = (
+                                getattr(_tpf, "_retention_policy", None) if _defer_wbase_rm else None
+                            )
                             with open(finish_lock_path, "r+") as flf:
                                 fcntl.flock(flf.fileno(), fcntl.LOCK_EX)
                                 try:
+                                    if _defer_wbase_rm:
+                                        _tpf._retention_policy = "all"
                                     _eff_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
                                     cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_eff_sf_exit)
                                 except (KeyboardInterrupt, SystemExit):
@@ -20696,10 +21094,26 @@ def _execute_plan_forked(
                                 except BaseException as _sf_exc:
                                     failures.append(_make_sessionfinish_failure(_sf_exc))
                                 finally:
+                                    if _defer_wbase_rm:
+                                        _tpf._retention_policy = _orig_ret_policy
                                     try:
-                                        _safe_unconfigure(cfg)
+                                        if not _run_unconf_outside:
+                                            _safe_unconfigure(cfg)
                                     finally:
                                         fcntl.flock(flf.fileno(), fcntl.LOCK_UN)
+                            if _run_unconf_outside:
+                                _final_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
+                                try:
+                                    if (
+                                        _defer_wbase_rm
+                                        and _final_sf_exit == 0
+                                        and _orig_ret_policy == "failed"
+                                        and _worker_basetemp is not None
+                                        and _worker_basetemp.is_dir()
+                                    ):
+                                        shutil.rmtree(_worker_basetemp, ignore_errors=True)
+                                finally:
+                                    _safe_unconfigure(cfg)
                         else:
                             try:
                                 _eff_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
@@ -21074,8 +21488,12 @@ def _execute_plan_forked(
                     if subproc_zygote_mgr is not None:
                         subproc_zygote_mgr.stop_control_loop()
                     shm.seek(0)
-                    cur_u_idx = struct.unpack("i", shm.read(4))[0]
+                    cur_cpu_idx = struct.unpack("i", shm.read(4))[0]
+                    shm.seek(16)
+                    cur_io_idx = struct.unpack("i", shm.read(4))[0]
                     shm.seek(0)
+                    shm.write(struct.pack("i", n_cpu_units))
+                    shm.seek(16)
                     shm.write(struct.pack("i", len(units)))
                     pending_rep_units: list[tuple[str, Any]] = []
                     pending_rep_nids = list(crashed_fork_nids)
@@ -21119,11 +21537,14 @@ def _execute_plan_forked(
                                 for _pf_u in crashed_prefetched_u:
                                     if 0 <= _pf_u < len(saved_plan_units):
                                         pending_rep_units.append(saved_plan_units[_pf_u])
-                                pending_rep_units.extend(saved_plan_units[cur_u_idx:])
+                                if cur_cpu_idx < n_cpu_units:
+                                    pending_rep_units.extend(saved_plan_units[cur_cpu_idx:n_cpu_units])
+                                if cur_io_idx < len(saved_plan_units):
+                                    pending_rep_units.extend(saved_plan_units[cur_io_idx:])
                                 unclaimed_added = True
                             if not pending_rep_units or threading.active_count() != 1:
                                 break
-                            rep_w = actual_workers + rep_i
+                            rep_w = total_workers + rep_i
                             rep_i += 1
                             rep_wf = os.path.join(tmp_dir, f"w{rep_w}.pkl")
                             rep_active = os.path.join(tmp_dir, f"active_w{rep_w}.txt")
@@ -21294,6 +21715,8 @@ def _execute_plan_forked(
             shutil.rmtree(short_worker_base, ignore_errors=True)
         shm_aborted = bool(eff_maxfail > 0 and shm[8] != 0)
         shm.close()
+        if _froze_gc and hasattr(gc, "unfreeze"):
+            gc.unfreeze()
 
     _run_rtl_finishers_with_cov(
         list(plan.pop("rtl_wrapper_finishers", ())),
@@ -21733,6 +22156,12 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
     mutating_snap = _is_mutating_inline_snapshot_mode(inline_snapshot_mode)
     async_io_concurrency = max(1, int(req.get("async_io_concurrency", 1) or 1))
     hermetic_async_files = sorted(_norm_hermetic_paths(req.get("hermetic_async_files") or ()))
+    blocking_io_files = sorted(_norm_hermetic_paths(req.get("blocking_io_files") or ()))
+    blocking_io_nodes = sorted(
+        str(x).strip()
+        for x in (req.get("blocking_io_nodes") or ())
+        if isinstance(x, str) and str(x).strip()
+    )
     raw_subproc_files = req.get("subproc_files")
     subproc_files = (
         sorted(_norm_hermetic_paths(raw_subproc_files))
@@ -21753,6 +22182,8 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "workers": max(1, int(req.get("workers", 1))),
         "async_io_concurrency": async_io_concurrency,
         "hermetic_async_files": hermetic_async_files,
+        "blocking_io_files": blocking_io_files,
+        "blocking_io_nodes": blocking_io_nodes,
         "subproc_files": subproc_files,
         "cov_context": cov_context,
         "prewarm_cexts": prewarm_cexts,
@@ -22682,6 +23113,14 @@ def _serve_loop(
                                             root=root,
                                             **lpt_ctx,
                                         )
+                                        io_ctx_r = plan.get("_io_split_ctx")
+                                        if io_ctx_r is not None:
+                                            plan["units"], plan["io_unit_start"] = _split_cpu_and_io_units(
+                                                units=plan["units"],
+                                                **io_ctx_r,
+                                            )
+                                        else:
+                                            plan["io_unit_start"] = len(plan["units"])
                             if plan is None:
                                 if opts["enable_cov"] and not evicted:
                                     # Ensure first-party modules re-import so import-time coverage is recorded.
@@ -22741,6 +23180,8 @@ def _serve_loop(
                                     replay_record=opts["replay_record"],
                                     async_io_concurrency=opts["async_io_concurrency"],
                                     hermetic_async_files=opts["hermetic_async_files"],
+                                    blocking_io_files=opts["blocking_io_files"],
+                                    blocking_io_nodes=opts["blocking_io_nodes"],
                                     cov_context=opts["cov_context"],
                                     no_src_path=opts["no_src_path"],
                                     subproc_files=opts["subproc_files"],
@@ -23167,9 +23608,12 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 replay_record=opts["replay_record"],
                 async_io_concurrency=opts["async_io_concurrency"],
                 hermetic_async_files=opts["hermetic_async_files"],
+                blocking_io_files=opts["blocking_io_files"],
+                blocking_io_nodes=opts["blocking_io_nodes"],
                 cov_context=opts["cov_context"],
                 no_src_path=opts["no_src_path"],
                 subproc_files=opts["subproc_files"],
+                track_collection_data_files=False,
             )
             if use_spawn or _torch_cuda_initialized():
                 res = _execute_plan_spawned(

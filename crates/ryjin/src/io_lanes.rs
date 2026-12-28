@@ -28,6 +28,9 @@ const MOCK_NAMES: &str = "ASGITransport WSGITransport MockTransport respx pytest
 const MUT_METHODS: &str = "update pop setdefault clear popitem __setitem__ __delitem__ __ior__ \
     append insert extend remove reverse sort";
 
+#[path = "io_lanes_blocking.rs"]
+mod blocking;
+
 fn has_word(list: &str, name: &str) -> bool {
     !name.is_empty() && list.split(' ').any(|w| w == name)
 }
@@ -62,6 +65,8 @@ pub struct IoLaneSummary {
     pub sync_io_test_count: usize,
     pub non_hermetic_async_io_test_count: usize,
     pub hermetic_async_files: Vec<String>,
+    pub blocking_io_files: Vec<String>,
+    pub blocking_io_nodes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -879,6 +884,10 @@ pub fn classify_surviving_test_files(
         }
     }
     summary.hermetic_async_files.sort();
+    let (blocking_io_files, blocking_io_nodes) =
+        blocking::collect_blocking_io_targets(root, surviving_test_files, az.runtime_profile);
+    summary.blocking_io_files = blocking_io_files;
+    summary.blocking_io_nodes = blocking_io_nodes;
     summary
 }
 
