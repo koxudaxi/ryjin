@@ -11,6 +11,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempRepo {
     path: PathBuf,
+    basetemp_root: PathBuf,
+    run_seq: AtomicU64,
     python: String,
     stop_daemon: bool,
 }
@@ -22,6 +24,10 @@ impl TempRepo {
             std::env::temp_dir().join(format!("ryjin_pr2_{prefix}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
+        let basetemp_root =
+            std::env::temp_dir().join(format!("ryjin_pr2_bt_{prefix}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&basetemp_root);
+        fs::create_dir_all(&basetemp_root).unwrap();
         let python = std::env::var("RYJIN_TEST_PYTHON")
             .ok()
             .filter(|s| !s.is_empty())
@@ -37,9 +43,16 @@ impl TempRepo {
             });
         Self {
             path,
+            basetemp_root,
+            run_seq: AtomicU64::new(0),
             python,
             stop_daemon,
         }
+    }
+
+    fn next_basetemp(&self) -> PathBuf {
+        self.basetemp_root
+            .join(format!("r{}", self.run_seq.fetch_add(1, Ordering::Relaxed)))
     }
 
     fn write(&self, rel: &str, content: &str) {
@@ -56,10 +69,15 @@ impl TempRepo {
 
     fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
         let mut cmd = Command::new(Self::bin());
-        cmd.arg("--root")
-            .arg(&self.path)
-            .args(args)
-            .stdin(Stdio::null());
+        cmd.arg("--root").arg(&self.path);
+        if args.first().copied() != Some("daemon")
+            && !args
+                .iter()
+                .any(|a| *a == "--basetemp" || a.starts_with("--basetemp="))
+        {
+            cmd.arg("--basetemp").arg(self.next_basetemp());
+        }
+        cmd.args(args).stdin(Stdio::null());
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -84,6 +102,7 @@ impl Drop for TempRepo {
                 .status();
         }
         let _ = fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(&self.basetemp_root);
     }
 }
 
@@ -176,6 +195,8 @@ def test_no_internal_env_leak():
     let cold_n1 = Command::new(TempRepo::bin())
         .arg("--root")
         .arg(&repo.path)
+        .arg("--basetemp")
+        .arg(repo.next_basetemp())
         .args(["--cold", "-n", "1", "--python", &repo.python, "test_env.py"])
         .env_remove("RYJIN_TEST_PYTHON")
         .env_remove("RYJIN_DAEMON")
@@ -200,10 +221,22 @@ def test_no_autoload_or_token_leak():
     assert "RYJIN_RPC_TOKEN" not in os.environ
 
 def test_child_pytest_sees_clean_autoload_env(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
     inner = tmp_path / "test_inner.py"
     inner.write_text("import os\ndef test_ok():\n    assert 'PYTEST_DISABLE_PLUGIN_AUTOLOAD' not in os.environ\n")
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--basetemp", str(tmp_path / "bt"), str(inner)],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--rootdir",
+            str(tmp_path),
+            "--basetemp",
+            str(tmp_path / "bt"),
+            str(inner),
+        ],
+        cwd=str(tmp_path),
         capture_output=True,
         text=True,
     )
@@ -333,6 +366,8 @@ def test_matrix(a, b):
 
     let host_py = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let probe = Command::new(&repo.python)
+        .env("TMP", &repo.basetemp_root)
+        .env("TEMP", &repo.basetemp_root)
         .args([
             "-c",
             &format!(

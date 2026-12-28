@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ryjin"
-version = "0.5.2"
+version = "0.5.3"
 description = "Fast drop-in pytest and unittest execution engine written in Rust"
 readme = "README.md"
 license = "MIT"
