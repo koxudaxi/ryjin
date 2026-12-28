@@ -12196,6 +12196,9 @@ def _build_session_and_plan(
                     if _has_conftest_hook(cfg, "pytest_report_header", root_real)
                     else []
                 )
+                # Harvest Python 3.11 coverage.py ctracer hits before snapshotting import_cov/import_branches.
+                if import_cov_ctrl is not None:
+                    import_cov_ctrl.uninstall()
                 return {
                     "collection_failed": False,
                     "runtestloop_handled": True,
