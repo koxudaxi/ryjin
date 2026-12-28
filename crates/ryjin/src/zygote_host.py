@@ -15444,6 +15444,23 @@ def _load_replay_allow_pure_binaries(root: Path) -> tuple[str, ...]:
         return ()
 
 
+def _serialize_replay_import_cov(
+    import_cov: dict[str, set[int]] | None,
+    import_branches: dict[str, set[tuple[int, int]]] | None,
+    enable_cov: bool,
+    cov_branch: bool,
+) -> tuple[dict[str, list[int]], dict[str, list[list[int]]]]:
+    if not enable_cov:
+        return {}, {}
+    c_out = {k: sorted(v) for k, v in (import_cov or {}).items() if v}
+    b_out = (
+        {k: [[a, b] for (a, b) in sorted(v)] for k, v in (import_branches or {}).items() if v}
+        if cov_branch
+        else {}
+    )
+    return c_out, b_out
+
+
 def _new_replay_recorder(
     root_real: str,
     test_file: str,
@@ -16014,6 +16031,8 @@ def _execute_shard_in_current_subinterp(
             return False
         return True
 
+    rel_by_path_sub: dict[Any, str] = {}
+
     def run_std_indices(indices: list[int], next_after_unit: Any = None) -> None:
         nonlocal reruns_total, flaky_total
         pos_i = 0
@@ -16024,7 +16043,11 @@ def _execute_shard_in_current_subinterp(
             k = indices[pos_i]
             it = all_items[k]
             last_item_box[0] = it
-            rel_it = _normalize_rel_posix(str(it.path), root_real)
+            it_path = it.path
+            rel_it = rel_by_path_sub.get(it_path)
+            if rel_it is None:
+                rel_it = _normalize_rel_posix(str(it_path), root_real)
+                rel_by_path_sub[it_path] = rel_it
             active_test_rel[0] = rel_it
             if update_env_test and rel_it != last_env_rel[0]:
                 os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_it
@@ -16305,17 +16328,22 @@ def _execute_shard_in_current_subinterp(
         return sess if _can_direct(first_idx) else all_items[first_idx]
 
     _next_u_file = f"{active_status_path}.next_u" if active_status_path else None
+    _has_sub_prefetched_file = False
 
     def _set_sub_prefetched_u(val: int | None) -> None:
+        nonlocal _has_sub_prefetched_file
         if not _next_u_file:
             return
         try:
             if val is None or val < 0 or val >= n_units:
-                if os.path.exists(_next_u_file):
-                    os.unlink(_next_u_file)
+                if _has_sub_prefetched_file:
+                    if os.path.exists(_next_u_file):
+                        os.unlink(_next_u_file)
+                    _has_sub_prefetched_file = False
             else:
                 with open(_next_u_file, "w", encoding="ascii") as _nuf:
                     _nuf.write(str(val))
+                _has_sub_prefetched_file = True
         except OSError:
             pass
 
@@ -17312,6 +17340,8 @@ class SubInterpreterPlanPool:
                 "hidden_durations": 0,
                 "replay_capsules": [],
                 "replay_collection_symbols": list(self.collection_symbols),
+                "replay_import_cov": _serialize_replay_import_cov(self.import_cov, self.import_branches, enable_cov, cov_branch)[0],
+                "replay_import_branches": _serialize_replay_import_cov(self.import_cov, self.import_branches, enable_cov, cov_branch)[1],
                 "report_header_lines": header_lines_0,
                 "terminal_summary_lines": summary_lines_0,
             }
@@ -17737,6 +17767,8 @@ class SubInterpreterPlanPool:
             "hidden_durations": tot_hidden_durs,
             "replay_capsules": all_replay_capsules,
             "replay_collection_symbols": list(self.collection_symbols),
+            "replay_import_cov": _serialize_replay_import_cov(self.import_cov, self.import_branches, enable_cov, cov_branch)[0],
+            "replay_import_branches": _serialize_replay_import_cov(self.import_cov, self.import_branches, enable_cov, cov_branch)[1],
             "report_header_lines": header_lines,
             "terminal_summary_lines": summary_lines,
         }
@@ -18778,6 +18810,8 @@ def _execute_plan_spawned(
         "hidden_durations": tot_hidden_durs,
         "replay_capsules": all_replay_capsules,
         "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
+        "replay_import_cov": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[0],
+        "replay_import_branches": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[1],
         "report_header_lines": report_header_lines,
         "terminal_summary_lines": terminal_summary_lines,
     }
@@ -19652,6 +19686,8 @@ def _execute_plan_forked(
             "hidden_durations": int(part.get("hidden_durations", 0)),
             "replay_capsules": list(part.get("replay_capsules") or ()),
             "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
+            "replay_import_cov": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[0],
+            "replay_import_branches": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[1],
             "report_header_lines": list(plan.get("report_header_lines") or ()),
             "terminal_summary_lines": list(part.get("terminal_summary_lines") or ()),
         }
@@ -20187,6 +20223,8 @@ def _execute_plan_forked(
                             first_idx = npayload[0]
                             return sess if _can_direct(first_idx) else all_items[first_idx]
 
+                        rel_by_path_f: dict[Any, str] = {}
+
                         def run_std_indices(indices: list[int], unit_next: Any = None) -> None:
                             nonlocal reruns_total, flaky_total
                             pos_i = 0
@@ -20197,7 +20235,11 @@ def _execute_plan_forked(
                                 k = indices[pos_i]
                                 it = all_items[k]
                                 last_item_box[0] = it
-                                rel_it = _normalize_rel_posix(str(it.path), root_real)
+                                it_path = it.path
+                                rel_it = rel_by_path_f.get(it_path)
+                                if rel_it is None:
+                                    rel_it = _normalize_rel_posix(str(it_path), root_real)
+                                    rel_by_path_f[it_path] = rel_it
                                 active_test_rel[0] = rel_it
                                 if update_env_test and rel_it != last_env_rel[0]:
                                     os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_it
@@ -20477,15 +20519,20 @@ def _execute_plan_forked(
 
                         pending_u: int | None = None
                         next_u_path = active_next_u_paths[w]
+                        _has_prefetched_file = False
 
                         def _set_prefetched_u(val: int | None) -> None:
+                            nonlocal _has_prefetched_file
                             try:
                                 if val is None or val >= len(units):
-                                    if os.path.exists(next_u_path):
-                                        os.unlink(next_u_path)
+                                    if _has_prefetched_file:
+                                        if os.path.exists(next_u_path):
+                                            os.unlink(next_u_path)
+                                        _has_prefetched_file = False
                                 else:
                                     with open(next_u_path, "w", encoding="ascii") as _nuf:
                                         _nuf.write(str(val))
+                                    _has_prefetched_file = True
                             except OSError:
                                 pass
 
@@ -21330,6 +21377,8 @@ def _execute_plan_forked(
         "hidden_durations": tot_hidden_durs,
         "replay_capsules": all_replay_capsules,
         "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
+        "replay_import_cov": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[0],
+        "replay_import_branches": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[1],
         "report_header_lines": report_header_lines,
         "terminal_summary_lines": terminal_summary_lines,
     }

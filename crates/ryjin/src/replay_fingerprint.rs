@@ -2,19 +2,19 @@
 //! for `--replay-cache`, built on `heki_semantic::module_fingerprints`.
 
 use crate::semantic_hazards::{
-    ModuleHazardFlags, NON_DETERMINISTIC_CALLS, analyze_module_hazards,
+    ModuleHazardFlags, analyze_module_hazards, resolve_known_target_python_version,
     resolve_target_runtime_profile,
 };
-use heki_ast::raw_ast::{Expr, Stmt};
 use heki_ast::{LineIndex, parse_module, read_source};
 use heki_env::project_layout::{detect_project_source_roots, module_of_path};
 use heki_env::{PythonVersion, RuntimeProfile};
-use heki_semantic::{ModuleIdentity, SemanticModel, analyze_module, module_fingerprints};
+use heki_semantic::{ModuleIdentity, analyze_module, module_fingerprints};
 use ignore::WalkBuilder;
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 #[path = "replay_env.rs"]
 mod replay_env;
@@ -23,6 +23,11 @@ pub use replay_env::{
     EnvAccess, capture_volatile_replay_env, is_collection_sensitive, normalize_rel_path,
     validate_and_collect_test_parts, volatile_env_fresh,
 };
+
+#[path = "replay_nondet.rs"]
+mod replay_nondet;
+use replay_nondet::analyze_module_nondet;
+pub use replay_nondet::{ModuleNondetInfo, capsule_has_unmocked_nondeterminism};
 
 pub const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -63,6 +68,8 @@ pub struct ModuleFp {
     pub module_init_fp: String,
     #[serde(default)]
     pub uses_unmocked_nondeterminism: bool,
+    #[serde(flatten)]
+    pub nondet: ModuleNondetInfo,
     #[serde(default)]
     pub env_access: EnvAccess,
 }
@@ -144,6 +151,7 @@ fn fingerprint_module_source_with_identity(
             symbols: BTreeMap::new(),
             module_init_fp: file_hash,
             uses_unmocked_nondeterminism: false,
+            nondet: ModuleNondetInfo::default(),
             env_access: EnvAccess::All,
         };
     };
@@ -158,10 +166,8 @@ fn fingerprint_module_source_with_identity(
             .module
             .may(heki_semantic::ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
     let env_access = collect_env_access(parsed.suite(), introspects);
-    let uses_unmocked_nondeterminism = hazards
-        .flags
-        .contains(ModuleHazardFlags::USES_NON_DETERMINISTIC_CALLS)
-        && has_unmocked_nondeterminism_in_scopes(parsed.suite(), &model);
+    let nondet = analyze_module_nondet(parsed.suite(), &model);
+    let uses_unmocked_nondeterminism = nondet.any_unmocked();
 
     let mfps = module_fingerprints(&parsed, src, &model, identity, profile);
     let mut non_ov_counts: FxHashMap<&str, u32> = FxHashMap::default();
@@ -227,6 +233,7 @@ fn fingerprint_module_source_with_identity(
         symbols,
         module_init_fp: hazards.module_init_fp,
         uses_unmocked_nondeterminism,
+        nondet,
         env_access,
     }
 }
@@ -240,58 +247,80 @@ pub fn scan_repo_module_fps_with_profile(
     root: &Path,
     profile: RuntimeProfile,
 ) -> (BTreeMap<String, ModuleFp>, BTreeMap<String, String>) {
-    let mut fps = BTreeMap::new();
-    let mut conftests = BTreeMap::new();
     let source_roots = detect_project_source_roots(root);
+    let root_filter = root.to_path_buf();
     let mut walker = WalkBuilder::new(root);
     walker
         .standard_filters(false)
         .hidden(false)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             if entry.depth() == 0 {
                 return true;
             }
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 let name = entry.file_name().to_string_lossy();
-                return !SKIP_DIRS.contains(&name.as_ref());
+                if SKIP_DIRS.contains(&name.as_ref()) || name.starts_with(".venv") {
+                    return false;
+                }
+                if name == "data"
+                    && let Ok(rel_p) = entry.path().strip_prefix(&root_filter)
+                {
+                    let rel = rel_p.to_string_lossy().replace('\\', "/");
+                    if rel == "tests/data" || rel.starts_with("tests/data/") {
+                        return false;
+                    }
+                }
+                return true;
             }
             true
         });
-    for entry in walker.build().flatten() {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("py") {
-            continue;
-        }
-        let Ok(rel_p) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = rel_p.to_string_lossy().replace('\\', "/");
-        let Ok(src) = read_source(path) else {
-            continue;
-        };
-        let (mod_name, is_package) = module_of_path(&rel, &source_roots).unwrap_or_else(|| {
-            let no_ext = rel.strip_suffix(".py").unwrap_or(&rel);
-            if let Some(pkg) = no_ext.strip_suffix("/__init__") {
-                (pkg.replace('/', "."), true)
-            } else if no_ext == "__init__" {
-                (String::new(), true)
-            } else {
-                (no_ext.replace('/', "."), false)
+    let py_files: Vec<(PathBuf, String, bool)> = walker
+        .build()
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return None;
             }
-        });
-        let fp = fingerprint_module_source_with_identity(
-            &src,
-            profile,
-            ModuleIdentity {
-                name: &mod_name,
-                is_package,
-                root_is_package: false,
-            },
-        );
-        if entry.file_name() == "conftest.py" {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("py") {
+                return None;
+            }
+            let rel_p = path.strip_prefix(root).ok()?;
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            let is_conftest = entry.file_name() == "conftest.py";
+            Some((path.to_path_buf(), rel, is_conftest))
+        })
+        .collect();
+    let results: Vec<(String, ModuleFp, bool)> = py_files
+        .par_iter()
+        .filter_map(|(path, rel, is_conftest)| {
+            let src = read_source(path).ok()?;
+            let (mod_name, is_package) = module_of_path(rel, &source_roots).unwrap_or_else(|| {
+                let no_ext = rel.strip_suffix(".py").unwrap_or(rel);
+                if let Some(pkg) = no_ext.strip_suffix("/__init__") {
+                    (pkg.replace('/', "."), true)
+                } else if no_ext == "__init__" {
+                    (String::new(), true)
+                } else {
+                    (no_ext.replace('/', "."), false)
+                }
+            });
+            let fp = fingerprint_module_source_with_identity(
+                &src,
+                profile,
+                ModuleIdentity {
+                    name: &mod_name,
+                    is_package,
+                    root_is_package: false,
+                },
+            );
+            Some((rel.clone(), fp, *is_conftest))
+        })
+        .collect();
+    let mut fps = BTreeMap::new();
+    let mut conftests = BTreeMap::new();
+    for (rel, fp, is_conftest) in results {
+        if is_conftest {
             conftests.insert(rel.clone(), fp.file_hash.clone());
         }
         fps.insert(rel, fp);
@@ -346,16 +375,178 @@ pub fn is_volatile_replay_env_key(k: &str) -> bool {
             | "COVERAGE_FILE"
             | "PYTEST_CURRENT_TEST"
             | "TERM"
+            | "COLORTERM"
+            | "TERM_PROGRAM"
+            | "TERM_PROGRAM_VERSION"
             | "COLUMNS"
             | "LINES"
             | "TMPDIR"
             | "TMP"
             | "TEMP"
             | "CI"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "HOSTNAME"
+            | "HOST"
+            | "SHELL"
+            | "VIRTUAL_ENV"
+            | "CONDA_PREFIX"
+            | "UV_CACHE_DIR"
+            | "XDG_RUNTIME_DIR"
+            | "XDG_CACHE_HOME"
+            | "SSH_AUTH_SOCK"
+            | "SSH_CLIENT"
+            | "SSH_CONNECTION"
+            | "SSH_TTY"
+            | "DISPLAY"
+            | "RYJIN_TEST_PYTHON"
     ) || k.starts_with("GITHUB_")
         || k.starts_with("RUNNER_")
         || k.starts_with("ACTIONS_")
         || k.starts_with("CI_")
+        || k.starts_with("ITERM_")
+        || k.starts_with("VSCODE_")
+}
+
+/// Build a portable runtime identity string so caches remain reusable across
+/// different checkout paths and CI runner hosts with identical Python/OS/arch.
+pub fn portable_runtime_identity(resolved_py: &Path) -> String {
+    let ver = resolve_known_target_python_version(Path::new("."), Some(resolved_py))
+        .map(|v| format!("{}.{}", v.major, v.minor))
+        .unwrap_or_else(|| {
+            let prof = resolve_target_runtime_profile(Path::new("."), Some(resolved_py));
+            format!(
+                "{}.{}",
+                prof.python_version.major, prof.python_version.minor
+            )
+        });
+    format!(
+        "py{ver}-{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+/// Check a recorded binary dependency against its original path or, when restored
+/// on a different runner/checkout, against matching basenames found on `PATH`.
+pub fn used_binary_fresh_portable(
+    entry_path: &str,
+    base: &str,
+    size: u64,
+    mtime_ns: i128,
+    digest: &str,
+    check_file: impl Fn(&Path, u64, i128, &str) -> bool,
+) -> bool {
+    let orig = Path::new(entry_path);
+    if orig.exists() {
+        return check_file(orig, size, mtime_ns, digest);
+    }
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut candidates = vec![base.to_string()];
+    #[cfg(windows)]
+    if !base.ends_with(".exe") {
+        candidates.push(format!("{base}.exe"));
+    }
+    for dir in std::env::split_paths(&path_os) {
+        for cand_name in &candidates {
+            let cand = dir.join(cand_name);
+            if cand.is_file()
+                && std::fs::read(&cand)
+                    .ok()
+                    .is_some_and(|bytes| verify_data_digest(&bytes, digest))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn conftest_semantically_equal(
+    old_conftests: &BTreeMap<String, String>,
+    new_conftests: &BTreeMap<String, String>,
+    old_fps: &BTreeMap<String, ModuleFp>,
+    new_fps: &BTreeMap<String, ModuleFp>,
+) -> bool {
+    if old_conftests.len() != new_conftests.len() {
+        return false;
+    }
+    for (rel, new_hash) in new_conftests {
+        let Some(old_hash) = old_conftests.get(rel) else {
+            return false;
+        };
+        if old_hash == new_hash {
+            continue;
+        }
+        let (Some(old_fp), Some(new_fp)) = (old_fps.get(rel), new_fps.get(rel)) else {
+            return false;
+        };
+        if old_fp.unsafe_ast_shift
+            || new_fp.unsafe_ast_shift
+            || old_fp.module_init_fp.is_empty()
+            || new_fp.module_init_fp.is_empty()
+            || old_fp.module_init_fp != new_fp.module_init_fp
+            || old_fp.symbols.len() != new_fp.symbols.len()
+        {
+            return false;
+        }
+        for (qn, old_sym) in &old_fp.symbols {
+            let Some(new_sym) = new_fp.symbols.get(qn) else {
+                return false;
+            };
+            if old_sym.body_fp != new_sym.body_fp {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Retain only `module_fps` entries referenced by conftests, collection state, or capsules.
+pub fn prune_unused_module_fps(
+    fps: &BTreeMap<String, ModuleFp>,
+    conftest_hashes: &BTreeMap<String, String>,
+    collection_symbols: &BTreeSet<(String, String)>,
+    collection_cov_lines: &BTreeMap<String, Vec<u32>>,
+    collection_branch_arcs: &BTreeMap<String, Vec<[i64; 2]>>,
+    capsules: &BTreeMap<String, super::CapsuleRecord>,
+) -> BTreeMap<String, ModuleFp> {
+    let mut needed: BTreeSet<&str> = BTreeSet::new();
+    for k in conftest_hashes.keys() {
+        needed.insert(k.as_str());
+    }
+    for (mrel, _) in collection_symbols {
+        needed.insert(mrel.as_str());
+    }
+    for k in collection_cov_lines.keys() {
+        needed.insert(k.as_str());
+    }
+    for k in collection_branch_arcs.keys() {
+        needed.insert(k.as_str());
+    }
+    for cap in capsules.values() {
+        needed.insert(cap.test_file.as_str());
+        for m in &cap.touched_modules {
+            needed.insert(m.as_str());
+        }
+        for (m, _) in &cap.touched_symbols {
+            needed.insert(m.as_str());
+        }
+        for m in cap.cov_lines.keys() {
+            needed.insert(m.as_str());
+        }
+        for m in cap.branch_arcs.keys() {
+            needed.insert(m.as_str());
+        }
+    }
+    fps.iter()
+        .filter(|(k, _)| needed.contains(k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Read opt-in `[tool.ryjin.replay].allow_pure_binaries` from `pyproject.toml`,
@@ -395,155 +586,126 @@ pub fn read_replay_allow_pure_binaries(root: &Path) -> Vec<String> {
     out
 }
 
-fn has_unmocked_nondeterminism_in_scopes(stmts: &[Stmt], sem: &SemanticModel) -> bool {
-    use heki_ast::raw_ast::visitor::{self, Visitor};
+pub fn parse_u32_map(val: Option<&serde_json::Value>) -> BTreeMap<String, Vec<u32>> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(serde_json::Value::as_object) {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                let nums: Vec<u32> = arr
+                    .iter()
+                    .filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect();
+                if !nums.is_empty() {
+                    out.insert(k.clone(), nums);
+                }
+            }
+        }
+    }
+    out
+}
 
-    let mut base_aliases = FxHashMap::default();
-    for imp in &sem.imports {
-        if imp.level > 0 || imp.scope.0 != 0 || imp.in_type_checking {
+pub fn parse_arc_map(val: Option<&serde_json::Value>) -> BTreeMap<String, Vec<[i64; 2]>> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(serde_json::Value::as_object) {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                let arcs: Vec<[i64; 2]> = arr
+                    .iter()
+                    .filter_map(|x| {
+                        let pair = x.as_array()?;
+                        if pair.len() == 2 {
+                            Some([pair[0].as_i64()?, pair[1].as_i64()?])
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !arcs.is_empty() {
+                    out.insert(k.clone(), arcs);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub type RemappedCovMaps = (BTreeMap<String, Vec<u32>>, BTreeMap<String, Vec<[i64; 2]>>);
+
+/// Remap line and branch coverage maps across semantic-preserving edits.
+pub fn remap_cov_maps(
+    cov_lines: &BTreeMap<String, Vec<u32>>,
+    branch_arcs: &BTreeMap<String, Vec<[i64; 2]>>,
+    data_reads: &[super::DataReadEntry],
+    old_fps: &BTreeMap<String, ModuleFp>,
+    new_fps: &BTreeMap<String, ModuleFp>,
+    run_cov_branch: bool,
+) -> Option<RemappedCovMaps> {
+    let mut new_cov: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut cache: FxHashMap<String, Option<ModuleLineRemap>> = FxHashMap::default();
+    for (mrel, lines) in cov_lines {
+        let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
+            if data_reads.iter().any(|d| d.rel_path == *mrel) {
+                new_cov.insert(mrel.clone(), lines.clone());
+                continue;
+            }
+            return None;
+        };
+        if old_m.file_hash == new_m.file_hash {
+            new_cov.insert(mrel.clone(), lines.clone());
             continue;
         }
-        let full = if imp.is_from {
-            match &imp.module {
-                Some(m) => format!("{m}.{}", imp.imported_name),
-                None => imp.imported_name.clone(),
-            }
-        } else {
-            imp.module
-                .clone()
-                .unwrap_or_else(|| imp.imported_name.clone())
-        };
-        if imp.has_alias || imp.is_from {
-            base_aliases.insert(imp.bound_name.clone(), full);
+        if old_m.top_level_fp != new_m.top_level_fp {
+            return None;
         }
+        let rmap = cache
+            .entry(mrel.clone())
+            .or_insert_with(|| build_line_remap(old_m, new_m))
+            .as_ref()?;
+        let mut out = BTreeSet::new();
+        for &ol in lines {
+            out.insert(rmap.map_line(ol)?);
+        }
+        new_cov.insert(mrel.clone(), out.into_iter().collect());
     }
 
-    struct ScopeCheck<'a> {
-        aliases: &'a FxHashMap<String, String>,
-        nondet_calls: Vec<String>,
-        patched_targets: FxHashSet<String>,
-        time_mocked: bool,
-    }
-    impl ScopeCheck<'_> {
-        fn resolve(&self, expr: &Expr) -> Option<String> {
-            match expr {
-                Expr::Name(n) => Some(
-                    self.aliases
-                        .get(n.id.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| n.id.to_string()),
-                ),
-                Expr::Attribute(a) => Some(format!("{}.{}", self.resolve(&a.value)?, a.attr)),
-                _ => None,
-            }
-        }
-    }
-    impl<'a> Visitor<'a> for ScopeCheck<'_> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
-                return;
-            }
-            visitor::walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            if let Expr::Call(call) = expr
-                && let Some(dotted) = self.resolve(&call.func)
-            {
-                if NON_DETERMINISTIC_CALLS.contains(&dotted.as_str()) {
-                    self.nondet_calls.push(dotted.clone());
+    let mut new_arcs: BTreeMap<String, Vec<[i64; 2]>> = BTreeMap::new();
+    if run_cov_branch {
+        for (mrel, arcs) in branch_arcs {
+            let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
+                if data_reads.iter().any(|d| d.rel_path == *mrel) {
+                    new_arcs.insert(mrel.clone(), arcs.clone());
+                    continue;
                 }
-                if dotted.starts_with("time_machine.")
-                    || dotted == "time_machine"
-                    || dotted.starts_with("freezegun.")
-                    || dotted == "freeze_time"
-                {
-                    self.time_mocked = true;
-                }
-                if matches!(dotted.as_str(), "monkeypatch.setattr" | "mock.patch") {
-                    if let Some(Expr::StringLiteral(s)) = call.arguments.args.first()
-                        && call.arguments.args.len() >= 2
-                    {
-                        self.patched_targets.insert(s.value.to_str().to_string());
-                    } else if call.arguments.args.len() >= 2
-                        && let Some(obj) = self.resolve(&call.arguments.args[0])
-                        && let Expr::StringLiteral(attr) = &call.arguments.args[1]
-                    {
-                        self.patched_targets
-                            .insert(format!("{obj}.{}", attr.value.to_str()));
-                    }
-                }
+                return None;
+            };
+            if old_m.file_hash == new_m.file_hash {
+                new_arcs.insert(mrel.clone(), arcs.clone());
+                continue;
             }
-            visitor::walk_expr(self, expr);
+            let rmap = cache
+                .entry(mrel.clone())
+                .or_insert_with(|| build_line_remap(old_m, new_m))
+                .as_ref()?;
+            let mut out = BTreeSet::new();
+            for &[a, b] in arcs {
+                let is_module_exit = b == -1
+                    && a > 0
+                    && old_m.top_level_lines.binary_search(&(a as u32)).is_ok()
+                    && !old_m
+                        .symbols
+                        .values()
+                        .any(|s| s.first_lineno == 1 && (a as u32) <= s.end_lineno);
+                let nb = if is_module_exit {
+                    -1
+                } else {
+                    rmap.map_arc_endpoint(b)?
+                };
+                out.insert([rmap.map_arc_endpoint(a)?, nb]);
+            }
+            new_arcs.insert(mrel.clone(), out.into_iter().collect());
         }
     }
-
-    fn scope_has_unmocked(
-        body: &[Stmt],
-        decorators: &[heki_ast::raw_ast::Decorator],
-        aliases: &FxHashMap<String, String>,
-    ) -> bool {
-        let mut sc = ScopeCheck {
-            aliases,
-            nondet_calls: Vec::new(),
-            patched_targets: FxHashSet::default(),
-            time_mocked: false,
-        };
-        for d in decorators {
-            if let Some(name) = sc.resolve(&d.expression)
-                && (name.contains("time_machine")
-                    || name.contains("freezegun")
-                    || name.ends_with("freeze_time"))
-            {
-                sc.time_mocked = true;
-            }
-            if let Expr::Call(c) = &d.expression
-                && let Some(name) = sc.resolve(&c.func)
-                && (name.contains("time_machine")
-                    || name.contains("freezegun")
-                    || name.ends_with("freeze_time"))
-            {
-                sc.time_mocked = true;
-            }
-        }
-        for s in body {
-            sc.visit_stmt(s);
-        }
-        sc.nondet_calls.iter().any(|c| {
-            let is_time_call = c.starts_with("time.") || c.starts_with("datetime.");
-            !(sc.patched_targets.contains(c) || (sc.time_mocked && is_time_call))
-        })
-    }
-
-    fn walk_scopes(
-        stmts: &[Stmt],
-        class_decs: &[heki_ast::raw_ast::Decorator],
-        aliases: &FxHashMap<String, String>,
-    ) -> bool {
-        for stmt in stmts {
-            match stmt {
-                Stmt::FunctionDef(f) => {
-                    let mut decs = class_decs.to_vec();
-                    decs.extend(f.decorator_list.iter().cloned());
-                    if scope_has_unmocked(&f.body, &decs, aliases)
-                        || walk_scopes(&f.body, &[], aliases)
-                    {
-                        return true;
-                    }
-                }
-                Stmt::ClassDef(c) => {
-                    let mut decs = class_decs.to_vec();
-                    decs.extend(c.decorator_list.iter().cloned());
-                    if walk_scopes(&c.body, &decs, aliases) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    scope_has_unmocked(stmts, &[], &base_aliases) || walk_scopes(stmts, &[], &base_aliases)
+    Some((new_cov, new_arcs))
 }
 
 pub fn build_line_remap(old: &ModuleFp, new: &ModuleFp) -> Option<ModuleLineRemap> {

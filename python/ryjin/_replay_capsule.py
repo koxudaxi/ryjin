@@ -20,6 +20,11 @@ from collections.abc import Sequence
 from typing import Any, Callable
 
 try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # type: ignore[assignment]
+
+try:
     import blake3 as _blake3  # type: ignore[import-not-found]
 except Exception:
     _blake3 = None
@@ -52,6 +57,22 @@ def _resolve_real_with_tail(path_str: str) -> str:
 
 def _path_cmp_key(path_str: str) -> str:
     return os.path.normcase(path_str) if os.name == "nt" else path_str
+
+
+def _resolve_dir_fd_path(dir_fd: Any) -> str | None:
+    if not isinstance(dir_fd, int) or isinstance(dir_fd, bool) or dir_fd < 0:
+        return None
+    try:
+        if sys.platform.startswith("linux"):
+            resolved = os.readlink(f"/proc/self/fd/{dir_fd}")
+            return resolved if os.path.isabs(resolved) else None
+        if sys.platform == "darwin" and _fcntl is not None and hasattr(_fcntl, "F_GETPATH"):
+            raw = _fcntl.fcntl(dir_fd, _fcntl.F_GETPATH, b"\0" * 1024)
+            resolved = os.fsdecode(bytes(raw).split(b"\0", 1)[0])
+            return resolved if os.path.isabs(resolved) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
 
 
 def _hash_bytes(data: bytes) -> str:
@@ -452,10 +473,20 @@ class CapsuleReplayRecorder:
                 self.hermetic = False
             return
         if raw.endswith((".py", ".pyc", ".pyo")):
-            return
+            rel_check = real[len(self.root_prefix) :].replace("\\", "/")
+            if not (rel_check == "tests/data" or rel_check.startswith("tests/data/")):
+                return
         if self._is_inside_writable_temp(real):
             return
         rel = real[len(self.root_prefix) :].replace("\\", "/")
+        parts = rel.split("/")
+        if any(
+            p in (".venv", "venv", "env", ".tox", ".nox", "site-packages", "dist-packages", ".eggs")
+            or p.startswith(".venv")
+            or p.endswith((".dist-info", ".egg-info"))
+            for p in parts
+        ):
+            return
         if rel in self.data_reads:
             return
         try:
@@ -474,11 +505,25 @@ class CapsuleReplayRecorder:
                 "mtime_ns": int(st.st_mtime_ns),
                 "blake3": digest,
             }
+        except FileNotFoundError:
+            self.data_reads[rel] = {
+                "rel_path": rel,
+                "size": 0,
+                "mtime_ns": 0,
+                "blake3": "missing",
+            }
         except OSError:
             self.hermetic = False
 
     def _on_code_start(self, code: types.CodeType, rel: str) -> None:
         if not rel:
+            return
+        if (
+            not rel.endswith(".py")
+            or rel == "tests/data"
+            or rel.startswith("tests/data/")
+        ):
+            self._inspect_open(os.path.join(self.root_real, rel), "r")
             return
         self.touched_modules.add(rel)
         qn = getattr(code, "co_qualname", None) or getattr(code, "co_name", "")
@@ -508,18 +553,25 @@ class CapsuleReplayRecorder:
             return orig_io(file, mode, *args, **kwargs)
 
         def _wrap_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            mode_str = "w" if (flags & write_flags) else "r"
             dir_fd = kwargs.get("dir_fd")
             if dir_fd is not None:
                 try:
                     raw_p = os.fsdecode(path)
                 except Exception:
                     raw_p = ""
-                if not raw_p or not os.path.isabs(raw_p):
+                if not raw_p:
                     self.hermetic = False
+                elif os.path.isabs(raw_p):
+                    inspect_open(path, mode_str)
                 else:
-                    inspect_open(path, "w" if (flags & write_flags) else "r")
+                    base_dir = _resolve_dir_fd_path(dir_fd)
+                    if base_dir is not None:
+                        inspect_open(os.path.join(base_dir, raw_p), mode_str)
+                    else:
+                        self.hermetic = False
             else:
-                inspect_open(path, "w" if (flags & write_flags) else "r")
+                inspect_open(path, mode_str)
             return orig_os_open(path, flags, *args, **kwargs)
 
         builtins.open = _wrap_bo  # type: ignore[assignment]
