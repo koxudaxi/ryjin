@@ -2811,6 +2811,43 @@ _PYTEST_FRAME_RE = re.compile(r"^(.+?):(\d+):\s*(?:in\s+(.+))?$")
 _STD_TB_FRAME_RE = re.compile(r'^\s*File "(.+?)", line (\d+), in (.+)$')
 
 
+def _is_internal_host_filename(filename: str) -> bool:
+    if not filename:
+        return False
+    return filename == __file__ or os.path.basename(filename) == "zygote_host.py"
+
+
+def _format_user_traceback(
+    exc_type: type[BaseException],
+    exc: BaseException,
+    tb: types.TracebackType | None,
+) -> str:
+    cur = tb
+    while cur is not None and (
+        _is_internal_host_filename(cur.tb_frame.f_code.co_filename)
+        or cur.tb_frame.f_locals.get("__tracebackhide__") is True
+    ):
+        cur = cur.tb_next
+    stripped_tb = cur if cur is not None else tb
+    te = traceback.TracebackException(exc_type, exc, stripped_tb, compact=True)
+    seen_te: set[int] = set()
+    stack: list[traceback.TracebackException] = [te]
+    while stack:
+        cur_te = stack.pop()
+        if id(cur_te) in seen_te:
+            continue
+        seen_te.add(id(cur_te))
+        if any(not _is_internal_host_filename(fs.filename) for fs in cur_te.stack):
+            cur_te.stack[:] = [
+                fs for fs in cur_te.stack if not _is_internal_host_filename(fs.filename)
+            ]
+        if cur_te.__cause__ is not None:
+            stack.append(cur_te.__cause__)
+        if cur_te.__context__ is not None:
+            stack.append(cur_te.__context__)
+    return "".join(te.format())
+
+
 def _format_llm_longrepr_text(longrepr_text: str, root_real: str) -> str:
     if not longrepr_text:
         return ""
@@ -7441,7 +7478,10 @@ def _set_xdist_environ(
         ek_map = {k: enc_k(k) for k in _XDIST_ENV_KEYS}
         prev = {ek: raw_data.get(ek) for ek in ek_map.values()}
         if requested_workers > 1:
-            raw_data[ek_map["PYTEST_XDIST_WORKER"]] = enc_v(wid_label)
+            if wid_label and wid_label != "master":
+                raw_data[ek_map["PYTEST_XDIST_WORKER"]] = enc_v(wid_label)
+            else:
+                raw_data.pop(ek_map["PYTEST_XDIST_WORKER"], None)
             raw_data[ek_map["PYTEST_XDIST_WORKER_COUNT"]] = enc_v(str(requested_workers))
             if run_uid:
                 raw_data[ek_map["PYTEST_XDIST_TESTRUNUID"]] = enc_v(str(run_uid))
@@ -7453,7 +7493,10 @@ def _set_xdist_environ(
         return prev
     prev_os = {k: os.environ.get(k) for k in _XDIST_ENV_KEYS}
     if requested_workers > 1:
-        os.environ["PYTEST_XDIST_WORKER"] = wid_label
+        if wid_label and wid_label != "master":
+            os.environ["PYTEST_XDIST_WORKER"] = wid_label
+        else:
+            os.environ.pop("PYTEST_XDIST_WORKER", None)
         os.environ["PYTEST_XDIST_WORKER_COUNT"] = str(requested_workers)
         if run_uid:
             os.environ["PYTEST_XDIST_TESTRUNUID"] = str(run_uid)
@@ -9496,6 +9539,7 @@ def _run_item_with_retry(
     item_rel: str = "",
     item_hit_project: list[bool] | None = None,
 ) -> tuple[int, int]:
+    __tracebackhide__ = True
     from _pytest.outcomes import Exit as _PytestExit
 
     retries_used = 0
@@ -11401,6 +11445,7 @@ def _run_direct_item(
     fd_cap: _DirectFdCapture | None = None,
     direct_hook_bundle: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
+    __tracebackhide__ = True
     from _pytest.outcomes import Exit as _PytestExit
 
     _reset_capture_bufs(devnull_out, devnull_err)
@@ -11590,7 +11635,7 @@ def _run_direct_item(
         msg = (
             _format_llm_traceback(type(exc), exc, tb, root_real)
             if (llm and not llm_full_tb)
-            else "".join(traceback.format_exception(type(exc), exc, tb))
+            else _format_user_traceback(type(exc), exc, tb)
         )
         if stage == "setup":
             msg = f"error_setup: {msg}"
@@ -12609,7 +12654,7 @@ def _run_direct_async_batch(
         msg = (
             _format_llm_traceback(type(exc), exc, tb, root_real)
             if (llm and not llm_full_tb)
-            else "".join(traceback.format_exception(type(exc), exc, tb))
+            else _format_user_traceback(type(exc), exc, tb)
         )
         if stage == "setup":
             msg = f"error_setup: {msg}"
@@ -13260,12 +13305,10 @@ def _build_session_and_plan(
     _pre_eff_dist = _resolve_effective_dist(
         root, dist, override_ini=override_ini, config_file=config_file
     )
-    eff_col_workers = 1 if _pre_eff_dist == "no" else max(1, int(n_workers))
-    eff_col_wid = (
-        "master"
-        if eff_col_workers <= 1
-        else (xdist_worker_id if xdist_worker_id != "master" else "gw0")
+    eff_col_workers = (
+        1 if (_pre_eff_dist == "no" or mutating_inline_snapshot) else max(1, int(n_workers))
     )
+    eff_col_wid = "master" if eff_col_workers <= 1 else xdist_worker_id
     eff_col_uid = xdist_testrun_uid or uuid.uuid4().hex
     _saved_col_xdist_env = _set_xdist_environ(
         eff_col_wid,
@@ -13274,6 +13317,7 @@ def _build_session_and_plan(
         interp_local_only=in_subinterpreter,
     )
     _built_ok = False
+    _configured_ok = False
     try:
         # Suppress pytest11 autoload only during config creation so child pytest runs stay unaffected.
         _prev_autoload = os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
@@ -13300,6 +13344,7 @@ def _build_session_and_plan(
                 ],
             )
             cfg._do_configure()
+            _configured_ok = True
         finally:
             if disable_plugin_autoload:
                 os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
@@ -13864,6 +13909,13 @@ def _build_session_and_plan(
         PyCollector._genfunctions = _symbolic_genfunctions
         cfg.hook.pytest_collection(session=sess)
         _built_ok = True
+    except BaseException as _col_exc:
+        if _configured_ok and _is_pytest_usage_error(_col_exc):
+            try:
+                _col_exc._ryjin_post_configure = True  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        raise
     finally:
         if track_collection_data_files:
             builtins.open = orig_builtin_open  # type: ignore[assignment]
@@ -16636,7 +16688,7 @@ def _execute_shard_in_current_subinterp(
                                     msg_p = (
                                         _format_llm_traceback(type(_proto_exc), _proto_exc, tb_p, root_real)
                                         if (llm and not llm_full_tb)
-                                        else "".join(traceback.format_exception(type(_proto_exc), _proto_exc, tb_p))
+                                        else _format_user_traceback(type(_proto_exc), _proto_exc, tb_p)
                                     )
                                     fe_p = {
                                         "node_id": it.nodeid,
@@ -17154,6 +17206,7 @@ else:
                 "ok": False,
                 "retain_unclosed": _retain_unclosed,
                 "usage_error": str(_exc),
+                "post_configure": bool(getattr(_exc, "_ryjin_post_configure", False)),
             }))
         else:
             _ryjin_boot_q.put(json.dumps({
@@ -17531,7 +17584,15 @@ class SubInterpreterPlanPool:
                 for it in interps:
                     _discard_interp(it, retain0)
                 if "usage_error" in meta0:
-                    return None, {"ok": False, "usage_error": str(meta0["usage_error"])}, None
+                    return (
+                        None,
+                        {
+                            "ok": False,
+                            "usage_error": str(meta0["usage_error"]),
+                            "post_configure": bool(meta0.get("post_configure", False)),
+                        },
+                        None,
+                    )
                 return None, None, f"{meta0.get('exc_type')}: {meta0.get('error')}"
             if meta0.get("collection_failed", False):
                 retain0 = bool(meta0.get("retain_unclosed", False))
@@ -17593,7 +17654,15 @@ class SubInterpreterPlanPool:
                         _discard_interp(it, retain_by_wid.get(wid_i, False))
                     first_bad = bad_metas[0]
                     if "usage_error" in first_bad:
-                        return None, {"ok": False, "usage_error": str(first_bad["usage_error"])}, None
+                        return (
+                            None,
+                            {
+                                "ok": False,
+                                "usage_error": str(first_bad["usage_error"]),
+                                "post_configure": bool(first_bad.get("post_configure", False)),
+                            },
+                            None,
+                        )
                     return None, None, f"{first_bad.get('exc_type')}: {first_bad.get('error')}"
 
             boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 2)
@@ -19733,6 +19802,7 @@ def _execute_plan_forked(
     hermetic_async_files: list[str] | None = None,
     cov_context: str | None = None,
     prewarm_cexts: list[str] | None = None,
+    io_workers: int | None = None,
 ) -> dict[str, Any]:
     _raise_nofile_soft_limit()
     t_exec0 = time.perf_counter()
@@ -20141,8 +20211,14 @@ def _execute_plan_forked(
     n_cpu_units = io_unit_start
     n_io_units = len(units) - io_unit_start
     aux_io_workers = 0
+    avail_cpus = (
+        (getattr(os, "process_cpu_count", None) or os.cpu_count)()
+        or os.cpu_count()
+        or 1
+    )
     if (
-        actual_workers >= 2
+        io_workers != 0
+        and actual_workers >= 2
         and n_cpu_units >= actual_workers
         and n_io_units >= 2
         and eff_maxfail == 0
@@ -20152,7 +20228,12 @@ def _execute_plan_forked(
     ):
         avail_mib = _read_available_mem_mib_linux()
         if avail_mib is None or avail_mib >= 2048:
-            max_aux = 1 if actual_workers == 2 else min(4, actual_workers - 1)
+            slot_bound = 1 if actual_workers == 2 else min(4, actual_workers - 1)
+            if io_workers is None:
+                spare_cpus = max(0, int(avail_cpus) - actual_workers)
+                max_aux = min(slot_bound, spare_cpus)
+            else:
+                max_aux = min(slot_bound, max(0, int(io_workers)))
             aux_io_workers = min(max_aux, n_io_units)
     if aux_io_workers == 0:
         io_unit_start = len(units)
@@ -20210,6 +20291,12 @@ def _execute_plan_forked(
     open(lock_path, "w").close()
     finish_lock_path = os.path.join(tmp_dir, "finish.lock")
     open(finish_lock_path, "w").close()
+    slot_lock_paths: dict[int, str] = {}
+    if aux_io_workers > 0 and requested_workers > 1:
+        for s_idx in range(min(requested_workers, actual_workers)):
+            sp = os.path.join(tmp_dir, f"slot_{s_idx}.lock")
+            open(sp, "w").close()
+            slot_lock_paths[s_idx] = sp
     serialize_finish = bool(plan.get("has_custom_sessionfinish", False))
     update_env_test = enable_cov or track_dyn_reach
 
@@ -20291,6 +20378,7 @@ def _execute_plan_forked(
                         except OSError:
                             pass
                     lf = None
+                    slot_lf = None
                     active_tracker = _WorkerActiveTracker(active_status_paths[w])
                     probe_mgr: _RyjinProbeManager | None = None
                     cov_ctrl: _ScopedCoverageController | None = None
@@ -20428,14 +20516,17 @@ def _execute_plan_forked(
                         sess.testsfailed = 0
                         sess.shouldfail = False
                         sess.shouldstop = False
+                        slot_idx: int | None = None
                         if requested_workers <= 1:
                             wid_label = "master"
                         elif w < actual_workers:
+                            slot_idx = w
                             wid_label = f"gw{w}"
                         else:
                             eff_slots = min(requested_workers, actual_workers)
                             aux_span = max(1, eff_slots - 1)
                             aux_slot = max(1, (eff_slots - 1) - ((w - actual_workers) % aux_span))
+                            slot_idx = aux_slot
                             wid_label = f"gw{aux_slot}"
                         _apply_worker_xdist_identity(
                             cfg,
@@ -20445,6 +20536,9 @@ def _execute_plan_forked(
                             set_env=True,
                             requested_workers=requested_workers,
                         )
+                        if slot_idx is not None and slot_idx in slot_lock_paths:
+                            slot_lf = open(slot_lock_paths[slot_idx], "r+")
+                            fcntl.flock(slot_lf.fileno(), fcntl.LOCK_SH)
 
                         def _build_fail_entry(report: Any, prefix_txt: str = "", track_pending: bool = True) -> dict[str, Any]:
                             raw_txt = getattr(report, "longreprtext", None) or str(report.longrepr)
@@ -20905,7 +20999,7 @@ def _execute_plan_forked(
                                                         msg_p = (
                                                             _format_llm_traceback(type(_proto_exc), _proto_exc, tb_p, root_real)
                                                             if (llm and not llm_full_tb)
-                                                            else "".join(traceback.format_exception(type(_proto_exc), _proto_exc, tb_p))
+                                                            else _format_user_traceback(type(_proto_exc), _proto_exc, tb_p)
                                                         )
                                                         fe_p = {
                                                             "node_id": it.nodeid,
@@ -21168,23 +21262,62 @@ def _execute_plan_forked(
                             probe_mgr = None
                         else:
                             collected_probes = []
-                        if serialize_finish:
-                            _tpf = getattr(cfg, "_tmp_path_factory", None)
-                            _run_unconf_outside = not plan.get("has_custom_unconfigure", False)
-                            _defer_wbase_rm = (
-                                _worker_basetemp is not None
-                                and _tpf is not None
-                                and getattr(_tpf, "_given_basetemp", None) is None
-                                and _run_unconf_outside
-                            )
-                            _orig_ret_policy = (
-                                getattr(_tpf, "_retention_policy", None) if _defer_wbase_rm else None
-                            )
-                            with open(finish_lock_path, "r+") as flf:
-                                fcntl.flock(flf.fileno(), fcntl.LOCK_EX)
+                        if slot_lf is not None:
+                            fcntl.flock(slot_lf.fileno(), fcntl.LOCK_UN)
+                            fcntl.flock(slot_lf.fileno(), fcntl.LOCK_EX)
+                        try:
+                            if serialize_finish:
+                                _tpf = getattr(cfg, "_tmp_path_factory", None)
+                                _run_unconf_outside = not plan.get("has_custom_unconfigure", False)
+                                _defer_wbase_rm = (
+                                    _worker_basetemp is not None
+                                    and _tpf is not None
+                                    and getattr(_tpf, "_given_basetemp", None) is None
+                                    and _run_unconf_outside
+                                )
+                                _orig_ret_policy = (
+                                    getattr(_tpf, "_retention_policy", None) if _defer_wbase_rm else None
+                                )
+                                with open(finish_lock_path, "r+") as flf:
+                                    fcntl.flock(flf.fileno(), fcntl.LOCK_EX)
+                                    try:
+                                        if _defer_wbase_rm:
+                                            _tpf._retention_policy = "all"
+                                        _eff_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
+                                        cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_eff_sf_exit)
+                                    except (KeyboardInterrupt, SystemExit):
+                                        raise
+                                    except _PytestExit as _sf_exit:
+                                        child_exit_code = _pytest_exit_code(_sf_exit)
+                                        child_exit_reason = _scrub_secrets_in_text(
+                                            str(getattr(_sf_exit, "msg", None) or _sf_exit or ""),
+                                            _collect_exc_secret_values(_sf_exit, root_real),
+                                        )
+                                    except BaseException as _sf_exc:
+                                        failures.append(_make_sessionfinish_failure(_sf_exc))
+                                    finally:
+                                        if _defer_wbase_rm:
+                                            _tpf._retention_policy = _orig_ret_policy
+                                        try:
+                                            if not _run_unconf_outside:
+                                                _safe_unconfigure(cfg)
+                                        finally:
+                                            fcntl.flock(flf.fileno(), fcntl.LOCK_UN)
+                                if _run_unconf_outside:
+                                    _final_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
+                                    try:
+                                        if (
+                                            _defer_wbase_rm
+                                            and _final_sf_exit == 0
+                                            and _orig_ret_policy == "failed"
+                                            and _worker_basetemp is not None
+                                            and _worker_basetemp.is_dir()
+                                        ):
+                                            shutil.rmtree(_worker_basetemp, ignore_errors=True)
+                                    finally:
+                                        _safe_unconfigure(cfg)
+                            else:
                                 try:
-                                    if _defer_wbase_rm:
-                                        _tpf._retention_policy = "all"
                                     _eff_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
                                     cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_eff_sf_exit)
                                 except (KeyboardInterrupt, SystemExit):
@@ -21198,42 +21331,18 @@ def _execute_plan_forked(
                                 except BaseException as _sf_exc:
                                     failures.append(_make_sessionfinish_failure(_sf_exc))
                                 finally:
-                                    if _defer_wbase_rm:
-                                        _tpf._retention_policy = _orig_ret_policy
-                                    try:
-                                        if not _run_unconf_outside:
-                                            _safe_unconfigure(cfg)
-                                    finally:
-                                        fcntl.flock(flf.fileno(), fcntl.LOCK_UN)
-                            if _run_unconf_outside:
-                                _final_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
-                                try:
-                                    if (
-                                        _defer_wbase_rm
-                                        and _final_sf_exit == 0
-                                        and _orig_ret_policy == "failed"
-                                        and _worker_basetemp is not None
-                                        and _worker_basetemp.is_dir()
-                                    ):
-                                        shutil.rmtree(_worker_basetemp, ignore_errors=True)
-                                finally:
                                     _safe_unconfigure(cfg)
-                        else:
-                            try:
-                                _eff_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
-                                cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_eff_sf_exit)
-                            except (KeyboardInterrupt, SystemExit):
-                                raise
-                            except _PytestExit as _sf_exit:
-                                child_exit_code = _pytest_exit_code(_sf_exit)
-                                child_exit_reason = _scrub_secrets_in_text(
-                                    str(getattr(_sf_exit, "msg", None) or _sf_exit or ""),
-                                    _collect_exc_secret_values(_sf_exit, root_real),
-                                )
-                            except BaseException as _sf_exc:
-                                failures.append(_make_sessionfinish_failure(_sf_exc))
-                            finally:
-                                _safe_unconfigure(cfg)
+                        finally:
+                            if slot_lf is not None:
+                                try:
+                                    fcntl.flock(slot_lf.fileno(), fcntl.LOCK_UN)
+                                except OSError:
+                                    pass
+                                try:
+                                    slot_lf.close()
+                                except OSError:
+                                    pass
+                                slot_lf = None
                         child_snap_updates = snap_mod._drain_records() if snap_mod is not None else []
                         if snap_mod is not None:
                             snap_mod._set_update_mode(False)
@@ -21271,6 +21380,16 @@ def _execute_plan_forked(
                         )
                         os._exit(0)
                     except BaseException as exc:
+                        if slot_lf is not None:
+                            try:
+                                fcntl.flock(slot_lf.fileno(), fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                            try:
+                                slot_lf.close()
+                            except OSError:
+                                pass
+                            slot_lf = None
                         active_tracker.clear()
                         active_tracker.close()
                         _set_fast_asgi_worker_active(False)
@@ -22279,11 +22398,16 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         for m in (req.get("prewarm_cexts") or ())
         if isinstance(m, str) and m.strip()
     ]
+    raw_io_w = req.get("io_workers")
+    io_workers: int | None = int(raw_io_w) if raw_io_w is not None else None
+    if os.environ.get("RYJIN_NO_IO_WORKERS", "").strip().lower() in ("1", "true", "yes", "on"):
+        io_workers = 0
     return {
         "targets": list(req.get("targets") or []),
         "keyword": req.get("keyword"),
         "markexpr": req.get("markexpr"),
         "workers": max(1, int(req.get("workers", 1))),
+        "io_workers": io_workers,
         "async_io_concurrency": async_io_concurrency,
         "hermetic_async_files": hermetic_async_files,
         "blocking_io_files": blocking_io_files,
@@ -22975,11 +23099,13 @@ def _serve_loop(
                     prefer_cow_fork = _should_prefer_cow_fork(
                         opts["requested_backend"], _get_conftest_hooks()
                     )
+                    mutating_snap_srv = _is_mutating_inline_snapshot_mode(opts["inline_snapshot_mode"])
                     use_pep734 = (
                         not prefer_cow_fork
                         and not daemon_pep734_cext_incompatible
                         and _should_attempt_pep734(opts["requested_backend"])
                         and cache_key not in pep734_incompatible_keys
+                        and not mutating_snap_srv
                     )
                     _install_or_close_bg_pool(
                         p_gen, p_key, bg_pool, manifest_gen, cache_key, use_pep734
@@ -23054,7 +23180,11 @@ def _serve_loop(
                             )
                             if col_err_resp is not None:
                                 if "usage_error" in col_err_resp:
-                                    res = {"ok": False, "usage_error": str(col_err_resp["usage_error"])}
+                                    res = {
+                                        "ok": False,
+                                        "usage_error": str(col_err_resp["usage_error"]),
+                                        "post_configure": bool(col_err_resp.get("post_configure", False)),
+                                    }
                                 else:
                                     if opts["llm"] and not opts["llm_full_tb"]:
                                         rr = os.path.realpath(str(root))
@@ -23128,7 +23258,7 @@ def _serve_loop(
                             override_ini=opts["override_ini"],
                             config_file=opts["config_file"],
                         )
-                        eff_workers_req = 1 if eff_dist_req == "no" else opts["workers"]
+                        eff_workers_req = 1 if (eff_dist_req == "no" or mutating_snap) else opts["workers"]
                         if (
                             last_fork_xdist_workers is not None
                             and last_fork_xdist_workers != eff_workers_req
@@ -23355,13 +23485,21 @@ def _serve_loop(
                                     hermetic_async_files=opts["hermetic_async_files"],
                                     cov_context=opts["cov_context"],
                                     prewarm_cexts=opts["prewarm_cexts"],
+                                    io_workers=opts["io_workers"],
                                 )
                         if fallback_reason:
                             res["fallback_reason"] = fallback_reason
 
                     if res.get("ok") is False and "usage_error" in res:
                         with send_lock:
-                            _send_msg(conn, {"ok": False, "usage_error": str(res["usage_error"])})
+                            _send_msg(
+                                conn,
+                                {
+                                    "ok": False,
+                                    "usage_error": str(res["usage_error"]),
+                                    "post_configure": bool(res.get("post_configure", False)),
+                                },
+                            )
                         last_idle_check = time.monotonic()
                         continue
                     force_exit = bool(res.pop("_force_daemon_exit", False))
@@ -23386,7 +23524,14 @@ def _serve_loop(
                 except Exception as exc:
                     if _is_pytest_usage_error(exc):
                         with send_lock:
-                            _send_msg(conn, {"ok": False, "usage_error": str(exc)})
+                            _send_msg(
+                                conn,
+                                {
+                                    "ok": False,
+                                    "usage_error": str(exc),
+                                    "post_configure": bool(getattr(exc, "_ryjin_post_configure", False)),
+                                },
+                            )
                     else:
                         with send_lock:
                             _send_msg(conn, {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"})
@@ -23541,10 +23686,15 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
             override_ini=opts["override_ini"],
             config_file=opts["config_file"],
         )
-        eff_workers_req = 1 if eff_dist_cold == "no" else opts["workers"]
+        mutating_snap_cold = _is_mutating_inline_snapshot_mode(opts["inline_snapshot_mode"])
+        eff_workers_req = 1 if (eff_dist_cold == "no" or mutating_snap_cold) else opts["workers"]
 
         prefer_cow_fork = _should_prefer_cow_fork(opts["requested_backend"])
-        if not prefer_cow_fork and _should_attempt_pep734(opts["requested_backend"]):
+        if (
+            not prefer_cow_fork
+            and not mutating_snap_cold
+            and _should_attempt_pep734(opts["requested_backend"])
+        ):
             _safe_emit(emit_progress, {"phase": "collecting"})
             pool, col_err_resp, fb_err = SubInterpreterPlanPool.create_and_boot(
                 root=root,
@@ -23605,7 +23755,11 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
             )
             if col_err_resp is not None:
                 if "usage_error" in col_err_resp:
-                    res = {"ok": False, "usage_error": str(col_err_resp["usage_error"])}
+                    res = {
+                        "ok": False,
+                        "usage_error": str(col_err_resp["usage_error"]),
+                        "post_configure": bool(col_err_resp.get("post_configure", False)),
+                    }
                 else:
                     if opts["llm"] and not opts["llm_full_tb"]:
                         rr = os.path.realpath(str(root))
@@ -23774,6 +23928,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     hermetic_async_files=opts["hermetic_async_files"],
                     cov_context=opts["cov_context"],
                     prewarm_cexts=opts["prewarm_cexts"],
+                    io_workers=opts["io_workers"],
                 )
             if fallback_reason:
                 res["fallback_reason"] = fallback_reason
@@ -23786,7 +23941,11 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
         raise
     except BaseException as exc:
         if _is_pytest_usage_error(exc):
-            res = {"ok": False, "usage_error": str(exc)}
+            res = {
+                "ok": False,
+                "usage_error": str(exc),
+                "post_configure": bool(getattr(exc, "_ryjin_post_configure", False)),
+            }
         else:
             res = {
                 "ok": False,

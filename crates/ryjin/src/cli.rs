@@ -75,6 +75,8 @@ pub struct RunConfig {
     pub markexpr: Option<String>,
     pub workers: usize,
     pub workers_auto: bool,
+    pub workers_explicit: bool,
+    pub io_workers: Option<usize>,
     pub backend: String,
     pub subinterp: bool,
     pub cov: bool,
@@ -162,6 +164,8 @@ impl Default for RunConfig {
                 .unwrap_or(2)
                 .max(1),
             workers_auto: true,
+            workers_explicit: false,
+            io_workers: None,
             backend: "auto".to_string(),
             subinterp: false,
             cov: false,
@@ -429,6 +433,7 @@ pub fn strip_ryjin_flags_for_passthrough(
             || arg.starts_with("--diff-cov=")
             || arg.starts_with("--diff-cov-fail-under=")
             || arg.starts_with("--daemon-ttl=")
+            || arg.starts_with("--io-workers=")
         {
             i += 1;
             continue;
@@ -661,8 +666,7 @@ pub fn parse_run_args_merged_with_config(
             "-k" | "--keyword" => cfg.keyword = Some(next_value(raw, &mut i, arg)?.to_string()),
             "-m" | "--markexpr" => cfg.markexpr = Some(next_value(raw, &mut i, arg)?.to_string()),
             "-n" | "--workers" | "--numprocesses" => {
-                (cfg.workers, cfg.workers_auto) =
-                    crate::cli_flags::parse_worker_spec(next_value(raw, &mut i, arg)?)?;
+                crate::cli_flags::apply_worker_spec(&mut cfg, next_value(raw, &mut i, arg)?)?;
             }
             "--backend" => {
                 let v = next_value(raw, &mut i, arg)?;
@@ -893,14 +897,13 @@ pub fn parse_run_args_merged_with_config(
                 } else if let Some(v) = arg.strip_prefix("--markexpr=") {
                     cfg.markexpr = Some(v.to_string());
                 } else if let Some(v) = arg.strip_prefix("-n=") {
-                    (cfg.workers, cfg.workers_auto) = crate::cli_flags::parse_worker_spec(v)?;
+                    crate::cli_flags::apply_worker_spec(&mut cfg, v)?;
                 } else if arg.starts_with("-n") && arg.len() > 2 {
-                    (cfg.workers, cfg.workers_auto) =
-                        crate::cli_flags::parse_worker_spec(&arg[2..])?;
+                    crate::cli_flags::apply_worker_spec(&mut cfg, &arg[2..])?;
                 } else if let Some(v) = arg.strip_prefix("--workers=") {
-                    (cfg.workers, cfg.workers_auto) = crate::cli_flags::parse_worker_spec(v)?;
+                    crate::cli_flags::apply_worker_spec(&mut cfg, v)?;
                 } else if let Some(v) = arg.strip_prefix("--numprocesses=") {
-                    (cfg.workers, cfg.workers_auto) = crate::cli_flags::parse_worker_spec(v)?;
+                    crate::cli_flags::apply_worker_spec(&mut cfg, v)?;
                 } else if let Some(v) = arg.strip_prefix("--backend=") {
                     if !matches!(v, "auto" | "subinterp" | "fork" | "spawn") {
                         return Err(usage_err(format!(
@@ -1112,6 +1115,8 @@ pub fn print_run_help() {
            -k, --keyword <EXPR>         Filter tests by keyword expression\n\
            -m, --markexpr <EXPR>        Filter tests by marker expression\n\
            -n, --workers <N|auto>       Parallel workers (default: auto)\n\
+               --io-workers <N|auto|off> Auxiliary blocking-I/O workers (default: spare CPUs)\n\
+               --no-io-workers          Disable auxiliary blocking-I/O workers\n\
                --progress <MODE>        Progress output: auto | always | never\n\
                --no-progress            Disable live progress output\n\
                --backend <MODE>         auto | subinterp | fork | spawn\n\

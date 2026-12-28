@@ -311,6 +311,7 @@ pub enum SuiteRunOutcome {
         total_test_files: usize,
         pruned_by_kleene: usize,
     },
+    PostConfigureUsageError(String),
     Executed {
         resp: Value,
         plan_cache_hit: bool,
@@ -416,7 +417,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     let (effective_workers, async_io_concurrency) = compute_io_worker_scaling(cfg, &audit, None);
     let effective_targets =
         if allow_pruning && audit.pruned_by_kleene > 0 && !audit.surviving_test_files.is_empty() {
-            audit.surviving_test_files
+            audit.surviving_test_files.clone()
         } else {
             targets
         };
@@ -599,10 +600,43 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     } else {
         Vec::new()
     };
+    let env_no_io_workers = std::env::var("RYJIN_NO_IO_WORKERS").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    let eff_io_workers: Option<usize> = if env_no_io_workers {
+        Some(0)
+    } else {
+        cfg.io_workers
+    };
+    let avail_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let can_spawn_aux_io = effective_workers >= 2
+        && input.eff_maxfail.is_none()
+        && cfg.dist.as_deref() != Some("no")
+        && match eff_io_workers {
+            Some(0) => false,
+            Some(_) => true,
+            None => effective_workers < avail_cpus,
+        };
+    let (blocking_io_files, blocking_io_nodes) = if can_spawn_aux_io {
+        let scan_files = if !audit.surviving_test_files.is_empty() {
+            &audit.surviving_test_files[..]
+        } else {
+            &effective_targets[..]
+        };
+        crate::io_lanes::collect_blocking_io_targets_for_root(input.root, scan_files, py_override)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     req_payload["async_io_concurrency"] = json!(async_io_concurrency);
     req_payload["hermetic_async_files"] = json!(audit.hermetic_async_files);
-    req_payload["blocking_io_files"] = json!(audit.blocking_io_files);
-    req_payload["blocking_io_nodes"] = json!(audit.blocking_io_nodes);
+    req_payload["blocking_io_files"] = json!(blocking_io_files);
+    req_payload["blocking_io_nodes"] = json!(blocking_io_nodes);
+    req_payload["io_workers"] = json!(eff_io_workers);
     req_payload["subproc_files"] = json!(audit.subproc_files);
     req_payload["prewarm_cexts"] = json!(prewarm_cexts);
     req_payload["cov_context"] = json!(cfg.cov_context);
@@ -658,6 +692,9 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     let resp = resp_res?;
     if !resp["ok"].as_bool().unwrap_or(false) {
         if let Some(msg) = resp["usage_error"].as_str() {
+            if resp["post_configure"].as_bool().unwrap_or(false) {
+                return Ok(SuiteRunOutcome::PostConfigureUsageError(msg.to_string()));
+            }
             return Err(crate::cli::cli_addopts::pytest_usage_err(msg));
         }
         bail!("{}: {resp}", input.error_context);
