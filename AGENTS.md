@@ -80,5 +80,6 @@ cargo test --workspace --locked
 python3 scripts/release_check.py metadata
 python3 scripts/build_docs.py --check
 python3 scripts/build_llms_txt.py --check
+uv run --only-group heki heki check .
 python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/target_repo
 ```
