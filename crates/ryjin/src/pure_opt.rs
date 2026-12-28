@@ -316,6 +316,76 @@ pub fn stmt_contains_assert(stmts: &[Stmt]) -> bool {
     false
 }
 
+fn is_subproc_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "subprocess" | "Popen" | "create_subprocess_exec" | "create_subprocess_shell"
+    )
+}
+
+pub fn stmt_references_subprocess(stmts: &[Stmt]) -> bool {
+    struct SubprocFinder {
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for SubprocFinder {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                Stmt::Import(im) => {
+                    if im.names.iter().any(|al| {
+                        let n = al.name.as_str();
+                        n == "subprocess" || n.starts_with("subprocess.")
+                    }) {
+                        self.found = true;
+                        return;
+                    }
+                }
+                Stmt::ImportFrom(im) => {
+                    let m = im.module.as_deref().unwrap_or("");
+                    if m == "subprocess"
+                        || m.starts_with("subprocess.")
+                        || im.names.iter().any(|al| is_subproc_ident(al.name.as_str()))
+                    {
+                        self.found = true;
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            match expr {
+                Expr::Name(n) if is_subproc_ident(n.id.as_str()) => {
+                    self.found = true;
+                    return;
+                }
+                Expr::Attribute(a) if is_subproc_ident(a.attr.as_str()) => {
+                    self.found = true;
+                    return;
+                }
+                _ => {}
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+
+    let mut finder = SubprocFinder { found: false };
+    for s in stmts {
+        finder.visit_stmt(s);
+        if finder.found {
+            return true;
+        }
+    }
+    false
+}
+
 #[path = "pure_opt_hazards.rs"]
 mod hazards;
 
@@ -341,6 +411,7 @@ pub struct PruneAuditSummary {
     pub sync_io_test_count: usize,
     pub non_hermetic_async_io_test_count: usize,
     pub hermetic_async_files: Vec<String>,
+    pub subproc_files: Vec<String>,
 }
 
 pub fn audit_and_prune_test_files(
@@ -592,6 +663,7 @@ pub fn audit_and_prune_test_files_scoped(
         uses_inline_snapshot: bool,
         has_async_tests: bool,
         uses_hypothesis: bool,
+        uses_subprocess: bool,
     }
 
     let py_pats: Vec<String> = match python_files {
@@ -698,6 +770,11 @@ pub fn audit_and_prune_test_files_scoped(
                     || src.contains("async def ")
                     || src.contains("anyio"));
             let uses_hypothesis = should_classify && src.contains("hypothesis");
+            let uses_subprocess = is_test
+                && (src.contains("subprocess") || src.contains("Popen"))
+                && parsed
+                    .as_ref()
+                    .is_some_and(|m| stmt_references_subprocess(m.suite()));
 
             Some(FileAudit {
                 rel,
@@ -712,6 +789,7 @@ pub fn audit_and_prune_test_files_scoped(
                 uses_inline_snapshot,
                 has_async_tests,
                 uses_hypothesis,
+                uses_subprocess,
             })
         })
         .collect();
@@ -725,6 +803,7 @@ pub fn audit_and_prune_test_files_scoped(
         && !conftest_alters_collection;
     let mut total_test_files = 0usize;
     let mut surviving_test_files = Vec::new();
+    let mut subproc_files = Vec::new();
     let mut zero_assert_files = Vec::new();
     let mut stateful_order_locked_files = Vec::new();
     let mut requires_process_isolation = false;
@@ -790,10 +869,15 @@ pub fn audit_and_prune_test_files_scoped(
                 );
             }
             if keep_test {
+                if a.uses_subprocess {
+                    subproc_files.push(a.rel.clone());
+                }
                 surviving_test_files.push(a.rel);
             }
         }
     }
+    subproc_files.sort();
+    subproc_files.dedup();
 
     let io_lanes = crate::io_lanes::classify_surviving_test_files(
         root,
@@ -819,6 +903,7 @@ pub fn audit_and_prune_test_files_scoped(
             sync_io_test_count: io_lanes.sync_io_test_count,
             non_hermetic_async_io_test_count: io_lanes.non_hermetic_async_io_test_count,
             hermetic_async_files: io_lanes.hermetic_async_files,
+            subproc_files,
         };
     }
 
@@ -840,6 +925,7 @@ pub fn audit_and_prune_test_files_scoped(
         sync_io_test_count: io_lanes.sync_io_test_count,
         non_hermetic_async_io_test_count: io_lanes.non_hermetic_async_io_test_count,
         hermetic_async_files: io_lanes.hermetic_async_files,
+        subproc_files,
     }
 }
 

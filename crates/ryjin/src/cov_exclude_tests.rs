@@ -63,7 +63,8 @@ fn pragma_no_branch_skips_partial_branch_decision() {
     let li = LineIndex::from_source(src);
     let matcher = ExcludeMatcher::default();
     let cov = evaluate_file_branches("m.py".into(), parsed.suite(), &li, src, &matcher, &[(2, 3)]);
-    assert_eq!(cov.total_branches, 0);
+    assert_eq!(cov.total_branches, 2);
+    assert_eq!(cov.covered_branches, 2);
     assert_eq!(cov.partial_branches, 0);
     assert!(cov.missing_branches.is_empty());
 }
@@ -227,4 +228,24 @@ def show_warning(checks):
     );
     assert_eq!(cov_both.covered_branches, 2);
     assert!(cov_both.missing_branches.is_empty());
+}
+
+#[test]
+fn match_header_no_branch_does_not_excuse_case_decisions() {
+    let src = "\
+def f(x):
+    match x:  # pragma: no branch
+        case 1:
+            return 1
+        case _:
+            return 2
+";
+    let parsed = heki_ast::parse_module(src).unwrap();
+    let li = LineIndex::from_source(src);
+    let matcher = ExcludeMatcher::default();
+    let cov = evaluate_file_branches("m.py".into(), parsed.suite(), &li, src, &matcher, &[(3, 4)]);
+    assert_eq!(cov.total_branches, 2);
+    assert_eq!(cov.covered_branches, 1);
+    assert_eq!(cov.partial_branches, 1);
+    assert_eq!(cov.missing_branches, vec![(3, 5)]);
 }

@@ -21,7 +21,9 @@ const F_NH: u8 = 4;
 const REAL_IO_MODS: &str = "httpx aiohttp urllib3 requests socket ssl playwright selenium \
     websockets grpc asyncpg psycopg psycopg2 aiomysql aiosqlite redis motor boto3 aioboto3";
 const REAL_IO_CALLS: &str = "open_connection open_unix_connection start_server start_unix_server \
-    urlopen socketpair";
+    urlopen socketpair create_subprocess_exec create_subprocess_shell";
+const SUBPROC_CALLS: &str =
+    "subprocess.run subprocess.Popen subprocess.call subprocess.check_call subprocess.check_output";
 const MOCK_NAMES: &str = "ASGITransport WSGITransport MockTransport respx pytest_httpx httpx_mock responses aioresponses";
 const MUT_METHODS: &str = "update pop setdefault clear popitem __setitem__ __delitem__ __ior__ \
     append insert extend remove reverse sort";
@@ -254,7 +256,7 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
             }
             Stmt::Import(im) => im.names.iter().for_each(|al| {
                 let n = al.name.as_str();
-                if matches!(n, "os" | "sys" | "signal" | "importlib") {
+                if matches!(n, "os" | "sys" | "signal" | "importlib" | "subprocess") {
                     self.2
                         .insert(al.asname.as_deref().unwrap_or(n).into(), n.into());
                 }
@@ -264,7 +266,9 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
                 for al in &im.names {
                     if al.name.as_str() == "*" {
                         self.4 |= F_NH;
-                    } else if im.level == 0 && matches!(m, "os" | "sys" | "signal" | "importlib") {
+                    } else if im.level == 0
+                        && matches!(m, "os" | "sys" | "signal" | "importlib" | "subprocess")
+                    {
                         let b = al.asname.as_ref().unwrap_or(&al.name).as_str();
                         self.2.insert(b.into(), format!("{m}.{}", al.name.as_str()));
                     }
@@ -306,10 +310,11 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         if let Expr::Call(call) = expr {
-            let nh = self.canon(&call.func).is_some_and(|c| {
+            let canon = self.canon(&call.func);
+            let nh = canon.as_deref().is_some_and(|c| {
                 has_word(
                     "__import__ importlib.import_module os.chdir os.umask os.putenv os.unsetenv os.kill os.killpg signal.signal signal.raise_signal signal.alarm signal.setitimer signal.pthread_kill setattr delattr",
-                    &c,
+                    c,
                 )
             }) || sym_of(&call.func).is_some_and(|n| {
                 has_word(
@@ -324,13 +329,56 @@ impl<'a, 's> visitor::Visitor<'a> for ScopeScanner<'s> {
                             || matches!(call.arguments.keywords.as_slice(), [kw] if kw.arg.as_deref() == Some("delay") && is_zero_lit(&kw.value)),
                             is_zero_lit,
                         ))
-            });
+            }) || (canon
+                .as_deref()
+                .is_some_and(|c| has_word(SUBPROC_CALLS, c))
+                && is_external_subprocess_call(call));
             self.4 |= bit(nh, F_NH) | bit(io, F_IO);
         } else if let Some(sym) = sym_of(expr) {
             self.4 |= sym_flags(sym);
         }
         visitor::walk_expr(self, expr);
     }
+}
+
+fn is_python_exe(cmd: &str) -> bool {
+    let base = cmd
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    stem.is_empty() || stem.starts_with("python") || stem.starts_with("pypy")
+}
+
+fn is_external_subprocess_call(call: &heki_ast::raw_ast::ExprCall) -> bool {
+    if call.arguments.keywords.iter().any(|kw| {
+        kw.arg.as_deref() == Some("shell")
+            && matches!(&kw.value, Expr::BooleanLiteral(b) if b.value)
+    }) {
+        return true;
+    }
+    let cmd_arg = call.arguments.args.first().or_else(|| {
+        call.arguments
+            .keywords
+            .iter()
+            .find(|kw| kw.arg.as_deref() == Some("args"))
+            .map(|kw| &kw.value)
+    });
+    let literal = match cmd_arg {
+        Some(Expr::StringLiteral(s)) => Some(s.value.to_str()),
+        Some(Expr::List(l)) => match l.elts.first() {
+            Some(Expr::StringLiteral(s)) => Some(s.value.to_str()),
+            _ => None,
+        },
+        Some(Expr::Tuple(t)) => match t.elts.first() {
+            Some(Expr::StringLiteral(s)) => Some(s.value.to_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    literal.is_some_and(|cmd| !is_python_exe(cmd))
 }
 
 fn is_zero_lit(expr: &Expr) -> bool {

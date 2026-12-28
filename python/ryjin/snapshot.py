@@ -13,10 +13,34 @@ _UPDATE_ENV = "RYJIN_SNAPSHOT_UPDATE"
 _LOCK = threading.Lock()
 _UPDATE_MODE: bool = False
 _RECORDS: list[dict[str, Any]] = []
+_MISSING = object()
+_RAW_ENV_DATA = getattr(os.environ, "_data", None)
+if isinstance(_RAW_ENV_DATA, dict):
+    _ENV_DATA: dict[Any, Any] | None = _RAW_ENV_DATA
+    _enc_k = getattr(os.environ, "encodekey", None)
+    _enc_v = getattr(os.environ, "encodevalue", None)
+    _UPDATE_ENV_KEY: Any = (
+        _enc_k(_UPDATE_ENV)
+        if callable(_enc_k)
+        else (b"RYJIN_SNAPSHOT_UPDATE" if os.name == "posix" else _UPDATE_ENV)
+    )
+    _UPDATE_ENV_VAL: Any = (
+        _enc_v("1")
+        if callable(_enc_v)
+        else (b"1" if os.name == "posix" else "1")
+    )
+else:
+    _ENV_DATA = None
+    _UPDATE_ENV_KEY = _UPDATE_ENV
+    _UPDATE_ENV_VAL = "1"
 
 
 def _is_update_mode() -> bool:
-    return _UPDATE_MODE or os.environ.get(_UPDATE_ENV) == "1"
+    if _UPDATE_MODE:
+        return True
+    if _ENV_DATA is not None:
+        return _UPDATE_ENV_KEY in _ENV_DATA and _ENV_DATA[_UPDATE_ENV_KEY] == _UPDATE_ENV_VAL
+    return os.environ.get(_UPDATE_ENV) == "1"
 
 
 def _set_update_mode(enabled: bool) -> None:
@@ -161,6 +185,9 @@ class _UninitializedSnapshot:
         return "snapshot()"
 
 
+_UNINITIALIZED = _UninitializedSnapshot()
+
+
 class _SnapshotCapture:
     def __init__(
         self,
@@ -201,15 +228,17 @@ class _SnapshotCapture:
         return f"snapshot({self._expected!r})" if self._has_expected else "snapshot()"
 
 
-def snapshot(*args: Any) -> Any:
+def snapshot(value: Any = _MISSING, /, *extra: Any) -> Any:
     """Compare against an inline snapshot value, or record updates under `--snapshot-update`."""
-    if len(args) > 1:
-        raise TypeError(f"snapshot() takes at most 1 positional argument ({len(args)} given)")
+    if extra:
+        raise TypeError(f"snapshot() takes at most 1 positional argument ({1 + len(extra)} given)")
 
-    if not _is_update_mode():
-        if not args:
-            return _UninitializedSnapshot()
-        return args[0]
+    if not _UPDATE_MODE:
+        if _ENV_DATA is not None:
+            if _UPDATE_ENV_KEY not in _ENV_DATA or _ENV_DATA[_UPDATE_ENV_KEY] != _UPDATE_ENV_VAL:
+                return _UNINITIALIZED if value is _MISSING else value
+        elif os.environ.get(_UPDATE_ENV) != "1":
+            return _UNINITIALIZED if value is _MISSING else value
 
     frame = sys._getframe(1)
     filename = os.path.realpath(frame.f_code.co_filename)
@@ -227,9 +256,10 @@ def snapshot(*args: Any) -> Any:
                 end_lineno = p_end_line
                 col_offset = p_col
 
+    has_expected = value is not _MISSING
     return _SnapshotCapture(
-        has_expected=bool(args),
-        expected=args[0] if args else None,
+        has_expected=has_expected,
+        expected=value if has_expected else None,
         filename=filename,
         lineno=lineno,
         end_lineno=end_lineno,

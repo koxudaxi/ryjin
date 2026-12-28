@@ -509,3 +509,145 @@ fn tox_wheel_paths_none_and_explicit_site_packages_path_collect_hits() {
         .expect("expected remapped src/pkg/__init__.py in explicit site-packages report");
     assert_eq!(entry_abs["summary"]["covered_lines"].as_u64(), Some(3));
 }
+
+#[test]
+fn site_packages_cov_paths_narrowed_and_post_save_work_skipped() {
+    let tmp = TempDir::new("sp_alias_narrow");
+    if !has_pytest_and_coverage(&tmp.python) {
+        return;
+    }
+    let repo_dir = tmp.path.join("repo");
+    fs::create_dir_all(repo_dir.join("src/mypkg")).unwrap();
+    fs::create_dir_all(repo_dir.join("tests")).unwrap();
+    let sp_dir = repo_dir.join(".tox/py311/lib/python3.11/site-packages");
+    fs::create_dir_all(sp_dir.join("mypkg")).unwrap();
+    fs::create_dir_all(sp_dir.join("third_party_big")).unwrap();
+    let mod_src = "def ping(flag):\n    if flag:\n        return 1\n    return 2\n";
+    fs::write(repo_dir.join("src/mypkg/__init__.py"), mod_src).unwrap();
+    fs::write(sp_dir.join("mypkg/__init__.py"), mod_src).unwrap();
+    fs::write(sp_dir.join("third_party_big/__init__.py"), "VALUE = 1\n").unwrap();
+    // Unmatched stale tox environment must never be globbed into `source=`.
+    let stale_sp = repo_dir.join(".tox/stale/lib/python3.11/site-packages/mypkg");
+    fs::create_dir_all(&stale_sp).unwrap();
+    fs::write(stale_sp.join("__init__.py"), mod_src).unwrap();
+
+    let host_py = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/zygote_host.py");
+    let subproc_py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python")
+        .canonicalize()
+        .unwrap();
+    let script = format!(
+        r#"
+import importlib.util, json, os, sys
+from unittest.mock import patch
+import coverage
+
+root = os.path.realpath({repo:?})
+active_sp = {sp:?}
+stale_sp = {stale:?}
+raw_cov_paths = [
+    ["src", ".tox*/*/lib/python*/site-packages", "*/src"],
+    [".", "*/repo"],
+]
+
+spec = importlib.util.spec_from_file_location("_ryjin_zh_test", {host_py:?})
+zh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(zh)
+
+alias_dirs, has_unanchored = zh._expand_cov_path_alias_dirs(
+    root, raw_cov_paths, active_sys_path=[active_sp]
+)
+assert has_unanchored is True, f"expected unanchored flag, got {{has_unanchored}}"
+assert any(d.replace("\\", "/").endswith("site-packages/mypkg") for d in alias_dirs), alias_dirs
+assert all(not d.replace("\\", "/").endswith("site-packages") for d in alias_dirs), alias_dirs
+assert all("third_party_big" not in d for d in alias_dirs), alias_dirs
+assert all("stale" not in d for d in alias_dirs), alias_dirs
+
+# Exercise Python 3.11 CTracer fallback in `_ScopedCoverageController`.
+sys.path.insert(0, active_sp)
+import mypkg
+post_save_calls = []
+orig_post_save = coverage.Coverage._post_save_work
+def _trap_post_save(self):
+    post_save_calls.append(1)
+    return orig_post_save(self)
+
+cov_hits = {{}}
+branch_arcs = {{}}
+with (
+    patch.object(sys, "monitoring", None),
+    patch.object(coverage.Coverage, "_post_save_work", _trap_post_save),
+):
+    ctrl = zh._ScopedCoverageController(
+        root_real=root,
+        cov_sources=["src"],
+        enable_cov=True,
+        track_dyn_reach=False,
+        active_test_rel=[""],
+        cov_hits=cov_hits,
+        dyn_reach={{}},
+        cov_branch=True,
+        branch_arcs=branch_arcs,
+        cov_paths=raw_cov_paths,
+    )
+    assert ctrl.install()
+    assert mypkg.ping(True) == 1
+    ctrl.uninstall()
+
+assert not post_save_calls, f"Coverage._post_save_work must be skipped, got {{post_save_calls}}"
+assert "src/mypkg/__init__.py" in cov_hits, f"missing remapped hit: {{cov_hits}}"
+assert 3 in cov_hits["src/mypkg/__init__.py"], cov_hits
+
+# Exercise Python 3.11 CTracer fallback in `_subproc_zygote._install_grandchild_coverage`.
+sys.path.insert(0, {subproc_py_dir:?})
+import ryjin._subproc_zygote as sz
+spool_dir = os.path.join(root, "spool")
+os.makedirs(spool_dir, exist_ok=True)
+req = {{
+    "cov_src_root": root,
+    "subproc_cov": True,
+    "subproc_branch": True,
+    "cov_spool_dir": spool_dir,
+    "cov_rel_prefixes_json": json.dumps(["src"]),
+    "cov_paths_json": json.dumps(raw_cov_paths),
+    "cov_ml_cache_dir": "",
+    "active_test_file": "tests/test_x.py",
+}}
+with (
+    patch.object(sys, "monitoring", None),
+    patch.object(coverage.Coverage, "_post_save_work", _trap_post_save),
+):
+    flush_fn = sz._install_grandchild_coverage(req)
+    assert flush_fn is not None
+    assert mypkg.ping(False) == 2
+    flush_fn()
+
+assert not post_save_calls, f"grandchild must skip _post_save_work, got {{post_save_calls}}"
+spools = [f for f in os.listdir(spool_dir) if f.endswith(".marshal")]
+assert spools, "expected grandchild spool file"
+import marshal
+with open(os.path.join(spool_dir, spools[0]), "rb") as fh:
+    payload = marshal.load(fh)
+assert "src/mypkg/__init__.py" in payload["lines"], payload
+assert 4 in payload["lines"]["src/mypkg/__init__.py"], payload
+print("NARROW_AND_SKIP_POST_SAVE_OK")
+"#,
+        repo = repo_dir.to_string_lossy(),
+        sp = sp_dir.to_string_lossy(),
+        stale = stale_sp.to_string_lossy(),
+        host_py = host_py.to_string_lossy(),
+        subproc_py_dir = subproc_py_dir.to_string_lossy(),
+    );
+
+    let out = Command::new(&tmp.python)
+        .args(["-c", &script])
+        .output()
+        .expect("failed to run narrowing regression script");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("NARROW_AND_SKIP_POST_SAVE_OK"),
+        "stdout={stdout}"
+    );
+}
