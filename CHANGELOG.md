@@ -4,6 +4,39 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - Unreleased
+
+### Added
+
+- `python -m ryjin` module entrypoint and `ryjin.main()` forwarding `--python` and exit codes,
+  plus resolved `python=<path>` in the run summary line.
+- Per-source `CoverageWarning: No data was collected for source ... (no-data-collected)`
+  diagnostics when multiple `--cov` targets are configured and any target has zero hits.
+- `heki` static-check CI job (`uv run --only-group heki --isolated heki check`).
+
+### Changed
+
+- Skipped single-phase C-extension pre-scans on serial runs (`-n 1`, `-n 0`, and `-p no:xdist`
+  with `effective_workers < 2`) and enabled `-p no:xdist` serial auto-scaling.
+- Deferred `dis.get_instructions()` and replaced dense offset-to-line maps with `bisect_right`
+  tables across subprocess branch coverage tracers to reduce short-lived child startup overhead.
+
+### Fixed
+
+- Fixed installed-wheel `--cov <pkg>` coverage collection across Python 3.11
+  (`coverage.Coverage` `source`/`source_pkgs` with parent-directory conversion for file targets
+  and anchored/unanchored `[tool.coverage.paths]` alias preservation) and Python 3.12+ (TOML
+  declaration-order `[tool.coverage.paths]` evaluation skipping excluded `site-packages`
+  remaps), plus `pytest_runtestloop` coverage capture.
+- Fixed Python 3.15 `python script.py` child execution in `_subproc_zygote.py` using public
+  `io.open_code`, `pkgutil.read_code`, and `compile(..., dont_inherit=True)`.
+- Fixed missing child subprocess `stderr` in failed test reports across direct-call, protocol,
+  and compact `--llm` paths with 1 MiB tail-preserving fd capture.
+- Fixed `VIRTUAL_ENV` detection on symlinked checkouts, pytest-aware co-located `exe-venv`
+  selection (preserving project `.venv` fallback for isolated tool installs and
+  symlink-preserving `PATH` lookup for bare `argv[0]`), and `--require-tests` exit code `0`
+  when custom `pytest_runtestloop` hooks handle the session.
+
 ## [0.5.1] - 2026-12-28
 
 ### Added
