@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 #[path = "cov_scope.rs"]
 mod cov_scope;
-pub use cov_scope::discover_in_scope_cov_rel_paths;
+pub use cov_scope::{discover_in_scope_cov_rel_paths, is_source_file_in_scope_for_root};
 #[cfg(test)]
 use cov_scope::{is_source_file_in_scope, resolve_cov_source_paths};
 

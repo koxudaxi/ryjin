@@ -163,7 +163,7 @@ pub(crate) fn is_source_file_in_scope_with_roots(
     is_source_file_in_scope_for_root(None, rel, cov_sources, source_roots, collected_test_files)
 }
 
-pub(crate) fn is_source_file_in_scope_for_root(
+pub fn is_source_file_in_scope_for_root(
     root: Option<&Path>,
     rel: &str,
     cov_sources: &[String],

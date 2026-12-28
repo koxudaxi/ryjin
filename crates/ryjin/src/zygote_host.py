@@ -996,6 +996,52 @@ def _is_rel_in_explicit_cov_targets(
     return False
 
 
+def _expand_cov_path_alias_dirs(
+    root_real: str,
+    raw_cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None,
+) -> tuple[list[str], bool]:
+    """Expand anchored `[tool.coverage.paths]` alias entries into existing directories
+    so `coverage.py` keeps measuring external alias trees before path remapping."""
+    alias_dirs: list[str] = []
+    has_unanchored = False
+    if not raw_cov_paths:
+        return alias_dirs, has_unanchored
+    import glob as _glob
+
+    for grp in raw_cov_paths:
+        if not isinstance(grp, (list, tuple)) or len(grp) < 2:
+            continue
+        for ra in grp[1:]:
+            al = str(ra).strip().replace("\\", "/").rstrip("/")
+            while al.startswith("./"):
+                al = al[2:]
+            if not al:
+                continue
+            if al[0] in ("*", "?", "["):
+                has_unanchored = True
+                continue
+            cand = (
+                al
+                if os.path.isabs(al)
+                else os.path.normpath(os.path.join(root_real, *al.split("/")))
+            )
+            matches = (
+                sorted(_glob.glob(cand))
+                if any(ch in cand for ch in ("*", "?", "["))
+                else [cand]
+            )
+            for p in matches:
+                if os.path.isdir(p):
+                    d = p
+                elif os.path.isfile(p):
+                    d = os.path.dirname(p)
+                else:
+                    continue
+                if d and d not in alias_dirs:
+                    alias_dirs.append(d)
+    return alias_dirs, has_unanchored
+
+
 def _compile_cov_path_aliases(
     root_real: str, cov_paths: list[list[str]] | tuple[tuple[str, ...], ...] | None
 ) -> list[tuple[str, list[re.Pattern[str]]]]:
@@ -1063,7 +1109,7 @@ def _remap_cov_path_to_rel(
             suffix = (m.group("suffix") or "").lstrip("/")
             cand_rel = f"{canon_rel}/{suffix}" if (canon_rel and suffix) else (canon_rel or suffix)
             cand_rel = cand_rel.strip("/")
-            if not cand_rel:
+            if not cand_rel or _is_excluded_rel_parts(cand_rel):
                 continue
             cand_abs = os.path.join(root_real, *cand_rel.split("/"))
             if os.path.exists(cand_abs) if allow_dir else os.path.isfile(cand_abs):
@@ -1392,35 +1438,36 @@ def _resolve_branch_arc(
     fl = ml.get(raw_fl, raw_fl)
     raw_tl = omap.get(dst_off)
     tl = ml.get(raw_tl, raw_tl) if raw_tl is not None else None
+    if tl is not None and tl != fl:
+        return (fl, tl)
     im = _code_inst_map(code, trail_cache)
     dst_info = im.get(dst_off)
     if dst_info is None:
-        return (fl, tl) if (tl is not None and tl != fl) else None
-    if tl is None or tl == fl:
-        tl = None
-        cur: int | None = dst_off
-        seen: set[int] = set()
-        while cur is not None and cur not in seen:
-            seen.add(cur)
-            info = im.get(cur)
-            if info is None:
+        return None
+    tl = None
+    cur: int | None = dst_off
+    seen: set[int] = set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        info = im.get(cur)
+        if info is None:
+            break
+        raw_l2 = omap.get(cur)
+        if raw_l2 is not None:
+            l2 = ml.get(raw_l2, raw_l2)
+            if l2 != fl:
+                tl = l2
                 break
-            raw_l2 = omap.get(cur)
-            if raw_l2 is not None:
-                l2 = ml.get(raw_l2, raw_l2)
-                if l2 != fl:
-                    tl = l2
-                    break
-            op, jt, nxt = info
-            if op in _BRANCH_ALWAYS_JUMP_OPCODES and jt is not None:
-                cur = jt
-                continue
-            if op in _BRANCH_RETURN_OPCODES:
-                tl = -(code.co_firstlineno or 1)
-                break
-            if op in _BRANCH_RAISE_OPCODES or jt is not None:
-                break
-            cur = nxt
+        op, jt, nxt = info
+        if op in _BRANCH_ALWAYS_JUMP_OPCODES and jt is not None:
+            cur = jt
+            continue
+        if op in _BRANCH_RETURN_OPCODES:
+            tl = -(code.co_firstlineno or 1)
+            break
+        if op in _BRANCH_RAISE_OPCODES or jt is not None:
+            break
+        cur = nxt
     if tl is None or tl == fl:
         return None
     return (fl, tl)
@@ -1456,6 +1503,7 @@ class _ScopedCoverageController:
         self.root_key = _canonical_fs_key(self.root_real)
         self.prefix = self.root_key if self.root_key.endswith(os.sep) else self.root_key + os.sep
         self.cov_sources = list(cov_sources or ())
+        self._raw_cov_paths = list(cov_paths or ())
         self._compiled_cov_paths = _compile_cov_path_aliases(self.root_real, cov_paths)
         self._explicit_cov_targets = _compile_explicit_cov_fs_targets(
             self.root_real, self.cov_sources, self._compiled_cov_paths
@@ -1519,6 +1567,15 @@ class _ScopedCoverageController:
         self._cov_all_first_party = cov_all_first_party
         self._cov_dir_sources = tuple(cov_dir_sources)
         self._cov_pkg_sources = tuple(cov_pkg_sources)
+        explicit_pkg_names: set[str] = set()
+        if self._explicit_cov_targets and self._cov_pkg_sources:
+            exp_canons = {cp for cp, _rk, _it in self._explicit_cov_targets}
+            for pkg in self._cov_pkg_sources:
+                for p_fs in _resolve_cov_package_fs_paths(pkg):
+                    if _canonical_fs_key(p_fs).rstrip(os.sep) in exp_canons:
+                        explicit_pkg_names.add(pkg)
+                        break
+        self._explicit_pkg_names = frozenset(explicit_pkg_names)
         self._used_branch_split = False
         cov_source_keys: list[str] = []
         for canon_p, _rel_k, _is_t in self._explicit_cov_targets:
@@ -1799,12 +1856,49 @@ class _ScopedCoverageController:
         try:
             import coverage as _cov_mod
 
-            cov_obj = _cov_mod.Coverage(
-                data_file=None,
-                branch=self.cov_branch,
-                config_file=False,
-                auto_data=False,
-            )
+            c_sources: list[str] = []
+            c_pkgs: list[str] = []
+            for canon_p, _rel_k, _is_t in self._explicit_cov_targets:
+                if canon_p and canon_p not in c_sources:
+                    c_sources.append(canon_p)
+            for d in self._cov_dir_sources:
+                d_abs = os.path.join(self.root_real, *d.split("/"))
+                if d_abs not in c_sources:
+                    c_sources.append(d_abs)
+            if self._cov_all_first_party and self.root_real not in c_sources:
+                c_sources.append(self.root_real)
+            for p in self._cov_pkg_sources:
+                if p not in self._explicit_pkg_names and p not in c_pkgs:
+                    c_pkgs.append(p)
+            cov_kwargs: dict[str, Any] = {
+                "data_file": None,
+                "branch": self.cov_branch,
+                "config_file": False,
+                "auto_data": False,
+            }
+            if c_sources or self._raw_cov_paths:
+                # `coverage.py`'s `source=` accepts directories or import names, not individual file paths.
+                dir_sources: list[str] = []
+                for cs in c_sources:
+                    d_src = os.path.dirname(cs) if os.path.isfile(cs) else cs
+                    if d_src and d_src not in dir_sources:
+                        dir_sources.append(d_src)
+                alias_dirs, has_unanchored_alias = _expand_cov_path_alias_dirs(
+                    self.root_real, self._raw_cov_paths
+                )
+                for ad in alias_dirs:
+                    if ad not in dir_sources:
+                        dir_sources.append(ad)
+                needs_site_packages = bool(c_pkgs) or any(
+                    seg in ("site-packages", "dist-packages")
+                    for d in dir_sources
+                    for seg in d.replace("\\", "/").split("/")
+                )
+                if dir_sources and not (has_unanchored_alias and not needs_site_packages):
+                    cov_kwargs["source"] = dir_sources
+            if c_pkgs:
+                cov_kwargs["source_pkgs"] = c_pkgs
+            cov_obj = _cov_mod.Coverage(**cov_kwargs)
             cov_obj.start()
             self._py_cov = cov_obj
             return True
@@ -3045,10 +3139,14 @@ if (
             _cov_rel_prefixes = ()
     _use_ml_disk = bool(_ml_cache_dir and os.path.isdir(_ml_cache_dir))
     _cov_path_rules = []
+    _raw_cov_paths = []
     if _cov_paths_raw:
         try:
             _re_flags = _re.IGNORECASE if os.name == "nt" else 0
-            for _grp in _json.loads(_cov_paths_raw):
+            _parsed_cov_paths = _json.loads(_cov_paths_raw)
+            if isinstance(_parsed_cov_paths, list):
+                _raw_cov_paths = _parsed_cov_paths
+            for _grp in _raw_cov_paths:
                 if not isinstance(_grp, list) or len(_grp) < 2:
                     continue
                 _cr = str(_grp[0]).strip().replace("\\", "/").rstrip("/")
@@ -3140,7 +3238,9 @@ if (
                 _suf = (_m.group("suffix") or "").lstrip("/")
                 _cand = f"{_crel}/{_suf}" if (_crel and _suf) else (_crel or _suf)
                 _cand = _cand.strip("/")
-                if _cand and os.path.isfile(os.path.join(_root_real, *_cand.split("/"))):
+                if not _cand or any(_seg in _excl_parts for _seg in _cand.split("/")):
+                    continue
+                if os.path.isfile(os.path.join(_root_real, *_cand.split("/"))):
                     return _cand
         return ""
 
@@ -3194,19 +3294,32 @@ if (
         _rel_cache[fn] = rel
         return rel
 
+    from bisect import bisect_right as _bisect_right
+
+    def _lookup_line(tbl, off):
+        starts, ends, lns = tbl
+        idx = _bisect_right(starts, off) - 1
+        if idx >= 0 and off < ends[idx]:
+            return lns[idx]
+        return None
+
     def _o2l(co):
         cid = id(co)
-        m = _off_cache.get(cid)
-        if m is not None:
-            return m
-        m = {}
+        tbl = _off_cache.get(cid)
+        if tbl is not None:
+            return tbl
+        starts = []
+        ends = []
+        lns = []
         for s, e, l in co.co_lines():
             if l is not None:
-                for o in range(s, e, 2):
-                    m[o] = l
-        _off_cache[cid] = m
+                starts.append(s)
+                ends.append(e)
+                lns.append(l)
+        tbl = (tuple(starts), tuple(ends), tuple(lns))
+        _off_cache[cid] = tbl
         _code_refs.append(co)
-        return m
+        return tbl
 
     if _mon is not None:
         try:
@@ -3410,7 +3523,7 @@ if (
                             return _disable
                         om = _off_cache.get(cid)
                         if om is not None:
-                            fl = om.get(off)
+                            fl = _lookup_line(om, off)
                         else:
                             fl = None
                             for _s, _e, _l in code.co_lines():
@@ -3432,39 +3545,39 @@ if (
                             if first == dst_off:
                                 return None
                         m = _o2l(code)
-                        raw_fl = m.get(src_off)
+                        raw_fl = _lookup_line(m, src_off)
                         if raw_fl is not None:
                             ml = _get_ml(code.co_filename)
                             fl = ml.get(raw_fl, raw_fl)
-                            raw_tl = m.get(dst_off)
+                            raw_tl = _lookup_line(m, dst_off)
                             tl = ml.get(raw_tl, raw_tl) if raw_tl is not None else None
-                            im = _inst_map(code)
-                            d_info = im.get(dst_off)
-                            if d_info is not None and (tl is None or tl == fl):
-                                tl = None
-                                cur = dst_off
-                                seen = set()
-                                while cur is not None and cur not in seen:
-                                    seen.add(cur)
-                                    info = im.get(cur)
-                                    if info is None:
-                                        break
-                                    raw_l2 = m.get(cur)
-                                    if raw_l2 is not None:
-                                        l2 = ml.get(raw_l2, raw_l2)
-                                        if l2 != fl:
-                                            tl = l2
+                            if tl is None or tl == fl:
+                                im = _inst_map(code)
+                                if dst_off in im:
+                                    tl = None
+                                    cur = dst_off
+                                    seen = set()
+                                    while cur is not None and cur not in seen:
+                                        seen.add(cur)
+                                        info = im.get(cur)
+                                        if info is None:
                                             break
-                                    op, jt, nxt = info
-                                    if op in _jmp_ops and jt is not None:
-                                        cur = jt
-                                        continue
-                                    if op in _ret_ops:
-                                        tl = -(code.co_firstlineno or 1)
-                                        break
-                                    if op in _raise_ops or jt is not None:
-                                        break
-                                    cur = nxt
+                                        raw_l2 = _lookup_line(m, cur)
+                                        if raw_l2 is not None:
+                                            l2 = ml.get(raw_l2, raw_l2)
+                                            if l2 != fl:
+                                                tl = l2
+                                                break
+                                        op, jt, nxt = info
+                                        if op in _jmp_ops and jt is not None:
+                                            cur = jt
+                                            continue
+                                        if op in _ret_ops:
+                                            tl = -(code.co_firstlineno or 1)
+                                            break
+                                        if op in _raise_ops or jt is not None:
+                                            break
+                                        cur = nxt
                             if tl is not None and tl != fl:
                                 _branches.setdefault(rel, set()).add((fl, tl))
                         if _has_split:
@@ -3496,12 +3609,71 @@ if (
     if not _mon_ok and _subproc_cov and not _force_settrace:
         try:
             import coverage as _cov_mod
-            _cov_obj = _cov_mod.Coverage(
-                data_file=None,
-                branch=_subproc_branch,
-                config_file=False,
-                auto_data=False,
+            _cov_kwargs = {
+                "data_file": None,
+                "branch": _subproc_branch,
+                "config_file": False,
+                "auto_data": False,
+            }
+            _alias_dirs = []
+            _has_unanchored_alias = False
+            if _raw_cov_paths:
+                import glob as _glob
+                for _grp in _raw_cov_paths:
+                    if not isinstance(_grp, list) or len(_grp) < 2:
+                        continue
+                    for _ra in _grp[1:]:
+                        _al = str(_ra).strip().replace("\\", "/").rstrip("/")
+                        while _al.startswith("./"):
+                            _al = _al[2:]
+                        if not _al:
+                            continue
+                        if _al[0] in ("*", "?", "["):
+                            _has_unanchored_alias = True
+                            continue
+                        _cand = (
+                            _al
+                            if os.path.isabs(_al)
+                            else os.path.normpath(os.path.join(_root_real, *_al.split("/")))
+                        )
+                        _matches = (
+                            sorted(_glob.glob(_cand))
+                            if any(_ch in _cand for _ch in ("*", "?", "["))
+                            else [_cand]
+                        )
+                        for _p in _matches:
+                            if os.path.isdir(_p):
+                                _d = _p
+                            elif os.path.isfile(_p):
+                                _d = os.path.dirname(_p)
+                            else:
+                                continue
+                            if _d and _d not in _alias_dirs:
+                                _alias_dirs.append(_d)
+            _alias_needs_sp = any(
+                _seg in ("site-packages", "dist-packages")
+                for _d in _alias_dirs
+                for _seg in _d.replace("\\", "/").split("/")
             )
+            if _explicit_targets or _alias_needs_sp:
+                _c_sources = []
+                for _cp, _, _ in _explicit_targets:
+                    _d_src = os.path.dirname(_cp) if os.path.isfile(_cp) else _cp
+                    if _d_src and _d_src not in _c_sources:
+                        _c_sources.append(_d_src)
+                for _ad in _alias_dirs:
+                    if _ad not in _c_sources:
+                        _c_sources.append(_ad)
+                if _root_real not in _c_sources:
+                    _c_sources.append(_root_real)
+                _needs_sp = any(
+                    _seg in ("site-packages", "dist-packages")
+                    for _d in _c_sources
+                    for _seg in _d.replace("\\", "/").split("/")
+                )
+                if _c_sources and not (_has_unanchored_alias and not _needs_sp):
+                    _cov_kwargs["source"] = _c_sources
+            _cov_obj = _cov_mod.Coverage(**_cov_kwargs)
             _cov_obj.start()
         except Exception:
             _cov_obj = None
@@ -9985,6 +10157,136 @@ def _sample_linux_cpu_eff_concurrency(requested_conc: int) -> int:
     return eff
 
 
+def _format_report_sections(report: Any, *, compact: bool = False) -> str:
+    sections = getattr(report, "sections", None) or ()
+    parts: list[str] = []
+    for item in sections:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            continue
+        secname, content = item
+        if not content:
+            continue
+        text = str(content)
+        if not text.endswith("\n"):
+            text += "\n"
+        parts.append(f"--- {secname} ---\n{text}")
+    if not parts:
+        return ""
+    combined = "".join(parts)
+    if compact and len(combined) > 2000:
+        combined = "...(truncated)...\n" + combined[-2000:]
+    return combined
+
+
+class _DirectFdCapture:
+    """Lightweight OS fd 1/2 capture for direct-call tests so child subprocess output appears on failure."""
+
+    def __init__(self) -> None:
+        self._out_f = tempfile.TemporaryFile(mode="w+b")
+        self._err_f = tempfile.TemporaryFile(mode="w+b")
+        self._out_fd = self._out_f.fileno()
+        self._err_fd = self._err_f.fileno()
+        self._saved_out: int | None = None
+        self._saved_err: int | None = None
+        self._active = False
+
+    def enter(self) -> None:
+        if self._active:
+            return
+        try:
+            self._saved_out = os.dup(1)
+            self._saved_err = os.dup(2)
+            os.dup2(self._out_fd, 1)
+            os.dup2(self._err_fd, 2)
+            self._active = True
+        except OSError:
+            self.exit()
+
+    def reset(self) -> None:
+        for fd in (self._out_fd, self._err_fd):
+            try:
+                if os.lseek(fd, 0, os.SEEK_CUR) != 0 or os.fstat(fd).st_size != 0:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.ftruncate(fd, 0)
+            except OSError:
+                pass
+
+    def read(self) -> tuple[str, str]:
+        limit = 1024 * 1024
+        marker = "... (earlier output truncated) ...\n"
+        out_txt = ""
+        err_txt = ""
+        try:
+            size = os.fstat(self._out_fd).st_size
+            if size > 0:
+                if size > limit:
+                    os.lseek(self._out_fd, size - limit, os.SEEK_SET)
+                    out_txt = marker + os.read(self._out_fd, limit).decode("utf-8", errors="replace")
+                else:
+                    os.lseek(self._out_fd, 0, os.SEEK_SET)
+                    out_txt = os.read(self._out_fd, size).decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        try:
+            size = os.fstat(self._err_fd).st_size
+            if size > 0:
+                if size > limit:
+                    os.lseek(self._err_fd, size - limit, os.SEEK_SET)
+                    err_txt = marker + os.read(self._err_fd, limit).decode("utf-8", errors="replace")
+                else:
+                    os.lseek(self._err_fd, 0, os.SEEK_SET)
+                    err_txt = os.read(self._err_fd, size).decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        return out_txt, err_txt
+
+    def exit(self) -> None:
+        if self._saved_out is not None:
+            try:
+                os.dup2(self._saved_out, 1)
+            except OSError:
+                pass
+            try:
+                os.close(self._saved_out)
+            except OSError:
+                pass
+            self._saved_out = None
+        if self._saved_err is not None:
+            try:
+                os.dup2(self._saved_err, 2)
+            except OSError:
+                pass
+            try:
+                os.close(self._saved_err)
+            except OSError:
+                pass
+            self._saved_err = None
+        self._active = False
+
+    def close(self) -> None:
+        self.exit()
+        for f in (self._out_f, self._err_f):
+            try:
+                f.close()
+            except OSError:
+                pass
+
+
+def _make_direct_fd_capture(cfg: Any, *, in_subinterpreter: bool = False) -> _DirectFdCapture | None:
+    if in_subinterpreter:
+        return None
+    try:
+        cap_opt = str(cfg.getvalue("capture") or "fd")
+    except Exception:
+        cap_opt = "fd"
+    if cap_opt in ("no", "tee-sys", "sys"):
+        return None
+    try:
+        return _DirectFdCapture()
+    except OSError:
+        return None
+
+
 def _run_direct_item(
     it: Any,
     direct_plan: tuple[Any, ...],
@@ -10010,11 +10312,13 @@ def _run_direct_item(
     devnull_err: io.StringIO | None = None,
     junit_log_pass: bool = False,
     td_skip_sink: list[str] | None = None,
+    fd_cap: _DirectFdCapture | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     from _pytest.outcomes import Exit as _PytestExit
 
-    if test_cases_out is not None:
-        _reset_capture_bufs(devnull_out, devnull_err)
+    _reset_capture_bufs(devnull_out, devnull_err)
+    if fd_cap is not None:
+        fd_cap.reset()
     if sess._setupstate.stack:
         sess._setupstate.teardown_exact(sess)
     if item_hit_project is not None:
@@ -10080,6 +10384,30 @@ def _run_direct_item(
             msg = f"error_setup: {msg}"
         elif stage == "teardown":
             msg = f"error_teardown: {msg}"
+        if devnull_out is not None:
+            devnull_out.flush()
+        if devnull_err is not None:
+            devnull_err.flush()
+        cap_out = devnull_out.getvalue() if devnull_out is not None else ""
+        cap_err = devnull_err.getvalue() if devnull_err is not None else ""
+        if fd_cap is not None:
+            fd_out, fd_err = fd_cap.read()
+            if fd_out:
+                cap_out += fd_out
+            if fd_err:
+                cap_err += fd_err
+        sec_items: list[tuple[str, str]] = []
+        if cap_out:
+            sec_items.append((f"Captured stdout {stage}", cap_out))
+        if cap_err:
+            sec_items.append((f"Captured stderr {stage}", cap_err))
+        if sec_items:
+            sec_txt = _format_report_sections(
+                types.SimpleNamespace(sections=sec_items),
+                compact=(llm and not llm_full_tb),
+            )
+            if sec_txt:
+                msg = f"{msg.rstrip()}\n{sec_txt.rstrip()}"
         fe: dict[str, Any] = {
             "node_id": it.nodeid,
             "duration_ms": round((t_now - t_it0) * 1000.0, 2),
@@ -14075,6 +14403,9 @@ def _execute_shard_in_current_subinterp(
         if prefix_txt:
             raw_txt = f"{prefix_txt}{raw_txt}"
         msg = _format_llm_longrepr_text(raw_txt, root_real) if (llm and not llm_full_tb) else raw_txt
+        sec_txt = _format_report_sections(report, compact=(llm and not llm_full_tb))
+        if sec_txt:
+            msg = f"{msg.rstrip()}\n{sec_txt.rstrip()}"
         when = getattr(report, "when", "call")
         stage = when if when in ("collect", "setup", "call", "teardown") else "call"
         exc_type_name = _extract_exc_type_from_report(report, raw_txt, stage)
@@ -14234,7 +14565,10 @@ def _execute_shard_in_current_subinterp(
                     if _tb_hits_project_code(tb, root_real):
                         entry["hit_project_code"] = True
                     if llm and not llm_full_tb:
+                        sec_txt = _format_report_sections(report, compact=True)
                         entry["longrepr"] = _format_llm_traceback(exc_type, exc_val, tb, root_real)
+                        if sec_txt:
+                            entry["longrepr"] = f"{entry['longrepr'].rstrip()}\n{sec_txt.rstrip()}"
                     if capture_locals:
                         entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
                 _scrub_failure_entry(entry, extra_secrets)
@@ -14251,6 +14585,7 @@ def _execute_shard_in_current_subinterp(
     active_tracker = _WorkerActiveTracker(active_status_path)
     devnull_out = io.StringIO()
     devnull_err = io.StringIO()
+    fd_cap = _make_direct_fd_capture(cfg, in_subinterpreter=bool(plan.get("in_subinterpreter", False)))
     orig_out, orig_err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = devnull_out, devnull_err
     update_env_test = enable_cov or track_dyn_reach
@@ -14385,6 +14720,8 @@ def _execute_shard_in_current_subinterp(
                     # Rebind around each direct item because capturemanager may swap stdio during prior protocol items.
                     prev_d_out, prev_d_err = sys.stdout, sys.stderr
                     sys.stdout, sys.stderr = devnull_out, devnull_err
+                    if fd_cap is not None:
+                        fd_cap.enter()
                     td_skips: list[str] = []
                     try:
                         call_outcome, fail_entries = _run_direct_item(
@@ -14412,6 +14749,7 @@ def _execute_shard_in_current_subinterp(
                             devnull_err=devnull_err,
                             junit_log_pass=junit_log_pass,
                             td_skip_sink=td_skips,
+                            fd_cap=fd_cap,
                         )
                     finally:
                         sys.stdout, sys.stderr = prev_d_out, prev_d_err
@@ -14437,6 +14775,8 @@ def _execute_shard_in_current_subinterp(
                             prog_batcher.record(failed=1, file=rel_it)
                         _record_final_failure(1)
                 else:
+                    if fd_cap is not None:
+                        fd_cap.exit()
                     fnames_s = getattr(it, "fixturenames", ())
                     uses_pytester_s = "pytester" in fnames_s or "testdir" in fnames_s
                     restore_xdist_s = False
@@ -14730,6 +15070,8 @@ def _execute_shard_in_current_subinterp(
         if prog_batcher is not None:
             prog_batcher.flush(force=True)
         active_test_rel[0] = ""
+        if fd_cap is not None:
+            fd_cap.close()
         sys.stdout, sys.stderr = orig_out, orig_err
         cfg.pluginmanager.unregister(timeout_plug)
         cfg.pluginmanager.unregister(rec)
@@ -18208,6 +18550,9 @@ def _execute_plan_forked(
                             if prefix_txt:
                                 raw_txt = f"{prefix_txt}{raw_txt}"
                             msg = _format_llm_longrepr_text(raw_txt, root_real) if (llm and not llm_full_tb) else raw_txt
+                            sec_txt = _format_report_sections(report, compact=(llm and not llm_full_tb))
+                            if sec_txt:
+                                msg = f"{msg.rstrip()}\n{sec_txt.rstrip()}"
                             when = getattr(report, "when", "call")
                             stage = when if when in ("collect", "setup", "call", "teardown") else "call"
                             exc_type_name = _extract_exc_type_from_report(report, raw_txt, stage)
@@ -18344,7 +18689,10 @@ def _execute_plan_forked(
                                         if _tb_hits_project_code(tb, root_real):
                                             entry["hit_project_code"] = True
                                         if llm and not llm_full_tb:
+                                            sec_txt = _format_report_sections(report, compact=True)
                                             entry["longrepr"] = _format_llm_traceback(exc_type, exc_val, tb, root_real)
+                                            if sec_txt:
+                                                entry["longrepr"] = f"{entry['longrepr'].rstrip()}\n{sec_txt.rstrip()}"
                                         if capture_locals:
                                             entry["locals"] = _extract_tb_locals(tb, root_real, secret_sink=extra_secrets)
                                     _scrub_failure_entry(entry, extra_secrets)
@@ -18360,6 +18708,7 @@ def _execute_plan_forked(
                         cfg.pluginmanager.register(timeout_plug, f"ryjin_timeout_{w}")
                         devnull_out = io.StringIO()
                         devnull_err = io.StringIO()
+                        fork_fd_cap = _make_direct_fd_capture(cfg, in_subinterpreter=False)
 
                         def claim_unit() -> int:
                             if shm[9] != 0 or (eff_maxfail > 0 and shm[8] != 0):
@@ -18519,6 +18868,8 @@ def _execute_plan_forked(
                                         nxt = all_items[indices[pos_i + 1]] if pos_i + 1 < n_indices else unit_next
                                         orig_out, orig_err = sys.stdout, sys.stderr
                                         sys.stdout, sys.stderr = devnull_out, devnull_err
+                                        if fork_fd_cap is not None:
+                                            fork_fd_cap.enter()
                                         td_skips: list[str] = []
                                         try:
                                             call_outcome, fail_entries = _run_direct_item(
@@ -18546,6 +18897,7 @@ def _execute_plan_forked(
                                                 devnull_err=devnull_err,
                                                 junit_log_pass=junit_log_pass,
                                                 td_skip_sink=td_skips,
+                                                fd_cap=fork_fd_cap,
                                             )
                                         finally:
                                             sys.stdout, sys.stderr = orig_out, orig_err
@@ -18577,6 +18929,8 @@ def _execute_plan_forked(
                                                 prog_batcher.record(failed=1, file=rel_it)
                                             _record_final_failure(1)
                                     else:
+                                        if fork_fd_cap is not None:
+                                            fork_fd_cap.exit()
                                         fnames = getattr(it, "fixturenames", ())
                                         uses_pytester = "pytester" in fnames or "testdir" in fnames
                                         restore_xdist = False
@@ -18840,6 +19194,8 @@ def _execute_plan_forked(
                                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
 
                         _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
+                        if fork_fd_cap is not None:
+                            fork_fd_cap.close()
                         active_tracker.clear()
                         active_tracker.close()
                         if tc_stream is not None:
@@ -21062,6 +21418,13 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
     _sweep_dead_ryjin_tempdirs()
     t0 = time.perf_counter()
     orig_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
+    if os.name == "posix":
+        try:
+            _prog_fd = os.dup(1)
+            os.set_inheritable(_prog_fd, False)
+            orig_stdout = os.fdopen(_prog_fd, "w", encoding="utf-8", closefd=True)
+        except OSError:
+            pass
     root = Path(root_dir).resolve()
     resp_parent = Path(resp_path).parent
     if resp_parent.name.startswith("ryjin_cold_"):

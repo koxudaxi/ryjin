@@ -246,7 +246,7 @@ def test_two():
     assert_eq!(sum["passed"].as_u64(), Some(0));
     assert_eq!(sum["failed"].as_u64(), Some(0));
 
-    // `--require-tests` still exits 5 when 0 tests executed.
+    // `--require-tests` exits 0 (matching pytest) when custom `pytest_runtestloop` handles the session.
     let req_out = repo.run(&[
         "--cold",
         "--require-tests",
@@ -255,7 +255,7 @@ def test_two():
         &repo.python,
         "--collect-only-custom",
     ]);
-    assert_eq!(req_out.status.code(), Some(5));
+    assert_eq!(req_out.status.code(), Some(0));
 
     // Warm daemon runs custom pytest_runtestloop on every invocation (never cached as a stale plan).
     let _ = fs::remove_file(repo.path.join("rtl_calls.log"));

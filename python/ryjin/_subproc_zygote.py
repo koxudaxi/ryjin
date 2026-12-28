@@ -870,9 +870,13 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         except Exception:
             cov_rel_prefixes = ()
     cov_path_rules: list[tuple[str, list[Any]]] = []
+    raw_cov_paths: list[Any] = []
     if cov_paths_raw:
         try:
-            for grp in json.loads(cov_paths_raw):
+            parsed_cov_paths = json.loads(cov_paths_raw)
+            if isinstance(parsed_cov_paths, list):
+                raw_cov_paths = parsed_cov_paths
+            for grp in raw_cov_paths:
                 if not isinstance(grp, list) or len(grp) < 2:
                     continue
                 cr = str(grp[0]).strip().replace("\\", "/").rstrip("/")
@@ -1109,42 +1113,42 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
 
     def _resolve_arc(co: Any, src_off: int, dst_off: int) -> tuple[int, int] | None:
         omap = _o2l(co)
-        raw_fl = omap.get(src_off)
+        raw_fl = _lookup_line(omap, src_off)
         if raw_fl is None:
             return None
         ml = _get_ml(co.co_filename)
         fl = ml.get(raw_fl, raw_fl)
-        raw_tl = omap.get(dst_off)
+        raw_tl = _lookup_line(omap, dst_off)
         tl = ml.get(raw_tl, raw_tl) if raw_tl is not None else None
+        if tl is not None and tl != fl:
+            return (fl, tl)
         im = _inst_map(co)
-        dst_info = im.get(dst_off)
-        if dst_info is None:
-            return (fl, tl) if (tl is not None and tl != fl) else None
-        if tl is None or tl == fl:
-            tl = None
-            cur: int | None = dst_off
-            seen: set[int] = set()
-            while cur is not None and cur not in seen:
-                seen.add(cur)
-                info = im.get(cur)
-                if info is None:
+        if dst_off not in im:
+            return None
+        tl = None
+        cur: int | None = dst_off
+        seen: set[int] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            info = im.get(cur)
+            if info is None:
+                break
+            raw_l2 = _lookup_line(omap, cur)
+            if raw_l2 is not None:
+                l2 = ml.get(raw_l2, raw_l2)
+                if l2 != fl:
+                    tl = l2
                     break
-                raw_l2 = omap.get(cur)
-                if raw_l2 is not None:
-                    l2 = ml.get(raw_l2, raw_l2)
-                    if l2 != fl:
-                        tl = l2
-                        break
-                op, jt, nxt = info
-                if op in _jmp_ops and jt is not None:
-                    cur = jt
-                    continue
-                if op in _ret_ops:
-                    tl = -(co.co_firstlineno or 1)
-                    break
-                if op in _raise_ops or jt is not None:
-                    break
-                cur = nxt
+            op, jt, nxt = info
+            if op in _jmp_ops and jt is not None:
+                cur = jt
+                continue
+            if op in _ret_ops:
+                tl = -(co.co_firstlineno or 1)
+                break
+            if op in _raise_ops or jt is not None:
+                break
+            cur = nxt
         if tl is None or tl == fl:
             return None
         return (fl, tl)
@@ -1161,7 +1165,9 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 suf = (m.group("suffix") or "").lstrip("/")
                 cand = f"{crel}/{suf}" if (crel and suf) else (crel or suf)
                 cand = cand.strip("/")
-                if cand and os.path.isfile(os.path.join(root_real, *cand.split("/"))):
+                if not cand or any(seg in excl_parts for seg in cand.split("/")):
+                    continue
+                if os.path.isfile(os.path.join(root_real, *cand.split("/"))):
                     return cand
         return ""
 
@@ -1215,19 +1221,32 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         rel_cache[fn] = rel
         return rel
 
-    def _o2l(co: Any) -> dict[int, int]:
+    from bisect import bisect_right as _bisect_right
+
+    def _lookup_line(tbl: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]], off: int) -> int | None:
+        starts, ends, lns = tbl
+        idx = _bisect_right(starts, off) - 1
+        if idx >= 0 and off < ends[idx]:
+            return lns[idx]
+        return None
+
+    def _o2l(co: Any) -> Any:
         cid = id(co)
-        m = off_cache.get(cid)
-        if m is not None:
-            return m
-        m = {}
+        tbl = off_cache.get(cid)
+        if tbl is not None:
+            return tbl
+        starts: list[int] = []
+        ends: list[int] = []
+        lns: list[int] = []
         for s, e, ln in co.co_lines():
             if ln is not None:
-                for o in range(s, e, 2):
-                    m[o] = ln
-        off_cache[cid] = m
+                starts.append(s)
+                ends.append(e)
+                lns.append(ln)
+        tbl = (tuple(starts), tuple(ends), tuple(lns))
+        off_cache[cid] = tbl
         code_refs.append(co)
-        return m
+        return tbl
 
     mon = None if force_settrace else getattr(sys, "monitoring", None)
     tool_id = getattr(mon, "COVERAGE_ID", 1) if mon is not None else 1
@@ -1298,7 +1317,7 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                             return disable
                         om = off_cache.get(cid)
                         if om is not None:
-                            fl = om.get(off)
+                            fl = _lookup_line(om, off)
                         else:
                             fl = None
                             for s, e, ln in code.co_lines():
@@ -1352,12 +1371,72 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         try:
             import coverage as _cov_mod
 
-            cov_obj = _cov_mod.Coverage(
-                data_file=None,
-                branch=subproc_branch,
-                config_file=False,
-                auto_data=False,
+            cov_kwargs: dict[str, Any] = {
+                "data_file": None,
+                "branch": subproc_branch,
+                "config_file": False,
+                "auto_data": False,
+            }
+            alias_dirs: list[str] = []
+            has_unanchored_alias = False
+            if raw_cov_paths:
+                import glob as _glob
+
+                for grp in raw_cov_paths:
+                    if not isinstance(grp, list) or len(grp) < 2:
+                        continue
+                    for ra in grp[1:]:
+                        al = str(ra).strip().replace("\\", "/").rstrip("/")
+                        while al.startswith("./"):
+                            al = al[2:]
+                        if not al:
+                            continue
+                        if al[0] in ("*", "?", "["):
+                            has_unanchored_alias = True
+                            continue
+                        cand = (
+                            al
+                            if os.path.isabs(al)
+                            else os.path.normpath(os.path.join(root_real, *al.split("/")))
+                        )
+                        matches = (
+                            sorted(_glob.glob(cand))
+                            if any(ch in cand for ch in ("*", "?", "["))
+                            else [cand]
+                        )
+                        for p in matches:
+                            if os.path.isdir(p):
+                                d = p
+                            elif os.path.isfile(p):
+                                d = os.path.dirname(p)
+                            else:
+                                continue
+                            if d and d not in alias_dirs:
+                                alias_dirs.append(d)
+            alias_needs_sp = any(
+                seg in ("site-packages", "dist-packages")
+                for d in alias_dirs
+                for seg in d.replace("\\", "/").split("/")
             )
+            if explicit_targets or alias_needs_sp:
+                c_sources: list[str] = []
+                for cp, _, _ in explicit_targets:
+                    d_src = os.path.dirname(cp) if os.path.isfile(cp) else cp
+                    if d_src and d_src not in c_sources:
+                        c_sources.append(d_src)
+                for ad in alias_dirs:
+                    if ad not in c_sources:
+                        c_sources.append(ad)
+                if root_real not in c_sources:
+                    c_sources.append(root_real)
+                needs_sp = any(
+                    seg in ("site-packages", "dist-packages")
+                    for d in c_sources
+                    for seg in d.replace("\\", "/").split("/")
+                )
+                if c_sources and not (has_unanchored_alias and not needs_sp):
+                    cov_kwargs["source"] = c_sources
+            cov_obj = _cov_mod.Coverage(**cov_kwargs)
             cov_obj.start()
         except Exception:
             cov_obj = None
@@ -1793,13 +1872,14 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             else:
                 if not isolated:
                     sys.path.insert(0, os.path.dirname(os.path.realpath(script_abs)))
-                # Read and compile directly so rewritten scripts never execute stale import `.pyc` files.
-                raw_code = (
-                    runpy._get_code_from_file("__main__", script_abs)
-                    if sys.version_info < (3, 12)
-                    else runpy._get_code_from_file(script_abs)
-                )
-                code = raw_code[0] if isinstance(raw_code, tuple) else raw_code
+                # Read via public stdlib APIs so rewritten scripts execute fresh bytecode across Python 3.11-3.15+.
+                import pkgutil as _pkgutil
+
+                with io.open_code(script_abs) as _sf:
+                    code = _pkgutil.read_code(_sf)
+                    if code is None:
+                        _sf.seek(0)
+                        code = compile(_sf.read(), script_abs, "exec", dont_inherit=True)
                 fresh_main.__dict__.update(
                     __name__="__main__",
                     __file__=script_abs,
