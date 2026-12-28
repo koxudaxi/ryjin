@@ -1360,28 +1360,37 @@ _BRANCH_RAISE_OPCODES = frozenset(
 _BRANCH_JUMP_OPCODES = frozenset(dis.hasjrel) | frozenset(dis.hasjabs)
 
 
-def _build_branch_step_size_table() -> tuple[int, ...]:
-    """Precompute bytecode fallthrough strides for base opcodes (`-1` return, `0` fallback, `>0` byte step)."""
+def _build_branch_step_tables() -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Precompute bytecode fallthrough strides and jump strides.
+
+    Step values: `>0` linear byte stride, `-1` return, `-2` stop immediately
+    (conditional jump or raise), `-3` `JUMP_FORWARD`, `-4` `JUMP_BACKWARD*`,
+    `0` fallback to `dis.get_instructions`.
+    """
     from collections.abc import Mapping
 
     ice = getattr(opcode, "_inline_cache_entries", None)
     if ice is None:
-        return (0,) * 256
+        return (0,) * 256, (2,) * 256
     min_inst = getattr(opcode, "MIN_INSTRUMENTED_OPCODE", 256)
     spec_ops = set(getattr(opcode, "_specialized_opmap", {}).values())
     has_exc = set(getattr(dis, "hasexc", ()))
     ext_arg = dis.opmap.get("EXTENDED_ARG", -1)
     cache_op = dis.opmap.get("CACHE", -1)
+    jf_op = dis.opmap.get("JUMP_FORWARD", -1)
+    jb_ops = {
+        dis.opmap[n]
+        for n in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+        if n in dis.opmap
+    }
     steps = [0] * 256
+    jstrides = [2] * 256
     for op in range(256):
         if op in _BRANCH_RETURN_OPCODES:
             steps[op] = -1
             continue
         if (
-            op in _BRANCH_JUMP_OPCODES
-            or op in _BRANCH_RAISE_OPCODES
-            or op in has_exc
-            or op == ext_arg
+            op == ext_arg
             or op == cache_op
             or op >= min_inst
             or op in spec_ops
@@ -1400,11 +1409,30 @@ def _build_branch_step_size_table() -> tuple[int, ...]:
                 steps[op] = 0
                 continue
             cache_n = ice[op]
-        steps[op] = 2 + 2 * int(cache_n)
-    return tuple(steps)
+        stride = 2 + 2 * int(cache_n)
+        if op == jf_op:
+            steps[op] = -3
+            jstrides[op] = stride
+            continue
+        if op in jb_ops:
+            steps[op] = -4
+            jstrides[op] = stride
+            continue
+        if op in _BRANCH_JUMP_OPCODES or op in _BRANCH_RAISE_OPCODES:
+            steps[op] = -2
+            continue
+        if op in has_exc:
+            steps[op] = 0
+            continue
+        steps[op] = stride
+    return tuple(steps), tuple(jstrides)
 
 
-_BRANCH_STEP_SIZE: tuple[int, ...] = _build_branch_step_size_table()
+def _build_branch_step_size_table() -> tuple[int, ...]:
+    return _build_branch_step_tables()[0]
+
+
+_BRANCH_STEP_SIZE, _BRANCH_JUMP_STRIDE = _build_branch_step_tables()
 
 
 def _code_inst_map(
@@ -1537,11 +1565,29 @@ def _build_multiline_map(filename: str) -> dict[int, int]:
     return ml
 
 
+_GLOBAL_ML_CACHE: dict[str, tuple[int, int, dict[int, int]]] = {}
+
+
 def _file_multiline_map(filename: str, cache: dict[str, dict[int, int]]) -> dict[int, int]:
     ml = cache.get(filename)
-    if ml is None:
-        ml = _build_multiline_map(filename)
-        cache[filename] = ml
+    if ml is not None:
+        return ml
+    if filename and not filename.startswith("<"):
+        try:
+            st = os.stat(filename)
+            gentry = _GLOBAL_ML_CACHE.get(filename)
+            if gentry is not None and gentry[0] == st.st_size and gentry[1] == st.st_mtime_ns:
+                ml = gentry[2]
+                cache[filename] = ml
+                return ml
+            ml = _build_multiline_map(filename)
+            cache[filename] = ml
+            _GLOBAL_ML_CACHE[filename] = (st.st_size, st.st_mtime_ns, ml)
+            return ml
+        except OSError:
+            pass
+    ml = _build_multiline_map(filename)
+    cache[filename] = ml
     return ml
 
 
@@ -1590,19 +1636,35 @@ def _resolve_branch_arc(
     tl = None
     cur: int | None = dst_off
     need_inst_map = False
+    seen_fast: set[int] | None = None
     while cur is not None and 0 <= cur < n_bytes:
+        if seen_fast is not None:
+            if cur in seen_fast:
+                break
+            seen_fast.add(cur)
         raw_l2 = omap.get(cur)
         if raw_l2 is not None:
             l2 = ml.get(raw_l2, raw_l2)
             if l2 != fl:
                 tl = l2
                 break
-        step = _BRANCH_STEP_SIZE[co_bytes[cur]]
+        op_cur = co_bytes[cur]
+        step = _BRANCH_STEP_SIZE[op_cur]
         if step > 0:
             cur += step
-        elif step < 0:
+        elif step == -1:
             tl = -(code.co_firstlineno or 1)
             break
+        elif step == -2:
+            break
+        elif step == -3:
+            if seen_fast is None:
+                seen_fast = {cur}
+            cur = cur + _BRANCH_JUMP_STRIDE[op_cur] + 2 * co_bytes[cur + 1]
+        elif step == -4:
+            if seen_fast is None:
+                seen_fast = {cur}
+            cur = cur + _BRANCH_JUMP_STRIDE[op_cur] - 2 * co_bytes[cur + 1]
         else:
             need_inst_map = True
             break
@@ -1692,6 +1754,7 @@ class _ScopedCoverageController:
         self._py_cov: Any = None
         # Key CodeType maps by id(code) with pinned refs because CPython's CodeType.__eq__/__hash__ ignores co_filename.
         self._bound_code_ids: set[int] = set()
+        self._proj_cov_code_ids: set[int] = set()
         self._bound_code_refs: list[types.CodeType] = []
         self._code_hit_sets: dict[int, set[int]] = {}
         self._code_arc_sets: dict[int, set[tuple[int, int]]] = {}
@@ -2242,12 +2305,22 @@ class _ScopedCoverageController:
             if code.co_name == "__annotate__":
                 return disable
             self.py_start_calls += 1
-            in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
             obs = self._replay_observer
+            cid = id(code)
+            if (
+                obs is None
+                and enable_cov
+                and not track_dyn_reach
+                and item_hit_project is not None
+                and item_hit_project[0]
+                and _ACTIVE_SLOT_HIT_CV.get() is None
+                and cid in self._proj_cov_code_ids
+            ):
+                return None
+            in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
             if obs is not None and rel:
                 obs(code, rel)
             in_cov = in_dir_cov
-            cid = id(code)
             if not in_cov and in_pkg_cov and cid not in self._bound_code_ids:
                 if rel in traced_pkg_files:
                     in_cov = True
@@ -2267,6 +2340,8 @@ class _ScopedCoverageController:
                 return disable
             if in_cov and cid not in self._bound_code_ids:
                 _bind_code(code, rel)
+                if in_proj:
+                    self._proj_cov_code_ids.add(cid)
             if in_proj:
                 slot_box = _ACTIVE_SLOT_HIT_CV.get()
                 if slot_box is not None:
@@ -2400,6 +2475,7 @@ class _ScopedCoverageController:
             except Exception:
                 pass
         self._bound_code_ids.clear()
+        self._proj_cov_code_ids.clear()
         self._bound_code_refs.clear()
         self._code_hit_sets.clear()
         self._code_arc_sets.clear()
