@@ -760,7 +760,7 @@ fn resolve_fn_bits(
 }
 
 struct ResolvedModuleBlocking {
-    raw: ModuleBlockingInfo,
+    raw: Arc<ModuleBlockingInfo>,
     effective_helpers: FxHashMap<String, FnMeta>,
     init_xdist_bits: u8,
     any_xdist_bits: u8,
@@ -834,8 +834,37 @@ struct ResolveCtx<'a> {
     root: &'a Path,
     source_roots: &'a [String],
     runtime_profile: RuntimeProfile,
-    resolved_cache: FxHashMap<String, (u8, Option<Arc<ResolvedModuleBlocking>>)>,
-    visiting: FxHashSet<String>,
+    raw_cache: FxHashMap<String, Option<Arc<ModuleBlockingInfo>>>,
+    paths_cache: FxHashMap<(String, String), Vec<String>>,
+    resolved_cache: FxHashMap<(String, u8), Option<Arc<ResolvedModuleBlocking>>>,
+}
+
+fn parse_module_cached(
+    ctx: &mut ResolveCtx<'_>,
+    rel: &str,
+    is_conftest: bool,
+) -> Option<Arc<ModuleBlockingInfo>> {
+    if let Some(cached) = ctx.raw_cache.get(rel) {
+        return cached.clone();
+    }
+    let parsed =
+        parse_module_blocking(ctx.root, rel, ctx.runtime_profile, is_conftest).map(Arc::new);
+    ctx.raw_cache.insert(rel.to_string(), parsed.clone());
+    parsed
+}
+
+fn resolve_paths_cached(
+    ctx: &mut ResolveCtx<'_>,
+    bm: &str,
+    importer_opt: Option<&str>,
+) -> Vec<String> {
+    let key = (bm.to_string(), importer_opt.unwrap_or("").to_string());
+    if let Some(cached) = ctx.paths_cache.get(&key) {
+        return cached.clone();
+    }
+    let paths = resolve_module_paths(ctx.root, bm, ctx.source_roots, importer_opt, true, &Disk);
+    ctx.paths_cache.insert(key, paths.clone());
+    paths
 }
 
 fn fold_bits(meta: &FnMeta, helpers: &FxHashMap<String, FnMeta>) -> u8 {
@@ -864,26 +893,17 @@ fn resolve_module_blocking(
     ctx: &mut ResolveCtx<'_>,
     rel: &str,
     is_conftest: bool,
-    depth: u8,
-) -> (Option<Arc<ResolvedModuleBlocking>>, bool) {
-    if let Some((cached_depth, cached)) = ctx.resolved_cache.get(rel)
-        && *cached_depth <= depth
-    {
-        return (cached.clone(), false);
+    rem: u8,
+) -> Option<Arc<ResolvedModuleBlocking>> {
+    let cache_key = (rel.to_string(), rem);
+    if let Some(cached) = ctx.resolved_cache.get(&cache_key) {
+        return cached.clone();
     }
-    let hit_cycle = !ctx.visiting.insert(rel.to_string());
-    if depth >= MAX_IMPORT_DEPTH || hit_cycle {
-        let Some(raw) = parse_module_blocking(ctx.root, rel, ctx.runtime_profile, is_conftest)
-        else {
-            if !hit_cycle {
-                ctx.visiting.remove(rel);
-                ctx.resolved_cache.insert(rel.to_string(), (depth, None));
-            }
-            return (None, hit_cycle);
-        };
-        if !hit_cycle {
-            ctx.visiting.remove(rel);
-        }
+    let Some(raw) = parse_module_cached(ctx, rel, is_conftest) else {
+        ctx.resolved_cache.insert(cache_key, None);
+        return None;
+    };
+    if rem == 0 {
         let init_xdist_bits = module_init_xdist_bits_with(&raw, &raw.helpers);
         let any_xdist_bits = compute_any_xdist_bits(init_xdist_bits, &raw.helpers, &raw.helpers);
         let effective_helpers = raw.helpers.clone();
@@ -893,175 +913,145 @@ fn resolve_module_blocking(
             init_xdist_bits,
             any_xdist_bits,
         }));
-        if !hit_cycle {
-            ctx.resolved_cache
-                .insert(rel.to_string(), (depth, out.clone()));
-        }
-        return (out, hit_cycle);
+        ctx.resolved_cache.insert(cache_key, out.clone());
+        return out;
     }
 
-    let mut any_hit_cycle = false;
-    let res = (|| {
-        let raw = parse_module_blocking(ctx.root, rel, ctx.runtime_profile, is_conftest)?;
-        let (imp_mod, is_pkg) = module_ident_for_rel(rel, ctx.source_roots);
-        let mut init_xdist_bits = 0u8;
-        let mut imported_helpers: FxHashMap<String, FnMeta> = FxHashMap::default();
+    let (imp_mod, is_pkg) = module_ident_for_rel(rel, ctx.source_roots);
+    let mut init_xdist_bits = 0u8;
+    let mut imported_helpers: FxHashMap<String, FnMeta> = FxHashMap::default();
+    let importer_opt_base = rel;
 
-        for ib in &raw.imports {
-            let base_mod = if ib.level > 0 {
-                resolve_relative_module(&imp_mod, is_pkg, ib.level, ib.module.as_deref(), false)
-            } else if ib.is_from {
-                ib.module.clone()
-            } else {
-                ib.module.clone().or_else(|| Some(ib.imported_name.clone()))
-            };
-            let importer_opt = (ib.level == 0).then_some(rel);
-            if let Some(bm) = base_mod.as_deref().filter(|s| !s.is_empty()) {
-                for dep_rel in
-                    resolve_module_paths(ctx.root, bm, ctx.source_roots, importer_opt, true, &Disk)
-                {
-                    if dep_rel == rel {
-                        continue;
-                    }
-                    let dep_is_cf = dep_rel == "conftest.py" || dep_rel.ends_with("/conftest.py");
-                    let (dep_opt, child_cycle) =
-                        resolve_module_blocking(ctx, &dep_rel, dep_is_cf, depth + 1);
-                    any_hit_cycle |= child_cycle;
-                    let Some(dep_res) = dep_opt else { continue };
-                    if ib.is_top_level {
-                        init_xdist_bits |= dep_res.init_xdist_bits;
-                    }
-                    let local_init = if ib.is_top_level {
-                        0
-                    } else {
-                        dep_res.init_xdist_bits
-                    };
-                    if ib.is_from {
-                        if ib.imported_name == "*" {
-                            for (hk, hv) in &dep_res.effective_helpers {
-                                let hb = fold_bits(hv, &dep_res.effective_helpers) | local_init;
-                                let fdeps =
-                                    collect_helper_fixture_deps(hv, &dep_res.effective_helpers);
-                                if (hb & (B_XDIST_ID | B_BLOCKING | B_MOCK)) != 0
-                                    || !fdeps.is_empty()
-                                {
-                                    merge_imported_bits(
-                                        &mut imported_helpers,
-                                        hk.clone(),
-                                        hb,
-                                        &fdeps,
-                                    );
-                                }
-                            }
-                        } else if let Some(hv) = dep_res.effective_helpers.get(&ib.imported_name) {
+    for ib in &raw.imports {
+        let base_mod = if ib.level > 0 {
+            resolve_relative_module(&imp_mod, is_pkg, ib.level, ib.module.as_deref(), false)
+        } else if ib.is_from {
+            ib.module.clone()
+        } else {
+            ib.module.clone().or_else(|| Some(ib.imported_name.clone()))
+        };
+        let importer_opt = (ib.level == 0).then_some(importer_opt_base);
+        if let Some(bm) = base_mod.as_deref().filter(|s| !s.is_empty()) {
+            for dep_rel in resolve_paths_cached(ctx, bm, importer_opt) {
+                if dep_rel == rel {
+                    continue;
+                }
+                let dep_is_cf = dep_rel == "conftest.py" || dep_rel.ends_with("/conftest.py");
+                let Some(dep_res) = resolve_module_blocking(ctx, &dep_rel, dep_is_cf, rem - 1)
+                else {
+                    continue;
+                };
+                if ib.is_top_level {
+                    init_xdist_bits |= dep_res.init_xdist_bits;
+                }
+                let local_init = if ib.is_top_level {
+                    0
+                } else {
+                    dep_res.init_xdist_bits
+                };
+                if ib.is_from {
+                    if ib.imported_name == "*" {
+                        for (hk, hv) in &dep_res.effective_helpers {
                             let hb = fold_bits(hv, &dep_res.effective_helpers) | local_init;
                             let fdeps = collect_helper_fixture_deps(hv, &dep_res.effective_helpers);
-                            merge_imported_bits(
-                                &mut imported_helpers,
-                                ib.bound_name.clone(),
-                                hb,
-                                &fdeps,
-                            );
-                        } else if local_init != 0 {
-                            merge_imported_bits(
-                                &mut imported_helpers,
-                                ib.bound_name.clone(),
-                                local_init,
-                                &[],
-                            );
+                            if (hb & (B_XDIST_ID | B_BLOCKING | B_MOCK)) != 0 || !fdeps.is_empty() {
+                                merge_imported_bits(&mut imported_helpers, hk.clone(), hb, &fdeps);
+                            }
                         }
-                    } else if (dep_res.any_xdist_bits | local_init) != 0 {
+                    } else if let Some(hv) = dep_res.effective_helpers.get(&ib.imported_name) {
+                        let hb = fold_bits(hv, &dep_res.effective_helpers) | local_init;
+                        let fdeps = collect_helper_fixture_deps(hv, &dep_res.effective_helpers);
+                        merge_imported_bits(
+                            &mut imported_helpers,
+                            ib.bound_name.clone(),
+                            hb,
+                            &fdeps,
+                        );
+                    } else if local_init != 0 {
+                        merge_imported_bits(
+                            &mut imported_helpers,
+                            ib.bound_name.clone(),
+                            local_init,
+                            &[],
+                        );
+                    }
+                } else if (dep_res.any_xdist_bits | local_init) != 0 {
+                    merge_imported_bits(
+                        &mut imported_helpers,
+                        ib.bound_name.clone(),
+                        B_XDIST_ID,
+                        &[],
+                    );
+                    merge_imported_bits(&mut imported_helpers, bm.to_string(), B_XDIST_ID, &[]);
+                }
+            }
+        }
+        if ib.is_from && ib.imported_name != "*" && !ib.imported_name.is_empty() {
+            let sub_mod = match base_mod.as_deref() {
+                Some(bm) if !bm.is_empty() => Some(format!("{bm}.{}", ib.imported_name)),
+                _ if ib.level > 0 => resolve_relative_module(
+                    &imp_mod,
+                    is_pkg,
+                    ib.level,
+                    Some(&ib.imported_name),
+                    false,
+                ),
+                _ => None,
+            };
+            if let Some(sm) = sub_mod.as_deref().filter(|s| !s.is_empty()) {
+                for sub_rel in resolve_paths_cached(ctx, sm, importer_opt) {
+                    if sub_rel == rel {
+                        continue;
+                    }
+                    let sub_is_cf = sub_rel == "conftest.py" || sub_rel.ends_with("/conftest.py");
+                    let Some(sub_res) = resolve_module_blocking(ctx, &sub_rel, sub_is_cf, rem - 1)
+                    else {
+                        continue;
+                    };
+                    if ib.is_top_level {
+                        init_xdist_bits |= sub_res.init_xdist_bits;
+                    }
+                    let local_sub_init = if ib.is_top_level {
+                        0
+                    } else {
+                        sub_res.init_xdist_bits
+                    };
+                    if (sub_res.any_xdist_bits | local_sub_init) != 0 {
                         merge_imported_bits(
                             &mut imported_helpers,
                             ib.bound_name.clone(),
                             B_XDIST_ID,
                             &[],
                         );
-                        merge_imported_bits(&mut imported_helpers, bm.to_string(), B_XDIST_ID, &[]);
-                    }
-                }
-            }
-            if ib.is_from && ib.imported_name != "*" && !ib.imported_name.is_empty() {
-                let sub_mod = match base_mod.as_deref() {
-                    Some(bm) if !bm.is_empty() => Some(format!("{bm}.{}", ib.imported_name)),
-                    _ if ib.level > 0 => resolve_relative_module(
-                        &imp_mod,
-                        is_pkg,
-                        ib.level,
-                        Some(&ib.imported_name),
-                        false,
-                    ),
-                    _ => None,
-                };
-                if let Some(sm) = sub_mod.as_deref().filter(|s| !s.is_empty()) {
-                    for sub_rel in resolve_module_paths(
-                        ctx.root,
-                        sm,
-                        ctx.source_roots,
-                        importer_opt,
-                        true,
-                        &Disk,
-                    ) {
-                        if sub_rel == rel {
-                            continue;
-                        }
-                        let sub_is_cf =
-                            sub_rel == "conftest.py" || sub_rel.ends_with("/conftest.py");
-                        let (sub_opt, child_cycle) =
-                            resolve_module_blocking(ctx, &sub_rel, sub_is_cf, depth + 1);
-                        any_hit_cycle |= child_cycle;
-                        let Some(sub_res) = sub_opt else { continue };
-                        if ib.is_top_level {
-                            init_xdist_bits |= sub_res.init_xdist_bits;
-                        }
-                        let local_sub_init = if ib.is_top_level {
-                            0
-                        } else {
-                            sub_res.init_xdist_bits
-                        };
-                        if (sub_res.any_xdist_bits | local_sub_init) != 0 {
-                            merge_imported_bits(
-                                &mut imported_helpers,
-                                ib.bound_name.clone(),
-                                B_XDIST_ID,
-                                &[],
-                            );
-                        }
                     }
                 }
             }
         }
-
-        let mut effective_helpers = imported_helpers;
-        for (k, v) in &raw.helpers {
-            let mut v2 = v.clone();
-            if let Some(prev_imp) = effective_helpers.get(k) {
-                v2.bits |= prev_imp.bits;
-                for dep in &prev_imp.fixture_deps {
-                    if !v2.fixture_deps.contains(dep) {
-                        v2.fixture_deps.push(dep.clone());
-                    }
-                }
-            }
-            effective_helpers.insert(k.clone(), v2);
-        }
-        init_xdist_bits |= module_init_xdist_bits_with(&raw, &effective_helpers);
-        let any_xdist_bits =
-            compute_any_xdist_bits(init_xdist_bits, &raw.helpers, &effective_helpers);
-        Some(Arc::new(ResolvedModuleBlocking {
-            raw,
-            effective_helpers,
-            init_xdist_bits,
-            any_xdist_bits,
-        }))
-    })();
-
-    ctx.visiting.remove(rel);
-    if !any_hit_cycle {
-        ctx.resolved_cache
-            .insert(rel.to_string(), (depth, res.clone()));
     }
-    (res, any_hit_cycle)
+
+    let mut effective_helpers = imported_helpers;
+    for (k, v) in &raw.helpers {
+        let mut v2 = v.clone();
+        if let Some(prev_imp) = effective_helpers.get(k) {
+            v2.bits |= prev_imp.bits;
+            for dep in &prev_imp.fixture_deps {
+                if !v2.fixture_deps.contains(dep) {
+                    v2.fixture_deps.push(dep.clone());
+                }
+            }
+        }
+        effective_helpers.insert(k.clone(), v2);
+    }
+    init_xdist_bits |= module_init_xdist_bits_with(&raw, &effective_helpers);
+    let any_xdist_bits = compute_any_xdist_bits(init_xdist_bits, &raw.helpers, &effective_helpers);
+    let out = Some(Arc::new(ResolvedModuleBlocking {
+        raw,
+        effective_helpers,
+        init_xdist_bits,
+        any_xdist_bits,
+    }));
+    ctx.resolved_cache.insert(cache_key, out.clone());
+    out
 }
 
 pub(super) fn collect_blocking_io_targets(
@@ -1077,8 +1067,9 @@ pub(super) fn collect_blocking_io_targets(
         root,
         source_roots: &source_roots,
         runtime_profile,
+        raw_cache: FxHashMap::default(),
+        paths_cache: FxHashMap::default(),
         resolved_cache: FxHashMap::default(),
-        visiting: FxHashSet::default(),
     };
     let empty_helpers = FxHashMap::default();
 
@@ -1093,7 +1084,8 @@ pub(super) fn collect_blocking_io_targets(
         if rel.is_empty() || !seen.insert(rel.clone()) {
             continue;
         }
-        let (Some(mod_res), _) = resolve_module_blocking(&mut rctx, &rel, false, 0) else {
+        let Some(mod_res) = resolve_module_blocking(&mut rctx, &rel, false, MAX_IMPORT_DEPTH)
+        else {
             continue;
         };
         if mod_res.raw.tests.is_empty() {
@@ -1117,7 +1109,8 @@ pub(super) fn collect_blocking_io_targets(
         cf_paths.reverse();
         let mut cf_hooks: Vec<FnMeta> = Vec::new();
         for cf_rel in cf_paths {
-            let (Some(cf_res), _) = resolve_module_blocking(&mut rctx, &cf_rel, true, 0) else {
+            let Some(cf_res) = resolve_module_blocking(&mut rctx, &cf_rel, true, MAX_IMPORT_DEPTH)
+            else {
                 continue;
             };
             mod_xdist_bits |= cf_res.init_xdist_bits;
