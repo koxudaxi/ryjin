@@ -4,6 +4,43 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - Unreleased
+
+### Added
+
+- Made `--replay-cache` (`STORE_VERSION = 3`) CI-portable with relative-path scope keys,
+  portable runtime identity, `PATH`-based pure-binary validation, volatile runner
+  environment filtering, `dir_fd` path resolution for `shutil.rmtree` / `tmp_path`,
+  `pyvenv.cfg`-based virtualenv exclusion, compiled template and `tests/data` tracking,
+  symbol-scoped nondeterminism with unconditional autouse time-freeze support (denying
+  returned/branched/mutated helper timers and RNG calls), and exact collection-time
+  `import_cov` / `import_branches` replay parity.
+- Added genuine `-s` (`no_user_site`) and `-P` (`safe_path`) fork-server layers (`_s`, `_p`,
+  `_b` suffixes) and in-process nested fork-server propagation for non-isolated grandchild
+  launches in `_subproc_zygote.py`.
+
+### Changed
+
+- Removed the 256-case cap on `SymbolicParamAxisGroup` slicing so large single-function
+  parametrized suites distribute across all `-n` workers.
+- Deduplicated Rust preflight file scans (`runner.rs`, `prefetch.rs`,
+  `prefetch_scoping.rs`), stopped parallel work-unit pre-claiming while preserving shared
+  non-session fixture scopes, and cached path normalization and `.next_u` unlinks in hot
+  execution loops.
+
+### Fixed
+
+- Fixed the Python 3.15 startup `KeyError` crash where `opcode._inline_cache_entries`
+  changed from `dict` to `frozendict` by checking `collections.abc.Mapping`.
+- Fixed the Python 3.12/3.13 `__spec__.loader` deprecation warning during caller-frame
+  `warnings.warn_explicit` calls by defining `__spec__` on `zygote_host.py`.
+- Isolated worker `__main__` modules so `multiprocessing.get_context("spawn")` children do
+  not re-import `zygote_host.py` as `__mp_main__`.
+- Preserved `xdist_group` worker affinity when combined with custom non-autouse
+  `scope="session"` fixtures under `--dist=worksteal` / `--dist=load`.
+- Fixed the duplicate `"subproc_cov"` request key overwriting subprocess coverage under
+  `-E`/`-I`/probes by renaming the propagated flag to `"nested_subproc_cov"`.
+
 ## [0.5.4] - 2026-12-28
 
 ### Added
