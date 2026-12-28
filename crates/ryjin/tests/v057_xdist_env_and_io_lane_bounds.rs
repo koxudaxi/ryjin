@@ -868,6 +868,63 @@ def test_modlevel_http(idx):
 "#,
     );
     repo.write(
+        "pkg/http_fx_helper.py",
+        r#"
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, format, *args):
+        pass
+
+def call_local_http_with_fx(request):
+    wid = request.getfixturevalue("local_wid_fx")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        time.sleep(0.05)
+        return wid
+    finally:
+        server.shutdown()
+        th.join()
+        server.server_close()
+"#,
+    );
+    repo.write(
+        "tests/test_helper_getfixturevalue_http.py",
+        r#"
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+import pytest
+from pkg.http_fx_helper import call_local_http_with_fx
+
+ROOT = Path(__file__).resolve().parent.parent
+
+@pytest.fixture
+def local_wid_fx(worker_id):
+    return worker_id
+
+@pytest.mark.parametrize("idx", list(range(6)))
+def test_fx_helper_http(request, idx):
+    wid = call_local_http_with_fx(request)
+    assert wid == os.environ["PYTEST_XDIST_WORKER"]
+    ev = {"pid": os.getpid(), "end": time.monotonic(), "file": "fx_helper"}
+    (ROOT / f"end_ev_{os.getpid()}_{uuid.uuid4().hex}.json").write_text(
+        json.dumps(ev), encoding="utf-8"
+    )
+"#,
+    );
+    repo.write(
         "tests/test_pure_http.py",
         r#"
 import json
@@ -948,7 +1005,7 @@ def test_cpu(idx):
     );
     let sf_rows = read_events(&repo.path, "sf_ev_");
     let end_rows = read_events(&repo.path, "end_ev_");
-    assert_eq!(end_rows.len(), 30, "expected 30 test end events");
+    assert_eq!(end_rows.len(), 36, "expected 36 test end events");
     let distinct_pids: std::collections::BTreeSet<i64> =
         sf_rows.iter().filter_map(|r| r["pid"].as_i64()).collect();
     if linux_mem_available_at_least_2048_mib() {
@@ -983,7 +1040,10 @@ def test_cpu(idx):
             end <= sf_ts,
             "pytest_sessionfinish ran while sibling on {wid} was still executing: ev={ev}, sf_ts={sf_ts}"
         );
-        if ev["file"].as_str() == Some("locked") || ev["file"].as_str() == Some("modlevel") {
+        if ev["file"].as_str() == Some("locked")
+            || ev["file"].as_str() == Some("modlevel")
+            || ev["file"].as_str() == Some("fx_helper")
+        {
             locked_wids.insert((wid.clone(), pid));
         }
     }
@@ -1177,8 +1237,8 @@ def test_http(idx):
     let pids: std::collections::BTreeSet<i64> =
         sf_rows.iter().filter_map(|v| v["pid"].as_i64()).collect();
     assert!(
-        pids.len() <= 2,
-        "--no-io-workers must cap workers at 2, got {pids:?}"
+        !pids.is_empty() && pids.len() <= 2,
+        "--no-io-workers must run workers and cap them at 2, got {pids:?}"
     );
 }
 

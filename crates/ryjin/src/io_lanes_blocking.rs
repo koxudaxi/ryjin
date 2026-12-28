@@ -723,7 +723,6 @@ fn module_init_xdist_bits_with(
     info: &ModuleBlockingInfo,
     helpers: &FxHashMap<String, FnMeta>,
 ) -> u8 {
-    let empty_fx = FxHashMap::default();
     let synthetic = FnMeta {
         name: String::new(),
         is_fixture: false,
@@ -732,9 +731,7 @@ fn module_init_xdist_bits_with(
         refs: info.top_refs.clone(),
         fixture_deps: Vec::new(),
     };
-    let mut vh = FxHashSet::default();
-    let mut vf = FxHashSet::default();
-    resolve_fn_bits(&synthetic, helpers, &empty_fx, &mut vh, &mut vf) & B_XDIST_ID
+    fold_bits(&synthetic, helpers) & B_XDIST_ID
 }
 
 fn resolve_fn_bits(
@@ -782,10 +779,42 @@ fn module_ident_for_rel(rel: &str, source_roots: &[String]) -> (String, bool) {
     })
 }
 
-fn merge_imported_bits(map: &mut FxHashMap<String, FnMeta>, name: String, bits: u8) {
+fn collect_helper_fixture_deps(meta: &FnMeta, helpers: &FxHashMap<String, FnMeta>) -> Vec<String> {
+    let mut deps = Vec::new();
+    let mut seen_deps = FxHashSet::default();
+    let mut vis = FxHashSet::default();
+    let mut stack = vec![meta];
+    while let Some(cur) = stack.pop() {
+        for dep in &cur.fixture_deps {
+            if seen_deps.insert(dep.as_str()) {
+                deps.push(dep.clone());
+            }
+        }
+        for r in &cur.refs {
+            if let Some(h) = helpers.get(r)
+                && vis.insert(r.as_str())
+            {
+                stack.push(h);
+            }
+        }
+    }
+    deps
+}
+
+fn merge_imported_bits(
+    map: &mut FxHashMap<String, FnMeta>,
+    name: String,
+    bits: u8,
+    fixture_deps: &[String],
+) {
     let masked = bits & (B_XDIST_ID | B_BLOCKING | B_MOCK);
     if let Some(existing) = map.get_mut(&name) {
         existing.bits |= masked;
+        for dep in fixture_deps {
+            if !existing.fixture_deps.contains(dep) {
+                existing.fixture_deps.push(dep.clone());
+            }
+        }
     } else {
         map.insert(
             name.clone(),
@@ -795,7 +824,7 @@ fn merge_imported_bits(map: &mut FxHashMap<String, FnMeta>, name: String, bits: 
                 autouse: false,
                 bits: masked,
                 refs: FxHashSet::default(),
-                fixture_deps: Vec::new(),
+                fixture_deps: fixture_deps.to_vec(),
             },
         );
     }
@@ -805,8 +834,30 @@ struct ResolveCtx<'a> {
     root: &'a Path,
     source_roots: &'a [String],
     runtime_profile: RuntimeProfile,
-    resolved_cache: FxHashMap<String, Option<Arc<ResolvedModuleBlocking>>>,
+    resolved_cache: FxHashMap<String, (u8, Option<Arc<ResolvedModuleBlocking>>)>,
     visiting: FxHashSet<String>,
+}
+
+fn fold_bits(meta: &FnMeta, helpers: &FxHashMap<String, FnMeta>) -> u8 {
+    let empty_fx = FxHashMap::default();
+    let (mut vh, mut vf) = (FxHashSet::default(), FxHashSet::default());
+    resolve_fn_bits(meta, helpers, &empty_fx, &mut vh, &mut vf)
+}
+
+fn compute_any_xdist_bits(
+    init_xdist_bits: u8,
+    raw_helpers: &FxHashMap<String, FnMeta>,
+    eff_helpers: &FxHashMap<String, FnMeta>,
+) -> u8 {
+    if init_xdist_bits != 0
+        || raw_helpers
+            .values()
+            .any(|h| (fold_bits(h, eff_helpers) & B_XDIST_ID) != 0)
+    {
+        B_XDIST_ID
+    } else {
+        0
+    }
 }
 
 fn resolve_module_blocking(
@@ -814,37 +865,45 @@ fn resolve_module_blocking(
     rel: &str,
     is_conftest: bool,
     depth: u8,
-) -> Option<Arc<ResolvedModuleBlocking>> {
-    if let Some(cached) = ctx.resolved_cache.get(rel) {
-        return cached.clone();
+) -> (Option<Arc<ResolvedModuleBlocking>>, bool) {
+    if let Some((cached_depth, cached)) = ctx.resolved_cache.get(rel)
+        && *cached_depth <= depth
+    {
+        return (cached.clone(), false);
     }
-    if depth >= MAX_IMPORT_DEPTH || !ctx.visiting.insert(rel.to_string()) {
-        let raw = parse_module_blocking(ctx.root, rel, ctx.runtime_profile, is_conftest)?;
-        let empty_fx = FxHashMap::default();
-        let init_xdist_bits = module_init_xdist_bits_with(&raw, &raw.helpers);
-        let any_xdist_bits = if init_xdist_bits != 0
-            || raw.helpers.values().any(|h| {
-                let mut vh = FxHashSet::default();
-                let mut vf = FxHashSet::default();
-                (resolve_fn_bits(h, &raw.helpers, &empty_fx, &mut vh, &mut vf) & B_XDIST_ID) != 0
-            }) {
-            B_XDIST_ID
-        } else {
-            0
+    let hit_cycle = !ctx.visiting.insert(rel.to_string());
+    if depth >= MAX_IMPORT_DEPTH || hit_cycle {
+        let Some(raw) = parse_module_blocking(ctx.root, rel, ctx.runtime_profile, is_conftest)
+        else {
+            if !hit_cycle {
+                ctx.visiting.remove(rel);
+                ctx.resolved_cache.insert(rel.to_string(), (depth, None));
+            }
+            return (None, hit_cycle);
         };
+        if !hit_cycle {
+            ctx.visiting.remove(rel);
+        }
+        let init_xdist_bits = module_init_xdist_bits_with(&raw, &raw.helpers);
+        let any_xdist_bits = compute_any_xdist_bits(init_xdist_bits, &raw.helpers, &raw.helpers);
         let effective_helpers = raw.helpers.clone();
-        return Some(Arc::new(ResolvedModuleBlocking {
+        let out = Some(Arc::new(ResolvedModuleBlocking {
             raw,
             effective_helpers,
             init_xdist_bits,
             any_xdist_bits,
         }));
+        if !hit_cycle {
+            ctx.resolved_cache
+                .insert(rel.to_string(), (depth, out.clone()));
+        }
+        return (out, hit_cycle);
     }
 
+    let mut any_hit_cycle = false;
     let res = (|| {
         let raw = parse_module_blocking(ctx.root, rel, ctx.runtime_profile, is_conftest)?;
         let (imp_mod, is_pkg) = module_ident_for_rel(rel, ctx.source_roots);
-        let empty_fx = FxHashMap::default();
         let mut init_xdist_bits = 0u8;
         let mut imported_helpers: FxHashMap<String, FnMeta> = FxHashMap::default();
 
@@ -865,11 +924,10 @@ fn resolve_module_blocking(
                         continue;
                     }
                     let dep_is_cf = dep_rel == "conftest.py" || dep_rel.ends_with("/conftest.py");
-                    let Some(dep_res) =
-                        resolve_module_blocking(ctx, &dep_rel, dep_is_cf, depth + 1)
-                    else {
-                        continue;
-                    };
+                    let (dep_opt, child_cycle) =
+                        resolve_module_blocking(ctx, &dep_rel, dep_is_cf, depth + 1);
+                    any_hit_cycle |= child_cycle;
+                    let Some(dep_res) = dep_opt else { continue };
                     if ib.is_top_level {
                         init_xdist_bits |= dep_res.init_xdist_bits;
                     }
@@ -881,35 +939,35 @@ fn resolve_module_blocking(
                     if ib.is_from {
                         if ib.imported_name == "*" {
                             for (hk, hv) in &dep_res.effective_helpers {
-                                let mut vh = FxHashSet::default();
-                                let mut vf = FxHashSet::default();
-                                let hb = resolve_fn_bits(
-                                    hv,
-                                    &dep_res.effective_helpers,
-                                    &empty_fx,
-                                    &mut vh,
-                                    &mut vf,
-                                ) | local_init;
-                                if (hb & (B_XDIST_ID | B_BLOCKING | B_MOCK)) != 0 {
-                                    merge_imported_bits(&mut imported_helpers, hk.clone(), hb);
+                                let hb = fold_bits(hv, &dep_res.effective_helpers) | local_init;
+                                let fdeps =
+                                    collect_helper_fixture_deps(hv, &dep_res.effective_helpers);
+                                if (hb & (B_XDIST_ID | B_BLOCKING | B_MOCK)) != 0
+                                    || !fdeps.is_empty()
+                                {
+                                    merge_imported_bits(
+                                        &mut imported_helpers,
+                                        hk.clone(),
+                                        hb,
+                                        &fdeps,
+                                    );
                                 }
                             }
                         } else if let Some(hv) = dep_res.effective_helpers.get(&ib.imported_name) {
-                            let mut vh = FxHashSet::default();
-                            let mut vf = FxHashSet::default();
-                            let hb = resolve_fn_bits(
-                                hv,
-                                &dep_res.effective_helpers,
-                                &empty_fx,
-                                &mut vh,
-                                &mut vf,
-                            ) | local_init;
-                            merge_imported_bits(&mut imported_helpers, ib.bound_name.clone(), hb);
+                            let hb = fold_bits(hv, &dep_res.effective_helpers) | local_init;
+                            let fdeps = collect_helper_fixture_deps(hv, &dep_res.effective_helpers);
+                            merge_imported_bits(
+                                &mut imported_helpers,
+                                ib.bound_name.clone(),
+                                hb,
+                                &fdeps,
+                            );
                         } else if local_init != 0 {
                             merge_imported_bits(
                                 &mut imported_helpers,
                                 ib.bound_name.clone(),
                                 local_init,
+                                &[],
                             );
                         }
                     } else if (dep_res.any_xdist_bits | local_init) != 0 {
@@ -917,8 +975,9 @@ fn resolve_module_blocking(
                             &mut imported_helpers,
                             ib.bound_name.clone(),
                             B_XDIST_ID,
+                            &[],
                         );
-                        merge_imported_bits(&mut imported_helpers, bm.to_string(), B_XDIST_ID);
+                        merge_imported_bits(&mut imported_helpers, bm.to_string(), B_XDIST_ID, &[]);
                     }
                 }
             }
@@ -948,11 +1007,10 @@ fn resolve_module_blocking(
                         }
                         let sub_is_cf =
                             sub_rel == "conftest.py" || sub_rel.ends_with("/conftest.py");
-                        let Some(sub_res) =
-                            resolve_module_blocking(ctx, &sub_rel, sub_is_cf, depth + 1)
-                        else {
-                            continue;
-                        };
+                        let (sub_opt, child_cycle) =
+                            resolve_module_blocking(ctx, &sub_rel, sub_is_cf, depth + 1);
+                        any_hit_cycle |= child_cycle;
+                        let Some(sub_res) = sub_opt else { continue };
                         if ib.is_top_level {
                             init_xdist_bits |= sub_res.init_xdist_bits;
                         }
@@ -966,6 +1024,7 @@ fn resolve_module_blocking(
                                 &mut imported_helpers,
                                 ib.bound_name.clone(),
                                 B_XDIST_ID,
+                                &[],
                             );
                         }
                     }
@@ -978,21 +1037,17 @@ fn resolve_module_blocking(
             let mut v2 = v.clone();
             if let Some(prev_imp) = effective_helpers.get(k) {
                 v2.bits |= prev_imp.bits;
+                for dep in &prev_imp.fixture_deps {
+                    if !v2.fixture_deps.contains(dep) {
+                        v2.fixture_deps.push(dep.clone());
+                    }
+                }
             }
             effective_helpers.insert(k.clone(), v2);
         }
         init_xdist_bits |= module_init_xdist_bits_with(&raw, &effective_helpers);
-        let any_xdist_bits = if init_xdist_bits != 0
-            || raw.helpers.values().any(|h| {
-                let mut vh = FxHashSet::default();
-                let mut vf = FxHashSet::default();
-                (resolve_fn_bits(h, &effective_helpers, &empty_fx, &mut vh, &mut vf) & B_XDIST_ID)
-                    != 0
-            }) {
-            B_XDIST_ID
-        } else {
-            0
-        };
+        let any_xdist_bits =
+            compute_any_xdist_bits(init_xdist_bits, &raw.helpers, &effective_helpers);
         Some(Arc::new(ResolvedModuleBlocking {
             raw,
             effective_helpers,
@@ -1002,8 +1057,11 @@ fn resolve_module_blocking(
     })();
 
     ctx.visiting.remove(rel);
-    ctx.resolved_cache.insert(rel.to_string(), res.clone());
-    res
+    if !any_hit_cycle {
+        ctx.resolved_cache
+            .insert(rel.to_string(), (depth, res.clone()));
+    }
+    (res, any_hit_cycle)
 }
 
 pub(super) fn collect_blocking_io_targets(
@@ -1022,7 +1080,6 @@ pub(super) fn collect_blocking_io_targets(
         resolved_cache: FxHashMap::default(),
         visiting: FxHashSet::default(),
     };
-    let empty_fx = FxHashMap::default();
     let empty_helpers = FxHashMap::default();
 
     for raw in surviving_test_files {
@@ -1036,7 +1093,7 @@ pub(super) fn collect_blocking_io_targets(
         if rel.is_empty() || !seen.insert(rel.clone()) {
             continue;
         }
-        let Some(mod_res) = resolve_module_blocking(&mut rctx, &rel, false, 0) else {
+        let (Some(mod_res), _) = resolve_module_blocking(&mut rctx, &rel, false, 0) else {
             continue;
         };
         if mod_res.raw.tests.is_empty() {
@@ -1060,33 +1117,24 @@ pub(super) fn collect_blocking_io_targets(
         cf_paths.reverse();
         let mut cf_hooks: Vec<FnMeta> = Vec::new();
         for cf_rel in cf_paths {
-            let Some(cf_res) = resolve_module_blocking(&mut rctx, &cf_rel, true, 0) else {
+            let (Some(cf_res), _) = resolve_module_blocking(&mut rctx, &cf_rel, true, 0) else {
                 continue;
             };
             mod_xdist_bits |= cf_res.init_xdist_bits;
             for fx in &cf_res.raw.fixtures {
-                let mut vh = FxHashSet::default();
-                let mut vf = FxHashSet::default();
                 let mut fx_folded = fx.clone();
-                fx_folded.bits |=
-                    resolve_fn_bits(fx, &cf_res.effective_helpers, &empty_fx, &mut vh, &mut vf);
+                fx_folded.bits |= fold_bits(fx, &cf_res.effective_helpers);
                 fx_map.insert(fx_folded.name.clone(), fx_folded);
             }
             for hook in &cf_res.raw.runtest_hooks {
-                let mut vh = FxHashSet::default();
-                let mut vf = FxHashSet::default();
                 let mut hk_folded = hook.clone();
-                hk_folded.bits |=
-                    resolve_fn_bits(hook, &cf_res.effective_helpers, &empty_fx, &mut vh, &mut vf);
+                hk_folded.bits |= fold_bits(hook, &cf_res.effective_helpers);
                 cf_hooks.push(hk_folded);
             }
         }
         for fx in &mod_res.raw.fixtures {
-            let mut vh = FxHashSet::default();
-            let mut vf = FxHashSet::default();
             let mut fx_folded = fx.clone();
-            fx_folded.bits |=
-                resolve_fn_bits(fx, &mod_res.effective_helpers, &empty_fx, &mut vh, &mut vf);
+            fx_folded.bits |= fold_bits(fx, &mod_res.effective_helpers);
             fx_map.insert(fx_folded.name.clone(), fx_folded);
         }
         for fx in fx_map.values() {

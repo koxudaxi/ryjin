@@ -11635,6 +11635,8 @@ def _run_direct_item(
         msg = (
             _format_llm_traceback(type(exc), exc, tb, root_real)
             if (llm and not llm_full_tb)
+            else "".join(traceback.format_exception(type(exc), exc, tb)).strip()
+            if llm_full_tb
             else _format_user_traceback(type(exc), exc, tb)
         )
         if stage == "setup":
@@ -12654,6 +12656,8 @@ def _run_direct_async_batch(
         msg = (
             _format_llm_traceback(type(exc), exc, tb, root_real)
             if (llm and not llm_full_tb)
+            else "".join(traceback.format_exception(type(exc), exc, tb)).strip()
+            if llm_full_tb
             else _format_user_traceback(type(exc), exc, tb)
         )
         if stage == "setup":
@@ -16688,6 +16692,8 @@ def _execute_shard_in_current_subinterp(
                                     msg_p = (
                                         _format_llm_traceback(type(_proto_exc), _proto_exc, tb_p, root_real)
                                         if (llm and not llm_full_tb)
+                                        else "".join(traceback.format_exception(type(_proto_exc), _proto_exc, tb_p)).strip()
+                                        if llm_full_tb
                                         else _format_user_traceback(type(_proto_exc), _proto_exc, tb_p)
                                     )
                                     fe_p = {
@@ -20539,6 +20545,13 @@ def _execute_plan_forked(
                         if slot_idx is not None and slot_idx in slot_lock_paths:
                             slot_lf = open(slot_lock_paths[slot_idx], "r+")
                             fcntl.flock(slot_lf.fileno(), fcntl.LOCK_SH)
+                            if hasattr(os, "register_at_fork"):
+                                def _close_inherited_slot_lf(_lf: Any = slot_lf) -> None:
+                                    try:
+                                        _lf.close()
+                                    except OSError:
+                                        pass
+                                os.register_at_fork(after_in_child=_close_inherited_slot_lf)
 
                         def _build_fail_entry(report: Any, prefix_txt: str = "", track_pending: bool = True) -> dict[str, Any]:
                             raw_txt = getattr(report, "longreprtext", None) or str(report.longrepr)
@@ -20999,6 +21012,8 @@ def _execute_plan_forked(
                                                         msg_p = (
                                                             _format_llm_traceback(type(_proto_exc), _proto_exc, tb_p, root_real)
                                                             if (llm and not llm_full_tb)
+                                                            else "".join(traceback.format_exception(type(_proto_exc), _proto_exc, tb_p)).strip()
+                                                            if llm_full_tb
                                                             else _format_user_traceback(type(_proto_exc), _proto_exc, tb_p)
                                                         )
                                                         fe_p = {

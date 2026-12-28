@@ -615,7 +615,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         .map(|n| n.get())
         .unwrap_or(1);
     let can_spawn_aux_io = effective_workers >= 2
-        && input.eff_maxfail.is_none()
+        && input.eff_maxfail.unwrap_or(0) == 0
         && cfg.dist.as_deref() != Some("no")
         && match eff_io_workers {
             Some(0) => false,
