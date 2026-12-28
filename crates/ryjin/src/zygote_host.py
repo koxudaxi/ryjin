@@ -61,6 +61,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+if (
+    __name__ == "__main__"
+    and globals().get("__spec__") is None
+    and globals().get("__loader__") is not None
+):
+    __spec__ = importlib.util.spec_from_loader("__main__", __loader__)
+
 # Disjoint `sys.monitoring` tool slots (never overlap across features).
 DEBUGGER_TOOL_ID = 0
 
@@ -13474,10 +13481,10 @@ def _build_session_and_plan(
             outer_len = len(axes_vals[0])
             eff_target_slice = target_slice
             total_param_cases = outer_len * inner_prod
-            if n_workers > 1 and total_param_cases <= 256:
+            if n_workers > 1:
                 eff_target_slice = min(
                     eff_target_slice,
-                    max(1, total_param_cases // (4 * max(1, n_workers))),
+                    max(1, (total_param_cases + (4 * n_workers) - 1) // (4 * n_workers)),
                 )
             outer_step = max(1, eff_target_slice // max(1, inner_prod))
             groups = []
@@ -14667,6 +14674,29 @@ def _build_session_and_plan(
 
     replay_allow_pure_binaries = _load_replay_allow_pure_binaries(root) if replay_record else ()
 
+    scope_unit_counts: dict[tuple[str, ...], int] = {}
+    _all_unit_lists: list[list[int]] = []
+    if pinned_w0:
+        _all_unit_lists.append(pinned_w0)
+    for _uk, _up in units:
+        if _uk == "std" and _up:
+            _all_unit_lists.append(_up)
+    for _u_idxs in _all_unit_lists:
+        _u_scopes: set[tuple[str, ...]] = set()
+        for _idx in _u_idxs:
+            if not item_worksteal_unsplittable[_idx]:
+                continue
+            _it = all_items[_idx]
+            _p_str = str(_it.path)
+            _u_scopes.add(("mod", _p_str))
+            _u_scopes.add(("pkg", str(_it.path.parent)))
+            _cp = _it.getparent(Class)
+            if _cp is not None:
+                _u_scopes.add(("cls", _p_str, _cp.nodeid))
+        for _sk in _u_scopes:
+            scope_unit_counts[_sk] = scope_unit_counts.get(_sk, 0) + 1
+    has_shared_scope_units = any(cnt >= 2 for cnt in scope_unit_counts.values())
+
     return {
         "collection_failed": False,
         "cfg": cfg,
@@ -14675,6 +14705,7 @@ def _build_session_and_plan(
         "all_items": all_items,
         "units": units,
         "pinned_w0": pinned_w0,
+        "has_shared_scope_units": has_shared_scope_units,
         "direct_single": direct_single,
         "direct_plans": direct_plans,
         "eff_maxfail": eff_maxfail,
@@ -16289,7 +16320,11 @@ def _execute_shard_in_current_subinterp(
             pass
 
     _main_swap = _enter_isolated_worker_main()
-    _prefetch_next = (requested_workers <= 1) if prefetch_next is None else bool(prefetch_next)
+    _prefetch_next = (
+        (requested_workers <= 1 or bool(plan.get("has_shared_scope_units", False)))
+        if prefetch_next is None
+        else bool(prefetch_next)
+    )
     try:
         try:
             pending_u_idx: int | None = None
@@ -20454,16 +20489,34 @@ def _execute_plan_forked(
                             except OSError:
                                 pass
 
+                        fork_prefetch_next = bool(plan.get("has_shared_scope_units", False))
                         try:
                             try:
                                 if w == 0 and pinned_w0 and not _check_abort():
-                                    _run_file_unit_f(pinned_w0, sess)
+                                    if fork_prefetch_next:
+                                        pending_u = claim_unit()
+                                        _set_prefetched_u(pending_u)
+                                        _run_file_unit_f(pinned_w0, next_after_unit(pending_u))
+                                    else:
+                                        _run_file_unit_f(pinned_w0, sess)
                                     if prog_batcher is not None:
                                         prog_batcher.flush(force=True)
 
+                                if _check_abort():
+                                    curr_u = len(units)
+                                elif pending_u is None:
+                                    curr_u = claim_unit()
+                                else:
+                                    curr_u = pending_u
                                 _set_prefetched_u(None)
-                                curr_u = len(units) if _check_abort() else claim_unit()
                                 while curr_u < len(units) and not _check_abort():
+                                    if fork_prefetch_next:
+                                        next_u = claim_unit()
+                                        _set_prefetched_u(next_u)
+                                        f_unit_next = next_after_unit(next_u)
+                                    else:
+                                        next_u = len(units)
+                                        f_unit_next = sess
                                     ukind, upayload = units[curr_u]
                                     if ukind == "sym":
                                         _flush_active_replay_f()
@@ -20525,12 +20578,14 @@ def _execute_plan_forked(
                                                 devnull_err.seek(0)
                                                 devnull_err.truncate(0)
                                     else:
-                                        _run_file_unit_f(upayload, sess)
+                                        _run_file_unit_f(upayload, f_unit_next)
                                     if prog_batcher is not None:
                                         prog_batcher.flush(force=True)
                                     if _check_abort():
                                         break
-                                    curr_u = claim_unit()
+                                    curr_u = next_u if fork_prefetch_next else claim_unit()
+                                    if fork_prefetch_next:
+                                        _set_prefetched_u(None)
                             finally:
                                 _flush_active_replay_f(sys.exc_info())
                         except _PytestExit as _exit_exc:

@@ -113,10 +113,21 @@ _LAYER_MODS_CACHE: dict[str, frozenset[str]] = {}
 _VALID_BASE_LAYERS = ("isolated", "project", "deps", "deps_hs0", "deps_e", "bare_e")
 
 
-def _split_layer(layer: str) -> tuple[str, bool]:
-    if layer.endswith("_b"):
-        return (layer[:-2], True)
-    return (layer, False)
+def _split_layer(layer: str) -> tuple[str, bool, bool, bool]:
+    no_bc = False
+    safe_path = False
+    no_user_site = False
+    base = layer
+    if base.endswith("_b"):
+        no_bc = True
+        base = base[:-2]
+    if base.endswith("_p"):
+        safe_path = True
+        base = base[:-2]
+    if base.endswith("_s"):
+        no_user_site = True
+        base = base[:-2]
+    return (base, no_bc, no_user_site, safe_path)
 
 
 def _process_threads_count() -> int:
@@ -355,106 +366,6 @@ def _code_inspects_sys_modules(code_str: str) -> bool:
         ):
             return True
     return False
-
-
-def _code_inspects_sys_flags(code_str: str) -> bool:
-    if "flags" not in code_str:
-        return False
-    import ast as _ast
-
-    try:
-        tree = _ast.parse(code_str)
-    except SyntaxError:
-        return False
-    sys_names = {"sys"}
-    for node in _ast.walk(tree):
-        if isinstance(node, _ast.Import):
-            for alias in node.names:
-                if alias.name == "sys" and alias.asname:
-                    sys_names.add(alias.asname)
-    for node in _ast.walk(tree):
-        if isinstance(node, _ast.ImportFrom) and node.module == "sys":
-            if any(alias.name == "flags" for alias in node.names):
-                return True
-        elif (
-            isinstance(node, _ast.Attribute)
-            and node.attr == "flags"
-            and isinstance(node.value, _ast.Name)
-            and node.value.id in sys_names
-        ):
-            return True
-        elif (
-            isinstance(node, _ast.Call)
-            and isinstance(node.func, _ast.Name)
-            and node.func.id in ("exec", "eval")
-            and node.args
-            and isinstance(node.args[0], _ast.Constant)
-            and isinstance(node.args[0].value, str)
-            and _code_inspects_sys_flags(node.args[0].value)
-        ):
-            return True
-        elif (
-            isinstance(node, _ast.Call)
-            and isinstance(node.func, _ast.Name)
-            and node.func.id == "getattr"
-            and len(node.args) >= 2
-            and isinstance(node.args[0], _ast.Name)
-            and node.args[0].id in sys_names
-            and isinstance(node.args[1], _ast.Constant)
-            and node.args[1].value == "flags"
-        ):
-            return True
-    return False
-
-
-_FILE_FLAGS_CACHE: dict[tuple[str, int, int], bool] = {}
-
-
-def _file_inspects_sys_flags(file_path: str) -> bool:
-    try:
-        st = os.stat(file_path)
-    except OSError:
-        return True
-    if st.st_size > _MAX_HAZARD_SCAN_BYTES or not os.path.isfile(file_path):
-        return True
-    key = (file_path, st.st_mtime_ns, st.st_size)
-    cached = _FILE_FLAGS_CACHE.get(key)
-    if cached is not None:
-        return cached
-    try:
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
-            src = fh.read()
-    except OSError:
-        return True
-    res = _code_inspects_sys_flags(src)
-    if len(_FILE_FLAGS_CACHE) >= 2048:
-        _FILE_FLAGS_CACHE.clear()
-    _FILE_FLAGS_CACHE[key] = res
-    return res
-
-
-def _entrypoint_inspects_sys_flags(
-    mode: str,
-    target: str,
-    eff_cwd: str,
-    eff_env: dict[str, str],
-    root_dir: str,
-    *,
-    ignore_env: bool,
-) -> bool:
-    if mode == "c":
-        return _code_inspects_sys_flags(target)
-    if mode == "script":
-        cand = target if os.path.isabs(target) else os.path.join(eff_cwd, target)
-        if os.path.isdir(cand):
-            cand = os.path.join(cand, "__main__.py")
-        return _file_inspects_sys_flags(cand) if os.path.isfile(cand) else False
-    if mode == "m":
-        files = _resolve_module_entry_files(
-            target, eff_cwd, eff_env, root_dir, ignore_env=ignore_env
-        )
-        return any(_file_inspects_sys_flags(fp) for fp in files)
-    return True
 
 
 _FILE_HAZARD_CACHE: dict[tuple[str, int, int], tuple[bool, bool, bool]] = {}
@@ -2269,7 +2180,7 @@ def _server_main(
     _BOOT_USERCUSTOMIZE_FILE = getattr(sys.modules.get("usercustomize"), "__file__", None)
     _SERVER_INJECTED_SYS_PATH.clear()
     sys.path[:] = [e for e in sys.path if not e or os.path.realpath(e) != _SELF_DIR_REAL]
-    base_layer, _no_bc = _split_layer(layer)
+    base_layer, _no_bc, _no_user_site, _safe_path = _split_layer(layer)
     isolated = base_layer == "isolated"
     bare_e = base_layer == "bare_e"
     deps_only = base_layer in ("deps", "deps_hs0", "deps_e")
@@ -2706,7 +2617,7 @@ class SubprocZygoteManager:
     def _spawn_layer(self, layer: str, allow_project_scripts: bool = True) -> _ForkServerProc | None:
         if not self.enabled:
             return None
-        base_layer, no_bc = _split_layer(layer)
+        base_layer, no_bc, no_user_site, safe_path = _split_layer(layer)
         eff_allow_scripts = (
             False if base_layer in ("deps", "deps_hs0", "deps_e", "bare_e") else bool(allow_project_scripts)
         )
@@ -2720,6 +2631,10 @@ class SubprocZygoteManager:
             cmd.append("-I")
         elif base_layer in ("deps_e", "bare_e"):
             cmd.append("-E")
+        if no_user_site and base_layer != "isolated":
+            cmd.append("-s")
+        if safe_path and base_layer != "isolated":
+            cmd.append("-P")
         if no_bc:
             cmd.append("-B")
         cmd.extend([os.path.realpath(__file__), "--server", layer, sock_path, str(life_r), str(self.root)])
@@ -2768,7 +2683,7 @@ class SubprocZygoteManager:
         return None
 
     def _ensure_layer_locked(self, layer: str, allow_project_scripts: bool | None = None) -> str | None:
-        base_layer, _no_bc = _split_layer(layer)
+        base_layer, _no_bc, _no_user_site, _safe_path = _split_layer(layer)
         if base_layer not in _VALID_BASE_LAYERS:
             return None
         if base_layer in ("deps", "deps_hs0", "deps_e", "bare_e"):
@@ -3229,23 +3144,7 @@ class _ZygotePopen(_ORIG_POPEN):
             eff_env = dict(os.environ if env is None else env)
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in eff_env.items()):
                 parsed = None
-            elif no_user_site and not isolated:
-                import site as _site
-
-                if getattr(_site, "ENABLE_USER_SITE", False):
-                    parsed = None
-            if parsed is not None and (no_user_site or safe_path) and not isolated:
-                eff_cwd_fl = os.fsdecode(os.fspath(cwd)) if cwd is not None else os.getcwd()
-                if _entrypoint_inspects_sys_flags(
-                    mode,
-                    target,
-                    eff_cwd_fl,
-                    eff_env,
-                    str(cfg.get("root") or ""),
-                    ignore_env=ignore_env,
-                ):
-                    parsed = None
-            if parsed is not None:
+            else:
                 sens = cfg.get("env_sensitive") or {}
                 if not ignore_env:
                     if (
@@ -3323,7 +3222,13 @@ class _ZygotePopen(_ORIG_POPEN):
                                 base_layer = "deps_hs0"
                             else:
                                 base_layer = "deps"
-                            layer = f"{base_layer}_b" if want_no_bc else base_layer
+                            layer = base_layer
+                            if no_user_site and not isolated:
+                                layer = f"{layer}_s"
+                            if safe_path and not isolated:
+                                layer = f"{layer}_p"
+                            if want_no_bc:
+                                layer = f"{layer}_b"
                             use_sock = _request_layer_sock(
                                 ctrl_sock,
                                 layer,

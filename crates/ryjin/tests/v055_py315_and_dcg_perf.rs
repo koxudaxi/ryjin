@@ -311,7 +311,10 @@ def test_s_p_exec_matches_cpython_and_falls_back_on_sys_flags(tmp_path: Path) ->
         else:
             assert getattr(proc, "_zygote_mode", False) is False
 
-    code_flags = "import sys; print(sys.flags.no_user_site, sys.flags.safe_path)"
+    code_flags = (
+        "import subprocess, sys; "
+        "print(sys.flags.no_user_site, sys.flags.safe_path, subprocess._args_from_interpreter_flags())"
+    )
     with subprocess.Popen(
         [sys.executable, "-s", "-P", "-c", code_flags],
         stdout=subprocess.PIPE,
@@ -322,8 +325,8 @@ def test_s_p_exec_matches_cpython_and_falls_back_on_sys_flags(tmp_path: Path) ->
     ) as proc:
         out, err = proc.communicate(timeout=15)
         assert proc.returncode == 0, err
-        assert out.strip() == "1 True"
-        assert getattr(proc, "_zygote_mode", False) is False
+        assert out.strip() == "1 True ['-s', '-P']"
+        assert getattr(proc, "_zygote_mode", False) is True
 
     # Script mode with -P must not prepend the script directory to sys.path.
     script_file = tmp_path / "helper_script.py"
@@ -434,4 +437,180 @@ def test_fast_unit(idx: int, worker_session: int) -> None:
         4,
         "expected 4 slow units to spread across 4 workers without hoarding, got {slow_pids:?}"
     );
+}
+
+#[test]
+fn zygote_host_main_has_spec_loader_for_caller_frame_warnings() {
+    let repo = TempRepo::new("spec_loader_warn");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write(
+        "tests/test_warn.py",
+        r#"
+import sys
+import warnings
+import pytest
+
+def warn_for_caller() -> None:
+    frame = sys._getframe(2)
+    warnings.warn_explicit(
+        "the one warning",
+        DeprecationWarning,
+        frame.f_code.co_filename,
+        frame.f_lineno,
+        module_globals=frame.f_globals,
+    )
+
+def test_caller_frame_warning() -> None:
+    with pytest.warns(DeprecationWarning) as record:
+        warn_for_caller()
+    assert [str(w.message) for w in record] == ["the one warning"]
+"#,
+    );
+    for use_wrapper in [false, true] {
+        let cf = repo.path.join("tests/conftest.py");
+        if use_wrapper {
+            repo.write(
+                "tests/conftest.py",
+                "import pytest\n\n@pytest.hookimpl(wrapper=True)\ndef pytest_runtest_call(item):\n    return (yield)\n",
+            );
+        } else {
+            let _ = fs::remove_file(&cf);
+        }
+        let out = repo.run(&["-n", "1", "--cold", "tests/test_warn.py"]);
+        assert!(
+            out.status.success(),
+            "wrapper={use_wrapper} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn single_parametrized_function_400_cases_uses_all_workers() {
+    let repo = TempRepo::new("sym_400_workers");
+    let host_src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write(
+        "tests/test_many.py",
+        r#"
+import pytest
+
+@pytest.mark.parametrize("i", range(400))
+def test_work(i: int) -> None:
+    assert i >= 0
+"#,
+    );
+    let script = format!(
+        r#"
+import pathlib, sys
+sys.path.insert(0, {host_src_dir:?})
+import zygote_host as zh
+plan = zh._build_session_and_plan(
+    root=pathlib.Path({:?}),
+    targets=["tests/test_many.py"],
+    keyword=None,
+    markexpr=None,
+    zero_assert_files=[],
+    n_workers=4,
+    dist="worksteal",
+)
+units = plan["units"]
+assert len(units) >= 16, f"expected >=16 slices for 400 cases at -n 4, got {{len(units)}}"
+"#,
+        repo.path
+    );
+    let out = Command::new(&repo.python)
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sym slicing failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_xdist_group_same_module_preserves_module_fixture() {
+    let repo = TempRepo::new("shared_mod_xgroup");
+    let setup_log = repo.path.join("mod_setup.log");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write(
+        "tests/test_shared_mod.py",
+        &format!(
+            r#"
+import os
+from pathlib import Path
+import time
+import pytest
+
+LOG = Path({setup_log:?})
+
+@pytest.fixture(scope="module")
+def mod_fx() -> int:
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{{os.getpid()}}\n")
+    return os.getpid()
+
+@pytest.mark.xdist_group("g1")
+def test_g1(mod_fx: int) -> None:
+    assert mod_fx > 0
+    time.sleep(0.05)
+
+@pytest.mark.xdist_group("g2")
+def test_g2(mod_fx: int) -> None:
+    assert mod_fx > 0
+    time.sleep(0.05)
+
+@pytest.mark.xdist_group("g3")
+def test_g3(mod_fx: int) -> None:
+    assert mod_fx > 0
+    time.sleep(0.05)
+
+@pytest.mark.xdist_group("g4")
+def test_g4(mod_fx: int) -> None:
+    assert mod_fx > 0
+    time.sleep(0.05)
+"#
+        ),
+    );
+    let out = repo.run(&[
+        "-n",
+        "2",
+        "--backend",
+        "fork",
+        "--cold",
+        "tests/test_shared_mod.py",
+    ]);
+    assert!(
+        out.status.success(),
+        "shared module xdist_group test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<String> = fs::read_to_string(&setup_log)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    let unique: std::collections::BTreeSet<_> = lines.iter().collect();
+    assert_eq!(
+        lines.len(),
+        unique.len(),
+        "expected module fixture setup at most once per worker, got {lines:?}"
+    );
+    assert!(lines.len() <= 2, "expected <=2 setups, got {lines:?}");
 }
