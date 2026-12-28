@@ -459,12 +459,30 @@ pub fn collect_target_scoped_external_imports(
     targets: &[String],
     extra_plugin_mods: &[String],
 ) -> BTreeMap<String, usize> {
+    let all_py = crate::affected::discover_all_project_python_files(root);
+    collect_target_scoped_external_imports_with_files(
+        root,
+        python,
+        targets,
+        extra_plugin_mods,
+        &all_py,
+    )
+}
+
+/// Variant of `collect_target_scoped_external_imports` that reuses a pre-discovered
+/// project Python file list so callers can avoid duplicate full-repository walks.
+pub(crate) fn collect_target_scoped_external_imports_with_files(
+    root: &Path,
+    python: Option<&Path>,
+    targets: &[String],
+    extra_plugin_mods: &[String],
+    all_py: &[PathBuf],
+) -> BTreeMap<String, usize> {
     let profile = resolve_target_runtime_profile(root, python);
     let source_roots = detect_project_source_roots(root);
-    let all_py = crate::affected::discover_all_project_python_files(root);
     let mut known_rels: FxHashSet<String> = FxHashSet::default();
     let mut mod_to_rels: FxHashMap<String, Vec<String>> = FxHashMap::default();
-    for p in &all_py {
+    for p in all_py {
         let rel = p
             .strip_prefix(root)
             .unwrap_or(p)
@@ -757,7 +775,17 @@ pub fn compute_prewarm_cexts_scoped(
     }
     let ext_fan_in =
         collect_target_scoped_external_imports(root, python, targets, extra_plugin_mods);
-    if ext_fan_in.is_empty() {
+    compute_prewarm_cexts_from_fan_in(root, python, cov_sources, &ext_fan_in)
+}
+
+pub(crate) fn compute_prewarm_cexts_from_fan_in(
+    root: &Path,
+    python: Option<&Path>,
+    cov_sources: &[String],
+    ext_fan_in: &BTreeMap<String, usize>,
+) -> Vec<String> {
+    let native_ext_tops = cached_native_ext_tops(root, python);
+    if native_ext_tops.is_empty() || ext_fan_in.is_empty() {
         return Vec::new();
     }
     let first_party = collect_first_party_top_names(root);

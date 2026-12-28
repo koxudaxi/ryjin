@@ -113,10 +113,21 @@ _LAYER_MODS_CACHE: dict[str, frozenset[str]] = {}
 _VALID_BASE_LAYERS = ("isolated", "project", "deps", "deps_hs0", "deps_e", "bare_e")
 
 
-def _split_layer(layer: str) -> tuple[str, bool]:
-    if layer.endswith("_b"):
-        return (layer[:-2], True)
-    return (layer, False)
+def _split_layer(layer: str) -> tuple[str, bool, bool, bool]:
+    no_bc = False
+    safe_path = False
+    no_user_site = False
+    base = layer
+    if base.endswith("_b"):
+        no_bc = True
+        base = base[:-2]
+    if base.endswith("_p"):
+        safe_path = True
+        base = base[:-2]
+    if base.endswith("_s"):
+        no_user_site = True
+        base = base[:-2]
+    return (base, no_bc, no_user_site, safe_path)
 
 
 def _process_threads_count() -> int:
@@ -1887,6 +1898,8 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                 pass
 
         ignore_env = bool(req.get("ignore_env", False)) or isolated
+        no_user_site = bool(req.get("no_user_site", False)) or isolated
+        safe_path = bool(req.get("safe_path", False)) or isolated
         if ignore_env:
             sys.dont_write_bytecode = bool(req.get("dont_write_bytecode", False))
         else:
@@ -2028,7 +2041,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                         "Error in sitecustomize; set PYTHONVERBOSE for traceback:\n"
                         f"{sc_err.__class__.__name__}: {sc_err}\n"
                     )
-            if getattr(_site, "ENABLE_USER_SITE", False):
+            if not no_user_site and getattr(_site, "ENABLE_USER_SITE", False):
                 uc_spec = _machinery.PathFinder.find_spec("usercustomize", sys.path)
                 uc_origin = getattr(uc_spec, "origin", None)
                 if uc_spec is not None and uc_origin and uc_origin != _BOOT_USERCUSTOMIZE_FILE:
@@ -2055,7 +2068,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
         if "__mp_main__" in sys.modules or "multiprocessing" in sys.modules:
             sys.modules["__mp_main__"] = fresh_main
         if mode == "c":
-            if not isolated:
+            if not isolated and not safe_path:
                 sys.path.insert(0, "")
             fresh_main.__doc__ = None
             fresh_main.__package__ = None
@@ -2063,7 +2076,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
             fresh_main.__spec__ = None
             exec(compile(target, "<string>", "exec"), fresh_main.__dict__)
         elif mode == "m":
-            if not isolated:
+            if not isolated and not safe_path:
                 sys.path.insert(0, os.getcwd())
             runpy._run_module_as_main(target, alter_argv=True)
         else:
@@ -2074,7 +2087,7 @@ def _run_grandchild(req: dict[str, Any], fds: list[int], close_extra: list[int],
                 sys.path.insert(0, script_abs)
                 runpy._run_module_as_main("__main__", alter_argv=False)
             else:
-                if not isolated:
+                if not isolated and not safe_path:
                     sys.path.insert(0, os.path.dirname(os.path.realpath(script_abs)))
                 # Read via public stdlib APIs so rewritten scripts execute fresh bytecode across Python 3.11-3.15+.
                 import pkgutil as _pkgutil
@@ -2167,7 +2180,7 @@ def _server_main(
     _BOOT_USERCUSTOMIZE_FILE = getattr(sys.modules.get("usercustomize"), "__file__", None)
     _SERVER_INJECTED_SYS_PATH.clear()
     sys.path[:] = [e for e in sys.path if not e or os.path.realpath(e) != _SELF_DIR_REAL]
-    base_layer, _no_bc = _split_layer(layer)
+    base_layer, _no_bc, _no_user_site, _safe_path = _split_layer(layer)
     isolated = base_layer == "isolated"
     bare_e = base_layer == "bare_e"
     deps_only = base_layer in ("deps", "deps_hs0", "deps_e")
@@ -2604,7 +2617,7 @@ class SubprocZygoteManager:
     def _spawn_layer(self, layer: str, allow_project_scripts: bool = True) -> _ForkServerProc | None:
         if not self.enabled:
             return None
-        base_layer, no_bc = _split_layer(layer)
+        base_layer, no_bc, no_user_site, safe_path = _split_layer(layer)
         eff_allow_scripts = (
             False if base_layer in ("deps", "deps_hs0", "deps_e", "bare_e") else bool(allow_project_scripts)
         )
@@ -2618,6 +2631,10 @@ class SubprocZygoteManager:
             cmd.append("-I")
         elif base_layer in ("deps_e", "bare_e"):
             cmd.append("-E")
+        if no_user_site and base_layer != "isolated":
+            cmd.append("-s")
+        if safe_path and base_layer != "isolated":
+            cmd.append("-P")
         if no_bc:
             cmd.append("-B")
         cmd.extend([os.path.realpath(__file__), "--server", layer, sock_path, str(life_r), str(self.root)])
@@ -2666,7 +2683,7 @@ class SubprocZygoteManager:
         return None
 
     def _ensure_layer_locked(self, layer: str, allow_project_scripts: bool | None = None) -> str | None:
-        base_layer, _no_bc = _split_layer(layer)
+        base_layer, _no_bc, _no_user_site, _safe_path = _split_layer(layer)
         if base_layer not in _VALID_BASE_LAYERS:
             return None
         if base_layer in ("deps", "deps_hs0", "deps_e", "bare_e"):
@@ -2883,7 +2900,7 @@ def _parse_python_command(
     args: Any,
     cwd: Any = None,
     env: Any = None,
-) -> tuple[bool, bool, bool, bool, list[str], str, str, list[str]] | None:
+) -> tuple[bool, bool, bool, bool, bool, bool, list[str], str, str, list[str]] | None:
     if not isinstance(args, (list, tuple)) or len(args) < 2:
         return None
     exe = args[0]
@@ -2929,6 +2946,8 @@ def _parse_python_command(
     ignore_env = False
     unbuffered = False
     dont_write_bytecode = False
+    no_user_site = False
+    safe_path = False
     warnopts: list[str] = []
     idx = 0
     while idx < len(tokens):
@@ -2936,6 +2955,8 @@ def _parse_python_command(
         if tok == "-I":
             isolated = True
             ignore_env = True
+            no_user_site = True
+            safe_path = True
             idx += 1
         elif tok == "-E":
             ignore_env = True
@@ -2945,6 +2966,12 @@ def _parse_python_command(
             idx += 1
         elif tok == "-B":
             dont_write_bytecode = True
+            idx += 1
+        elif tok == "-s":
+            no_user_site = True
+            idx += 1
+        elif tok == "-P":
+            safe_path = True
             idx += 1
         elif tok == "-W":
             if idx + 1 >= len(tokens):
@@ -2962,6 +2989,8 @@ def _parse_python_command(
                 ignore_env,
                 unbuffered,
                 dont_write_bytecode,
+                no_user_site,
+                safe_path,
                 warnopts,
                 "c",
                 tokens[idx + 1],
@@ -2978,6 +3007,8 @@ def _parse_python_command(
                 ignore_env,
                 unbuffered,
                 dont_write_bytecode,
+                no_user_site,
+                safe_path,
                 warnopts,
                 "m",
                 mod,
@@ -2994,6 +3025,8 @@ def _parse_python_command(
                 ignore_env,
                 unbuffered,
                 dont_write_bytecode,
+                no_user_site,
+                safe_path,
                 warnopts,
                 "script",
                 tok,
@@ -3107,7 +3140,7 @@ class _ZygotePopen(_ORIG_POPEN):
         external_pp_dirs: list[str] = []
         layer = "isolated"
         if parsed is not None:
-            isolated, ignore_env, unbuffered, dont_write_bytecode, warnopts, mode, target, extra_args = parsed
+            isolated, ignore_env, unbuffered, dont_write_bytecode, no_user_site, safe_path, warnopts, mode, target, extra_args = parsed
             eff_env = dict(os.environ if env is None else env)
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in eff_env.items()):
                 parsed = None
@@ -3189,7 +3222,13 @@ class _ZygotePopen(_ORIG_POPEN):
                                 base_layer = "deps_hs0"
                             else:
                                 base_layer = "deps"
-                            layer = f"{base_layer}_b" if want_no_bc else base_layer
+                            layer = base_layer
+                            if no_user_site and not isolated:
+                                layer = f"{layer}_s"
+                            if safe_path and not isolated:
+                                layer = f"{layer}_p"
+                            if want_no_bc:
+                                layer = f"{layer}_b"
                             use_sock = _request_layer_sock(
                                 ctrl_sock,
                                 layer,
@@ -3215,7 +3254,7 @@ class _ZygotePopen(_ORIG_POPEN):
             )
             return
 
-        isolated, ignore_env, unbuffered, dont_write_bytecode, warnopts, mode, target, extra_args = parsed
+        isolated, ignore_env, unbuffered, dont_write_bytecode, no_user_site, safe_path, warnopts, mode, target, extra_args = parsed
         eff_env = {k: v for k, v in (os.environ if env is None else env).items() if k not in _INTERNAL_ENV_KEYS}
         rlimit_nofile: list[int] | None = None
         try:
@@ -3258,6 +3297,8 @@ class _ZygotePopen(_ORIG_POPEN):
                 "env": eff_env,
                 "layer": layer,
                 "ignore_env": ignore_env,
+                "no_user_site": no_user_site,
+                "safe_path": safe_path,
                 "unbuffered": unbuffered,
                 "dont_write_bytecode": dont_write_bytecode,
                 "warnopts": warnopts,
