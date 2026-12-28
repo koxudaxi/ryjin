@@ -72,6 +72,21 @@ pub fn run_post_test_coverage(
     };
     let mut eff_cov_cfg = cov_resolved.clone();
     eff_cov_cfg.branch_enabled = cfg.cov_branch;
+    if let Some(obj) = resp["cov_resolved_sources"].as_object() {
+        for (src, val) in obj {
+            if let Some(arr) = val.as_array() {
+                let paths: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect();
+                if !paths.is_empty() {
+                    eff_cov_cfg
+                        .resolved_source_overrides
+                        .insert(src.clone(), paths);
+                }
+            }
+        }
+    }
 
     if should_bypass_rust_cov_ast_report(
         &cfg.cov_reports,

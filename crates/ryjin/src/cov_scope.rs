@@ -196,10 +196,13 @@ pub(crate) fn is_source_file_in_scope_for_root(
                 continue;
             }
             let mod_path = cand_norm.replace('.', "/");
+            let scoped = suffix_after_site_packages(rel);
             if rel == format!("src/{mod_path}.py")
                 || rel.starts_with(&format!("src/{mod_path}/"))
                 || rel == format!("{mod_path}.py")
                 || rel.starts_with(&format!("{mod_path}/"))
+                || scoped == format!("{mod_path}.py")
+                || scoped.starts_with(&format!("{mod_path}/"))
                 || source_roots.iter().any(|sr| {
                     let clean = sr.trim_matches('/');
                     !clean.is_empty()
@@ -215,9 +218,18 @@ pub(crate) fn is_source_file_in_scope_for_root(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_cov_source_paths(
     root: &Path,
     cov_sources: &[String],
+) -> Option<Vec<PathBuf>> {
+    resolve_cov_source_paths_with_overrides(root, cov_sources, &FxHashMap::default())
+}
+
+fn resolve_cov_source_paths_with_overrides(
+    root: &Path,
+    cov_sources: &[String],
+    overrides: &FxHashMap<String, Vec<String>>,
 ) -> Option<Vec<PathBuf>> {
     if cov_sources.is_empty() {
         return None;
@@ -230,7 +242,20 @@ pub(crate) fn resolve_cov_source_paths(
             return None;
         }
         let mut candidates = Vec::new();
-        if Path::new(&norm).is_absolute() {
+        if let Some(ov_list) = overrides.get(src).filter(|v| !v.is_empty()) {
+            for ov in ov_list {
+                let ov_p = PathBuf::from(ov);
+                let abs_p = if ov_p.is_absolute() {
+                    ov_p
+                } else {
+                    root.join(ov_p)
+                };
+                if let Ok(canon) = abs_p.canonicalize() {
+                    candidates.push(canon);
+                }
+                candidates.push(abs_p);
+            }
+        } else if Path::new(&norm).is_absolute() {
             let abs_p = PathBuf::from(&norm);
             if let Ok(canon) = abs_p.canonicalize() {
                 candidates.push(canon);
@@ -345,8 +370,9 @@ pub fn discover_in_scope_cov_rel_paths(
     raw_branch_arcs: &FxHashMap<String, Vec<(u32, i32)>>,
 ) -> Vec<String> {
     let run_inc = cfg.effective_run_include();
-    let mut all_py = resolve_cov_source_paths(root, &cfg.sources)
-        .unwrap_or_else(|| discover_all_project_python_files(root));
+    let mut all_py =
+        resolve_cov_source_paths_with_overrides(root, &cfg.sources, &cfg.resolved_source_overrides)
+            .unwrap_or_else(|| discover_all_project_python_files(root));
     for key in raw_file_lines.keys().chain(raw_branch_arcs.keys()) {
         let p = PathBuf::from(key);
         let full = if p.is_absolute() { p } else { root.join(p) };
@@ -356,6 +382,14 @@ pub fn discover_in_scope_cov_rel_paths(
     }
     let root_canon = root.canonicalize().ok();
     let source_roots = detect_project_source_roots(root);
+    let mut scope_sources = cfg.sources.clone();
+    for ov_list in cfg.resolved_source_overrides.values() {
+        for ov in ov_list {
+            if !scope_sources.contains(ov) {
+                scope_sources.push(ov.clone());
+            }
+        }
+    }
     let mut rels: Vec<String> = all_py
         .into_iter()
         .filter_map(|path| {
@@ -373,7 +407,7 @@ pub fn discover_in_scope_cov_rel_paths(
             if is_source_file_in_scope_for_root(
                 Some(root),
                 &rel,
-                &cfg.sources,
+                &scope_sources,
                 &source_roots,
                 collected_test_files,
             ) && crate::cov_config::matches_cov_file_filters(
@@ -392,4 +426,85 @@ pub fn discover_in_scope_cov_rel_paths(
     rels.sort();
     rels.dedup();
     rels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_package_source_matches_site_packages_paths() {
+        let collected = FxHashSet::default();
+        let sources = vec!["my_pkg".to_string()];
+        assert!(is_source_file_in_scope_for_root(
+            None,
+            "/venv/lib/python3.14/site-packages/my_pkg/mod.py",
+            &sources,
+            &[],
+            &collected,
+        ));
+        assert!(is_source_file_in_scope_for_root(
+            None,
+            "/venv/lib/python3.14/site-packages/my_pkg.py",
+            &sources,
+            &[],
+            &collected,
+        ));
+        assert!(!is_source_file_in_scope_for_root(
+            None,
+            "/venv/lib/python3.14/site-packages/other_pkg/mod.py",
+            &sources,
+            &[],
+            &collected,
+        ));
+        assert!(!is_source_file_in_scope_for_root(
+            None,
+            "/venv/lib/python3.14/site-packages/my_pkg/tests/test_mod.py",
+            &sources,
+            &[],
+            &collected,
+        ));
+    }
+
+    #[test]
+    fn resolved_source_overrides_prefer_wheel_dir_without_walking_checkout_src() {
+        let base = std::env::temp_dir().join(format!(
+            "ryjin_cov_scope_override_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("proj");
+        let wheel_pkg = base.join("venv/lib/python3.14/site-packages/my_pkg");
+        std::fs::create_dir_all(root.join("src/my_pkg")).unwrap();
+        std::fs::create_dir_all(&wheel_pkg).unwrap();
+        std::fs::write(root.join("src/my_pkg/__init__.py"), "x = 1\n").unwrap();
+        std::fs::write(wheel_pkg.join("__init__.py"), "x = 1\n").unwrap();
+        let wheel_str = wheel_pkg
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut cfg = ResolvedCovConfig {
+            sources: vec!["my_pkg".to_string()],
+            ..Default::default()
+        };
+        cfg.resolved_source_overrides
+            .insert("my_pkg".to_string(), vec![wheel_str.clone()]);
+        let rels = discover_in_scope_cov_rel_paths(
+            &root,
+            &cfg,
+            &FxHashSet::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+        );
+        assert_eq!(rels.len(), 1, "expected only wheel copy, got {rels:?}");
+        assert!(
+            rels[0].ends_with("site-packages/my_pkg/__init__.py"),
+            "unexpected resolved path: {rels:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

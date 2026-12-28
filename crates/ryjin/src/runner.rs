@@ -115,7 +115,9 @@ pub fn compute_io_worker_scaling(
     audit: &pure_opt::PruneAuditSummary,
     avail_mem_mib_override: Option<u64>,
 ) -> (usize, usize) {
-    if cfg.dist.as_deref() == Some("no") {
+    if cfg.dist.as_deref() == Some("no")
+        || (cfg.workers_auto && cfg.plugins.iter().any(|p| p == "no:xdist"))
+    {
         return (1, 1);
     }
     let base_cores = cfg.workers.max(1);
@@ -583,7 +585,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["cov_context"] = json!(cfg.cov_context);
     req_payload["no_src_path"] = json!(cfg.no_src_path);
     let dist_info_fp = prefetch::compute_dist_info_fingerprint(input.root, py_override);
-    let single_phase_exts = if dispatched_backend == "auto" {
+    let single_phase_exts = if dispatched_backend == "auto" && effective_workers >= 2 {
         let exts = prefetch::find_single_phase_extensions(input.root, py_override);
         if !exts.is_empty() {
             let scoped_imports: Vec<String> = prefetch::collect_target_scoped_external_imports(
@@ -662,4 +664,32 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         resp,
         plan_cache_hit,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_io_worker_scaling_honors_no_xdist_when_auto() {
+        let mut audit = pure_opt::PruneAuditSummary {
+            async_io_test_count: 8,
+            classified_test_count: 8,
+            ..Default::default()
+        };
+        audit
+            .hermetic_async_files
+            .push("tests/test_async.py".to_string());
+
+        let mut cfg = RunConfig {
+            workers: 4,
+            workers_auto: true,
+            plugins: vec!["no:xdist".to_string()],
+            ..RunConfig::default()
+        };
+        assert_eq!(compute_io_worker_scaling(&cfg, &audit, Some(8192)), (1, 1));
+
+        cfg.workers_auto = false;
+        assert_eq!(compute_io_worker_scaling(&cfg, &audit, Some(8192)), (4, 8));
+    }
 }
