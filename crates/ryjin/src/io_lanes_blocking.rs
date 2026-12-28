@@ -3,7 +3,9 @@
 //! unaffected by unrelated `conftest.py` parameter names).
 
 use super::{
-    REAL_IO_CALLS, REAL_IO_MODS, SUBPROC_CALLS, collect_bound_locals, collect_uf, has_word, sym_of,
+    Disk, REAL_IO_CALLS, REAL_IO_MODS, SUBPROC_CALLS, collect_bound_locals, collect_uf,
+    detect_project_source_roots, has_word, module_of_path, resolve_module_paths,
+    resolve_relative_module, sym_of,
 };
 use crate::semantic_hazards::extract_fixture_def_meta;
 use heki_ast::raw_ast::{Expr, Stmt, StmtFunctionDef, visitor};
@@ -17,9 +19,13 @@ const EXTRA_BLOCKING_MODS: &str = "socketserver ftplib smtplib subprocess";
 const EXTRA_BLOCKING_CALLS: &str = "ThreadingHTTPServer HTTPServer BaseHTTPRequestHandler";
 const MOCK_CLIENT_MODS: &str = "respx pytest_httpx httpx_mock responses aioresponses";
 const MOCK_CLIENT_SYMS: &str = "ASGITransport WSGITransport MockTransport";
+const XDIST_ID_WORDS: &str = "PYTEST_XDIST_WORKER PYTEST_XDIST_WORKER_COUNT \
+    PYTEST_XDIST_TESTRUNUID workerinput workercount workerid follower_ident \
+    worker_id testrun_uid";
 
 const B_BLOCKING: u8 = 1;
 const B_MOCK: u8 = 2;
+const B_XDIST_ID: u8 = 4;
 
 fn classify_import_bits(level: u32, is_from: bool, module: Option<&str>, name: &str) -> u8 {
     if level > 0 {
@@ -182,7 +188,13 @@ impl<'a, 's> visitor::Visitor<'a> for BlockingBodyScanner<'s> {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
-            Expr::StringLiteral(_) | Expr::BytesLiteral(_) => return,
+            Expr::StringLiteral(s) => {
+                if has_word(XDIST_ID_WORDS, s.value.to_str()) {
+                    self.bits |= B_XDIST_ID;
+                }
+                return;
+            }
+            Expr::BytesLiteral(_) => return,
             Expr::Call(call) => {
                 if let Some(dotted) = self.resolve_dotted(&call.func) {
                     self.bits |= is_blocking_binding_expr(&dotted, &self.import_bits);
@@ -209,8 +221,12 @@ impl<'a, 's> visitor::Visitor<'a> for BlockingBodyScanner<'s> {
                 self.refs.insert(name.to_string());
             }
             Expr::Attribute(a) => {
+                if a.attr.as_str() == "workerinput" {
+                    self.bits |= B_XDIST_ID;
+                }
                 if let Some(dotted) = self.resolve_dotted(expr) {
                     self.bits |= is_blocking_binding_expr(&dotted, &self.import_bits);
+                    self.refs.insert(dotted);
                 }
                 self.visit_expr(&a.value);
                 return;
@@ -231,10 +247,22 @@ struct FnMeta {
     fixture_deps: Vec<String>,
 }
 
+struct ImportBinding {
+    level: u32,
+    module: Option<String>,
+    imported_name: String,
+    bound_name: String,
+    is_from: bool,
+}
+
 struct ModuleBlockingInfo {
     helpers: FxHashMap<String, FnMeta>,
     fixtures: Vec<FnMeta>,
+    runtest_hooks: Vec<FnMeta>,
     tests: Vec<(String, FnMeta)>,
+    top_bits: u8,
+    top_refs: FxHashSet<String>,
+    imports: Vec<ImportBinding>,
 }
 
 fn scan_module_imports(
@@ -313,13 +341,21 @@ fn scan_fn_meta(
     for dec in &f.decorator_list {
         collect_uf(&dec.expression, &mut deps);
     }
+    let init_bits = if deps
+        .iter()
+        .any(|d| matches!(d.as_str(), "worker_id" | "testrun_uid"))
+    {
+        B_XDIST_ID
+    } else {
+        0
+    };
     let mut sc = BlockingBodyScanner {
         sem,
         tc_spans,
         aliases: base_aliases.clone(),
         import_bits: base_bits.clone(),
         locals,
-        bits: 0,
+        bits: init_bits,
         refs: FxHashSet::default(),
     };
     for bs in &f.body {
@@ -356,11 +392,39 @@ fn parse_module_blocking(
         .map(|g| (g.span.start, g.span.end))
         .collect();
     let (base_aliases, base_bits) = scan_module_imports(&sem, &tc_spans);
+    let mut imports: Vec<ImportBinding> = Vec::new();
+    for imp in &sem.imports {
+        if imp.scope.0 != 0
+            || sem.in_main_guard(imp.span.start)
+            || tc_spans
+                .iter()
+                .any(|&(s, e)| imp.span.start >= s && imp.span.start < e)
+        {
+            continue;
+        }
+        imports.push(ImportBinding {
+            level: imp.level,
+            module: imp.module.clone(),
+            imported_name: imp.imported_name.clone(),
+            bound_name: imp.bound_name.clone(),
+            is_from: imp.is_from,
+        });
+    }
 
     let mut helpers = FxHashMap::default();
     let mut fixtures = Vec::new();
+    let mut runtest_hooks = Vec::new();
     let mut tests = Vec::new();
     let mut mod_usefixtures = Vec::new();
+    let mut top_sc = BlockingBodyScanner {
+        sem: &sem,
+        tc_spans: &tc_spans,
+        aliases: base_aliases.clone(),
+        import_bits: base_bits.clone(),
+        locals: FxHashSet::default(),
+        bits: 0,
+        refs: FxHashSet::default(),
+    };
 
     for stmt in parsed.suite() {
         if !is_conftest
@@ -382,6 +446,9 @@ fn parse_module_blocking(
                 );
                 if meta.is_fixture {
                     fixtures.push(meta.clone());
+                    helpers.insert(f.name.to_string(), meta);
+                } else if is_conftest && f.name.as_str().starts_with("pytest_runtest_") {
+                    runtest_hooks.push(meta.clone());
                     helpers.insert(f.name.to_string(), meta);
                 } else if !is_conftest && f.name.as_str().starts_with("test_") {
                     meta.fixture_deps.extend(mod_usefixtures.iter().cloned());
@@ -436,15 +503,67 @@ fn parse_module_blocking(
                     tests.push((nid, tm));
                 }
             }
-            _ => {}
+            Stmt::ClassDef(cls) => {
+                let mut cls_sc = BlockingBodyScanner {
+                    sem: &sem,
+                    tc_spans: &tc_spans,
+                    aliases: base_aliases.clone(),
+                    import_bits: base_bits.clone(),
+                    locals: FxHashSet::default(),
+                    bits: 0,
+                    refs: FxHashSet::default(),
+                };
+                visitor::Visitor::visit_stmt(&mut cls_sc, stmt);
+                helpers.insert(
+                    cls.name.to_string(),
+                    FnMeta {
+                        name: cls.name.to_string(),
+                        is_fixture: false,
+                        autouse: false,
+                        bits: cls_sc.bits,
+                        refs: cls_sc.refs,
+                        fixture_deps: Vec::new(),
+                    },
+                );
+            }
+            _ => {
+                visitor::Visitor::visit_stmt(&mut top_sc, stmt);
+            }
         }
     }
 
     Some(ModuleBlockingInfo {
         helpers,
         fixtures,
+        runtest_hooks,
         tests,
+        top_bits: top_sc.bits & B_XDIST_ID,
+        top_refs: top_sc.refs,
+        imports,
     })
+}
+
+fn module_any_xdist_bits(info: &ModuleBlockingInfo) -> u8 {
+    if info.top_bits != 0 || info.helpers.values().any(|h| (h.bits & B_XDIST_ID) != 0) {
+        B_XDIST_ID
+    } else {
+        0
+    }
+}
+
+fn module_init_xdist_bits(info: &ModuleBlockingInfo) -> u8 {
+    let empty_fx = FxHashMap::default();
+    let synthetic = FnMeta {
+        name: String::new(),
+        is_fixture: false,
+        autouse: false,
+        bits: info.top_bits,
+        refs: info.top_refs.clone(),
+        fixture_deps: Vec::new(),
+    };
+    let mut vh = FxHashSet::default();
+    let mut vf = FxHashSet::default();
+    resolve_fn_bits(&synthetic, &info.helpers, &empty_fx, &mut vh, &mut vf) & B_XDIST_ID
 }
 
 fn resolve_fn_bits(
@@ -481,6 +600,8 @@ pub(super) fn collect_blocking_io_targets(
     let mut blocking_nodes = Vec::new();
     let mut seen = FxHashSet::default();
     let mut conftest_cache: FxHashMap<String, Option<ModuleBlockingInfo>> = FxHashMap::default();
+    let mut dep_cache: FxHashMap<String, Option<ModuleBlockingInfo>> = FxHashMap::default();
+    let source_roots = detect_project_source_roots(root);
 
     for raw in surviving_test_files {
         let fp = Path::new(raw.split("::").next().unwrap_or(raw));
@@ -500,6 +621,146 @@ pub(super) fn collect_blocking_io_targets(
             continue;
         }
 
+        let (imp_mod, is_pkg) = module_of_path(&rel, &source_roots).unwrap_or_else(|| {
+            let stem = rel.strip_prefix("src/").unwrap_or(&rel);
+            let stem = stem.strip_suffix(".py").unwrap_or(stem);
+            let pkg = stem == "__init__" || stem.ends_with("/__init__");
+            let trimmed = stem
+                .strip_suffix("/__init__")
+                .unwrap_or(stem)
+                .trim_end_matches("__init__");
+            (trimmed.replace('/', "."), pkg)
+        });
+        let empty_fx = FxHashMap::default();
+        let mut mod_xdist_bits = module_init_xdist_bits(&mod_info);
+        let mut imported_helpers: FxHashMap<String, FnMeta> = FxHashMap::default();
+        for ib in &mod_info.imports {
+            let base_mod = if ib.level > 0 {
+                resolve_relative_module(&imp_mod, is_pkg, ib.level, ib.module.as_deref(), false)
+            } else if ib.is_from {
+                ib.module.clone()
+            } else {
+                ib.module.clone().or_else(|| Some(ib.imported_name.clone()))
+            };
+            let importer_opt = (ib.level == 0).then_some(rel.as_str());
+            if let Some(bm) = base_mod.as_deref().filter(|s| !s.is_empty()) {
+                for dep_rel in
+                    resolve_module_paths(root, bm, &source_roots, importer_opt, true, &Disk)
+                {
+                    if dep_rel == rel {
+                        continue;
+                    }
+                    let dep_is_cf = dep_rel == "conftest.py" || dep_rel.ends_with("/conftest.py");
+                    let dep_entry = dep_cache.entry(dep_rel.clone()).or_insert_with(|| {
+                        parse_module_blocking(root, &dep_rel, runtime_profile, dep_is_cf)
+                    });
+                    let Some(dep_info) = dep_entry else {
+                        continue;
+                    };
+                    mod_xdist_bits |= module_init_xdist_bits(dep_info);
+                    if ib.is_from {
+                        if ib.imported_name == "*" {
+                            for (hk, hv) in &dep_info.helpers {
+                                let mut vh = FxHashSet::default();
+                                let mut vf = FxHashSet::default();
+                                let hb = resolve_fn_bits(
+                                    hv,
+                                    &dep_info.helpers,
+                                    &empty_fx,
+                                    &mut vh,
+                                    &mut vf,
+                                );
+                                if (hb & B_XDIST_ID) != 0 {
+                                    imported_helpers.insert(
+                                        hk.clone(),
+                                        FnMeta {
+                                            name: hk.clone(),
+                                            is_fixture: false,
+                                            autouse: false,
+                                            bits: B_XDIST_ID,
+                                            refs: FxHashSet::default(),
+                                            fixture_deps: Vec::new(),
+                                        },
+                                    );
+                                }
+                            }
+                        } else if let Some(hv) = dep_info.helpers.get(&ib.imported_name) {
+                            let mut vh = FxHashSet::default();
+                            let mut vf = FxHashSet::default();
+                            let hb =
+                                resolve_fn_bits(hv, &dep_info.helpers, &empty_fx, &mut vh, &mut vf);
+                            imported_helpers.insert(
+                                ib.bound_name.clone(),
+                                FnMeta {
+                                    name: ib.bound_name.clone(),
+                                    is_fixture: false,
+                                    autouse: false,
+                                    bits: hb & B_XDIST_ID,
+                                    refs: FxHashSet::default(),
+                                    fixture_deps: Vec::new(),
+                                },
+                            );
+                        }
+                    } else if module_any_xdist_bits(dep_info) != 0 {
+                        let meta_x = FnMeta {
+                            name: ib.bound_name.clone(),
+                            is_fixture: false,
+                            autouse: false,
+                            bits: B_XDIST_ID,
+                            refs: FxHashSet::default(),
+                            fixture_deps: Vec::new(),
+                        };
+                        imported_helpers.insert(ib.bound_name.clone(), meta_x.clone());
+                        imported_helpers.insert(bm.to_string(), meta_x);
+                    }
+                }
+            }
+            if ib.is_from && ib.imported_name != "*" && !ib.imported_name.is_empty() {
+                let sub_mod = match base_mod.as_deref() {
+                    Some(bm) if !bm.is_empty() => Some(format!("{bm}.{}", ib.imported_name)),
+                    _ if ib.level > 0 => resolve_relative_module(
+                        &imp_mod,
+                        is_pkg,
+                        ib.level,
+                        Some(&ib.imported_name),
+                        false,
+                    ),
+                    _ => None,
+                };
+                if let Some(sm) = sub_mod.as_deref().filter(|s| !s.is_empty()) {
+                    for sub_rel in
+                        resolve_module_paths(root, sm, &source_roots, importer_opt, true, &Disk)
+                    {
+                        if sub_rel == rel {
+                            continue;
+                        }
+                        let sub_is_cf =
+                            sub_rel == "conftest.py" || sub_rel.ends_with("/conftest.py");
+                        let sub_entry = dep_cache.entry(sub_rel.clone()).or_insert_with(|| {
+                            parse_module_blocking(root, &sub_rel, runtime_profile, sub_is_cf)
+                        });
+                        let Some(sub_info) = sub_entry else {
+                            continue;
+                        };
+                        mod_xdist_bits |= module_init_xdist_bits(sub_info);
+                        if module_any_xdist_bits(sub_info) != 0 {
+                            imported_helpers.insert(
+                                ib.bound_name.clone(),
+                                FnMeta {
+                                    name: ib.bound_name.clone(),
+                                    is_fixture: false,
+                                    autouse: false,
+                                    bits: B_XDIST_ID,
+                                    refs: FxHashSet::default(),
+                                    fixture_deps: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let mut fx_map: FxHashMap<String, FnMeta> = FxHashMap::default();
         let mut autouse_bits = 0u8;
         let mut cf_paths = Vec::new();
@@ -515,6 +776,7 @@ pub(super) fn collect_blocking_io_targets(
         }
         cf_paths.reverse();
         let mut cf_helpers: FxHashMap<String, FnMeta> = FxHashMap::default();
+        let mut cf_hooks: Vec<FnMeta> = Vec::new();
         for cf_rel in cf_paths {
             let cached = conftest_cache
                 .entry(cf_rel.clone())
@@ -526,6 +788,7 @@ pub(super) fn collect_blocking_io_targets(
                 for fx in &cf_info.fixtures {
                     fx_map.insert(fx.name.clone(), fx.clone());
                 }
+                cf_hooks.extend(cf_info.runtest_hooks.iter().cloned());
             }
         }
         for fx in &mod_info.fixtures {
@@ -544,24 +807,38 @@ pub(super) fn collect_blocking_io_targets(
                 autouse_bits |= resolve_fn_bits(fx, helpers_view, &fx_map, &mut vh, &mut vf);
             }
         }
+        for hook in &cf_hooks {
+            let mut vh = FxHashSet::default();
+            let mut vf = FxHashSet::default();
+            let hook_bits = resolve_fn_bits(hook, &cf_helpers, &fx_map, &mut vh, &mut vf);
+            autouse_bits |= hook_bits & B_XDIST_ID;
+        }
 
         let mut merged_helpers = cf_helpers;
+        for (k, v) in imported_helpers {
+            merged_helpers.insert(k, v);
+        }
         for (k, v) in &mod_info.helpers {
             merged_helpers.insert(k.clone(), v.clone());
         }
 
         let mut blocking_test_nids = Vec::new();
+        let mut mod_has_xdist_test = mod_xdist_bits != 0;
         for (nid, tm) in &mod_info.tests {
             let mut vh = FxHashSet::default();
             let mut vf = FxHashSet::default();
-            let bits =
-                autouse_bits | resolve_fn_bits(tm, &merged_helpers, &fx_map, &mut vh, &mut vf);
-            if (bits & B_BLOCKING) != 0 && (bits & B_MOCK) == 0 {
+            let bits = autouse_bits
+                | mod_xdist_bits
+                | resolve_fn_bits(tm, &merged_helpers, &fx_map, &mut vh, &mut vf);
+            if (bits & B_XDIST_ID) != 0 {
+                mod_has_xdist_test = true;
+            }
+            if (bits & B_BLOCKING) != 0 && (bits & (B_MOCK | B_XDIST_ID)) == 0 {
                 blocking_test_nids.push(nid.clone());
             }
         }
         let total = mod_info.tests.len();
-        if total <= 500 && blocking_test_nids.len() * 4 >= total {
+        if !mod_has_xdist_test && total <= 500 && blocking_test_nids.len() * 4 >= total {
             blocking_files.push(rel);
         } else {
             blocking_nodes.extend(blocking_test_nids);

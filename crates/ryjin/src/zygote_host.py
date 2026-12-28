@@ -7420,6 +7420,67 @@ def _make_xdist_compat_plugin(
     return _RyjinXdistCompatPlugin(worker_id, testrun_uid, worker_count)
 
 
+_XDIST_ENV_KEYS = (
+    "PYTEST_XDIST_WORKER",
+    "PYTEST_XDIST_WORKER_COUNT",
+    "PYTEST_XDIST_TESTRUNUID",
+)
+
+
+def _set_xdist_environ(
+    wid_label: str,
+    requested_workers: int,
+    run_uid: str,
+    *,
+    interp_local_only: bool = False,
+) -> dict[str, Any]:
+    raw_data = getattr(os.environ, "_data", None) if interp_local_only else None
+    if isinstance(raw_data, dict):
+        enc_k = getattr(os.environ, "encodekey", lambda s: s)
+        enc_v = getattr(os.environ, "encodevalue", lambda s: s)
+        ek_map = {k: enc_k(k) for k in _XDIST_ENV_KEYS}
+        prev = {ek: raw_data.get(ek) for ek in ek_map.values()}
+        if requested_workers > 1:
+            raw_data[ek_map["PYTEST_XDIST_WORKER"]] = enc_v(wid_label)
+            raw_data[ek_map["PYTEST_XDIST_WORKER_COUNT"]] = enc_v(str(requested_workers))
+            if run_uid:
+                raw_data[ek_map["PYTEST_XDIST_TESTRUNUID"]] = enc_v(str(run_uid))
+            else:
+                raw_data.pop(ek_map["PYTEST_XDIST_TESTRUNUID"], None)
+        else:
+            for ek in ek_map.values():
+                raw_data.pop(ek, None)
+        return prev
+    prev_os = {k: os.environ.get(k) for k in _XDIST_ENV_KEYS}
+    if requested_workers > 1:
+        os.environ["PYTEST_XDIST_WORKER"] = wid_label
+        os.environ["PYTEST_XDIST_WORKER_COUNT"] = str(requested_workers)
+        if run_uid:
+            os.environ["PYTEST_XDIST_TESTRUNUID"] = str(run_uid)
+        else:
+            os.environ.pop("PYTEST_XDIST_TESTRUNUID", None)
+    else:
+        for k in _XDIST_ENV_KEYS:
+            os.environ.pop(k, None)
+    return prev_os
+
+
+def _restore_xdist_environ(prev: dict[str, Any], *, interp_local_only: bool = False) -> None:
+    raw_data = getattr(os.environ, "_data", None) if interp_local_only else None
+    if isinstance(raw_data, dict):
+        for ek, val in prev.items():
+            if val is None:
+                raw_data.pop(ek, None)
+            else:
+                raw_data[ek] = val
+        return
+    for k, val in prev.items():
+        if val is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = val
+
+
 def _apply_worker_xdist_identity(
     cfg: Any,
     sess: Any,
@@ -7427,6 +7488,7 @@ def _apply_worker_xdist_identity(
     run_uid: str,
     set_env: bool,
     requested_workers: int,
+    interp_local_env: bool = False,
 ) -> None:
     cfg._ryjin_worker_id = wid_label
     cfg._ryjin_testrun_uid = run_uid
@@ -7497,15 +7559,12 @@ def _apply_worker_xdist_identity(
                     if _is_builtin_xdist_fixture_func(fd.func):
                         fd.cached_result = None
     if set_env:
-        if requested_workers > 1:
-            os.environ["PYTEST_XDIST_WORKER"] = wid_label
-            os.environ["PYTEST_XDIST_WORKER_COUNT"] = str(requested_workers)
-            if run_uid:
-                os.environ["PYTEST_XDIST_TESTRUNUID"] = str(run_uid)
-        else:
-            os.environ.pop("PYTEST_XDIST_WORKER", None)
-            os.environ.pop("PYTEST_XDIST_WORKER_COUNT", None)
-            os.environ.pop("PYTEST_XDIST_TESTRUNUID", None)
+        _set_xdist_environ(
+            wid_label,
+            requested_workers,
+            run_uid,
+            interp_local_only=interp_local_env,
+        )
 
 
 BUILTIN_SAFE_PLUGINS = {
@@ -13198,6 +13257,22 @@ def _build_session_and_plan(
     detector_plugin = _CollectionMonitor()
     cfg = None
     eff_dist: str | None = dist
+    _pre_eff_dist = _resolve_effective_dist(
+        root, dist, override_ini=override_ini, config_file=config_file
+    )
+    eff_col_workers = 1 if _pre_eff_dist == "no" else max(1, int(n_workers))
+    eff_col_wid = (
+        "master"
+        if eff_col_workers <= 1
+        else (xdist_worker_id if xdist_worker_id != "master" else "gw0")
+    )
+    eff_col_uid = xdist_testrun_uid or uuid.uuid4().hex
+    _saved_col_xdist_env = _set_xdist_environ(
+        eff_col_wid,
+        eff_col_workers,
+        eff_col_uid,
+        interp_local_only=in_subinterpreter,
+    )
     _built_ok = False
     try:
         # Suppress pytest11 autoload only during config creation so child pytest runs stay unaffected.
@@ -13218,10 +13293,10 @@ def _build_session_and_plan(
                         split_loaded=bool(plugin_meta["split_loaded"]),
                         randomly_loaded=bool(plugin_meta["randomly_loaded"]),
                         timeout_loaded=bool(plugin_meta.get("timeout_loaded", False)),
-                        numprocesses_default=(int(n_workers) if int(n_workers) > 1 else None),
+                        numprocesses_default=(eff_col_workers if eff_col_workers > 1 else None),
                         inline_snapshot_default=(inline_snapshot_mode if inline_snapshot_mode else None),
                     ),
-                    _make_xdist_compat_plugin(xdist_worker_id, xdist_testrun_uid, worker_count=n_workers),
+                    _make_xdist_compat_plugin(eff_col_wid, eff_col_uid, worker_count=eff_col_workers),
                 ],
             )
             cfg._do_configure()
@@ -13819,6 +13894,8 @@ def _build_session_and_plan(
                 pass
         PyCollector._genfunctions = orig_genfunctions
         _py_mod.pytest_collect_file = orig_py_collect_file
+        if not in_subinterpreter:
+            _restore_xdist_environ(_saved_col_xdist_env, interp_local_only=False)
 
     collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 2)
 
@@ -13836,6 +13913,8 @@ def _build_session_and_plan(
                 "sess": sess,
                 "collect_ms": collect_ms,
                 "eff_maxfail": eff_maxfail,
+                "in_subinterpreter": bool(in_subinterpreter),
+                "xdist_testrun_uid": eff_col_uid,
             }
 
         root_real = os.path.realpath(str(root))
@@ -14018,6 +14097,8 @@ def _build_session_and_plan(
                     "collect_ms": collect_ms,
                     "eff_maxfail": eff_maxfail,
                     "collected_test_files": sorted(_COLLECTED_TEST_RELS),
+                    "in_subinterpreter": bool(in_subinterpreter),
+                    "xdist_testrun_uid": eff_col_uid,
                     "import_cov": {k: set(v) for k, v in import_cov.items()},
                     "import_branches": {k: set(v) for k, v in import_branches.items()},
                     "collect_skipped_cases": collect_skipped_cases,
@@ -15004,6 +15085,8 @@ def _build_session_and_plan(
 
     return {
         "collection_failed": False,
+        "in_subinterpreter": bool(in_subinterpreter),
+        "xdist_testrun_uid": eff_col_uid,
         "cfg": cfg,
         "sess": sess,
         "parent_base": parent_base,
@@ -15992,6 +16075,7 @@ def _execute_shard_in_current_subinterp(
         run_uid=testrun_uid,
         set_env=set_xdist_env,
         requested_workers=requested_workers,
+        interp_local_env=bool(plan.get("in_subinterpreter", False)),
     )
     sess.testsfailed = 0
     sess.shouldfail = False
@@ -16502,11 +16586,12 @@ def _execute_shard_in_current_subinterp(
                         fd_cap.exit()
                     fnames_s = getattr(it, "fixturenames", ())
                     uses_pytester_s = "pytester" in fnames_s or "testdir" in fnames_s
-                    restore_xdist_s = False
+                    _saved_pt_xdist_s: dict[str, Any] | None = None
+                    _in_sub_s = bool(plan.get("in_subinterpreter", False))
                     if set_xdist_env and uses_pytester_s:
-                        os.environ.pop("PYTEST_XDIST_WORKER", None)
-                        os.environ.pop("PYTEST_XDIST_TESTRUNUID", None)
-                        restore_xdist_s = requested_workers > 1
+                        _saved_pt_xdist_s = _set_xdist_environ(
+                            "master", 1, "", interp_local_only=_in_sub_s
+                        )
                     try:
                         nxt_idx = indices[pos_i + 1] if pos_i + 1 < n_indices else None
                         if nxt_idx is not None:
@@ -16574,10 +16659,8 @@ def _execute_shard_in_current_subinterp(
                                 except BaseException:
                                     pass
                     finally:
-                        if restore_xdist_s:
-                            os.environ["PYTEST_XDIST_WORKER"] = worker_id_label
-                            if testrun_uid:
-                                os.environ["PYTEST_XDIST_TESTRUNUID"] = str(testrun_uid)
+                        if _saved_pt_xdist_s is not None:
+                            _restore_xdist_environ(_saved_pt_xdist_s, interp_local_only=_in_sub_s)
             finally:
                 active_tracker.clear()
                 dt_ms = (time.perf_counter() - t_it0) * 1000.0
@@ -16963,6 +17046,8 @@ else:
             dist=_ryjin_dist,
             plugins=list(_ryjin_plugins),
             disable_plugin_autoload=bool(_ryjin_disable_plugin_autoload),
+            xdist_worker_id=("master" if int(_ryjin_workers) <= 1 else f"gw{int(_ryjin_wid)}"),
+            xdist_testrun_uid=str(_ryjin_boot_uid),
             subinterp_wid=int(_ryjin_wid),
             uses_hypothesis=_ryjin_uses_hypothesis,
             enable_cov=bool(_ryjin_enable_cov) and int(_ryjin_wid) == 0,
@@ -17114,7 +17199,7 @@ try:
         durations_min=float(_ryjin_durations_min),
         worker_id_label=("master" if int(_ryjin_req_workers) <= 1 else f"gw{int(_ryjin_wid)}"),
         testrun_uid=str(_ryjin_run_uid),
-        set_xdist_env=False,
+        set_xdist_env=True,
         requested_workers=int(_ryjin_req_workers),
         cov_branch=bool(_ryjin_cov_branch),
         no_fast_asgi=bool(_ryjin_no_fast_asgi),
@@ -17220,6 +17305,7 @@ class SubInterpreterPlanPool:
         has_conftest_report_header: bool = False,
         has_conftest_terminal_summary: bool = False,
         report_header_lines: list[str] | None = None,
+        boot_run_uid: str | None = None,
     ) -> None:
         self.root = root
         self.root_real = os.path.realpath(str(root))
@@ -17231,6 +17317,7 @@ class SubInterpreterPlanPool:
         self.has_conftest_report_header = has_conftest_report_header
         self.has_conftest_terminal_summary = has_conftest_terminal_summary
         self.report_header_lines = list(report_header_lines or ())
+        self._pending_boot_uid: str | None = boot_run_uid
         self.can_reuse = can_reuse
         self.sym_cases = sym_cases
         self.direct_cases = direct_cases
@@ -17355,6 +17442,7 @@ class SubInterpreterPlanPool:
         boot_q = _pep734_ci.create_queue()
         eff_dist = _resolve_effective_dist(root, dist, override_ini=override_ini, config_file=config_file)
         target_workers = 1 if eff_dist == "no" else max(1, n_workers)
+        boot_run_uid = uuid.uuid4().hex
         interps: list[Any] = []
         common_boot_kw: dict[str, Any] = {
             "_ryjin_sys_path": forwarded_sys_path,
@@ -17364,6 +17452,7 @@ class SubInterpreterPlanPool:
             "_ryjin_markexpr": markexpr,
             "_ryjin_zero_assert": tuple(zero_assert_files),
             "_ryjin_workers": target_workers,
+            "_ryjin_boot_uid": boot_run_uid,
             "_ryjin_ignores": tuple(ignores or ()),
             "_ryjin_ignore_globs": tuple(ignore_globs or ()),
             "_ryjin_deselect": tuple(deselect or ()),
@@ -17543,6 +17632,7 @@ class SubInterpreterPlanPool:
                 has_conftest_report_header=bool(meta0.get("has_conftest_report_header", False)),
                 has_conftest_terminal_summary=bool(meta0.get("has_conftest_terminal_summary", False)),
                 report_header_lines=list(meta0.get("report_header_lines") or ()),
+                boot_run_uid=boot_run_uid,
             )
             return pool, None, None
         except BaseException as exc:
@@ -17765,7 +17855,8 @@ class SubInterpreterPlanPool:
             cov_paths=cov_paths_tup,
             cov_sources=cov_sources_tup,
         )
-        run_uid = uuid.uuid4().hex
+        run_uid = self._pending_boot_uid or uuid.uuid4().hex
+        self._pending_boot_uid = None
         timed_out_flag = False
         run_tmp = tempfile.mkdtemp(prefix=f"ryjin_run_{os.getpid()}_")
         _HOST_CTX.active_tmp_dirs.add(run_tmp)
@@ -18586,7 +18677,7 @@ def _execute_plan_spawned(
     acc_thread.start()
 
     spec_path = os.path.join(tmp_dir, "spawn_spec.json")
-    run_uid = uuid.uuid4().hex
+    run_uid = (str(plan.get("xdist_testrun_uid") or "") if not plan_hit else "") or uuid.uuid4().hex
     requested_workers = 1 if opts.get("dist") == "no" else max(1, int(opts["workers"]))
     spec = {
         "root": str(root),
@@ -19755,7 +19846,7 @@ def _execute_plan_forked(
         }
 
     # Do not fork if OS lacks fork or background threads exist (`Threads > 1`).
-    run_uid = uuid.uuid4().hex
+    run_uid = (str(plan.get("xdist_testrun_uid") or "") if not plan_hit else "") or uuid.uuid4().hex
     requested_workers = max(1, int(n_workers))
     if (
         prewarm_cexts
@@ -19801,6 +19892,7 @@ def _execute_plan_forked(
         serial_tc_path = os.path.join(serial_tmp, "tc_w0.jsonl") if emit_test_cases else None
         _HOST_CTX.active_tmp_dirs.add(serial_tmp)
         _HOST_CTX.active_status_paths[0] = serial_active_path
+        _saved_ser_xdist = {k: os.environ.get(k) for k in _XDIST_ENV_KEYS}
         try:
             with spool_env:
                 if subproc_zygote_mgr is not None:
@@ -19839,7 +19931,7 @@ def _execute_plan_forked(
                                     durations_min=durations_min,
                                     worker_id_label=("master" if requested_workers <= 1 else "gw0"),
                                     testrun_uid=run_uid,
-                                    set_xdist_env=False,
+                                    set_xdist_env=True,
                                     requested_workers=requested_workers,
                                     cov_branch=cov_branch,
                                     no_fast_asgi=no_fast_asgi,
@@ -19929,7 +20021,7 @@ def _execute_plan_forked(
                         durations_min=durations_min,
                         worker_id_label=("master" if requested_workers <= 1 else "gw0"),
                         testrun_uid=run_uid,
-                        set_xdist_env=False,
+                        set_xdist_env=True,
                         requested_workers=requested_workers,
                         cov_branch=cov_branch,
                         no_fast_asgi=no_fast_asgi,
@@ -19970,6 +20062,7 @@ def _execute_plan_forked(
                 if subproc_zygote_mgr is not None:
                     subproc_zygote_mgr.stop_control_loop()
         finally:
+            _restore_xdist_environ(_saved_ser_xdist, interp_local_only=False)
             _HOST_CTX.active_worker_threads.pop(0, None)
             _HOST_CTX.active_status_paths.pop(0, None)
             _HOST_CTX.active_tmp_dirs.discard(serial_tmp)
@@ -20054,10 +20147,13 @@ def _execute_plan_forked(
         and n_io_units >= 2
         and eff_maxfail == 0
         and not plan.get("has_shared_scope_units", False)
+        and "sqlalchemy" not in sys.modules
+        and "pytest_django" not in sys.modules
     ):
         avail_mib = _read_available_mem_mib_linux()
         if avail_mib is None or avail_mib >= 2048:
-            aux_io_workers = min(4, actual_workers, n_io_units)
+            max_aux = 1 if actual_workers == 2 else min(4, actual_workers - 1)
+            aux_io_workers = min(max_aux, n_io_units)
     if aux_io_workers == 0:
         io_unit_start = len(units)
         n_cpu_units = len(units)
@@ -20332,7 +20428,15 @@ def _execute_plan_forked(
                         sess.testsfailed = 0
                         sess.shouldfail = False
                         sess.shouldstop = False
-                        wid_label = "master" if requested_workers <= 1 else f"gw{w}"
+                        if requested_workers <= 1:
+                            wid_label = "master"
+                        elif w < actual_workers:
+                            wid_label = f"gw{w}"
+                        else:
+                            eff_slots = min(requested_workers, actual_workers)
+                            aux_span = max(1, eff_slots - 1)
+                            aux_slot = max(1, (eff_slots - 1) - ((w - actual_workers) % aux_span))
+                            wid_label = f"gw{aux_slot}"
                         _apply_worker_xdist_identity(
                             cfg,
                             sess,
@@ -20752,11 +20856,11 @@ def _execute_plan_forked(
                                             fork_fd_cap.exit()
                                         fnames = getattr(it, "fixturenames", ())
                                         uses_pytester = "pytester" in fnames or "testdir" in fnames
-                                        restore_xdist = False
+                                        _saved_pt_xdist: dict[str, Any] | None = None
                                         if uses_pytester:
-                                            os.environ.pop("PYTEST_XDIST_WORKER", None)
-                                            os.environ.pop("PYTEST_XDIST_TESTRUNUID", None)
-                                            restore_xdist = requested_workers > 1
+                                            _saved_pt_xdist = _set_xdist_environ(
+                                                "master", 1, "", interp_local_only=False
+                                            )
                                         try:
                                             nxt_idx = indices[pos_i + 1] if pos_i + 1 < n_indices else None
                                             if nxt_idx is not None:
@@ -20824,10 +20928,10 @@ def _execute_plan_forked(
                                                     except BaseException:
                                                         pass
                                         finally:
-                                            if restore_xdist:
-                                                os.environ["PYTEST_XDIST_WORKER"] = wid_label
-                                                if run_uid:
-                                                    os.environ["PYTEST_XDIST_TESTRUNUID"] = str(run_uid)
+                                            if _saved_pt_xdist is not None:
+                                                _restore_xdist_environ(
+                                                    _saved_pt_xdist, interp_local_only=False
+                                                )
                                 finally:
                                     active_tracker.clear()
                                     dt_ms = (time.perf_counter() - t_it0) * 1000.0
@@ -22282,6 +22386,7 @@ def _serve_loop(
     conftest_hooks_cache: list[tuple[int, bool] | None] = [None]
     deps_stamp = _compute_env_deps_stamp(root)
     last_dist_info_fp: str | None = None
+    last_fork_xdist_workers: int | None = None
     daemon_base_env = {
         k: v for k, v in os.environ.items() if k not in _DAEMON_INTERNAL_ENV_KEYS
     }
@@ -23024,6 +23129,14 @@ def _serve_loop(
                             config_file=opts["config_file"],
                         )
                         eff_workers_req = 1 if eff_dist_req == "no" else opts["workers"]
+                        if (
+                            last_fork_xdist_workers is not None
+                            and last_fork_xdist_workers != eff_workers_req
+                        ):
+                            if not evicted:
+                                evicted = _evict_all_first_party_modules(root)
+                            plan_cache.clear()
+                        last_fork_xdist_workers = eff_workers_req
                         if use_spawn:
                             if opts["enable_cov"] and not evicted:
                                 evicted = _evict_all_first_party_modules(root)
