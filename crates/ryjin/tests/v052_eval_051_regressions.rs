@@ -378,3 +378,134 @@ fn external_coverage_paths_alias_measured_in_main_and_subprocess() {
         "expected both main (line 2) and child (line 6) hits in epkg/mod.py, got {exec_lines:?}"
     );
 }
+
+#[test]
+fn tox_wheel_paths_none_and_explicit_site_packages_path_collect_hits() {
+    let tmp = TempDir::new("tox_paths_none_abs");
+    if !has_pytest_and_coverage(&tmp.python) {
+        return;
+    }
+    let repo_dir = tmp.path.join("repo");
+    fs::create_dir_all(repo_dir.join("src/pkg")).unwrap();
+    fs::create_dir_all(repo_dir.join("tests")).unwrap();
+    let pkg_src = "def used():\n    return __file__\n\n\ndef unused():\n    return 1\n";
+    fs::write(repo_dir.join("src/pkg/__init__.py"), pkg_src).unwrap();
+    fs::write(
+        repo_dir.join("tests/test_wheel.py"),
+        "import pkg\n\n\ndef test_wheel():\n    assert 'site-packages' in pkg.used()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("pyproject.toml"),
+        "[project]\nname = 'pkg'\nversion = '1'\n\n[tool.coverage.run]\n",
+    )
+    .unwrap();
+
+    let tox_env = repo_dir.join(".tox/env");
+    let mk_venv = Command::new(&tmp.python)
+        .args(["-m", "venv", "--system-site-packages"])
+        .arg(&tox_env)
+        .output()
+        .expect("failed to create .tox/env");
+    assert!(mk_venv.status.success());
+    let vpy = venv_python(&tox_env);
+    let sp_out = Command::new(&vpy)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_paths()['purelib'])",
+        ])
+        .output()
+        .unwrap();
+    let sp = PathBuf::from(String::from_utf8_lossy(&sp_out.stdout).trim());
+    let parent_sp_out = Command::new(&tmp.python)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_paths()['purelib'])",
+        ])
+        .output()
+        .unwrap();
+    let parent_sp = String::from_utf8_lossy(&parent_sp_out.stdout)
+        .trim()
+        .to_string();
+    fs::write(sp.join("_parent.pth"), format!("{parent_sp}\n")).unwrap();
+    fs::create_dir_all(sp.join("pkg")).unwrap();
+    fs::write(sp.join("pkg/__init__.py"), pkg_src).unwrap();
+
+    // 1. No `[tool.coverage.paths]` with bare `--cov pkg`.
+    let cov_none = repo_dir.join("cov_none.json");
+    let out_none = Command::new(TempDir::bin())
+        .arg("--root")
+        .arg(&repo_dir)
+        .args([
+            "--cold",
+            "--python",
+            &vpy.to_string_lossy(),
+            "-n",
+            "1",
+            "--cov",
+            "pkg",
+            "--cov-fail-under=0",
+            &format!("--cov-report=json:{}", cov_none.display()),
+            "tests",
+        ])
+        .output()
+        .expect("failed to run paths=none test");
+    let stdout_none = String::from_utf8_lossy(&out_none.stdout);
+    let stderr_none = String::from_utf8_lossy(&out_none.stderr);
+    assert!(
+        out_none.status.success(),
+        "stdout={stdout_none}\nstderr={stderr_none}"
+    );
+    assert!(
+        !stderr_none.contains("no-data-collected"),
+        "unexpected no-data-collected warning: {stderr_none}"
+    );
+    let rep_none: Value = serde_json::from_slice(&fs::read(&cov_none).unwrap()).unwrap();
+    let entry_none = rep_none["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.ends_with("pkg/__init__.py"))
+        .map(|(_, v)| v)
+        .expect("expected pkg/__init__.py in paths=none report");
+    assert_eq!(entry_none["summary"]["covered_lines"].as_u64(), Some(3));
+
+    // 2. Explicit `--cov <site-packages>/pkg` with `[tool.coverage.paths]` remaps to `src/pkg/__init__.py`.
+    fs::write(
+        repo_dir.join("pyproject.toml"),
+        "[project]\nname = 'pkg'\nversion = '1'\n\n[tool.coverage.paths]\nsource = ['src', '.tox/*/lib/python*/site-packages', '.tox/*/Lib/site-packages']\n",
+    )
+    .unwrap();
+    let cov_abs = repo_dir.join("cov_abs.json");
+    let abs_pkg = sp.join("pkg");
+    let out_abs = Command::new(TempDir::bin())
+        .arg("--root")
+        .arg(&repo_dir)
+        .args([
+            "--cold",
+            "--python",
+            &vpy.to_string_lossy(),
+            "-n",
+            "1",
+            "--cov",
+            &abs_pkg.to_string_lossy(),
+            "--cov-fail-under=0",
+            &format!("--cov-report=json:{}", cov_abs.display()),
+            "tests",
+        ])
+        .output()
+        .expect("failed to run explicit site-packages cov test");
+    let stdout_abs = String::from_utf8_lossy(&out_abs.stdout);
+    let stderr_abs = String::from_utf8_lossy(&out_abs.stderr);
+    assert!(
+        out_abs.status.success(),
+        "stdout={stdout_abs}\nstderr={stderr_abs}"
+    );
+    let rep_abs: Value = serde_json::from_slice(&fs::read(&cov_abs).unwrap()).unwrap();
+    let entry_abs = rep_abs["files"]
+        .as_object()
+        .unwrap()
+        .get("src/pkg/__init__.py")
+        .expect("expected remapped src/pkg/__init__.py in explicit site-packages report");
+    assert_eq!(entry_abs["summary"]["covered_lines"].as_u64(), Some(3));
+}
