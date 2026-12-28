@@ -27,7 +27,7 @@ import set_release_versions
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_HEKI_GIT = "https://github.com/koxudaxi/heki"
-EXPECTED_HEKI_TAG = "v0.42.0"
+EXPECTED_HEKI_TAG = "v0.43.0"
 RUFF_CRATES = ("ruff_python_parser", "ruff_python_ast", "ruff_text_size")
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
 TEXT_SKIP_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2", ".pdf"})

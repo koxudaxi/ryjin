@@ -1019,9 +1019,9 @@ runtime test protocol inside isolated workers.
 | `crates/ryjin/src/dev.rs` | `ryjin dev --cmd` supervisor and `ryjin attach` (`PEP 768` + loopback fallback) |
 | `crates/ryjin/src/` (worker host) | Embedded Python worker host supporting the sub-interpreter backend, fork backend, and in-process serial fallback |
 | `python/ryjin/` | Companion wheel package exposing `find_ryjin_binary()` and `ryjin.pydantic_ai.RyjinCapability` |
-| `heki_ast` | External `heki` parser crate (`v0.42.0`); sole crate permitted to depend on `ruff_python_*` |
-| `heki_env` | External `heki` environment and config crate (`v0.42.0`, `default-features = false`) |
-| `heki_semantic` | External `heki` semantic analysis crate (`v0.42.0`) |
+| `heki_ast` | External `heki` parser crate (`v0.43.0`); sole crate permitted to depend on `ruff_python_*` |
+| `heki_env` | External `heki` environment and config crate (`v0.43.0`, `default-features = false`) |
+| `heki_semantic` | External `heki` semantic analysis crate (`v0.43.0`) |
 
 ## Workspace invariants
 
@@ -1029,7 +1029,7 @@ runtime test protocol inside isolated workers.
 - `crates/ryjin` never depends on `heki_effect`.
 - Only `heki_ast` depends on `ruff_python_parser`, `ruff_python_ast`, or `ruff_text_size`.
 - External `heki_ast`, `heki_env` (`default-features = false`), and `heki_semantic` are consumed
-  directly from `https://github.com/koxudaxi/heki` at tag `v0.42.0` (never vendored under
+  directly from `https://github.com/koxudaxi/heki` at tag `v0.43.0` (never vendored under
   `crates/heki_*`), while root `Cargo.toml`, `crates/ryjin`, `pyproject.toml`, `Cargo.lock`, and
   `python/ryjin/__init__.py` carry the ryjin release version.
 - Python interpreter paths are normalized with `std::path::absolute`, never `Path::canonicalize`,
