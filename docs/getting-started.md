@@ -113,7 +113,7 @@ your project's `./.venv` over pre-commit's isolated environment):
 ```yaml
 repos:
   - repo: https://github.com/koxudaxi/ryjin-pre-commit
-    rev: v0.5.0
+    rev: v0.5.1
     hooks:
       - id: ryjin
 ```
