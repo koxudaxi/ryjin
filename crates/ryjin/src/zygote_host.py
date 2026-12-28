@@ -537,7 +537,9 @@ def _normalize_rel_posix(path_str: str, root_real: str) -> str:
     if not path_str:
         return ""
     if not os.path.isabs(path_str):
-        norm = path_str.replace("\\", "/").lstrip("./")
+        norm = path_str.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
         return norm
     real = _canonical_fs_key(path_str)
     root_key = _canonical_fs_key(root_real)
@@ -862,6 +864,8 @@ def _cov_target_rel_key(
         )
         if remapped:
             return remapped.replace("\\", "/").rstrip("/")
+    if canon.startswith(root_pre):
+        return canon[len(root_pre) :].replace("\\", "/").rstrip("/")
     return canon.replace("\\", "/").rstrip("/")
 
 
@@ -935,29 +939,40 @@ def _collect_cov_resolved_sources(
     resolved: dict[str, list[str]] = {}
     for cs in cov_sources:
         raw = str(cs).strip()
-        if not raw or os.path.isabs(raw):
+        if not raw:
             continue
         norm = raw.replace("\\", "/").rstrip("/")
         while norm.startswith("./"):
             norm = norm[2:]
         if norm in ("", "."):
             continue
-        cand = os.path.normpath(os.path.join(root_clean, *norm.split("/")))
+        cand = (
+            _strip_win_verbatim_path(raw)
+            if os.path.isabs(raw)
+            else os.path.normpath(os.path.join(root_clean, *norm.split("/")))
+        )
+        from_pkg_spec = False
         if os.path.exists(cand):
-            continue
-        pkg_paths = _resolve_cov_package_fs_paths(norm)
-        if not pkg_paths:
+            cand_paths = [cand]
+        elif not os.path.isabs(raw):
+            cand_paths = _resolve_cov_package_fs_paths(norm)
+            from_pkg_spec = True
+        else:
+            cand_paths = []
+        if not cand_paths:
             continue
         rel_keys: list[str] = []
-        for cpath in pkg_paths:
+        for cpath in cand_paths:
             canon = _canonical_fs_key(cpath).rstrip(os.sep)
             if not canon or canon == root_key.rstrip(os.sep):
                 continue
-            if canon.startswith(root_pre):
+            if from_pkg_spec and canon.startswith(root_pre):
                 in_root_rel = canon[len(root_pre) :].replace("\\", "/").rstrip("/")
                 if not _is_excluded_rel_parts(in_root_rel):
                     continue
             rk = _cov_target_rel_key(cpath, canon, root_clean, root_pre, compiled)
+            if not from_pkg_spec and rk == norm:
+                continue
             if rk and rk != "." and rk not in rel_keys:
                 rel_keys.append(rk)
         if rel_keys:
@@ -1898,8 +1913,10 @@ class _ScopedCoverageController:
                     cov_kwargs["source"] = dir_sources
             if c_pkgs:
                 cov_kwargs["source_pkgs"] = c_pkgs
-            cov_obj = _cov_mod.Coverage(**cov_kwargs)
-            cov_obj.start()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cov_obj = _cov_mod.Coverage(**cov_kwargs)
+                cov_obj.start()
             self._py_cov = cov_obj
             return True
         except Exception:
@@ -1912,8 +1929,10 @@ class _ScopedCoverageController:
             return
         self._py_cov = None
         try:
-            cov_obj.stop()
-            data = cov_obj.get_data()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cov_obj.stop()
+                data = cov_obj.get_data()
             for mf in data.measured_files():
                 in_dir_cov, in_pkg_cov, _, rel = self._classify_full(mf)
                 if not (in_dir_cov or in_pkg_cov) or not rel:
@@ -3673,8 +3692,11 @@ if (
                 )
                 if _c_sources and not (_has_unanchored_alias and not _needs_sp):
                     _cov_kwargs["source"] = _c_sources
-            _cov_obj = _cov_mod.Coverage(**_cov_kwargs)
-            _cov_obj.start()
+            import warnings as _warnings
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore")
+                _cov_obj = _cov_mod.Coverage(**_cov_kwargs)
+                _cov_obj.start()
         except Exception:
             _cov_obj = None
     if not _mon_ok and _cov_obj is None:
@@ -3727,8 +3749,11 @@ if (
         if _cov_obj is None:
             return
         try:
-            _cov_obj.stop()
-            _data = _cov_obj.get_data()
+            import warnings as _warnings
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore")
+                _cov_obj.stop()
+                _data = _cov_obj.get_data()
             for _mf in _data.measured_files():
                 _rel = _to_rel(_mf)
                 if not _rel:

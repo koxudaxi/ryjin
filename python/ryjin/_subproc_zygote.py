@@ -1436,8 +1436,10 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
                 )
                 if c_sources and not (has_unanchored_alias and not needs_sp):
                     cov_kwargs["source"] = c_sources
-            cov_obj = _cov_mod.Coverage(**cov_kwargs)
-            cov_obj.start()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cov_obj = _cov_mod.Coverage(**cov_kwargs)
+                cov_obj.start()
         except Exception:
             cov_obj = None
     if not mon_ok and cov_obj is None:
@@ -1485,8 +1487,10 @@ def _install_grandchild_coverage(req: dict[str, Any]) -> Any:
         if cov_obj is None:
             return
         try:
-            cov_obj.stop()
-            data = cov_obj.get_data()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cov_obj.stop()
+                data = cov_obj.get_data()
             for mf in data.measured_files():
                 rel = _to_rel(mf)
                 if not rel:
