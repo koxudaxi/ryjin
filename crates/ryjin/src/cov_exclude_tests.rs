@@ -63,7 +63,8 @@ fn pragma_no_branch_skips_partial_branch_decision() {
     let li = LineIndex::from_source(src);
     let matcher = ExcludeMatcher::default();
     let cov = evaluate_file_branches("m.py".into(), parsed.suite(), &li, src, &matcher, &[(2, 3)]);
-    assert_eq!(cov.total_branches, 0);
+    assert_eq!(cov.total_branches, 2);
+    assert_eq!(cov.covered_branches, 2);
     assert_eq!(cov.partial_branches, 0);
     assert!(cov.missing_branches.is_empty());
 }

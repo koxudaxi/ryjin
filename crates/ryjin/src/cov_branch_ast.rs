@@ -35,6 +35,7 @@ struct DecisionPoint {
     from_start: u32,
     from_end: u32,
     targets: Vec<BranchTarget>,
+    excused: bool,
 }
 
 fn is_constant_bool(expr: &Expr) -> Option<bool> {
@@ -303,6 +304,7 @@ impl BranchCtx<'_> {
         body: &[Stmt],
         next_clause: Option<&heki_ast::raw_ast::ElifElseClause>,
         next_expected: i32,
+        excused: bool,
     ) {
         let false_tgt = match next_clause {
             Some(cl) => match self.clause_false_target(cl) {
@@ -356,6 +358,7 @@ impl BranchCtx<'_> {
             from_start: decision_line,
             from_end: hdr_end,
             targets,
+            excused,
         });
     }
 
@@ -366,6 +369,7 @@ impl BranchCtx<'_> {
         body: &[Stmt],
         orelse: &[Stmt],
         next_expected: i32,
+        excused: bool,
     ) {
         let Some((bs, be)) = self.body_span(body) else {
             return;
@@ -395,6 +399,7 @@ impl BranchCtx<'_> {
                 },
                 exit_target,
             ],
+            excused,
         });
     }
 
@@ -453,13 +458,14 @@ impl BranchCtx<'_> {
                         self.node_hdr_lines(stmt, i.body.first(), start_line, end_line);
                     let const_test = is_constant_bool(&i.test);
                     if !self.excluded(start_line, hdr_end) {
-                        if const_test.is_none() && !self.no_branch(start_line, hdr_end) {
+                        if const_test.is_none() {
                             self.push_if(
                                 start_line,
                                 hdr_end,
                                 &i.body,
                                 i.elif_else_clauses.first(),
                                 next_expected,
+                                self.no_branch(start_line, hdr_end),
                             );
                         }
                         if const_test != Some(false) {
@@ -475,13 +481,14 @@ impl BranchCtx<'_> {
                             continue;
                         }
                         let cl_const = cl.test.as_ref().and_then(is_constant_bool);
-                        if cl.test.is_some() && cl_const.is_none() && !self.no_branch(cs, ch) {
+                        if cl.test.is_some() && cl_const.is_none() {
                             self.push_if(
                                 cs,
                                 ch,
                                 &cl.body,
                                 i.elif_else_clauses.get(ci + 1),
                                 next_expected,
+                                self.no_branch(cs, ch),
                             );
                         }
                         if cl_const != Some(false) {
@@ -495,9 +502,14 @@ impl BranchCtx<'_> {
                     if !self.excluded(start_line, hdr_end) {
                         let else_excl = self.else_hdr_excluded(stmt);
                         let orelse = if else_excl { &[][..] } else { &f.orelse };
-                        if !self.no_branch(start_line, hdr_end) {
-                            self.push_loop(start_line, hdr_end, &f.body, orelse, next_expected);
-                        }
+                        self.push_loop(
+                            start_line,
+                            hdr_end,
+                            &f.body,
+                            orelse,
+                            next_expected,
+                            self.no_branch(start_line, hdr_end),
+                        );
                         self.collect(&f.body, start_line as i32);
                         if !else_excl {
                             self.collect(&f.orelse, next_expected);
@@ -510,12 +522,20 @@ impl BranchCtx<'_> {
                     if !self.excluded(start_line, hdr_end) {
                         let else_excl = self.else_hdr_excluded(stmt);
                         let orelse = if else_excl { &[][..] } else { &w.orelse };
-                        if !self.no_branch(start_line, hdr_end)
-                            && !matches!(&*w.test, Expr::BooleanLiteral(b) if b.value)
-                        {
-                            self.push_loop(start_line, hdr_end, &w.body, orelse, next_expected);
+                        let const_test = is_constant_bool(&w.test);
+                        if const_test.is_none() {
+                            self.push_loop(
+                                start_line,
+                                hdr_end,
+                                &w.body,
+                                orelse,
+                                next_expected,
+                                self.no_branch(start_line, hdr_end),
+                            );
                         }
-                        self.collect(&w.body, start_line as i32);
+                        if const_test != Some(false) {
+                            self.collect(&w.body, start_line as i32);
+                        }
                         if !else_excl {
                             self.collect(&w.orelse, next_expected);
                         }
@@ -591,10 +611,8 @@ impl BranchCtx<'_> {
                         if self.excluded(cs, ch) {
                             continue;
                         }
-                        if !skip_match_br
-                            && !self.no_branch(cs, ch)
-                            && !is_irrefutable_match_case(case)
-                        {
+                        if !is_irrefutable_match_case(case) {
+                            let excused = skip_match_br || self.no_branch(cs, ch);
                             let mut next_excluded = false;
                             let next_case_tgt = if let Some(next_case) = m.cases.get(ci + 1) {
                                 let ncs = self.line_idx.line(next_case.range().start().to_u32());
@@ -674,6 +692,7 @@ impl BranchCtx<'_> {
                                     from_start: cs,
                                     from_end: ch,
                                     targets,
+                                    excused,
                                 });
                             }
                         }
@@ -885,14 +904,18 @@ fn evaluate_branches_inner(
             };
             if hit {
                 pt_covered += 1;
-                covered_branches += 1;
                 executed_branches.push((pt.decision_line, expected));
-            } else {
+            } else if !pt.excused {
                 missing_branches.push((pt.decision_line, expected));
             }
         }
-        if pt_covered > 0 && pt_covered < pt_total {
-            partial_branches += 1;
+        if pt.excused {
+            covered_branches += pt_total;
+        } else {
+            covered_branches += pt_covered;
+            if pt_covered > 0 && pt_covered < pt_total {
+                partial_branches += 1;
+            }
         }
     }
 
