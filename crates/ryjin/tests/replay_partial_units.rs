@@ -221,10 +221,15 @@ def test_cli_subproc():
         r2_out.contains("3 passed"),
         "expected 3 passed on replay run, got:\n{r2_out}"
     );
+    let cache_dump = fs::read_to_string(repo.path.join(".ryjin_cache").join("replay_v1.json"))
+        .unwrap_or_else(|_| "<missing>".to_string());
     assert!(
         read_lines(&pure_log).is_empty(),
-        "pure slice should be replayed, not re-executed: {:?}",
-        read_lines(&pure_log)
+        "pure slice should be replayed, not re-executed: {:?}\nr1={}\nr2={}\ncache={}",
+        read_lines(&pure_log),
+        String::from_utf8_lossy(&r1.stdout),
+        r2_out,
+        cache_dump
     );
     assert_eq!(
         read_lines(&sub_log),
@@ -468,12 +473,143 @@ def test_cli_subproc():
     );
     let r2_out = String::from_utf8_lossy(&r2.stdout);
     assert!(r2_out.contains("17 passed"), "got:\n{r2_out}");
+    let cache_dump = fs::read_to_string(repo.path.join(".ryjin_cache").join("replay_v1.json"))
+        .unwrap_or_else(|_| "<missing>".to_string());
     assert!(
         read_lines(&pure_log).is_empty(),
-        "parallel pure slice should replay cleanly, got {:?}",
-        read_lines(&pure_log)
+        "parallel pure slice should replay cleanly, got {:?}\nr1={}\nr2={}\ncache={}",
+        read_lines(&pure_log),
+        String::from_utf8_lossy(&r1.stdout),
+        r2_out,
+        cache_dump
     );
     assert_eq!(read_lines(&sub_log), vec!["cli"]);
+}
+
+#[test]
+fn dynamic_parametrize_glob_disables_partial_replay_and_sees_new_case() {
+    let repo = TempRepo::new("dyn_param_glob");
+    let pure_log = repo.probe_dir.join("pure.log");
+    let case_log = repo.probe_dir.join("cases.log");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0\"\n",
+    );
+    repo.write("cases/a.txt", "alpha");
+    repo.write(
+        "tests/test_cases.py",
+        &format!(
+            r#"
+import subprocess
+import sys
+from pathlib import Path
+import pytest
+
+PURE_LOG = Path({pure_log:?})
+CASE_LOG = Path({case_log:?})
+
+def test_pure():
+    with PURE_LOG.open("a", encoding="utf-8") as fh:
+        fh.write("pure\n")
+    assert True
+
+@pytest.mark.parametrize("case_path", sorted(Path("cases").glob("*.txt")))
+def test_cli_case(case_path):
+    with CASE_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{{case_path.name}}\n")
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+"#
+        ),
+    );
+
+    let r1 = repo.run(&[
+        "--cold",
+        "--backend",
+        "fork",
+        "-n",
+        "1",
+        "--replay-cache",
+        "tests/test_cases.py",
+    ]);
+    assert_eq!(r1.status.code(), Some(0));
+    assert_eq!(read_lines(&case_log), vec!["a.txt"]);
+
+    // Adding a new data file must be discovered on the next run (not silently omitted).
+    repo.write("cases/b.txt", "beta");
+    let _ = fs::remove_file(&pure_log);
+    let _ = fs::remove_file(&case_log);
+    let r2 = repo.run(&[
+        "--cold",
+        "--backend",
+        "fork",
+        "-n",
+        "1",
+        "--replay-cache",
+        "tests/test_cases.py",
+    ]);
+    assert_eq!(r2.status.code(), Some(0));
+    assert_eq!(read_lines(&case_log), vec!["a.txt", "b.txt"]);
+    assert_eq!(read_lines(&pure_log), vec!["pure"]);
+}
+
+#[test]
+fn background_thread_subprocess_poisons_whole_file_instead_of_active_test() {
+    let repo = TempRepo::new("bg_thread_poison");
+    let pure_log = repo.probe_dir.join("pure.log");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0\"\n",
+    );
+    repo.write(
+        "tests/test_bg_thread.py",
+        &format!(
+            r#"
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+PURE_LOG = Path({pure_log:?})
+GATE = threading.Event()
+DONE = threading.Event()
+
+def _worker():
+    GATE.wait(timeout=5)
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    DONE.set()
+
+def test_a_spawns_thread():
+    with PURE_LOG.open("a", encoding="utf-8") as fh:
+        fh.write("a\n")
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    assert True
+
+def test_b_unblocks_thread():
+    GATE.set()
+    assert DONE.wait(timeout=5)
+"#
+        ),
+    );
+
+    for run_idx in 0..3 {
+        let _ = fs::remove_file(&pure_log);
+        let out = repo.run(&[
+            "--cold",
+            "--backend",
+            "fork",
+            "-n",
+            "1",
+            "--replay-cache",
+            "tests/test_bg_thread.py",
+        ]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            read_lines(&pure_log),
+            vec!["a"],
+            "run {run_idx}: background thread subprocess must poison whole file"
+        );
+    }
 }
 
 #[test]

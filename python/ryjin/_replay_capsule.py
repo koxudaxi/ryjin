@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import types
 from collections.abc import Sequence
 from typing import Any, Callable
@@ -114,15 +115,13 @@ _PURE_BIN_SCALAR_VALUE_FLAGS = frozenset({
 _PURE_BIN_PATH_WRITE_FLAGS = frozenset({"-o", "--output-file", "--cache-dir"})
 
 
-_STATIC_NON_HERMETIC_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_STATIC_NON_HERMETIC_CACHE: dict[tuple[str, int, int], tuple[frozenset[str], bool]] = {}
 _STATIC_SUBPROC_NAMES = frozenset({
     "subprocess",
     "Popen",
     "create_subprocess_exec",
     "create_subprocess_shell",
 })
-
-
 _MUTATING_METHODS = frozenset({
     "append",
     "extend",
@@ -138,19 +137,91 @@ _MUTATING_METHODS = frozenset({
     "intersection_update",
     "symmetric_difference_update",
 })
+_DYNAMIC_SCAN_ATTRS = frozenset({"glob", "rglob", "listdir", "scandir", "walk", "iterdir"})
+_SAFE_PARAMETRIZE_FUNCS = frozenset({"range", "zip", "enumerate", "tuple", "list", "set", "dict", "frozenset"})
+_COLLECTION_HOOK_NAMES = frozenset({
+    "pytest_generate_tests",
+    "pytest_collection_modifyitems",
+    "pytest_pycollect_makeitem",
+})
 
 
-def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
-    """Return function/method keys in `file_path` that statically invoke subprocess or os.system.
+def _is_constant_expr(node: ast.AST, const_names: set[str]) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.Name):
+        return node.id in const_names
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_constant_expr(e, const_names) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            (k is None or _is_constant_expr(k, const_names)) and _is_constant_expr(v, const_names)
+            for k, v in zip(node.keys, node.values)
+        )
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)):
+        return _is_constant_expr(node.operand, const_names)
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.BitOr)
+    ):
+        return _is_constant_expr(node.left, const_names) and _is_constant_expr(node.right, const_names)
+    if isinstance(node, ast.Call):
+        fn = node.func
+        is_safe_fn = (isinstance(fn, ast.Name) and fn.id in _SAFE_PARAMETRIZE_FUNCS) or (
+            isinstance(fn, ast.Attribute) and fn.attr == "param"
+        )
+        if not is_safe_fn:
+            return False
+        return all(_is_constant_expr(a, const_names) for a in node.args) and all(
+            _is_constant_expr(kw.value, const_names) for kw in node.keywords
+        )
+    return False
 
-    Returns an empty set if any such function mutates module-level state so order-coupled
-    files keep running whole-file live in exact collected order.
-    """
+
+def _has_dynamic_parametrize_or_scan(tree: ast.Module, const_names: set[str]) -> bool:
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _COLLECTION_HOOK_NAMES:
+            return True
+        if isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name in _COLLECTION_HOOK_NAMES:
+                    return True
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.If, ast.For)):
+            for cur in ast.walk(node):
+                if isinstance(cur, ast.Attribute) and cur.attr in _DYNAMIC_SCAN_ATTRS:
+                    return True
+                if isinstance(cur, ast.Name) and cur.id in _DYNAMIC_SCAN_ATTRS:
+                    return True
+        decorators: list[ast.expr] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            decorators.extend(node.decorator_list)
+            if isinstance(node, ast.ClassDef):
+                for child in node.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        decorators.extend(child.decorator_list)
+        for dec in decorators:
+            if not isinstance(dec, ast.Call):
+                continue
+            fn = dec.func
+            if isinstance(fn, ast.Attribute) and fn.attr == "parametrize":
+                argvals = dec.args[1] if len(dec.args) >= 2 else None
+                if argvals is None:
+                    for kw in dec.keywords:
+                        if kw.arg == "argvalues":
+                            argvals = kw.value
+                            break
+                if argvals is None or not _is_constant_expr(argvals, const_names):
+                    return True
+    return False
+
+
+def _analyze_file_partial_safety(file_path: str) -> tuple[frozenset[str], bool]:
+    """Return `(static_non_hermetic_defs, allows_partial_replay)` for `file_path`."""
+    file_path = os.path.normpath(file_path)
     try:
         st = os.stat(file_path)
         key = (file_path, int(st.st_size), int(st.st_mtime_ns))
     except OSError:
-        return frozenset()
+        return frozenset(), False
     cached = _STATIC_NON_HERMETIC_CACHE.get(key)
     if cached is not None:
         return cached
@@ -158,26 +229,44 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
         with open(file_path, "rb") as fh:
             tree = ast.parse(fh.read(), filename=file_path)
     except Exception:
-        return frozenset()
+        return frozenset(), False
 
     os_aliases: set[str] = set()
     sys_aliases: set[str] = set()
+    sys_mod_aliases: set[str] = set()
     module_names: set[str] = set()
+    const_names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "os":
                     os_aliases.add(alias.asname or "os")
+                elif alias.name == "sys":
+                    sys_mod_aliases.add(alias.asname or "sys")
         elif isinstance(node, ast.ImportFrom) and node.module == "os":
             for alias in node.names:
                 if alias.name == "system":
                     sys_aliases.add(alias.asname or "system")
         elif isinstance(node, ast.Assign):
+            is_c = _is_constant_expr(node.value, const_names)
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name):
                     module_names.add(tgt.id)
+                    if is_c:
+                        const_names.add(tgt.id)
+                    else:
+                        const_names.discard(tgt.id)
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             module_names.add(node.target.id)
+            if node.value is not None and _is_constant_expr(node.value, const_names):
+                const_names.add(node.target.id)
+            else:
+                const_names.discard(node.target.id)
+
+    if _has_dynamic_parametrize_or_scan(tree, const_names):
+        result = (frozenset(), False)
+        _STATIC_NON_HERMETIC_CACHE[key] = result
+        return result
 
     def _scan_body(body: list[ast.stmt]) -> tuple[bool, bool, set[str]]:
         direct_bad = False
@@ -220,6 +309,16 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
                         and tgt.value.id in module_names
                     ):
                         mutates_mod = True
+                    elif (
+                        isinstance(tgt, ast.Subscript)
+                        and isinstance(tgt.value, ast.Attribute)
+                        and isinstance(tgt.value.value, ast.Name)
+                        and (
+                            (tgt.value.value.id in os_aliases and tgt.value.attr == "environ")
+                            or (tgt.value.value.id in sys_mod_aliases and tgt.value.attr == "modules")
+                        )
+                    ):
+                        mutates_mod = True
             elif isinstance(cur, ast.Call):
                 fn = cur.func
                 if isinstance(fn, ast.Name):
@@ -235,6 +334,16 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
                             mutates_mod = True
                         elif fn.value.id in ("self", "cls"):
                             callees.add(fn.attr)
+                    elif (
+                        isinstance(fn.value, ast.Attribute)
+                        and isinstance(fn.value.value, ast.Name)
+                        and (
+                            (fn.value.value.id in os_aliases and fn.value.attr == "environ")
+                            or (fn.value.value.id in sys_mod_aliases and fn.value.attr == "modules")
+                        )
+                        and fn.attr in _MUTATING_METHODS
+                    ):
+                        mutates_mod = True
             if not isinstance(cur, ast.ClassDef):
                 stack.extend(ast.iter_child_nodes(cur))
         return direct_bad, mutates_mod, callees
@@ -257,7 +366,11 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
         changed = False
         for k, (_, _, cal, cls_name) in defs_info.items():
             for c in cal:
-                resolved = c if c in defs_info else (f"{cls_name}.{c}" if cls_name and f"{cls_name}.{c}" in defs_info else None)
+                resolved = (
+                    c
+                    if c in defs_info
+                    else (f"{cls_name}.{c}" if cls_name and f"{cls_name}.{c}" in defs_info else None)
+                )
                 if resolved is None:
                     continue
                 if k not in bad and resolved in bad:
@@ -266,9 +379,17 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
                 if k not in mut_keys and resolved in mut_keys:
                     mut_keys.add(k)
                     changed = True
-    result = frozenset() if (bad & mut_keys) else frozenset(bad)
+
+    if mut_keys:
+        result = (frozenset(), False)
+    else:
+        result = (frozenset(bad), True)
     _STATIC_NON_HERMETIC_CACHE[key] = result
     return result
+
+
+def file_allows_partial_replay(file_path: str) -> bool:
+    return _analyze_file_partial_safety(file_path)[1]
 
 
 def find_static_non_hermetic_nodeids(
@@ -277,8 +398,8 @@ def find_static_non_hermetic_nodeids(
     indices: Sequence[int],
 ) -> set[str]:
     """Return nodeids from `indices` whose test function statically invokes subprocess or os.system."""
-    bad_defs = _collect_ast_non_hermetic_defs(file_path)
-    if not bad_defs:
+    bad_defs, allows_partial = _analyze_file_partial_safety(file_path)
+    if not allows_partial or not bad_defs:
         return set()
     matched: set[str] = set()
     for idx in indices:
@@ -349,6 +470,7 @@ class CapsuleReplayRecorder:
         self.non_hermetic_nodes: set[str] = set()
         self.file_poisoned = False
         self._current_nodeid: str | None = None
+        self._current_thread_id: int | None = None
         self._attr_to_node = False
         self._paused = False
         self._in_shared_fixture = False
@@ -373,6 +495,7 @@ class CapsuleReplayRecorder:
         if self._paused and not self._in_shared_fixture:
             return
         self._current_nodeid = nodeid
+        self._current_thread_id = threading.get_ident() if (nodeid and attributable) else None
         self._attr_to_node = bool(nodeid and attributable)
 
     def add_excluded_live_nodes(self, nodeids: Sequence[str]) -> None:
@@ -387,7 +510,11 @@ class CapsuleReplayRecorder:
         if self._paused:
             return
         self.hermetic = False
-        if self._attr_to_node and self._current_nodeid:
+        if (
+            self._attr_to_node
+            and self._current_nodeid
+            and self._current_thread_id == threading.get_ident()
+        ):
             self.non_hermetic_nodes.add(self._current_nodeid)
         else:
             self.file_poisoned = True

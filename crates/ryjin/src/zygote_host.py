@@ -16045,11 +16045,20 @@ def _resolve_replay_live_set(
     root_real: str,
     plan: dict[str, Any],
     replay_split_live_nodes: dict[str, list[str]] | None,
-) -> set[str]:
+) -> tuple[set[str], bool]:
+    """Return `(live_nodeids, allow_partial)` for `g_rel`."""
+    from ryjin._replay_capsule import (
+        file_allows_partial_replay,
+        find_static_non_hermetic_nodeids,
+    )
+
+    full_path = os.path.normpath(os.path.join(root_real, g_rel))
+    if not file_allows_partial_replay(full_path):
+        return set(), False
     if replay_split_live_nodes and g_rel in replay_split_live_nodes:
-        return set(replay_split_live_nodes[g_rel])
+        return set(replay_split_live_nodes[g_rel]), True
     if plan.get("replay_allow_pure_binaries"):
-        return set()
+        return set(), True
     file_idxs = all_items_by_rel.get(g_rel)
     if file_idxs is None:
         file_idxs = [
@@ -16058,13 +16067,7 @@ def _resolve_replay_live_set(
             if _normalize_rel_posix(str(it_x.path), root_real) == g_rel
         ]
         all_items_by_rel[g_rel] = file_idxs
-    from ryjin._replay_capsule import find_static_non_hermetic_nodeids
-
-    return find_static_non_hermetic_nodeids(
-        os.path.join(root_real, g_rel),
-        all_items,
-        file_idxs,
-    )
+    return find_static_non_hermetic_nodeids(full_path, all_items, file_idxs), True
 
 
 def _flush_active_replay_recorder(
@@ -16185,6 +16188,7 @@ def _run_ordered_replay_group(
     g_idxs: list[int],
     nxt_after: Any,
     live_set: set[str],
+    allow_partial: bool = True,
     *,
     run_segment_fn: Any,
     get_state_fn: Any,
@@ -16230,6 +16234,8 @@ def _run_ordered_replay_group(
         excluded_live_nodes=sorted(live_set) if live_set else (),
     )
     rec_cap = active_rec_state[0][1]
+    if not allow_partial:
+        rec_cap.file_poisoned = True
     acc = active_rec_state[0][2]
     runs: list[tuple[bool, list[int]]] = []
     for idx_r in g_idxs:
@@ -16977,7 +16983,7 @@ def _execute_shard_in_current_subinterp(
                 groups_by_rel.append((r_rel, [idx_r]))
         for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
             nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else next_after_unit
-            live_set = _resolve_replay_live_set(
+            live_set, allow_partial = _resolve_replay_live_set(
                 g_rel,
                 all_items,
                 replay_all_items_by_rel,
@@ -16991,6 +16997,7 @@ def _execute_shard_in_current_subinterp(
                 g_idxs,
                 nxt_after,
                 live_set,
+                allow_partial=allow_partial,
                 run_segment_fn=run_std_indices,
                 get_state_fn=lambda: (
                     counts[0],
@@ -21362,7 +21369,7 @@ def _execute_plan_forked(
                                     groups_by_rel.append((r_rel, [idx_r]))
                             for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
                                 nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else unit_next
-                                live_set = _resolve_replay_live_set(
+                                live_set, allow_partial = _resolve_replay_live_set(
                                     g_rel,
                                     all_items,
                                     replay_all_items_by_rel,
@@ -21376,6 +21383,7 @@ def _execute_plan_forked(
                                     g_idxs,
                                     nxt_after,
                                     live_set,
+                                    allow_partial=allow_partial,
                                     run_segment_fn=run_std_indices,
                                     get_state_fn=lambda: (
                                         counts[0],
