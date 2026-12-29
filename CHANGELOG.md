@@ -4,7 +4,34 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.8] - Unreleased
+## [0.5.9] - Unreleased
+
+### Added
+
+- Added partial hermetic slice replay inside test files containing `subprocess` / `os.system`
+  items, plus stderr and `--llm` (`replay_unreplayed`) diagnostics reporting non-replayable
+  and partially live files with their concrete cause.
+
+### Changed
+
+- Tracked directory listings (`glob` / `rglob` / `iterdir` / `scandir` / `listdir`),
+  existence/stat probes (`exists` / `is_file` / `stat` / `lstat`), collection/import-time data
+  and directory reads across all backends, and first-party `@functools.lru_cache` /
+  `@functools.cache` hit dependencies under `--replay-cache`.
+- Scoped `--replay-cache` module, class-body, `@property` accessor, collection-symbol, and
+  environment-variable invalidation to symbol and import-closure granularity so unrelated
+  environment variables and method-body edits in class-bearing modules preserve unaffected
+  capsules.
+
+### Fixed
+
+- Extended fresh 64 KiB interpreter frame-stack chunk alignment
+  (`_get_py311_fresh_chunk_caller`) to Python 3.12 (`(3, 11)` and `(3, 12)`) so deep recursive
+  call stacks on Python 3.12 no longer thrash 16 KiB `_PyStackChunk` boundaries.
+- Preserved `pytest` exit code `4` under `--replay-cache` when any explicit CLI target path
+  does not exist.
+
+## [0.5.8] - 2026-12-29
 
 ### Changed
 
@@ -16,7 +43,7 @@ All notable changes to ryjin are documented here. The format follows
 
 ### Fixed
 
-- Aligned Python 3.11 worker execution onto a fresh 16 KiB interpreter frame-stack chunk so
+- Aligned Python 3.11 worker execution onto a fresh 64 KiB interpreter frame-stack chunk so
   deep CPU-bound call stacks no longer thrash `tstate->datastack_chunk` boundaries in
   forked workers.
 
@@ -486,6 +513,7 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.5.8]: https://github.com/koxudaxi/ryjin/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/koxudaxi/ryjin/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/koxudaxi/ryjin/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/koxudaxi/ryjin/compare/v0.5.4...v0.5.5

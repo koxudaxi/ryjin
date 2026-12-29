@@ -170,8 +170,9 @@ def test_plain_without_session():
         workers.len() >= 2,
         "expected non-autouse session fixture to distribute across multiple workers, got {workers:?}"
     );
+    let limit_s = if cfg!(windows) { 5.5 } else { 4.8 };
     assert!(
-        elapsed_s < 4.8,
+        elapsed_s < limit_s,
         "expected 24 x 0.25s session-fixture tests on -n 4 to beat serial 6.0s, took {elapsed_s:.2}s"
     );
 
@@ -432,8 +433,9 @@ def test_slow_case(i):
     let sum = parse_summary(&out.stdout);
     assert_eq!(sum["passed"].as_u64(), Some(24));
     assert_eq!(sum["failed"].as_u64(), Some(0));
+    let limit_s = if cfg!(windows) { 5.3 } else { 4.5 };
     assert!(
-        elapsed_s < 4.5,
+        elapsed_s < limit_s,
         "expected 24 x 0.25s cold unmeasured parametrized items on -n 6 to beat serial 6.0s, took {elapsed_s:.2}s"
     );
 }

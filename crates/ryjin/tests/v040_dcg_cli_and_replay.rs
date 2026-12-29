@@ -402,12 +402,13 @@ fn merge_capsule_chunks_unions_fields_and_fails_closed_on_digest_conflicts() {
         reruns: 1,
         flaky: 0,
         hermetic: true,
+        is_partial_slice: false,
+        live_nodes: Vec::new(),
+        file_poisoned: false,
         touched_symbols: vec![("pkg/a.py".to_string(), "fn_a".to_string())],
         touched_modules: vec!["pkg/a.py".to_string()],
         data_reads: vec![base_read.clone()],
         used_binaries: vec![base_bin.clone()],
-        volatile_env: BTreeMap::new(),
-        has_volatile_env: false,
         cov_lines: cov_a,
         branch_arcs: br_a,
         dyn_reach: dyn_a,
@@ -416,6 +417,7 @@ fn merge_capsule_chunks_unions_fields_and_fails_closed_on_digest_conflicts() {
         phase_durations: vec![json!({"id": "test_1", "call": 0.1})],
         duration_ms: 12.5,
         collected_test_files: vec!["tests/test_big.py".to_string()],
+        ..Default::default()
     };
     let chunk_b = CapsuleRecord {
         test_file: "tests/test_big.py".to_string(),
@@ -425,6 +427,9 @@ fn merge_capsule_chunks_unions_fields_and_fails_closed_on_digest_conflicts() {
         reruns: 0,
         flaky: 1,
         hermetic: true,
+        is_partial_slice: false,
+        live_nodes: Vec::new(),
+        file_poisoned: false,
         touched_symbols: vec![
             ("pkg/a.py".to_string(), "fn_a".to_string()),
             ("pkg/b.py".to_string(), "fn_b".to_string()),
@@ -432,8 +437,6 @@ fn merge_capsule_chunks_unions_fields_and_fails_closed_on_digest_conflicts() {
         touched_modules: vec!["pkg/a.py".to_string(), "pkg/b.py".to_string()],
         data_reads: vec![base_read.clone()],
         used_binaries: vec![base_bin.clone()],
-        volatile_env: BTreeMap::new(),
-        has_volatile_env: false,
         cov_lines: cov_b,
         branch_arcs: br_b,
         dyn_reach: dyn_b,
@@ -442,6 +445,7 @@ fn merge_capsule_chunks_unions_fields_and_fails_closed_on_digest_conflicts() {
         phase_durations: vec![json!({"id": "test_2", "call": 0.2})],
         duration_ms: 7.5,
         collected_test_files: vec!["tests/test_big.py".to_string()],
+        ..Default::default()
     };
 
     let merged = merge_capsule_chunks(chunk_a.clone(), chunk_b.clone());

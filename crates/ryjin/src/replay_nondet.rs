@@ -655,7 +655,7 @@ pub fn analyze_module_nondet(stmts: &[Stmt], sem: &SemanticModel) -> ModuleNonde
     info
 }
 
-fn ancestor_conftest_rels<'a>(
+pub fn ancestor_conftest_rels<'a>(
     cap_test_file: &str,
     conftest_rels: &'a BTreeMap<String, String>,
 ) -> Vec<&'a str> {
@@ -680,34 +680,38 @@ fn ancestor_conftest_rels<'a>(
     out
 }
 
-/// Return `true` if a capsule executed or imported any unmocked nondeterministic
-/// operation that should deny `--replay-cache` reuse.
-pub fn capsule_has_unmocked_nondeterminism(
+/// Return a concrete reason if a capsule executed or imported any unmocked
+/// nondeterministic operation that should deny `--replay-cache` reuse.
+pub fn explain_capsule_nondeterminism(
     cap_test_file: &str,
     touched_modules: &[String],
     touched_symbols: &[(String, String)],
     old_fps: &BTreeMap<String, ModuleFp>,
     new_fps: &BTreeMap<String, ModuleFp>,
     conftest_rels: &BTreeMap<String, String>,
-) -> bool {
+) -> Option<String> {
     if touched_symbols.is_empty() {
-        if old_fps
-            .get(cap_test_file)
-            .is_some_and(|m| m.uses_unmocked_nondeterminism)
-            || new_fps
-                .get(cap_test_file)
-                .is_some_and(|m| m.uses_unmocked_nondeterminism)
+        for (mrel, side) in std::iter::once(cap_test_file)
+            .chain(touched_modules.iter().map(String::as_str))
+            .flat_map(|m| [(m, old_fps.get(m)), (m, new_fps.get(m))])
         {
-            return true;
+            if let Some(m) = side
+                && m.uses_unmocked_nondeterminism
+            {
+                let bucket =
+                    if m.nondet.top_level_nondet_rng || !m.nondet.nondet_rng_symbols.is_empty() {
+                        "rng"
+                    } else if m.nondet.top_level_nondet_wallclock
+                        || !m.nondet.nondet_wallclock_symbols.is_empty()
+                    {
+                        "wall-clock"
+                    } else {
+                        "timer"
+                    };
+                return Some(format!("unmocked nondeterministic call: {mrel} ({bucket})"));
+            }
         }
-        return touched_modules.iter().any(|mrel| {
-            old_fps
-                .get(mrel)
-                .is_some_and(|m| m.uses_unmocked_nondeterminism)
-                || new_fps
-                    .get(mrel)
-                    .is_some_and(|m| m.uses_unmocked_nondeterminism)
-        });
+        return None;
     }
 
     let touched_set: FxHashSet<(&str, &str)> = touched_symbols
@@ -736,19 +740,24 @@ pub fn capsule_has_unmocked_nondeterminism(
 
     for mrel in std::iter::once(cap_test_file).chain(touched_modules.iter().map(String::as_str)) {
         let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
-            return true;
+            return Some(format!("missing fingerprint for module: {mrel}"));
         };
-        if old_m.nondet.top_level_nondet_rng
-            || new_m.nondet.top_level_nondet_rng
-            || old_m.nondet.top_level_nondet_wallclock
-            || new_m.nondet.top_level_nondet_wallclock
-        {
-            return true;
+        if old_m.nondet.top_level_nondet_rng || new_m.nondet.top_level_nondet_rng {
+            return Some(format!(
+                "unmocked nondeterministic call: {mrel}::<module> (rng)"
+            ));
+        }
+        if old_m.nondet.top_level_nondet_wallclock || new_m.nondet.top_level_nondet_wallclock {
+            return Some(format!(
+                "unmocked nondeterministic call: {mrel}::<module> (wall-clock)"
+            ));
         }
         if mrel == cap_test_file
             && (old_m.nondet.top_level_nondet_timer || new_m.nondet.top_level_nondet_timer)
         {
-            return true;
+            return Some(format!(
+                "unmocked nondeterministic call: {mrel}::<module> (timer)"
+            ));
         }
     }
 
@@ -758,23 +767,55 @@ pub fn capsule_has_unmocked_nondeterminism(
         };
         if old_m.nondet.nondet_rng_symbols.contains(qn)
             || new_m.nondet.nondet_rng_symbols.contains(qn)
-            || old_m.nondet.nondet_timer_assert_symbols.contains(qn)
+        {
+            return Some(format!(
+                "unmocked nondeterministic call: {mrel}::{qn} (rng)"
+            ));
+        }
+        if old_m.nondet.nondet_timer_assert_symbols.contains(qn)
             || new_m.nondet.nondet_timer_assert_symbols.contains(qn)
         {
-            return true;
+            return Some(format!(
+                "unmocked nondeterministic call: {mrel}::{qn} (timer)"
+            ));
         }
         if !wallclock_frozen_by_autouse
             && (old_m.nondet.nondet_wallclock_symbols.contains(qn)
                 || new_m.nondet.nondet_wallclock_symbols.contains(qn))
         {
-            return true;
+            return Some(format!(
+                "unmocked nondeterministic call: {mrel}::{qn} (wall-clock)"
+            ));
         }
         if mrel == cap_test_file
             && (old_m.nondet.nondet_timer_symbols.contains(qn)
                 || new_m.nondet.nondet_timer_symbols.contains(qn))
         {
-            return true;
+            return Some(format!(
+                "unmocked nondeterministic call: {mrel}::{qn} (timer)"
+            ));
         }
     }
-    false
+    None
+}
+
+/// Return `true` if a capsule executed or imported any unmocked nondeterministic
+/// operation that should deny `--replay-cache` reuse.
+pub fn capsule_has_unmocked_nondeterminism(
+    cap_test_file: &str,
+    touched_modules: &[String],
+    touched_symbols: &[(String, String)],
+    old_fps: &BTreeMap<String, ModuleFp>,
+    new_fps: &BTreeMap<String, ModuleFp>,
+    conftest_rels: &BTreeMap<String, String>,
+) -> bool {
+    explain_capsule_nondeterminism(
+        cap_test_file,
+        touched_modules,
+        touched_symbols,
+        old_fps,
+        new_fps,
+        conftest_rels,
+    )
+    .is_some()
 }

@@ -131,15 +131,15 @@ _PY311_FRESH_CHUNK_CALLER: Any = None
 
 
 def _get_py311_fresh_chunk_caller() -> Any:
-    """Return a single-frame wrapper that enters a fresh 64 KiB CPython 3.11 frame chunk.
+    """Return a single-frame wrapper that enters a fresh 64 KiB CPython 3.11/3.12 frame chunk.
 
-    CPython 3.11 frees 16 KiB `_PyStackChunk` slabs immediately when popped without
-    hysteresis (fixed in 3.12+). A single frame with 3,200 dead-branch locals exceeds
+    CPython 3.11 and 3.12 free 16 KiB `_PyStackChunk` slabs immediately when popped without
+    hysteresis (fixed in 3.13+). A single frame with 3,200 dead-branch locals exceeds
     16 KiB (`~25.7 KiB`) so `_PyThreadState_BumpFramePointerSlow` allocates a 64 KiB
     chunk (`~38 KiB` contiguous headroom) while adding only one frame to the call stack
     and keeping `sys.getrecursionlimit()` untouched.
     """
-    if sys.version_info[:2] != (3, 11):
+    if sys.version_info[:2] not in ((3, 11), (3, 12)):
         return None
     global _PY311_FRESH_CHUNK_CALLER
     caller = _PY311_FRESH_CHUNK_CALLER
@@ -13082,6 +13082,9 @@ def _build_session_and_plan(
         allow_symbolic_groups = False
     if replay_record:
         allow_symbolic_groups = False
+        from ryjin._replay_capsule import install_replay_lru_cache_hook
+
+        install_replay_lru_cache_hook(root_real)
 
     _install_fast_asgi_hook(no_fast_asgi=no_fast_asgi)
 
@@ -13264,7 +13267,10 @@ def _build_session_and_plan(
 
     import_cov: dict[str, set[int]] = {}
     import_branches: dict[str, set[tuple[int, int]]] = {}
-    collection_symbols: set[tuple[str, str]] = set()
+    global_collection_symbols: set[tuple[str, str]] = set()
+    per_file_collection_symbols: dict[str, set[tuple[str, str]]] = {}
+    per_file_collection_modules: dict[str, set[str]] = {}
+    collecting_file_stack: list[str] = []
     import_cov_ctrl: _ScopedCoverageController | None = None
     if enable_cov or replay_record:
         import_cov_ctrl = _ScopedCoverageController(
@@ -13282,17 +13288,27 @@ def _build_session_and_plan(
             replay_record=replay_record,
         )
         if replay_record:
+            for _mod in list(sys.modules.values()):
+                if isinstance(_mf := getattr(_mod, "__file__", None), str) and _mf:
+                    _, _, _mrel = import_cov_ctrl._classify(_mf)
+                    if _mrel:
+                        global_collection_symbols.add((_mrel, "<module>"))
+
             def _rec_col_sym(code: types.CodeType, rel: str) -> None:
                 if not rel:
                     return
-                collection_symbols.add((rel, "<module>"))
                 qn = getattr(code, "co_qualname", None) or getattr(code, "co_name", "")
-                if not qn or qn == "<module>":
-                    return
-                if ".<locals>." in qn:
+                if qn and ".<locals>." in qn:
                     qn = qn.split(".<locals>.", 1)[0]
-                if qn and not qn.startswith("<"):
-                    collection_symbols.add((rel, qn))
+                if collecting_file_stack:
+                    cur_tf = collecting_file_stack[-1]
+                    per_file_collection_modules.setdefault(cur_tf, set()).add(rel)
+                    if qn and qn != "<module>" and not qn.startswith("<"):
+                        per_file_collection_symbols.setdefault(cur_tf, set()).add((rel, qn))
+                else:
+                    global_collection_symbols.add((rel, "<module>"))
+                    if qn and qn != "<module>" and not qn.startswith("<"):
+                        global_collection_symbols.add((rel, qn))
 
             import_cov_ctrl._replay_observer = _rec_col_sym
         import_cov_ctrl.install()
@@ -13302,6 +13318,7 @@ def _build_session_and_plan(
     _col_root_prefix = _col_root_key if _col_root_key.endswith(os.sep) else _col_root_key + os.sep
     orig_builtin_open = builtins.open
     orig_io_open = io.open
+    col_tracker: Any = None
 
     def _record_collection_data_file(file_arg: Any, mode: Any) -> None:
         if not isinstance(file_arg, (str, bytes, os.PathLike)):
@@ -13330,12 +13347,22 @@ def _build_session_and_plan(
         _record_collection_data_file(file, mode)
         return orig_io_open(file, mode, *args, **kwargs)
 
-    if track_collection_data_files:
+    if replay_record:
+        from ryjin._replay_capsule import CollectionReplayTracker
+
+        col_tracker = CollectionReplayTracker(
+            root_real,
+            cov_ctrl=import_cov_ctrl,
+            enable_cov=enable_cov,
+        )
+        col_tracker.__enter__()
+    elif track_collection_data_files:
         builtins.open = _tracked_open  # type: ignore[assignment]
         io.open = _tracked_open  # type: ignore[assignment]
 
     orig_genfunctions = PyCollector._genfunctions
     orig_py_collect_file = _py_mod.pytest_collect_file
+    orig_module_collect = Module.collect
     detector_plugin = _CollectionMonitor()
     cfg = None
     eff_dist: str | None = dist
@@ -13943,6 +13970,21 @@ def _build_session_and_plan(
                 )
             return iter(groups)
 
+        if replay_record:
+            def _tracked_module_collect(self: Any) -> Any:
+                mod_p = getattr(self, "path", None)
+                rel_p = ""
+                if mod_p is not None and os.path.basename(str(mod_p)) != "conftest.py":
+                    rel_p = _normalize_rel_posix(str(mod_p), root_real)
+                if rel_p:
+                    collecting_file_stack.append(rel_p)
+                try:
+                    return list(orig_module_collect(self))
+                finally:
+                    if rel_p:
+                        collecting_file_stack.pop()
+
+            Module.collect = _tracked_module_collect  # type: ignore[method-assign]
         PyCollector._genfunctions = _symbolic_genfunctions
         cfg.hook.pytest_collection(session=sess)
         _built_ok = True
@@ -13954,15 +13996,12 @@ def _build_session_and_plan(
                 pass
         raise
     finally:
-        if track_collection_data_files:
+        if col_tracker is not None:
+            col_tracker.__exit__(None, None, None)
+        elif track_collection_data_files:
             builtins.open = orig_builtin_open  # type: ignore[assignment]
             io.open = orig_io_open  # type: ignore[assignment]
-        if import_cov_ctrl is not None and replay_record:
-            for _mod in list(sys.modules.values()):
-                if isinstance(_mf := getattr(_mod, "__file__", None), str) and _mf:
-                    _, _, _mrel = import_cov_ctrl._classify(_mf)
-                    if _mrel:
-                        collection_symbols.add((_mrel, "<module>"))
+        Module.collect = orig_module_collect  # type: ignore[method-assign]
         if import_cov_ctrl is not None and not _built_ok:
             import_cov_ctrl.uninstall()
         if cfg is not None and detector_plugin is not None:
@@ -15265,7 +15304,66 @@ def _build_session_and_plan(
         "collected_test_files": sorted(_COLLECTED_TEST_RELS),
         "import_cov": {k: set(v) for k, v in import_cov.items()},
         "import_branches": {k: set(v) for k, v in import_branches.items()},
-        "collection_symbols": sorted([a, b] for (a, b) in collection_symbols),
+        "collection_symbols": sorted([a, b] for (a, b) in global_collection_symbols),
+        "replay_collection_meta": {
+            "global_symbols": sorted([a, b] for (a, b) in global_collection_symbols),
+            "per_file_symbols": {
+                k: sorted([a, b] for (a, b) in v)
+                for k, v in sorted(per_file_collection_symbols.items())
+                if v
+            },
+            "per_file_modules": {
+                k: sorted(v)
+                for k, v in sorted(per_file_collection_modules.items())
+                if v
+            },
+            "global_data_reads": (
+                [col_tracker.global_data_reads[k] for k in sorted(col_tracker.global_data_reads)]
+                if col_tracker is not None
+                else []
+            ),
+            "global_dir_reads": (
+                [col_tracker.global_dir_reads[k] for k in sorted(col_tracker.global_dir_reads)]
+                if col_tracker is not None
+                else []
+            ),
+            "module_data_reads": (
+                {
+                    m: [d[k] for k in sorted(d)]
+                    for m, d in sorted(col_tracker.module_data_reads.items())
+                    if d
+                }
+                if col_tracker is not None
+                else {}
+            ),
+            "module_dir_reads": (
+                {
+                    m: [d[k] for k in sorted(d)]
+                    for m, d in sorted(col_tracker.module_dir_reads.items())
+                    if d
+                }
+                if col_tracker is not None
+                else {}
+            ),
+            "global_env_keys": (
+                sorted(col_tracker.global_env_keys) if col_tracker is not None else []
+            ),
+            "global_env_all": (
+                bool(col_tracker.global_env_all) if col_tracker is not None else False
+            ),
+            "module_env_keys": (
+                {
+                    m: sorted(ks)
+                    for m, ks in sorted(col_tracker.module_env_keys.items())
+                    if ks
+                }
+                if col_tracker is not None
+                else {}
+            ),
+            "module_env_all": (
+                sorted(col_tracker.module_env_all) if col_tracker is not None else []
+            ),
+        },
         "collection_data_files": dict(collection_data_files),
         "_lpt_repartition_ctx": lpt_repartition_ctx,
         "_durations_mtime_ns": durations_mtime_ns,
@@ -16016,6 +16114,10 @@ def _new_replay_recorder(
     cov_branch: bool,
     parent_base: Any,
     plan: dict[str, Any],
+    *,
+    is_partial_slice: bool = False,
+    excluded_live_nodes: list[str] | tuple[str, ...] = (),
+    excluded_live_reasons: list[str] | tuple[str, ...] = (),
 ) -> Any:
     from ryjin._replay_capsule import CapsuleReplayRecorder
 
@@ -16030,7 +16132,52 @@ def _new_replay_recorder(
         import_cov=plan.get("import_cov") or {},
         import_branches=plan.get("import_branches") or {},
         allow_pure_binaries=plan.get("replay_allow_pure_binaries") or (),
+        is_partial_slice=is_partial_slice,
+        excluded_live_nodes=excluded_live_nodes,
+        excluded_live_reasons=excluded_live_reasons,
     )
+
+
+def _resolve_replay_live_set(
+    g_rel: str,
+    all_items: list[Any],
+    all_items_by_rel: dict[str, list[int]],
+    root_real: str,
+    plan: dict[str, Any],
+    replay_split_live_nodes: dict[str, list[str]] | None,
+) -> tuple[set[str], bool, list[str]]:
+    """Return `(live_nodeids, allow_partial, static_reasons)` for `g_rel`."""
+    from ryjin._replay_capsule import (
+        file_allows_partial_replay,
+        find_static_non_hermetic_nodeids_with_reasons,
+    )
+
+    full_path = os.path.normpath(os.path.join(root_real, g_rel))
+    if not file_allows_partial_replay(full_path):
+        return set(), False, []
+    if replay_split_live_nodes and g_rel in replay_split_live_nodes:
+        file_idxs = all_items_by_rel.get(g_rel)
+        if file_idxs is None:
+            file_idxs = [
+                i
+                for i, it_x in enumerate(all_items)
+                if _normalize_rel_posix(str(it_x.path), root_real) == g_rel
+            ]
+            all_items_by_rel[g_rel] = file_idxs
+        _, static_reasons = find_static_non_hermetic_nodeids_with_reasons(full_path, all_items, file_idxs)
+        return set(replay_split_live_nodes[g_rel]), True, static_reasons
+    if plan.get("replay_allow_pure_binaries"):
+        return set(), True, []
+    file_idxs = all_items_by_rel.get(g_rel)
+    if file_idxs is None:
+        file_idxs = [
+            i
+            for i, it_x in enumerate(all_items)
+            if _normalize_rel_posix(str(it_x.path), root_real) == g_rel
+        ]
+        all_items_by_rel[g_rel] = file_idxs
+    nodes, reasons = find_static_non_hermetic_nodeids_with_reasons(full_path, all_items, file_idxs)
+    return nodes, True, reasons
 
 
 def _flush_active_replay_recorder(
@@ -16052,22 +16199,22 @@ def _flush_active_replay_recorder(
     if st is None:
         return
     active_rec_state[0] = None
-    _g_rel, rec_cap, p0, s0, x0, f0, r0, fl0, tc0, pd0, cl0, t_cap0, g_idxs_acc = st
+    _g_rel, rec_cap, acc, g_idxs_acc = st
     try:
         rec_cap.__exit__(*exc_info)
     finally:
         if exc_info[0] is None:
             replay_capsules.append(
                 rec_cap.build_record(
-                    passed=counts[0] - p0,
-                    failed=len(failures) - f0,
-                    skipped=(counts[1] - s0) + (counts[2] - x0),
-                    reruns=reruns_total - r0,
-                    flaky=flaky_total - fl0,
-                    duration_ms=(time.perf_counter() - t_cap0) * 1000.0,
-                    test_cases=test_cases[tc0:],
-                    cleared_lastfailed=sorted(cleared_lastfailed - cl0),
-                    phase_durations=[[ms, w_s, nid] for ms, w_s, nid in phase_durations[pd0:]],
+                    passed=acc["passed"],
+                    failed=acc["failed"],
+                    skipped=acc["skipped"],
+                    reruns=acc["reruns"],
+                    flaky=acc["flaky"],
+                    duration_ms=acc["duration_ms"],
+                    test_cases=acc["test_cases"],
+                    cleared_lastfailed=sorted(acc["cleared_lastfailed"]),
+                    phase_durations=acc["phase_durations"],
                 )
             )
         _clear_module_requests([all_items[idx_m] for idx_m in g_idxs_acc], not sess._setupstate.stack)
@@ -16094,10 +16241,17 @@ def _enter_replay_group(
     replay_capsules: list[dict[str, Any]],
     all_items: list[Any],
     sess: Any,
+    is_partial_slice: bool = False,
+    excluded_live_nodes: list[str] | tuple[str, ...] = (),
+    excluded_live_reasons: list[str] | tuple[str, ...] = (),
 ) -> None:
     st = active_rec_state[0]
     if st is not None and st[0] == g_rel:
-        st[12].extend(g_idxs)
+        st[3].extend(g_idxs)
+        if is_partial_slice:
+            st[1].is_partial_slice = True
+        if excluded_live_nodes:
+            st[1].add_excluded_live_nodes(excluded_live_nodes, excluded_live_reasons)
         return
     if st is not None:
         _flush_active_replay_recorder(
@@ -16114,28 +16268,119 @@ def _enter_replay_group(
             sess=sess,
         )
     rec_cap = _new_replay_recorder(
-        root_real, g_rel, cov_ctrl, enable_cov, cov_branch, parent_base, plan
-    )
-    p0, s0, x0, f0 = counts[0], counts[1], counts[2], len(failures)
-    r0, fl0, tc0, pd0 = reruns_total, flaky_total, len(test_cases), len(phase_durations)
-    cl0 = set(cleared_lastfailed)
-    t_cap0 = time.perf_counter()
-    rec_cap.__enter__()
-    active_rec_state[0] = (
+        root_real,
         g_rel,
-        rec_cap,
-        p0,
-        s0,
-        x0,
-        f0,
-        r0,
-        fl0,
-        tc0,
-        pd0,
-        cl0,
-        t_cap0,
-        list(g_idxs),
+        cov_ctrl,
+        enable_cov,
+        cov_branch,
+        parent_base,
+        plan,
+        is_partial_slice=is_partial_slice,
+        excluded_live_nodes=excluded_live_nodes,
+        excluded_live_reasons=excluded_live_reasons,
     )
+    acc: dict[str, Any] = {
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "reruns": 0,
+        "flaky": 0,
+        "duration_ms": 0.0,
+        "test_cases": [],
+        "cleared_lastfailed": set(),
+        "phase_durations": [],
+    }
+    rec_cap.__enter__()
+    active_rec_state[0] = (g_rel, rec_cap, acc, list(g_idxs))
+
+
+def _run_ordered_replay_group(
+    active_rec_state: list[Any],
+    g_rel: str,
+    g_idxs: list[int],
+    nxt_after: Any,
+    live_set: set[str],
+    allow_partial: bool = True,
+    static_reasons: list[str] | tuple[str, ...] = (),
+    *,
+    run_segment_fn: Any,
+    get_state_fn: Any,
+    root_real: str,
+    cov_ctrl: Any,
+    enable_cov: bool,
+    cov_branch: bool,
+    parent_base: Any,
+    plan: dict[str, Any],
+    counts: list[int],
+    failures: list[dict[str, Any]],
+    reruns_total: int,
+    flaky_total: int,
+    test_cases: list[dict[str, Any]],
+    phase_durations: list[Any],
+    cleared_lastfailed: set[str],
+    replay_capsules: list[dict[str, Any]],
+    all_items: list[Any],
+    sess: Any,
+) -> None:
+    """Execute `g_idxs` in exact collected order while keeping shared-fixture audits open."""
+    _enter_replay_group(
+        active_rec_state,
+        g_rel,
+        g_idxs,
+        root_real=root_real,
+        cov_ctrl=cov_ctrl,
+        enable_cov=enable_cov,
+        cov_branch=cov_branch,
+        parent_base=parent_base,
+        plan=plan,
+        counts=counts,
+        failures=failures,
+        reruns_total=reruns_total,
+        flaky_total=flaky_total,
+        test_cases=test_cases,
+        phase_durations=phase_durations,
+        cleared_lastfailed=cleared_lastfailed,
+        replay_capsules=replay_capsules,
+        all_items=all_items,
+        sess=sess,
+        is_partial_slice=bool(live_set),
+        excluded_live_nodes=sorted(live_set) if live_set else (),
+        excluded_live_reasons=static_reasons,
+    )
+    rec_cap = active_rec_state[0][1]
+    if not allow_partial:
+        rec_cap.file_poisoned = True
+    acc = active_rec_state[0][2]
+    runs: list[tuple[bool, list[int]]] = []
+    for idx_r in g_idxs:
+        is_live = bool(live_set) and all_items[idx_r].nodeid in live_set
+        if runs and runs[-1][0] == is_live:
+            runs[-1][1].append(idx_r)
+        else:
+            runs.append((is_live, [idx_r]))
+    for r_pos, (is_live, seg_idxs) in enumerate(runs):
+        seg_next = all_items[runs[r_pos + 1][1][0]] if r_pos + 1 < len(runs) else nxt_after
+        if is_live:
+            rec_cap.pause()
+            run_segment_fn(seg_idxs, seg_next)
+        else:
+            rec_cap.resume()
+            s0 = get_state_fn()
+            t0 = time.perf_counter()
+            try:
+                run_segment_fn(seg_idxs, seg_next)
+            finally:
+                s1 = get_state_fn()
+                acc["passed"] += s1[0] - s0[0]
+                acc["skipped"] += s1[1] - s0[1]
+                acc["failed"] += s1[2] - s0[2]
+                acc["reruns"] += s1[3] - s0[3]
+                acc["flaky"] += s1[4] - s0[4]
+                acc["duration_ms"] += (time.perf_counter() - t0) * 1000.0
+                acc["test_cases"].extend(test_cases[s0[5]:])
+                acc["phase_durations"].extend([[ms, w_s, nid] for ms, w_s, nid in phase_durations[s0[6]:]])
+                acc["cleared_lastfailed"].update(s1[7] - s0[7])
+    rec_cap.resume()
 
 
 def _execute_shard_in_current_subinterp(
@@ -16177,6 +16422,7 @@ def _execute_shard_in_current_subinterp(
     no_fast_asgi: bool = False,
     subproc_zygote_cfg: dict[str, Any] | None = None,
     replay_record: bool = False,
+    replay_split_live_nodes: dict[str, list[str]] | None = None,
     async_io_concurrency: int = 1,
     hermetic_async_files: list[str] | None = None,
     cov_context: str | None = None,
@@ -16653,6 +16899,9 @@ def _execute_shard_in_current_subinterp(
             prev_ok_total = counts[0] + counts[1] + counts[2]
             cov_ctrl.reset_item_project_hit()
             active_tracker.set_active(it.nodeid)
+            _rec_st = active_rec_state[0]
+            if _rec_st is not None:
+                _rec_st[1].set_active_node(it.nodeid, attributable=True)
             try:
                 if _can_direct(k):
                     cls_p = it.getparent(Class)
@@ -16798,6 +17047,9 @@ def _execute_shard_in_current_subinterp(
                         if _saved_pt_xdist_s is not None:
                             _restore_xdist_environ(_saved_pt_xdist_s, interp_local_only=_in_sub_s)
             finally:
+                _rec_st = active_rec_state[0]
+                if _rec_st is not None:
+                    _rec_st[1].set_active_node(None)
                 active_tracker.clear()
                 dt_ms = (time.perf_counter() - t_it0) * 1000.0
                 _record_item_duration(file_durations_ms, rel_it, it, dt_ms)
@@ -16811,6 +17063,7 @@ def _execute_shard_in_current_subinterp(
             pos_i += 1
 
     active_rec_state: list[Any] = [None]
+    replay_all_items_by_rel: dict[str, list[int]] = {}
 
     def _flush_active_replay(exc_info: tuple[Any, Any, Any] = (None, None, None)) -> None:
         _flush_active_replay_recorder(
@@ -16844,10 +17097,33 @@ def _execute_shard_in_current_subinterp(
                 groups_by_rel.append((r_rel, [idx_r]))
         for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
             nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else next_after_unit
-            _enter_replay_group(
+            live_set, allow_partial, static_reasons = _resolve_replay_live_set(
+                g_rel,
+                all_items,
+                replay_all_items_by_rel,
+                root_real,
+                plan,
+                replay_split_live_nodes,
+            )
+            _run_ordered_replay_group(
                 active_rec_state,
                 g_rel,
                 g_idxs,
+                nxt_after,
+                live_set,
+                allow_partial=allow_partial,
+                static_reasons=static_reasons,
+                run_segment_fn=run_std_indices,
+                get_state_fn=lambda: (
+                    counts[0],
+                    counts[1] + counts[2],
+                    len(failures),
+                    reruns_total,
+                    flaky_total,
+                    len(test_cases),
+                    len(phase_durations),
+                    set(cleared_lastfailed),
+                ),
                 root_real=root_real,
                 cov_ctrl=cov_ctrl,
                 enable_cov=enable_cov,
@@ -16865,7 +17141,6 @@ def _execute_shard_in_current_subinterp(
                 all_items=all_items,
                 sess=sess,
             )
-            run_std_indices(g_idxs, nxt_after)
 
     def _next_after_unit(next_u_idx: int) -> Any:
         if next_u_idx < 0 or next_u_idx >= n_units:
@@ -17290,6 +17565,7 @@ else:
                 "import_cov": _imp_cov,
                 "import_branches": _imp_br,
                 "collection_symbols": list(_RYJIN_PLAN.get("collection_symbols") or ()),
+                "replay_collection_meta": dict(_RYJIN_PLAN.get("replay_collection_meta") or {}),
                 "collection_data_files": _col_data,
             }))
     except BaseException as _exc:
@@ -17352,6 +17628,7 @@ try:
         no_fast_asgi=bool(_ryjin_no_fast_asgi),
         subproc_zygote_cfg=(json.loads(_ryjin_subproc_zygote_cfg_json) if _ryjin_subproc_zygote_cfg_json else None),
         replay_record=bool(_ryjin_replay_record),
+        replay_split_live_nodes=(json.loads(_ryjin_replay_split_json) if _ryjin_replay_split_json else None),
         async_io_concurrency=int(_ryjin_async_io_concurrency),
         hermetic_async_files=list(_ryjin_hermetic_async_files),
         cov_context=_ryjin_cov_context,
@@ -17447,6 +17724,7 @@ class SubInterpreterPlanPool:
         import_cov: dict[str, set[int]] | None = None,
         import_branches: dict[str, set[tuple[int, int]]] | None = None,
         collection_symbols: list[list[str]] | None = None,
+        replay_collection_meta: dict[str, Any] | None = None,
         collection_data_files: dict[str, tuple[int, int]] | None = None,
         collect_skipped_cases: list[dict[str, Any]] | None = None,
         has_conftest_report_header: bool = False,
@@ -17480,6 +17758,7 @@ class SubInterpreterPlanPool:
             k: set(v) for k, v in (import_branches or {}).items()
         }
         self.collection_symbols: list[list[str]] = [list(p) for p in (collection_symbols or ())]
+        self.replay_collection_meta: dict[str, Any] = dict(replay_collection_meta or {})
         self.collection_data_files: dict[str, tuple[int, int]] = dict(collection_data_files or {})
         self._retain_interps: set[int] = set()
         self.closed = False
@@ -17794,6 +18073,7 @@ class SubInterpreterPlanPool:
                 import_cov=imp_cov_0,
                 import_branches=imp_br_0,
                 collection_symbols=list(meta0.get("collection_symbols") or ()),
+                replay_collection_meta=dict(meta0.get("replay_collection_meta") or {}),
                 collection_data_files=col_data_0,
                 collect_skipped_cases=list(meta0.get("collect_skipped_cases") or ()),
                 has_conftest_report_header=bool(meta0.get("has_conftest_report_header", False)),
@@ -17844,6 +18124,7 @@ class SubInterpreterPlanPool:
         no_fast_asgi: bool = False,
         subproc_zygote_cfg: dict[str, Any] | None = None,
         replay_record: bool = False,
+        replay_split_live_nodes: dict[str, list[str]] | None = None,
         subproc_zygote_mgr: Any = None,
         async_io_concurrency: int = 1,
         hermetic_async_files: list[str] | None = None,
@@ -17928,6 +18209,7 @@ class SubInterpreterPlanPool:
                 "hidden_durations": 0,
                 "replay_capsules": [],
                 "replay_collection_symbols": list(self.collection_symbols),
+                "replay_collection_meta": dict(self.replay_collection_meta),
                 "replay_import_cov": _serialize_replay_import_cov(self.import_cov, self.import_branches, enable_cov, cov_branch)[0],
                 "replay_import_branches": _serialize_replay_import_cov(self.import_cov, self.import_branches, enable_cov, cov_branch)[1],
                 "report_header_lines": header_lines_0,
@@ -18055,6 +18337,9 @@ class SubInterpreterPlanPool:
                                 json.dumps(subproc_zygote_cfg) if subproc_zygote_cfg is not None else ""
                             ),
                             _ryjin_replay_record=bool(replay_record),
+                            _ryjin_replay_split_json=(
+                                json.dumps(replay_split_live_nodes) if replay_split_live_nodes else ""
+                            ),
                             _ryjin_async_io_concurrency=max(1, int(async_io_concurrency or 1)),
                             _ryjin_hermetic_async_files=tuple(hermetic_async_files or ()),
                             _ryjin_cov_context=cov_context,
@@ -18356,6 +18641,7 @@ class SubInterpreterPlanPool:
             "hidden_durations": tot_hidden_durs,
             "replay_capsules": all_replay_capsules,
             "replay_collection_symbols": list(self.collection_symbols),
+            "replay_collection_meta": dict(self.replay_collection_meta),
             "replay_import_cov": _serialize_replay_import_cov(self.import_cov, self.import_branches, enable_cov, cov_branch)[0],
             "replay_import_branches": _serialize_replay_import_cov(self.import_cov, self.import_branches, enable_cov, cov_branch)[1],
             "report_header_lines": header_lines,
@@ -18896,6 +19182,7 @@ def _execute_plan_spawned(
         "no_fast_asgi": no_fast_asgi,
         "subproc_zygote_cfg": opts.get("subproc_zygote_cfg"),
         "replay_record": bool(opts.get("replay_record", False)),
+        "replay_split_live_nodes": dict(opts.get("replay_split_live_nodes") or {}),
         "async_io_concurrency": int(opts.get("async_io_concurrency", 1)),
         "hermetic_async_files": list(opts.get("hermetic_async_files") or ()),
         "cov_context": opts.get("cov_context"),
@@ -19402,6 +19689,7 @@ def _execute_plan_spawned(
         "hidden_durations": tot_hidden_durs,
         "replay_capsules": all_replay_capsules,
         "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
+        "replay_collection_meta": dict(plan.get("replay_collection_meta") or {}),
         "replay_import_cov": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[0],
         "replay_import_branches": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[1],
         "report_header_lines": report_header_lines,
@@ -19642,6 +19930,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             no_fast_asgi=bool(spec.get("no_fast_asgi", False)),
             subproc_zygote_cfg=spec.get("subproc_zygote_cfg"),
             replay_record=bool(spec.get("replay_record", False)),
+            replay_split_live_nodes=(dict(spec["replay_split_live_nodes"]) if spec.get("replay_split_live_nodes") else None),
             async_io_concurrency=int(spec.get("async_io_concurrency", 1)),
             hermetic_async_files=list(spec.get("hermetic_async_files") or ()),
             cov_context=spec.get("cov_context"),
@@ -19902,6 +20191,7 @@ def _execute_plan_forked(
     no_fast_asgi: bool = False,
     subproc_zygote_cfg: dict[str, Any] | None = None,
     replay_record: bool = False,
+    replay_split_live_nodes: dict[str, list[str]] | None = None,
     subproc_zygote_mgr: Any = None,
     async_io_concurrency: int = 1,
     hermetic_async_files: list[str] | None = None,
@@ -20112,6 +20402,7 @@ def _execute_plan_forked(
                                     no_fast_asgi=no_fast_asgi,
                                     subproc_zygote_cfg=subproc_zygote_cfg,
                                     replay_record=replay_record,
+                                    replay_split_live_nodes=replay_split_live_nodes,
                                     async_io_concurrency=async_io_concurrency,
                                     hermetic_async_files=hermetic_async_files,
                                     cov_context=cov_context,
@@ -20202,6 +20493,7 @@ def _execute_plan_forked(
                         no_fast_asgi=no_fast_asgi,
                         subproc_zygote_cfg=subproc_zygote_cfg,
                         replay_record=replay_record,
+                        replay_split_live_nodes=replay_split_live_nodes,
                         async_io_concurrency=async_io_concurrency,
                         hermetic_async_files=hermetic_async_files,
                         cov_context=cov_context,
@@ -20284,6 +20576,7 @@ def _execute_plan_forked(
             "hidden_durations": int(part.get("hidden_durations", 0)),
             "replay_capsules": list(part.get("replay_capsules") or ()),
             "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
+            "replay_collection_meta": dict(plan.get("replay_collection_meta") or {}),
             "replay_import_cov": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[0],
             "replay_import_branches": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[1],
             "report_header_lines": list(plan.get("report_header_lines") or ()),
@@ -20993,6 +21286,9 @@ def _execute_plan_forked(
                                 prev_ok_total = counts[0] + counts[1] + counts[2]
                                 cov_ctrl.reset_item_project_hit()
                                 active_tracker.set_active(it.nodeid)
+                                _rec_st = active_rec_state[0]
+                                if _rec_st is not None:
+                                    _rec_st[1].set_active_node(it.nodeid, attributable=True)
                                 try:
                                     if _can_direct(k):
                                         cls_p = it.getparent(Class)
@@ -21144,6 +21440,9 @@ def _execute_plan_forked(
                                                     _saved_pt_xdist, interp_local_only=False
                                                 )
                                 finally:
+                                    _rec_st = active_rec_state[0]
+                                    if _rec_st is not None:
+                                        _rec_st[1].set_active_node(None)
                                     active_tracker.clear()
                                     dt_ms = (time.perf_counter() - t_it0) * 1000.0
                                     _record_item_duration(file_durations_ms, rel_it, it, dt_ms)
@@ -21157,6 +21456,7 @@ def _execute_plan_forked(
                                 pos_i += 1
 
                         active_rec_state: list[Any] = [None]
+                        replay_all_items_by_rel: dict[str, list[int]] = {}
 
                         def _flush_active_replay_f(
                             exc_info: tuple[Any, Any, Any] = (None, None, None),
@@ -21192,10 +21492,33 @@ def _execute_plan_forked(
                                     groups_by_rel.append((r_rel, [idx_r]))
                             for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
                                 nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else unit_next
-                                _enter_replay_group(
+                                live_set, allow_partial, static_reasons = _resolve_replay_live_set(
+                                    g_rel,
+                                    all_items,
+                                    replay_all_items_by_rel,
+                                    root_real,
+                                    plan,
+                                    replay_split_live_nodes,
+                                )
+                                _run_ordered_replay_group(
                                     active_rec_state,
                                     g_rel,
                                     g_idxs,
+                                    nxt_after,
+                                    live_set,
+                                    allow_partial=allow_partial,
+                                    static_reasons=static_reasons,
+                                    run_segment_fn=run_std_indices,
+                                    get_state_fn=lambda: (
+                                        counts[0],
+                                        counts[1] + counts[2],
+                                        len(failures),
+                                        reruns_total,
+                                        flaky_total,
+                                        len(test_cases),
+                                        len(phase_durations),
+                                        set(cleared_lastfailed),
+                                    ),
                                     root_real=root_real,
                                     cov_ctrl=cov_ctrl,
                                     enable_cov=enable_cov,
@@ -21213,7 +21536,6 @@ def _execute_plan_forked(
                                     all_items=all_items,
                                     sess=sess,
                                 )
-                                run_std_indices(g_idxs, nxt_after)
 
                         pending_u: int | None = None
                         next_u_path = active_next_u_paths[w]
@@ -21942,6 +22264,7 @@ def _execute_plan_forked(
                                         no_fast_asgi=no_fast_asgi,
                                         subproc_zygote_cfg=None,
                                         replay_record=replay_record,
+                                        replay_split_live_nodes=replay_split_live_nodes,
                                         async_io_concurrency=async_io_concurrency,
                                         hermetic_async_files=hermetic_async_files,
                                         cov_context=cov_context,
@@ -22149,6 +22472,7 @@ def _execute_plan_forked(
         "hidden_durations": tot_hidden_durs,
         "replay_capsules": all_replay_capsules,
         "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
+        "replay_collection_meta": dict(plan.get("replay_collection_meta") or {}),
         "replay_import_cov": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[0],
         "replay_import_branches": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[1],
         "report_header_lines": report_header_lines,
@@ -22238,6 +22562,70 @@ def _collection_data_files_changed(data_files: dict[str, tuple[int, int]] | None
                 return True
         except OSError:
             return True
+    return False
+
+
+def _collection_replay_meta_changed(meta: dict[str, Any] | None, root_real: str) -> bool:
+    if not meta:
+        return False
+    data_lists: list[list[dict[str, Any]]] = []
+    dir_lists: list[list[dict[str, Any]]] = []
+    if meta.get("global_data_reads"):
+        data_lists.append(meta["global_data_reads"])
+    for lst in (meta.get("module_data_reads") or {}).values():
+        if lst:
+            data_lists.append(lst)
+    if meta.get("global_dir_reads"):
+        dir_lists.append(meta["global_dir_reads"])
+    for lst in (meta.get("module_dir_reads") or {}).values():
+        if lst:
+            dir_lists.append(lst)
+    for lst in data_lists:
+        for entry in lst:
+            rel = str(entry.get("rel_path") or "")
+            if not rel:
+                continue
+            digest = str(entry.get("blake3") or "")
+            full = os.path.join(root_real, rel)
+            if digest == "missing":
+                if os.path.exists(full):
+                    return True
+                continue
+            if digest == "stat:dir":
+                try:
+                    st_d = os.stat(full)
+                    exp_mt = int(entry.get("mtime_ns", 0))
+                    if not stat.S_ISDIR(st_d.st_mode) or (exp_mt != 0 and int(st_d.st_mtime_ns) != exp_mt):
+                        return True
+                except OSError:
+                    return True
+                continue
+            try:
+                st = os.stat(full)
+                if digest.startswith("stat:file:"):
+                    exp_mt = int(entry.get("mtime_ns", 0))
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or int(st.st_size) != int(digest[10:])
+                        or (exp_mt != 0 and int(st.st_mtime_ns) != exp_mt)
+                    ):
+                        return True
+                elif (int(st.st_size), int(st.st_mtime_ns)) != (
+                    int(entry.get("size", -1)),
+                    int(entry.get("mtime_ns", -1)),
+                ):
+                    return True
+            except OSError:
+                return True
+    if dir_lists:
+        from ryjin._replay_capsule import compute_dir_listing_hash
+
+        for lst in dir_lists:
+            for entry in lst:
+                rel = str(entry.get("rel_path") or ".")
+                full = root_real if rel in ("", ".") else os.path.join(root_real, rel)
+                if compute_dir_listing_hash(full) != str(entry.get("listing_hash") or ""):
+                    return True
     return False
 
 
@@ -22548,6 +22936,7 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "no_fast_asgi": bool(req.get("no_fast_asgi", False)),
         "no_subproc_zygote": bool(req.get("no_subproc_zygote", False)) or _is_env_truthy("RYJIN_NO_SUBPROC_ZYGOTE"),
         "replay_record": bool(req.get("replay_record", False)),
+        "replay_split_live_nodes": dict(req.get("replay_split_live_nodes") or {}),
         "extra_cli_args": extra_cli_args,
         "cov_sources": list(req.get("cov_sources") or []),
         "cov_paths": [list(g) for g in (req.get("cov_paths") or []) if isinstance(g, list)],
@@ -22690,6 +23079,7 @@ def _serve_loop(
         idle_ttl_sec = float(os.environ.get("RYJIN_DAEMON_IDLE_TTL", "900"))
     except ValueError:
         idle_ttl_sec = 900.0
+    daemon_lru_hook_installed = False
     bg_lock = threading.Lock()
     bg_state: dict[str, Any] = {
         "thread": None,
@@ -22791,6 +23181,9 @@ def _serve_loop(
             and expected_key is not None
             and expected_key not in subinterp_pools
             and not _collection_data_files_changed(getattr(pool, "collection_data_files", None))
+            and not _collection_replay_meta_changed(
+                getattr(pool, "replay_collection_meta", None), os.path.realpath(str(root))
+            )
         ):
             subinterp_pools[p_key] = pool
             with bg_lock:
@@ -23208,12 +23601,22 @@ def _serve_loop(
                         (tuple(opts["subproc_files"]) if opts["subproc_files"] is not None else None),
                         opts["cov_context"] or "",
                     )
-                    # Check whether any non-`.py` data files read during prior collection changed.
+                    # Check whether any non-`.py` data files or replay dir/data reads changed.
                     cached_fork_plan = plan_cache.get(cache_key)
                     cached_sub_pool = subinterp_pools.get(cache_key)
+                    _root_real_srv = os.path.realpath(str(root))
+                    need_lru_evict = bool(opts["replay_record"] and not daemon_lru_hook_installed)
+                    if need_lru_evict:
+                        from ryjin._replay_capsule import install_replay_lru_cache_hook
+
+                        install_replay_lru_cache_hook(_root_real_srv)
+                        daemon_lru_hook_installed = True
                     data_dirty = (
-                        (cached_fork_plan is not None and _collection_data_files_changed(cached_fork_plan.get("collection_data_files")))
+                        need_lru_evict
+                        or (cached_fork_plan is not None and _collection_data_files_changed(cached_fork_plan.get("collection_data_files")))
                         or (cached_sub_pool is not None and _collection_data_files_changed(getattr(cached_sub_pool, "collection_data_files", None)))
+                        or (cached_fork_plan is not None and _collection_replay_meta_changed(cached_fork_plan.get("replay_collection_meta"), _root_real_srv))
+                        or (cached_sub_pool is not None and _collection_replay_meta_changed(getattr(cached_sub_pool, "replay_collection_meta", None), _root_real_srv))
                     )
                     if data_dirty:
                         if _harvest_bg_prewarm(install_if_match=False):
@@ -23375,6 +23778,7 @@ def _serve_loop(
                                 no_fast_asgi=opts["no_fast_asgi"],
                                 subproc_zygote_cfg=opts["subproc_zygote_cfg"],
                                 replay_record=opts["replay_record"],
+                                replay_split_live_nodes=opts["replay_split_live_nodes"],
                                 subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                                 async_io_concurrency=opts["async_io_concurrency"],
                                 hermetic_async_files=opts["hermetic_async_files"],
@@ -23616,6 +24020,7 @@ def _serve_loop(
                                     no_fast_asgi=opts["no_fast_asgi"],
                                     subproc_zygote_cfg=opts["subproc_zygote_cfg"],
                                     replay_record=opts["replay_record"],
+                                    replay_split_live_nodes=opts["replay_split_live_nodes"],
                                     subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                                     async_io_concurrency=opts["async_io_concurrency"],
                                     hermetic_async_files=opts["hermetic_async_files"],
@@ -23965,6 +24370,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     no_fast_asgi=opts["no_fast_asgi"],
                     subproc_zygote_cfg=opts["subproc_zygote_cfg"],
                     replay_record=opts["replay_record"],
+                    replay_split_live_nodes=opts["replay_split_live_nodes"],
                     subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                     async_io_concurrency=opts["async_io_concurrency"],
                     hermetic_async_files=opts["hermetic_async_files"],
@@ -24090,6 +24496,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     no_fast_asgi=opts["no_fast_asgi"],
                     subproc_zygote_cfg=opts["subproc_zygote_cfg"],
                     replay_record=opts["replay_record"],
+                    replay_split_live_nodes=opts["replay_split_live_nodes"],
                     subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                     async_io_concurrency=opts["async_io_concurrency"],
                     hermetic_async_files=opts["hermetic_async_files"],

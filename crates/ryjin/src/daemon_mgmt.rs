@@ -753,6 +753,11 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
             if let Some(misses) = c.resp.get("replay_misses") {
                 summary["replay_misses"] = misses.clone();
             }
+            if let Some(unreplayed) = c.resp.get("replay_unreplayed").and_then(Value::as_array)
+                && !unreplayed.is_empty()
+            {
+                summary["replay_unreplayed"] = Value::Array(unreplayed.clone());
+            }
         }
         if c.workspace_mode
             && let Some(ws_mems) = c.resp.get("workspace_members")
@@ -898,6 +903,9 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
             .filter(|s| !s.is_empty())
     {
         eprintln!("ryjin: note: running with workers=1 ({reason})");
+    }
+    if !c.cfg.quiet {
+        crate::replay_cache::emit_replay_diagnostics_stderr(c.resp);
     }
     println!(
         "ryjin: {} passed, {} failed, {} skipped{reruns_note} in {:.1} ms{maxfail_note}{opt_note}{cov_note}",
