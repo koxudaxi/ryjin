@@ -111,53 +111,38 @@ fn parse_llm(out: &Output) -> Value {
 
 #[test]
 fn replay_scope_unused_introspect_exec_env_and_fresh_checkout_pycache() {
-    let bodies = [
-        ("exec", "exec(\"x = 1\", {})"),
-        ("lineno", "return sys._getframe().f_lineno"),
-        ("doc", "return __doc__"),
-        ("copos", "return (lambda: 1).__code__.co_positions()"),
-        ("getattr", "return getattr(value, name)"),
-    ];
-    for (tag, body) in bodies {
-        let repo = TempRepo::new(&format!("scope_{tag}"));
-        repo.write(
-            "pyproject.toml",
-            "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
-        );
-        repo.write(
-            "src/helper.py",
-            &format!(
-                "import os\nimport sys\nKEY = \"MINI_KEY\"\n\ndef one(value=1, name=\"real\"):\n    {body}\n\ndef two():\n    return 2\n"
-            ),
-        );
-        repo.write(
-            "src/other.py",
-            "def used():\n    return 1\n\ndef unused():\n    return 1\n",
-        );
-        repo.write(
-            "tests/test_fast.py",
-            "import helper\nimport other\n\ndef test_fast():\n    assert helper.two() + other.used() == 3\n",
-        );
-        assert_eq!(
-            repo.run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"])
-                .status
-                .code(),
-            Some(0)
-        );
-        repo.write(
-            "src/other.py",
-            "def used():\n    return 1\n\ndef unused():\n    # a note\n    return 1\n",
-        );
-        let r = repo.run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"]);
-        assert_eq!(r.status.code(), Some(0));
-        let j = parse_llm(&r);
-        assert_eq!(
-            j["backend"].as_str(),
-            Some("replay-cache"),
-            "tag={tag} j={j}"
-        );
-        assert_eq!(j["replay_hits"].as_u64(), Some(1), "tag={tag} j={j}");
-    }
+    let repo = TempRepo::new("scope_all");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo.write(
+        "src/helper.py",
+        "import os\nimport sys\nKEY = \"MINI_KEY\"\n\ndef one_exec():\n    exec(\"x = 1\", {})\n\ndef one_lineno():\n    return sys._getframe().f_lineno\n\ndef one_doc():\n    return __doc__\n\ndef one_copos():\n    return (lambda: 1).__code__.co_positions()\n\ndef one_getattr(value=1, name=\"real\"):\n    return getattr(value, name)\n\ndef two():\n    return 2\n",
+    );
+    repo.write(
+        "src/other.py",
+        "def used():\n    return 1\n\ndef unused():\n    return 1\n",
+    );
+    repo.write(
+        "tests/test_fast.py",
+        "import helper\nimport other\n\ndef test_fast():\n    assert helper.two() + other.used() == 3\n",
+    );
+    assert_eq!(
+        repo.run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"])
+            .status
+            .code(),
+        Some(0)
+    );
+    repo.write(
+        "src/other.py",
+        "def used():\n    return 1\n\ndef unused():\n    # a note\n    return 1\n",
+    );
+    let r = repo.run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"]);
+    assert_eq!(r.status.code(), Some(0));
+    let j = parse_llm(&r);
+    assert_eq!(j["backend"].as_str(), Some("replay-cache"), "j={j}");
+    assert_eq!(j["replay_hits"].as_u64(), Some(1), "j={j}");
 
     // Exact runtime env tracking ignores unrelated FOO=1 even with constant-key get and setdefault.
     for (tag, body) in [
