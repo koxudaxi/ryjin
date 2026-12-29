@@ -123,8 +123,29 @@ _STATIC_SUBPROC_NAMES = frozenset({
 })
 
 
+_MUTATING_METHODS = frozenset({
+    "append",
+    "extend",
+    "insert",
+    "pop",
+    "remove",
+    "clear",
+    "update",
+    "setdefault",
+    "add",
+    "discard",
+    "difference_update",
+    "intersection_update",
+    "symmetric_difference_update",
+})
+
+
 def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
-    """Return function/method keys in `file_path` that statically invoke subprocess or os.system."""
+    """Return function/method keys in `file_path` that statically invoke subprocess or os.system.
+
+    Returns an empty set if any such function mutates module-level state so order-coupled
+    files keep running whole-file live in exact collected order.
+    """
     try:
         st = os.stat(file_path)
         key = (file_path, int(st.st_size), int(st.st_mtime_ns))
@@ -141,6 +162,7 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
 
     os_aliases: set[str] = set()
     sys_aliases: set[str] = set()
+    module_names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -150,14 +172,23 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
             for alias in node.names:
                 if alias.name == "system":
                     sys_aliases.add(alias.asname or "system")
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    module_names.add(tgt.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            module_names.add(node.target.id)
 
-    def _scan_body(body: list[ast.stmt]) -> tuple[bool, set[str]]:
+    def _scan_body(body: list[ast.stmt]) -> tuple[bool, bool, set[str]]:
         direct_bad = False
+        mutates_mod = False
         callees: set[str] = set()
         stack: list[ast.AST] = list(body)
         while stack:
             cur = stack.pop()
-            if isinstance(cur, ast.Import):
+            if isinstance(cur, ast.Global):
+                mutates_mod = True
+            elif isinstance(cur, ast.Import):
                 if any(a.name == "subprocess" or a.name.startswith("subprocess.") for a in cur.names):
                     direct_bad = True
             elif isinstance(cur, ast.ImportFrom):
@@ -174,6 +205,21 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
                 direct_bad = True
             elif isinstance(cur, ast.Attribute) and cur.attr in _STATIC_SUBPROC_NAMES:
                 direct_bad = True
+            elif isinstance(cur, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
+                tgts: list[ast.AST] = []
+                if isinstance(cur, ast.Assign):
+                    tgts.extend(cur.targets)
+                elif isinstance(cur, ast.Delete):
+                    tgts.extend(cur.targets)
+                else:
+                    tgts.append(cur.target)
+                for tgt in tgts:
+                    if (
+                        isinstance(tgt, (ast.Subscript, ast.Attribute))
+                        and isinstance(tgt.value, ast.Name)
+                        and tgt.value.id in module_names
+                    ):
+                        mutates_mod = True
             elif isinstance(cur, ast.Call):
                 fn = cur.func
                 if isinstance(fn, ast.Name):
@@ -182,38 +228,45 @@ def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
                     else:
                         callees.add(fn.id)
                 elif isinstance(fn, ast.Attribute):
-                    if isinstance(fn.value, ast.Name) and fn.value.id in os_aliases and fn.attr == "system":
-                        direct_bad = True
-                    elif isinstance(fn.value, ast.Name) and fn.value.id in ("self", "cls"):
-                        callees.add(fn.attr)
+                    if isinstance(fn.value, ast.Name):
+                        if fn.value.id in os_aliases and fn.attr == "system":
+                            direct_bad = True
+                        elif fn.value.id in module_names and fn.attr in _MUTATING_METHODS:
+                            mutates_mod = True
+                        elif fn.value.id in ("self", "cls"):
+                            callees.add(fn.attr)
             if not isinstance(cur, ast.ClassDef):
                 stack.extend(ast.iter_child_nodes(cur))
-        return direct_bad, callees
+        return direct_bad, mutates_mod, callees
 
-    defs_info: dict[str, tuple[bool, set[str], str | None]] = {}
+    defs_info: dict[str, tuple[bool, bool, set[str], str | None]] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            db, cal = _scan_body(node.body)
-            defs_info[node.name] = (db, cal, None)
+            db, mm, cal = _scan_body(node.body)
+            defs_info[node.name] = (db, mm, cal, None)
         elif isinstance(node, ast.ClassDef):
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    db, cal = _scan_body(child.body)
-                    defs_info[f"{node.name}.{child.name}"] = (db, cal, node.name)
+                    db, mm, cal = _scan_body(child.body)
+                    defs_info[f"{node.name}.{child.name}"] = (db, mm, cal, node.name)
 
-    bad: set[str] = {k for k, (db, _, _) in defs_info.items() if db}
+    bad: set[str] = {k for k, (db, _, _, _) in defs_info.items() if db}
+    mut_keys: set[str] = {k for k, (_, mm, _, _) in defs_info.items() if mm}
     changed = True
     while changed:
         changed = False
-        for k, (_, cal, cls_name) in defs_info.items():
-            if k in bad:
-                continue
+        for k, (_, _, cal, cls_name) in defs_info.items():
             for c in cal:
-                if c in bad or (cls_name is not None and f"{cls_name}.{c}" in bad):
+                resolved = c if c in defs_info else (f"{cls_name}.{c}" if cls_name and f"{cls_name}.{c}" in defs_info else None)
+                if resolved is None:
+                    continue
+                if k not in bad and resolved in bad:
                     bad.add(k)
                     changed = True
-                    break
-    result = frozenset(bad)
+                if k not in mut_keys and resolved in mut_keys:
+                    mut_keys.add(k)
+                    changed = True
+    result = frozenset() if (bad & mut_keys) else frozenset(bad)
     _STATIC_NON_HERMETIC_CACHE[key] = result
     return result
 
@@ -297,6 +350,8 @@ class CapsuleReplayRecorder:
         self.file_poisoned = False
         self._current_nodeid: str | None = None
         self._attr_to_node = False
+        self._paused = False
+        self._in_shared_fixture = False
         self._orig_builtin_open: Any = None
         self._orig_io_open: Any = None
         self._orig_os_open: Any = None
@@ -315,6 +370,8 @@ class CapsuleReplayRecorder:
         self._venv_root_cache: dict[str, bool] = {}
 
     def set_active_node(self, nodeid: str | None, *, attributable: bool = False) -> None:
+        if self._paused and not self._in_shared_fixture:
+            return
         self._current_nodeid = nodeid
         self._attr_to_node = bool(nodeid and attributable)
 
@@ -323,11 +380,61 @@ class CapsuleReplayRecorder:
             self.excluded_live_nodes.update(nodeids)
 
     def _mark_non_hermetic(self) -> None:
+        if self._in_shared_fixture:
+            self.hermetic = False
+            self.file_poisoned = True
+            return
+        if self._paused:
+            return
         self.hermetic = False
         if self._attr_to_node and self._current_nodeid:
             self.non_hermetic_nodes.add(self._current_nodeid)
         else:
             self.file_poisoned = True
+
+    def pause(self) -> None:
+        """Suspend per-item recording during a live item while keeping shared-fixture audits active."""
+        if self._paused:
+            return
+        self._paused = True
+        self._current_nodeid = None
+        self._attr_to_node = False
+        if self.cov_ctrl is not None:
+            if self.enable_cov and self._saved_cov_hits is not None:
+                for rel, lines in self.cap_cov.items():
+                    self._saved_cov_hits.setdefault(rel, set()).update(lines)
+                for rel, arcs in self.cap_branches.items():
+                    self._saved_branch_arcs.setdefault(rel, set()).update(arcs)
+                self.cov_ctrl.cov_hits = self._saved_cov_hits
+                self.cov_ctrl.branch_arcs = self._saved_branch_arcs
+                self.cov_ctrl._code_hit_sets = self._saved_code_hits
+                self.cov_ctrl._code_arc_sets = self._saved_code_arcs
+                self.cov_ctrl._bound_code_ids = self._saved_bound_code_ids
+                if self._saved_legacy_first_dst is not None:
+                    self.cov_ctrl._legacy_first_dst = self._saved_legacy_first_dst
+            self.cov_ctrl._replay_observer = self._saved_observer
+
+    def resume(self) -> None:
+        """Resume per-item recording after a live item completes."""
+        if not self._paused:
+            return
+        self._paused = False
+        if self.cov_ctrl is not None:
+            if self.enable_cov and self._saved_cov_hits is not None:
+                self.cov_ctrl.cov_hits = self.cap_cov
+                self.cov_ctrl.branch_arcs = self.cap_branches
+                self.cov_ctrl._code_hit_sets = {}
+                self.cov_ctrl._code_arc_sets = {}
+                self.cov_ctrl._bound_code_ids = set()
+                if self._saved_legacy_first_dst is not None:
+                    self.cov_ctrl._legacy_first_dst = {}
+            self.cov_ctrl._replay_observer = self._on_code_start
+            mon = getattr(self.cov_ctrl, "_mon", None)
+            if mon is not None:
+                try:
+                    mon.restart_events()
+                except Exception:
+                    pass
 
     def _is_inside_venv_or_pkg_metadata(self, rel: str) -> bool:
         parts = rel.split("/")
@@ -627,6 +734,8 @@ class CapsuleReplayRecorder:
         return True
 
     def _inspect_open(self, file_arg: Any, mode: Any) -> None:
+        if self._paused and not self._in_shared_fixture:
+            return
         if not isinstance(file_arg, (str, bytes, os.PathLike)):
             return
         try:
@@ -773,22 +882,40 @@ class CapsuleReplayRecorder:
                 orig_fin = self._orig_fdef_finish
 
                 def _wrap_fdef_execute(fdef_self: Any, request: Any) -> Any:
+                    is_shared = getattr(fdef_self, "scope", "function") != "function"
                     prev_attr = rec_self._attr_to_node
-                    if getattr(fdef_self, "scope", "function") != "function":
+                    prev_shared = rec_self._in_shared_fixture
+                    if is_shared:
                         rec_self._attr_to_node = False
+                        rec_self._in_shared_fixture = True
                     try:
                         return orig_exec(fdef_self, request)
+                    except BaseException:
+                        if is_shared:
+                            rec_self.hermetic = False
+                            rec_self.file_poisoned = True
+                        raise
                     finally:
                         rec_self._attr_to_node = prev_attr
+                        rec_self._in_shared_fixture = prev_shared
 
                 def _wrap_fdef_finish(fdef_self: Any, request: Any) -> Any:
+                    is_shared = getattr(fdef_self, "scope", "function") != "function"
                     prev_attr = rec_self._attr_to_node
-                    if getattr(fdef_self, "scope", "function") != "function":
+                    prev_shared = rec_self._in_shared_fixture
+                    if is_shared:
                         rec_self._attr_to_node = False
+                        rec_self._in_shared_fixture = True
                     try:
                         return orig_fin(fdef_self, request)
+                    except BaseException:
+                        if is_shared:
+                            rec_self.hermetic = False
+                            rec_self.file_poisoned = True
+                        raise
                     finally:
                         rec_self._attr_to_node = prev_attr
+                        rec_self._in_shared_fixture = prev_shared
 
                 fdef_cls.execute = _wrap_fdef_execute
                 fdef_cls.finish = _wrap_fdef_finish

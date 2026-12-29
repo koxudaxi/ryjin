@@ -42,7 +42,18 @@ impl TempRepo {
                         return cand.to_string_lossy().to_string();
                     }
                 }
-                "python3".to_string()
+                if Command::new("python3")
+                    .args(["-c", "import pytest"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                {
+                    "python3".to_string()
+                } else {
+                    "python".to_string()
+                }
             });
         Self {
             path,
@@ -463,4 +474,109 @@ def test_cli_subproc():
         read_lines(&pure_log)
     );
     assert_eq!(read_lines(&sub_log), vec!["cli"]);
+}
+
+#[test]
+fn shared_fixture_teardown_subprocess_after_live_item_poisons_file() {
+    let repo = TempRepo::new("teardown_poison");
+    let pure_log = repo.probe_dir.join("pure.log");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0\"\n",
+    );
+    repo.write(
+        "tests/test_td_poison.py",
+        &format!(
+            r#"
+import subprocess
+import sys
+from pathlib import Path
+import pytest
+
+PURE_LOG = Path({pure_log:?})
+
+@pytest.fixture(scope="module")
+def mod_td_subproc():
+    yield
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+
+def test_pure_uses_fixture(mod_td_subproc):
+    with PURE_LOG.open("a", encoding="utf-8") as fh:
+        fh.write("pure\n")
+    assert True
+
+def test_live_subproc():
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+"#
+        ),
+    );
+
+    for run_idx in 0..3 {
+        let _ = fs::remove_file(&pure_log);
+        let out = repo.run(&[
+            "--cold",
+            "--backend",
+            "fork",
+            "-n",
+            "1",
+            "--replay-cache",
+            "tests/test_td_poison.py",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "run {run_idx} stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            read_lines(&pure_log).len(),
+            1,
+            "run {run_idx}: shared fixture teardown subprocess must poison whole file"
+        );
+    }
+}
+
+#[test]
+fn mixed_file_preserves_collected_order_when_live_test_mutates_module_state() {
+    let repo = TempRepo::new("order_preserve");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0\"\n",
+    );
+    repo.write(
+        "tests/test_order.py",
+        r#"
+import subprocess
+import sys
+
+SHARED = []
+
+def test_first_subproc():
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    SHARED.append("from_sub")
+
+def test_second_reads_shared():
+    assert SHARED == ["from_sub"]
+"#,
+    );
+
+    for run_idx in 0..2 {
+        let out = repo.run(&[
+            "--cold",
+            "--backend",
+            "fork",
+            "-n",
+            "1",
+            "--replay-cache",
+            "tests/test_order.py",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "run {run_idx} failed (order broken?)\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

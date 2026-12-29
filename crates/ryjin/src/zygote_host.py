@@ -16086,22 +16086,22 @@ def _flush_active_replay_recorder(
     if st is None:
         return
     active_rec_state[0] = None
-    _g_rel, rec_cap, p0, s0, x0, f0, r0, fl0, tc0, pd0, cl0, t_cap0, g_idxs_acc = st
+    _g_rel, rec_cap, acc, g_idxs_acc = st
     try:
         rec_cap.__exit__(*exc_info)
     finally:
         if exc_info[0] is None:
             replay_capsules.append(
                 rec_cap.build_record(
-                    passed=counts[0] - p0,
-                    failed=len(failures) - f0,
-                    skipped=(counts[1] - s0) + (counts[2] - x0),
-                    reruns=reruns_total - r0,
-                    flaky=flaky_total - fl0,
-                    duration_ms=(time.perf_counter() - t_cap0) * 1000.0,
-                    test_cases=test_cases[tc0:],
-                    cleared_lastfailed=sorted(cleared_lastfailed - cl0),
-                    phase_durations=[[ms, w_s, nid] for ms, w_s, nid in phase_durations[pd0:]],
+                    passed=acc["passed"],
+                    failed=acc["failed"],
+                    skipped=acc["skipped"],
+                    reruns=acc["reruns"],
+                    flaky=acc["flaky"],
+                    duration_ms=acc["duration_ms"],
+                    test_cases=acc["test_cases"],
+                    cleared_lastfailed=sorted(acc["cleared_lastfailed"]),
+                    phase_durations=acc["phase_durations"],
                 )
             )
         _clear_module_requests([all_items[idx_m] for idx_m in g_idxs_acc], not sess._setupstate.stack)
@@ -16133,7 +16133,7 @@ def _enter_replay_group(
 ) -> None:
     st = active_rec_state[0]
     if st is not None and st[0] == g_rel:
-        st[12].extend(g_idxs)
+        st[3].extend(g_idxs)
         if is_partial_slice:
             st[1].is_partial_slice = True
         if excluded_live_nodes:
@@ -16164,26 +16164,103 @@ def _enter_replay_group(
         is_partial_slice=is_partial_slice,
         excluded_live_nodes=excluded_live_nodes,
     )
-    p0, s0, x0, f0 = counts[0], counts[1], counts[2], len(failures)
-    r0, fl0, tc0, pd0 = reruns_total, flaky_total, len(test_cases), len(phase_durations)
-    cl0 = set(cleared_lastfailed)
-    t_cap0 = time.perf_counter()
+    acc: dict[str, Any] = {
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "reruns": 0,
+        "flaky": 0,
+        "duration_ms": 0.0,
+        "test_cases": [],
+        "cleared_lastfailed": set(),
+        "phase_durations": [],
+    }
     rec_cap.__enter__()
-    active_rec_state[0] = (
+    active_rec_state[0] = (g_rel, rec_cap, acc, list(g_idxs))
+
+
+def _run_ordered_replay_group(
+    active_rec_state: list[Any],
+    g_rel: str,
+    g_idxs: list[int],
+    nxt_after: Any,
+    live_set: set[str],
+    *,
+    run_segment_fn: Any,
+    get_state_fn: Any,
+    root_real: str,
+    cov_ctrl: Any,
+    enable_cov: bool,
+    cov_branch: bool,
+    parent_base: Any,
+    plan: dict[str, Any],
+    counts: list[int],
+    failures: list[dict[str, Any]],
+    reruns_total: int,
+    flaky_total: int,
+    test_cases: list[dict[str, Any]],
+    phase_durations: list[Any],
+    cleared_lastfailed: set[str],
+    replay_capsules: list[dict[str, Any]],
+    all_items: list[Any],
+    sess: Any,
+) -> None:
+    """Execute `g_idxs` in exact collected order while keeping shared-fixture audits open."""
+    _enter_replay_group(
+        active_rec_state,
         g_rel,
-        rec_cap,
-        p0,
-        s0,
-        x0,
-        f0,
-        r0,
-        fl0,
-        tc0,
-        pd0,
-        cl0,
-        t_cap0,
-        list(g_idxs),
+        g_idxs,
+        root_real=root_real,
+        cov_ctrl=cov_ctrl,
+        enable_cov=enable_cov,
+        cov_branch=cov_branch,
+        parent_base=parent_base,
+        plan=plan,
+        counts=counts,
+        failures=failures,
+        reruns_total=reruns_total,
+        flaky_total=flaky_total,
+        test_cases=test_cases,
+        phase_durations=phase_durations,
+        cleared_lastfailed=cleared_lastfailed,
+        replay_capsules=replay_capsules,
+        all_items=all_items,
+        sess=sess,
+        is_partial_slice=bool(live_set),
+        excluded_live_nodes=sorted(live_set) if live_set else (),
     )
+    rec_cap = active_rec_state[0][1]
+    acc = active_rec_state[0][2]
+    runs: list[tuple[bool, list[int]]] = []
+    for idx_r in g_idxs:
+        is_live = bool(live_set) and all_items[idx_r].nodeid in live_set
+        if runs and runs[-1][0] == is_live:
+            runs[-1][1].append(idx_r)
+        else:
+            runs.append((is_live, [idx_r]))
+    for r_pos, (is_live, seg_idxs) in enumerate(runs):
+        seg_next = all_items[runs[r_pos + 1][1][0]] if r_pos + 1 < len(runs) else nxt_after
+        if is_live:
+            rec_cap.pause()
+            run_segment_fn(seg_idxs, seg_next)
+        else:
+            rec_cap.resume()
+            s0 = get_state_fn()
+            t0 = time.perf_counter()
+            try:
+                run_segment_fn(seg_idxs, seg_next)
+            finally:
+                s1 = get_state_fn()
+                acc["passed"] += s1[0] - s0[0]
+                acc["skipped"] += s1[1] - s0[1]
+                acc["failed"] += s1[2] - s0[2]
+                acc["reruns"] += s1[3] - s0[3]
+                acc["flaky"] += s1[4] - s0[4]
+                acc["duration_ms"] += (time.perf_counter() - t0) * 1000.0
+                acc["test_cases"].extend(test_cases[s0[5]:])
+                acc["phase_durations"].extend([[ms, w_s, nid] for ms, w_s, nid in phase_durations[s0[6]:]])
+                acc["cleared_lastfailed"].update(s1[7] - s0[7])
+    rec_cap.resume()
 
 
 def _execute_shard_in_current_subinterp(
@@ -16908,42 +16985,40 @@ def _execute_shard_in_current_subinterp(
                 plan,
                 replay_split_live_nodes,
             )
-            if live_set:
-                herm_idxs = [idx_r for idx_r in g_idxs if all_items[idx_r].nodeid not in live_set]
-                live_idxs = [idx_r for idx_r in g_idxs if all_items[idx_r].nodeid in live_set]
-            else:
-                herm_idxs = g_idxs
-                live_idxs = []
-            if herm_idxs:
-                nxt_h = all_items[live_idxs[0]] if live_idxs else nxt_after
-                _enter_replay_group(
-                    active_rec_state,
-                    g_rel,
-                    herm_idxs,
-                    root_real=root_real,
-                    cov_ctrl=cov_ctrl,
-                    enable_cov=enable_cov,
-                    cov_branch=cov_branch,
-                    parent_base=parent_base,
-                    plan=plan,
-                    counts=counts,
-                    failures=failures,
-                    reruns_total=reruns_total,
-                    flaky_total=flaky_total,
-                    test_cases=test_cases,
-                    phase_durations=phase_durations,
-                    cleared_lastfailed=cleared_lastfailed,
-                    replay_capsules=replay_capsules,
-                    all_items=all_items,
-                    sess=sess,
-                    is_partial_slice=bool(live_set),
-                    excluded_live_nodes=sorted(live_set) if live_set else (),
-                )
-                run_std_indices(herm_idxs, nxt_h)
-            if live_idxs:
-                _flush_active_replay()
-                run_std_indices(live_idxs, nxt_after)
-                _clear_module_requests([all_items[idx_m] for idx_m in live_idxs], not sess._setupstate.stack)
+            _run_ordered_replay_group(
+                active_rec_state,
+                g_rel,
+                g_idxs,
+                nxt_after,
+                live_set,
+                run_segment_fn=run_std_indices,
+                get_state_fn=lambda: (
+                    counts[0],
+                    counts[1] + counts[2],
+                    len(failures),
+                    reruns_total,
+                    flaky_total,
+                    len(test_cases),
+                    len(phase_durations),
+                    set(cleared_lastfailed),
+                ),
+                root_real=root_real,
+                cov_ctrl=cov_ctrl,
+                enable_cov=enable_cov,
+                cov_branch=cov_branch,
+                parent_base=parent_base,
+                plan=plan,
+                counts=counts,
+                failures=failures,
+                reruns_total=reruns_total,
+                flaky_total=flaky_total,
+                test_cases=test_cases,
+                phase_durations=phase_durations,
+                cleared_lastfailed=cleared_lastfailed,
+                replay_capsules=replay_capsules,
+                all_items=all_items,
+                sess=sess,
+            )
 
     def _next_after_unit(next_u_idx: int) -> Any:
         if next_u_idx < 0 or next_u_idx >= n_units:
@@ -21295,42 +21370,40 @@ def _execute_plan_forked(
                                     plan,
                                     replay_split_live_nodes,
                                 )
-                                if live_set:
-                                    herm_idxs = [idx_r for idx_r in g_idxs if all_items[idx_r].nodeid not in live_set]
-                                    live_idxs = [idx_r for idx_r in g_idxs if all_items[idx_r].nodeid in live_set]
-                                else:
-                                    herm_idxs = g_idxs
-                                    live_idxs = []
-                                if herm_idxs:
-                                    nxt_h = all_items[live_idxs[0]] if live_idxs else nxt_after
-                                    _enter_replay_group(
-                                        active_rec_state,
-                                        g_rel,
-                                        herm_idxs,
-                                        root_real=root_real,
-                                        cov_ctrl=cov_ctrl,
-                                        enable_cov=enable_cov,
-                                        cov_branch=cov_branch,
-                                        parent_base=parent_base,
-                                        plan=plan,
-                                        counts=counts,
-                                        failures=failures,
-                                        reruns_total=reruns_total,
-                                        flaky_total=flaky_total,
-                                        test_cases=test_cases,
-                                        phase_durations=phase_durations,
-                                        cleared_lastfailed=cleared_lastfailed,
-                                        replay_capsules=replay_capsules,
-                                        all_items=all_items,
-                                        sess=sess,
-                                        is_partial_slice=bool(live_set),
-                                        excluded_live_nodes=sorted(live_set) if live_set else (),
-                                    )
-                                    run_std_indices(herm_idxs, nxt_h)
-                                if live_idxs:
-                                    _flush_active_replay_f()
-                                    run_std_indices(live_idxs, nxt_after)
-                                    _clear_module_requests([all_items[idx_m] for idx_m in live_idxs], not sess._setupstate.stack)
+                                _run_ordered_replay_group(
+                                    active_rec_state,
+                                    g_rel,
+                                    g_idxs,
+                                    nxt_after,
+                                    live_set,
+                                    run_segment_fn=run_std_indices,
+                                    get_state_fn=lambda: (
+                                        counts[0],
+                                        counts[1] + counts[2],
+                                        len(failures),
+                                        reruns_total,
+                                        flaky_total,
+                                        len(test_cases),
+                                        len(phase_durations),
+                                        set(cleared_lastfailed),
+                                    ),
+                                    root_real=root_real,
+                                    cov_ctrl=cov_ctrl,
+                                    enable_cov=enable_cov,
+                                    cov_branch=cov_branch,
+                                    parent_base=parent_base,
+                                    plan=plan,
+                                    counts=counts,
+                                    failures=failures,
+                                    reruns_total=reruns_total,
+                                    flaky_total=flaky_total,
+                                    test_cases=test_cases,
+                                    phase_durations=phase_durations,
+                                    cleared_lastfailed=cleared_lastfailed,
+                                    replay_capsules=replay_capsules,
+                                    all_items=all_items,
+                                    sess=sess,
+                                )
 
                         pending_u: int | None = None
                         next_u_path = active_next_u_paths[w]
