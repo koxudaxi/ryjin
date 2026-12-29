@@ -20951,6 +20951,7 @@ def _execute_plan_forked(
                             and not snapshot_update
                             and not probes
                             and not plan.get("has_custom_sessionfinish", False)
+                            and not plan.get("has_custom_unconfigure", False)
                         )
                         item_has_cross_file_fixture = plan.get("item_has_cross_file_fixture") or ()
                         any_cross_file_fixture = bool(any(item_has_cross_file_fixture))

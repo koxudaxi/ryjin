@@ -3556,14 +3556,15 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             self.touched_modules.add(rel)
             if qn:
                 self.touched_symbols.add((rel, qn))
-            if kind != 0:
+            if kind != 0 or (rel, qn) in _WORKER_STATEFUL_QNS:
+                eff_kind = kind if kind != 0 else 3
                 self._saw_stateful_in_capsule = True
-                if kind == 3:
+                if eff_kind == 3:
                     self._absorb_state_bucket((rel, qn, 0), lru_stack)
                 elif (rel, qn) in _WORKER_STATEFUL_QNS:
                     cur_fr = _find_frame_for_code(code)
                     if cur_fr is not None:
-                        skey = _frame_state_key(cur_fr, code, rel, qn, kind)
+                        skey = _frame_state_key(cur_fr, code, rel, qn, eff_kind)
                         if skey is not None:
                             self._absorb_state_bucket(skey, lru_stack)
             if self._saw_stateful_in_capsule and qn:

@@ -34,9 +34,8 @@ fn introspect_bits_for_attr(attr: &str) -> u8 {
         | "cleandoc" => introspect_bits::DOC_OR_ATTR_META,
         "__code__" | "co_code" | "co_consts" | "co_names" | "co_varnames" | "co_freevars"
         | "co_cellvars" => introspect_bits::CODE_INTERNALS,
-        "co_positions" | "co_lines" | "co_lnotab" | "co_linetable" => {
-            introspect_bits::CODE_POSITIONS
-        }
+        "co_positions" | "co_lines" | "co_lnotab" | "co_linetable" | "findlinestarts"
+        | "starts_line" | "positions" => introspect_bits::CODE_POSITIONS,
         "co_firstlineno" | "f_lineno" | "tb_lineno" | "format_exc" | "print_exc" | "extract_tb"
         | "format_tb" | "extract_stack" | "format_stack" => introspect_bits::LINE_NUMBERS,
         _ => 0,
@@ -44,47 +43,42 @@ fn introspect_bits_for_attr(attr: &str) -> u8 {
 }
 
 fn introspect_bits_for_dotted(dotted: &str) -> u8 {
-    let mut bits = 0u8;
-    if let Some(last) = dotted.rsplit('.').next() {
-        bits |= introspect_bits_for_attr(last);
-    }
+    use introspect_bits as ib;
+    let mut bits = dotted
+        .rsplit('.')
+        .next()
+        .map_or(0, introspect_bits_for_attr);
     if dotted == "dis" || dotted.starts_with("dis.") {
-        bits |= introspect_bits::CODE_INTERNALS;
+        bits |= ib::CODE_INTERNALS;
     }
-    if dotted == "doctest"
+    if matches!(dotted, "doctest" | "linecache")
         || dotted.starts_with("doctest.")
-        || dotted == "linecache"
         || dotted.starts_with("linecache.")
     {
-        bits |= introspect_bits::RAW_SOURCE;
+        bits |= ib::RAW_SOURCE;
     }
-    if matches!(
-        dotted,
-        "inspect.signature" | "inspect.getdoc" | "inspect.cleandoc"
-    ) {
-        bits |= introspect_bits::DOC_OR_ATTR_META;
+    bits | match dotted {
+        "dis.findlinestarts" | "dis.dis" | "dis.distb" | "dis.code_info" | "dis.show_code"
+        | "dis.Bytecode" => ib::CODE_POSITIONS,
+        "inspect.signature" | "inspect.getdoc" | "inspect.cleandoc" => ib::DOC_OR_ATTR_META,
+        "inspect.getsource" | "inspect.getsourcelines" | "inspect.findsource" => ib::RAW_SOURCE,
+        "inspect.stack"
+        | "inspect.trace"
+        | "traceback.format_exc"
+        | "traceback.print_exc"
+        | "traceback.extract_tb"
+        | "traceback.format_tb"
+        | "traceback.extract_stack"
+        | "traceback.format_stack" => ib::LINE_NUMBERS,
+        _ => 0,
     }
-    if matches!(dotted, "inspect.stack" | "inspect.trace") {
-        bits |= introspect_bits::LINE_NUMBERS;
-    }
-    if matches!(
-        dotted,
-        "inspect.getsource" | "inspect.getsourcelines" | "inspect.findsource"
-    ) {
-        bits |= introspect_bits::RAW_SOURCE;
-    }
-    if matches!(
-        dotted,
-        "traceback.format_exc"
-            | "traceback.print_exc"
-            | "traceback.extract_tb"
-            | "traceback.format_tb"
-            | "traceback.extract_stack"
-            | "traceback.format_stack"
-    ) {
-        bits |= introspect_bits::LINE_NUMBERS;
-    }
-    bits
+}
+
+fn is_warn_capture(name: &str) -> bool {
+    matches!(
+        name,
+        "warns" | "recwarn" | "catch_warnings" | "WarningMessage"
+    )
 }
 
 struct IntrospectScanner<'m> {
@@ -351,10 +345,7 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
         match expr {
             Expr::Name(n) => {
                 let id = n.id.as_str();
-                if matches!(
-                    id,
-                    "warns" | "recwarn" | "catch_warnings" | "WarningMessage"
-                ) {
+                if is_warn_capture(id) {
                     self.fn_flags |= 0b0100;
                 }
                 let bits = introspect_bits_for_attr(id)
@@ -370,13 +361,10 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
                 if attr == "lineno" {
                     self.fn_flags |= 0b1000;
                 }
-                if matches!(
-                    attr,
-                    "warns" | "recwarn" | "catch_warnings" | "WarningMessage"
-                ) {
+                if is_warn_capture(attr) {
                     self.fn_flags |= 0b0100;
                 }
-                if matches!(attr, "text" | "lineno")
+                if matches!(attr, "text" | "lineno" | "records")
                     && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "caplog")
                 {
                     self.fn_flags |= 0b0010;

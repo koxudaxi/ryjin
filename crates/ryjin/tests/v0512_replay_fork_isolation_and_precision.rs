@@ -616,4 +616,114 @@ fn replay_codex_regressions_co_consts_doc_session_fixture_and_sessionfinish() {
         "pytest_sessionfinish must observe plugin state: {fin_res}"
     );
     assert_eq!(fin_res["failed"], 0, "{fin_res}");
+
+    let repo_dis = TempRepo::new("dis_findlinestarts");
+    repo_dis.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_dis.write("src/helper.py", "def emit():\n    return 1\n");
+    repo_dis.write(
+        "tests/test_dis.py",
+        "import dis, helper\ndef test_dis():\n    assert 2 in [l for _, l in dis.findlinestarts(helper.emit.__code__)]\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_dis.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_dis.write(
+        "src/helper.py",
+        "def emit():\n    # shifted\n    return 1\n",
+    );
+    let dis_fail = parse_llm(&repo_dis.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        dis_fail["failed"], 1,
+        "comment shift must invalidate dis.findlinestarts: {dis_fail}"
+    );
+
+    let repo_cap_h = TempRepo::new("caplog_records_helper");
+    repo_cap_h.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_cap_h.write(
+        "src/helper.py",
+        "import logging\ndef emit():\n    logging.getLogger('x').warning('hi')\ndef record_line(rec):\n    return rec.lineno\n",
+    );
+    repo_cap_h.write(
+        "tests/test_cap.py",
+        "import helper\ndef test_cap(caplog):\n    helper.emit()\n    assert helper.record_line(caplog.records[0]) == 3\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_cap_h.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_cap_h.write(
+        "src/helper.py",
+        "import logging\n# shifted\ndef emit():\n    logging.getLogger('x').warning('hi')\ndef record_line(rec):\n    return rec.lineno\n",
+    );
+    let cap_fail = parse_llm(&repo_cap_h.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        cap_fail["failed"], 1,
+        "comment shift must invalidate caplog.records helper: {cap_fail}"
+    );
+
+    let repo_unc = TempRepo::new("unconfigure_state");
+    repo_unc.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    repo_unc.write(
+        "tests/conftest.py",
+        "import pathlib\nREPORTS = []\ndef pytest_runtest_logreport(report):\n    if report.when == 'call':\n        REPORTS.append(report.nodeid)\ndef pytest_unconfigure(config):\n    pathlib.Path(__file__).with_name('count.txt').write_text(str(len(REPORTS)))\n",
+    );
+    repo_unc.write("tests/test_only.py", "def test_only():\n    assert True\n");
+    let unc_res = parse_llm(&repo_unc.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(unc_res["passed"], 1, "{unc_res}");
+    let unc_count = fs::read_to_string(repo_unc.path.join("tests/count.txt")).unwrap();
+    assert_eq!(
+        unc_count.trim(),
+        "1",
+        "pytest_unconfigure must observe plugin state"
+    );
 }
