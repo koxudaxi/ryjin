@@ -549,7 +549,9 @@ pub(super) fn capsule_symbols_fresh(
         if old_m.file_hash == new_m.file_hash {
             continue;
         }
-        if old_m.unsafe_ast_shift || new_m.unsafe_ast_shift {
+        if fingerprint::module_raw_source_active(old_m, &qn)
+            || fingerprint::module_raw_source_active(new_m, &qn)
+        {
             return false;
         }
         if old_m.is_top_level_covered_qualname(&qn) && new_m.is_top_level_covered_qualname(&qn) {

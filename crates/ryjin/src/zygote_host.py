@@ -2391,6 +2391,8 @@ class _ScopedCoverageController:
                         traced_pkg_files.add(rel)
                         in_cov = True
             if not in_cov and not in_proj:
+                if obs is not None and rel:
+                    return None
                 return disable
             if in_cov and cid not in self._bound_code_ids:
                 _bind_code(code, rel)
@@ -2418,7 +2420,11 @@ class _ScopedCoverageController:
                         except Exception:
                             pass
                     return None
+                if obs is not None and rel:
+                    return None
                 return disable
+            if obs is not None and rel:
+                return None
             return disable
 
         def _on_line(code: types.CodeType, line: int) -> Any:
@@ -22652,12 +22658,12 @@ def _collection_replay_meta_changed(meta: dict[str, Any] | None, root_real: str)
             if digest == "stat:dir":
                 try:
                     st_d = os.stat(full)
-                    exp_mt = int(entry.get("mtime_ns", 0))
                     exp_mode = entry.get("mode")
+                    exp_mt = int(entry.get("mtime_ns", 0))
                     if (
                         not stat.S_ISDIR(st_d.st_mode)
-                        or (exp_mt != 0 and int(st_d.st_mtime_ns) != exp_mt)
                         or (exp_mode is not None and (int(st_d.st_mode) & 0o7777) != int(exp_mode))
+                        or (exp_mt != 0 and int(st_d.st_mtime_ns) != exp_mt)
                     ):
                         return True
                 except OSError:

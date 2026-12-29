@@ -2,8 +2,7 @@
 //! for `--replay-cache`, built on `heki_semantic::module_fingerprints`.
 
 use crate::semantic_hazards::{
-    ModuleHazardFlags, analyze_module_hazards, resolve_known_target_python_version,
-    resolve_target_runtime_profile,
+    analyze_module_hazards, resolve_known_target_python_version, resolve_target_runtime_profile,
 };
 use heki_ast::{LineIndex, parse_module, read_source};
 use heki_env::project_layout::{detect_project_source_roots, module_of_path};
@@ -11,10 +10,21 @@ use heki_env::{PythonVersion, RuntimeProfile};
 use heki_semantic::{ModuleIdentity, analyze_module, module_fingerprints, resolve_relative_module};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+#[path = "replay_introspect.rs"]
+mod replay_introspect;
+pub use replay_introspect::{
+    ModuleLineRemap, build_line_remap, capsule_introspection_fresh, introspect_bits,
+    module_raw_source_active, remap_cov_maps,
+};
+use replay_introspect::{
+    collect_function_inner_anchors, collect_module_introspection, collect_top_anchors,
+    compute_attr_meta_fp,
+};
 
 #[path = "replay_env.rs"]
 mod replay_env;
@@ -24,9 +34,7 @@ pub use replay_env::{
     compute_scope_env_access, env_values_match, is_collection_sensitive, is_runtime_scope_env_key,
     normalize_rel_path, snapshot_env_values, validate_and_collect_test_parts,
 };
-use replay_env::{
-    collect_env_access_by_symbol, collect_stateful_symbol_callees, compute_attr_meta_fp,
-};
+use replay_env::{collect_env_access_by_symbol, collect_stateful_symbol_callees};
 
 #[path = "replay_nondet.rs"]
 mod replay_nondet;
@@ -73,6 +81,8 @@ pub struct FunctionSpanFp {
     pub first_lineno: u32,
     pub end_lineno: u32,
     pub live_stmt_lines: Vec<u32>,
+    #[serde(default)]
+    pub inner_anchors: Vec<(u8, u32, u32)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -103,11 +113,19 @@ pub struct ModuleFp {
     #[serde(default)]
     pub symbol_env_access: BTreeMap<String, EnvAccess>,
     #[serde(default)]
+    pub has_unhooked_env: bool,
+    #[serde(default)]
     pub stateful_symbol_callees: BTreeMap<String, Vec<(String, String)>>,
     #[serde(default)]
     pub has_dynamic_attr: bool,
     #[serde(default)]
     pub attr_meta_fp: String,
+    #[serde(default)]
+    pub top_level_introspect: u8,
+    #[serde(default)]
+    pub symbol_introspect: BTreeMap<String, u8>,
+    #[serde(default)]
+    pub top_anchors: Vec<(u8, u32, u32)>,
 }
 
 impl ModuleFp {
@@ -379,56 +397,6 @@ pub fn build_transitive_import_closures(
     closures
 }
 
-pub struct ModuleLineRemap {
-    pub line_map: FxHashMap<u32, u32>,
-    pub first_map: FxHashMap<u32, u32>,
-    pub uniform_spans: Vec<(u32, u32, i64)>,
-    pub changed_old_lines: FxHashSet<u32>,
-}
-
-impl ModuleLineRemap {
-    pub fn map_line(&self, old_line: u32) -> Option<u32> {
-        if self.changed_old_lines.contains(&old_line) {
-            return None;
-        }
-        if let Some(&nl) = self.line_map.get(&old_line) {
-            return Some(nl);
-        }
-        for &(start, end, delta) in &self.uniform_spans {
-            if old_line >= start && old_line <= end {
-                let shifted = old_line as i64 + delta;
-                return (shifted > 0).then_some(shifted as u32);
-            }
-        }
-        None
-    }
-
-    pub fn map_arc_endpoint(&self, endpoint: i64) -> Option<i64> {
-        if endpoint < 0 {
-            let old_first = (-endpoint) as u32;
-            let new_first = self
-                .first_map
-                .get(&old_first)
-                .copied()
-                .or_else(|| self.line_map.get(&old_first).copied())?;
-            Some(-(new_first as i64))
-        } else {
-            self.map_line(endpoint as u32).map(|ln| ln as i64)
-        }
-    }
-}
-
-fn raw_lines_hash(line_idx: &LineIndex, src: &str, first_line: u32, end_line: u32) -> String {
-    let mut h = blake3::Hasher::new();
-    for ln in first_line..=end_line.max(first_line) {
-        if let Some(txt) = line_idx.line_text(src, ln) {
-            h.update(txt.as_bytes());
-        }
-        h.update(b"\n");
-    }
-    h.finalize().to_hex().to_string()
-}
-
 pub fn fingerprint_module_source(src: &str) -> ModuleFp {
     fingerprint_module_source_with_profile(src, RuntimeProfile::from(PythonVersion::PY314))
 }
@@ -472,25 +440,25 @@ fn fingerprint_module_source_with_identity(
             env_access: EnvAccess::All,
             top_level_env_access: EnvAccess::All,
             symbol_env_access: BTreeMap::new(),
+            has_unhooked_env: true,
             stateful_symbol_callees: BTreeMap::new(),
             has_dynamic_attr: true,
             attr_meta_fp: file_hash,
+            top_level_introspect: introspect_bits::RAW_SOURCE,
+            symbol_introspect: BTreeMap::new(),
+            top_anchors: Vec::new(),
         };
     };
     let line_idx = LineIndex::from_source(src);
     let model = analyze_module(&parsed, src, profile);
     let hazards = analyze_module_hazards(&parsed, src, &model);
     let mod_hazards = model.module_hazards(&parsed, &line_idx);
-    let introspects = hazards
-        .flags
-        .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC)
-        || mod_hazards
-            .module
-            .may(heki_semantic::ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
-    // Keep env analysis decoupled from INTROSPECTS_SOURCE_OR_DOC so modules using
-    // ordinary getattr/doc introspection do not degrade to EnvAccess::All; runtime
-    // os._Environ read hooks capture dynamic env reads soundly.
-    let (top_level_env_access, symbol_env_access) =
+    let (top_level_introspect, symbol_introspect) =
+        collect_module_introspection(parsed.suite(), &model);
+    let top_anchors = collect_top_anchors(parsed.suite(), &line_idx);
+    let mut fn_inner_anchors = collect_function_inner_anchors(parsed.suite(), &line_idx);
+    // Keep env analysis decoupled from introspection; runtime os._Environ hooks capture dynamic reads.
+    let (top_level_env_access, symbol_env_access, has_unhooked_env) =
         collect_env_access_by_symbol(parsed.suite(), false);
     let stateful_symbol_callees = collect_stateful_symbol_callees(
         parsed.suite(),
@@ -520,7 +488,10 @@ fn fingerprint_module_source_with_identity(
         .unwrap_or_default();
 
     let mfps = module_fingerprints(&parsed, src, &model, identity, profile);
-    let unsafe_ast_shift = introspects;
+    let unsafe_ast_shift = (top_level_introspect & introspect_bits::RAW_SOURCE) != 0
+        || symbol_introspect
+            .values()
+            .any(|&b| (b & introspect_bits::RAW_SOURCE) != 0);
 
     let mut overload_ordinals: FxHashMap<&str, u32> = FxHashMap::default();
     let mut non_ov_ordinals: FxHashMap<&str, u32> = FxHashMap::default();
@@ -528,9 +499,7 @@ fn fingerprint_module_source_with_identity(
     let mut function_spans = Vec::with_capacity(mfps.functions.len());
     let mut symbols = BTreeMap::new();
     for fp in &mfps.functions {
-        let single_body_fp = if unsafe_ast_shift {
-            raw_lines_hash(&line_idx, src, fp.first_line, fp.end_line)
-        } else {
+        let single_body_fp = {
             let mut h = blake3::Hasher::new();
             h.update(fp.signature.as_bytes());
             h.update(fp.body.as_bytes());
@@ -547,6 +516,9 @@ fn fingerprint_module_source_with_identity(
             *slot += 1;
             cur
         };
+        let inner_anchors = fn_inner_anchors
+            .remove(&(fp.qualname.clone(), fp.is_overload, ord))
+            .unwrap_or_default();
         let sym_fp = SymbolFp {
             body_fp: single_body_fp.clone(),
             first_lineno: fp.first_line,
@@ -561,6 +533,7 @@ fn fingerprint_module_source_with_identity(
             first_lineno: fp.first_line,
             end_lineno: fp.end_line,
             live_stmt_lines: fp.executable_lines.clone(),
+            inner_anchors,
         });
         if fp.is_overload {
             symbols.insert(format!("{}@overload#{ord}", fp.qualname), sym_fp);
@@ -601,15 +574,12 @@ fn fingerprint_module_source_with_identity(
         }
     }
 
-    let has_dynamic_attr = hazards
-        .flags
-        .contains(ModuleHazardFlags::DYNAMIC_ATTR_ACCESS);
+    let has_dynamic_attr = (top_level_introspect & introspect_bits::DOC_OR_ATTR_META) != 0
+        || symbol_introspect
+            .values()
+            .any(|&b| (b & introspect_bits::DOC_OR_ATTR_META) != 0);
     let attr_meta_fp = compute_attr_meta_fp(parsed.suite(), &mfps.functions);
-    let top_level_fp = if unsafe_ast_shift {
-        file_hash.clone()
-    } else {
-        mfps.top_level.to_hex().to_string()
-    };
+    let top_level_fp = mfps.top_level.to_hex().to_string();
     ModuleFp {
         file_hash,
         top_level_fp,
@@ -626,9 +596,13 @@ fn fingerprint_module_source_with_identity(
         env_access,
         top_level_env_access,
         symbol_env_access,
+        has_unhooked_env,
         stateful_symbol_callees,
         has_dynamic_attr,
         attr_meta_fp,
+        top_level_introspect,
+        symbol_introspect,
+        top_anchors,
     }
 }
 
@@ -905,6 +879,7 @@ pub fn conftest_semantically_equal(
             || old_fp.module_init_fp.is_empty()
             || new_fp.module_init_fp.is_empty()
             || old_fp.module_init_fp != new_fp.module_init_fp
+            || old_fp.attr_meta_fp != new_fp.attr_meta_fp
             || old_fp.symbols.len() != new_fp.symbols.len()
         {
             return false;
@@ -987,200 +962,4 @@ pub fn prune_unused_module_fps(
         .filter(|(k, _)| needed.contains(k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
-}
-
-pub type RemappedCovMaps = (BTreeMap<String, Vec<u32>>, BTreeMap<String, Vec<[i64; 2]>>);
-
-/// Remap line and branch coverage maps across semantic-preserving edits.
-pub fn remap_cov_maps(
-    cov_lines: &BTreeMap<String, Vec<u32>>,
-    branch_arcs: &BTreeMap<String, Vec<[i64; 2]>>,
-    data_reads: &[super::DataReadEntry],
-    old_fps: &BTreeMap<String, ModuleFp>,
-    new_fps: &BTreeMap<String, ModuleFp>,
-    run_cov_branch: bool,
-) -> Option<RemappedCovMaps> {
-    let mut new_cov: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    let mut cache: FxHashMap<String, Option<ModuleLineRemap>> = FxHashMap::default();
-    for (mrel, lines) in cov_lines {
-        let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
-            if data_reads.iter().any(|d| d.rel_path == *mrel) {
-                new_cov.insert(mrel.clone(), lines.clone());
-                continue;
-            }
-            return None;
-        };
-        if old_m.file_hash == new_m.file_hash {
-            new_cov.insert(mrel.clone(), lines.clone());
-            continue;
-        }
-        if old_m.top_level_fp != new_m.top_level_fp {
-            return None;
-        }
-        let rmap = cache
-            .entry(mrel.clone())
-            .or_insert_with(|| build_line_remap(old_m, new_m))
-            .as_ref()?;
-        let mut out = BTreeSet::new();
-        for &ol in lines {
-            out.insert(rmap.map_line(ol)?);
-        }
-        new_cov.insert(mrel.clone(), out.into_iter().collect());
-    }
-
-    let mut new_arcs: BTreeMap<String, Vec<[i64; 2]>> = BTreeMap::new();
-    if run_cov_branch {
-        for (mrel, arcs) in branch_arcs {
-            let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
-                if data_reads.iter().any(|d| d.rel_path == *mrel) {
-                    new_arcs.insert(mrel.clone(), arcs.clone());
-                    continue;
-                }
-                return None;
-            };
-            if old_m.file_hash == new_m.file_hash {
-                new_arcs.insert(mrel.clone(), arcs.clone());
-                continue;
-            }
-            let rmap = cache
-                .entry(mrel.clone())
-                .or_insert_with(|| build_line_remap(old_m, new_m))
-                .as_ref()?;
-            let mut out = BTreeSet::new();
-            for &[a, b] in arcs {
-                let is_module_exit = b == -1
-                    && a > 0
-                    && old_m.top_level_lines.binary_search(&(a as u32)).is_ok()
-                    && !old_m
-                        .symbols
-                        .values()
-                        .any(|s| s.first_lineno == 1 && (a as u32) <= s.end_lineno);
-                let nb = if is_module_exit {
-                    -1
-                } else {
-                    rmap.map_arc_endpoint(b)?
-                };
-                out.insert([rmap.map_arc_endpoint(a)?, nb]);
-            }
-            new_arcs.insert(mrel.clone(), out.into_iter().collect());
-        }
-    }
-    Some((new_cov, new_arcs))
-}
-
-pub fn build_line_remap(old: &ModuleFp, new: &ModuleFp) -> Option<ModuleLineRemap> {
-    if old.file_hash == new.file_hash || old.unsafe_ast_shift || new.unsafe_ast_shift {
-        return None;
-    }
-    if old.top_level_lines.len() != new.top_level_lines.len() {
-        return None;
-    }
-    let mut line_map = FxHashMap::default();
-    let mut first_map = FxHashMap::default();
-    let mut uniform_spans = Vec::new();
-    let mut changed_old_lines = FxHashSet::default();
-    for (&ol, &nl) in old.top_level_lines.iter().zip(new.top_level_lines.iter()) {
-        line_map.insert(ol, nl);
-    }
-    if !old.function_spans.is_empty() || !new.function_spans.is_empty() {
-        let mut old_counts: FxHashMap<(&str, bool), u32> = FxHashMap::default();
-        let mut new_counts: FxHashMap<(&str, bool), u32> = FxHashMap::default();
-        let mut new_by_key: FxHashMap<(&str, bool, u32), &FunctionSpanFp> = FxHashMap::default();
-        for sp in &old.function_spans {
-            *old_counts
-                .entry((sp.qualname.as_str(), sp.is_overload))
-                .or_insert(0) += 1;
-        }
-        for sp in &new.function_spans {
-            *new_counts
-                .entry((sp.qualname.as_str(), sp.is_overload))
-                .or_insert(0) += 1;
-            new_by_key.insert((sp.qualname.as_str(), sp.is_overload, sp.ordinal), sp);
-        }
-        for osym in &old.function_spans {
-            let group_key = (osym.qualname.as_str(), osym.is_overload);
-            if old_counts.get(&group_key) != new_counts.get(&group_key) {
-                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
-                continue;
-            }
-            let Some(nsym) =
-                new_by_key.get(&(osym.qualname.as_str(), osym.is_overload, osym.ordinal))
-            else {
-                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
-                continue;
-            };
-            if !osym.is_overload {
-                first_map.insert(osym.first_lineno, nsym.first_lineno);
-            }
-            if osym.body_fp == nsym.body_fp
-                && osym.live_stmt_lines.len() == nsym.live_stmt_lines.len()
-            {
-                let mut uniform_delta: Option<i64> = None;
-                let mut is_uniform = !osym.is_overload && !osym.live_stmt_lines.is_empty();
-                for (&ol, &nl) in osym.live_stmt_lines.iter().zip(nsym.live_stmt_lines.iter()) {
-                    line_map.insert(ol, nl);
-                    let d = nl as i64 - ol as i64;
-                    if let Some(prev) = uniform_delta {
-                        if prev != d {
-                            is_uniform = false;
-                        }
-                    } else {
-                        uniform_delta = Some(d);
-                    }
-                }
-                if is_uniform
-                    && let Some(delta) = uniform_delta
-                    && (nsym.first_lineno as i64 - osym.first_lineno as i64) == delta
-                    && (nsym.end_lineno as i64 - osym.end_lineno as i64) == delta
-                {
-                    uniform_spans.push((osym.first_lineno, osym.end_lineno, delta));
-                }
-            } else {
-                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
-            }
-        }
-    } else {
-        for (qn, osym) in &old.symbols {
-            let Some(nsym) = new.symbols.get(qn) else {
-                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
-                continue;
-            };
-            let is_overload_stub = qn.contains("@overload#");
-            if !is_overload_stub {
-                first_map.insert(osym.first_lineno, nsym.first_lineno);
-            }
-            if osym.body_fp == nsym.body_fp
-                && osym.live_stmt_lines.len() == nsym.live_stmt_lines.len()
-            {
-                let mut uniform_delta: Option<i64> = None;
-                let mut is_uniform = !is_overload_stub && !osym.live_stmt_lines.is_empty();
-                for (&ol, &nl) in osym.live_stmt_lines.iter().zip(nsym.live_stmt_lines.iter()) {
-                    line_map.insert(ol, nl);
-                    let d = nl as i64 - ol as i64;
-                    if let Some(prev) = uniform_delta {
-                        if prev != d {
-                            is_uniform = false;
-                        }
-                    } else {
-                        uniform_delta = Some(d);
-                    }
-                }
-                if is_uniform
-                    && let Some(delta) = uniform_delta
-                    && (nsym.first_lineno as i64 - osym.first_lineno as i64) == delta
-                    && (nsym.end_lineno as i64 - osym.end_lineno as i64) == delta
-                {
-                    uniform_spans.push((osym.first_lineno, osym.end_lineno, delta));
-                }
-            } else {
-                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
-            }
-        }
-    }
-    Some(ModuleLineRemap {
-        line_map,
-        first_map,
-        uniform_spans,
-        changed_old_lines,
-    })
 }
