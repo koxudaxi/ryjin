@@ -15,10 +15,10 @@ pub mod fingerprint;
 mod partial;
 
 pub use fingerprint::{
-    EnvAccess, ModuleFp, ModuleLineRemap, SymbolFp, blake2b_256_hex, build_line_remap,
-    capture_replay_user_env, fingerprint_module_source, fingerprint_module_source_with_profile,
-    is_collection_sensitive, is_runtime_scope_env_key, normalize_rel_path,
-    validate_and_collect_test_parts,
+    CollectionEnvDeps, EnvAccess, ModuleFp, ModuleLineRemap, SymbolFp, blake2b_256_hex,
+    build_line_remap, capture_replay_user_env, fingerprint_module_source,
+    fingerprint_module_source_with_profile, is_collection_sensitive, is_runtime_scope_env_key,
+    normalize_rel_path, validate_and_collect_test_parts,
 };
 pub use partial::{
     CollectionReplayMeta, DirReadEntry, compute_dir_listing_hash, data_reads_fresh,
@@ -31,7 +31,7 @@ use partial::{
 };
 
 const CACHE_FILE: &str = "replay_v1.json";
-const STORE_VERSION: u32 = 5;
+const STORE_VERSION: u32 = 6;
 
 pub fn env_replay_enabled() -> bool {
     std::env::var("RYJIN_REPLAY_CACHE").ok().is_some_and(|v| {
@@ -108,6 +108,10 @@ pub struct CapsuleRecord {
     #[serde(default)]
     pub used_binaries: Vec<UsedBinaryEntry>,
     #[serde(default)]
+    pub runtime_env_keys: Vec<String>,
+    #[serde(default)]
+    pub runtime_env_all: bool,
+    #[serde(default)]
     pub all_env_hash: String,
     #[serde(default)]
     pub has_recorded_env: bool,
@@ -136,6 +140,8 @@ struct ScopeEntry {
     module_collection_data_reads: BTreeMap<String, Vec<DataReadEntry>>,
     #[serde(default)]
     module_collection_dir_reads: BTreeMap<String, Vec<DirReadEntry>>,
+    #[serde(default)]
+    collection_env_deps: CollectionEnvDeps,
     #[serde(default)]
     scope_all_env_hash: String,
     #[serde(default)]
@@ -168,6 +174,7 @@ pub struct ReplayPlan {
     pub global_collection_dir_reads: Vec<DirReadEntry>,
     pub module_collection_data_reads: BTreeMap<String, Vec<DataReadEntry>>,
     pub module_collection_dir_reads: BTreeMap<String, Vec<DirReadEntry>>,
+    pub collection_env_deps: CollectionEnvDeps,
     pub collection_cov_lines: BTreeMap<String, Vec<u32>>,
     pub collection_branch_arcs: BTreeMap<String, Vec<[i64; 2]>>,
     pub dirty_test_files: Vec<String>,
@@ -311,6 +318,7 @@ fn try_remap_capsule(
     new_closures: &rustc_hash::FxHashMap<String, BTreeSet<String>>,
     module_data_reads: &BTreeMap<String, Vec<DataReadEntry>>,
     module_dir_reads: &BTreeMap<String, Vec<DirReadEntry>>,
+    collection_env_deps: &CollectionEnvDeps,
     conftest_rels: &BTreeMap<String, String>,
     current_user_env: &BTreeMap<String, String>,
     current_all_env_hash: &str,
@@ -331,6 +339,7 @@ fn try_remap_capsule(
         old_fps,
         new_fps,
         current_user_env,
+        collection_env_deps,
     );
     if !fingerprint::env_values_match(
         &env_access,
@@ -442,6 +451,7 @@ fn empty_plan(
         global_collection_dir_reads: Vec::new(),
         module_collection_data_reads: BTreeMap::new(),
         module_collection_dir_reads: BTreeMap::new(),
+        collection_env_deps: CollectionEnvDeps::default(),
         collection_cov_lines: BTreeMap::new(),
         collection_branch_arcs: BTreeMap::new(),
         dirty_test_files,
@@ -533,11 +543,13 @@ fn prepare_replay_plan_with_fps(
             &conftest_hashes,
             &scope.collection_symbols,
             &scope.module_fps,
+            &scope.collection_env_deps,
         );
         scope_env_access.merge(&fingerprint::compute_scope_env_access(
             &conftest_hashes,
             &scope.collection_symbols,
             &current_fps,
+            &scope.collection_env_deps,
         ));
         scope.config_hashes == config_hashes
             && fingerprint::conftest_semantically_equal(
@@ -671,6 +683,7 @@ fn prepare_replay_plan_with_fps(
                 &new_closures,
                 &scope.module_collection_data_reads,
                 &scope.module_collection_dir_reads,
+                &scope.collection_env_deps,
                 &conftest_hashes,
                 &current_user_env,
                 &current_all_env_hash,
@@ -708,6 +721,7 @@ fn prepare_replay_plan_with_fps(
             &new_closures,
             &scope.module_collection_data_reads,
             &scope.module_collection_dir_reads,
+            &scope.collection_env_deps,
             &conftest_hashes,
             &current_user_env,
             &current_all_env_hash,
@@ -735,6 +749,7 @@ fn prepare_replay_plan_with_fps(
         global_collection_dir_reads: scope.global_collection_dir_reads.clone(),
         module_collection_data_reads: scope.module_collection_data_reads.clone(),
         module_collection_dir_reads: scope.module_collection_dir_reads.clone(),
+        collection_env_deps: scope.collection_env_deps.clone(),
         collection_cov_lines,
         collection_branch_arcs,
         dirty_test_files,
@@ -765,6 +780,16 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
         .filter(|v| !v.is_null())
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let mut col_env_deps = plan.collection_env_deps;
+    let mod_unchanged = |m: &str| match (plan.prev_module_fps.get(m), plan.current_fps.get(m)) {
+        (Some(o), Some(n)) => {
+            o.file_hash == n.file_hash
+                || (!o.unsafe_ast_shift && !n.unsafe_ast_shift && o.top_level_fp == n.top_level_fp)
+        }
+        _ => false,
+    };
+    col_env_deps.retain_unchanged(mod_unchanged);
+    col_env_deps.absorb_meta(&meta);
     let mut col_syms: BTreeSet<(String, String)> = plan.collection_symbols.into_iter().collect();
     if !meta.global_symbols.is_empty() {
         col_syms.extend(meta.global_symbols);
@@ -786,13 +811,6 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
     let global_col_dirs = merge_dir_reads(plan.global_collection_dir_reads, meta.global_dir_reads);
     let mut mod_col_data = plan.module_collection_data_reads;
     let mut mod_col_dirs = plan.module_collection_dir_reads;
-    let mod_unchanged = |m: &str| match (plan.prev_module_fps.get(m), plan.current_fps.get(m)) {
-        (Some(o), Some(n)) => {
-            o.file_hash == n.file_hash
-                || (!o.unsafe_ast_shift && !n.unsafe_ast_shift && o.top_level_fp == n.top_level_fp)
-        }
-        _ => false,
-    };
     mod_col_data.retain(|m, _| mod_unchanged(m));
     mod_col_dirs.retain(|m, _| mod_unchanged(m));
     for (m, reads) in meta.module_data_reads {
@@ -904,6 +922,7 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
                 &plan.current_fps,
                 &plan.current_fps,
                 &current_user_env,
+                &col_env_deps,
             );
             cap.all_env_hash = current_all_env_hash.clone();
             cap.has_recorded_env = true;
@@ -945,6 +964,7 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
         &plan.conftest_hashes,
         &col_syms_vec,
         &plan.current_fps,
+        &col_env_deps,
     );
     let scope_env_values = fingerprint::snapshot_env_values(&scope_env_access, &current_user_env);
     let pruned_fps = fingerprint::prune_unused_module_fps(
@@ -967,6 +987,7 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
             global_collection_dir_reads: global_col_dirs,
             module_collection_data_reads: mod_col_data,
             module_collection_dir_reads: mod_col_dirs,
+            collection_env_deps: col_env_deps,
             scope_all_env_hash: current_all_env_hash,
             has_scope_env: true,
             scope_env_values,

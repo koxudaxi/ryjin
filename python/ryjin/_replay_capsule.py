@@ -40,9 +40,37 @@ _ORIG_OS_SCANDIR = os.scandir
 _ORIG_OS_LISTDIR = os.listdir
 _ORIG_OS_STAT = os.stat
 _ORIG_OS_LSTAT = os.lstat
+_ORIG_OSP_EXISTS = os.path.exists
+_ORIG_OSP_LEXISTS = os.path.lexists
+_ORIG_OSP_ISFILE = os.path.isfile
+_ORIG_OSP_ISDIR = os.path.isdir
+_ORIG_OSP_ISLINK = os.path.islink
 _ORIG_FUNCTOOLS_LRU_CACHE = functools.lru_cache
 _ORIG_FUNCTOOLS_CACHE = functools.cache
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+_DIR_LISTING_SKIP_NAMES = frozenset({
+    ".git",
+    "__pycache__",
+    ".ryjin_cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+})
+_INTERNAL_IGNORED_ENV_KEYS = frozenset({
+    "_",
+    "SHLVL",
+    "PWD",
+    "OLDPWD",
+    "RYJIN_RPC_TOKEN",
+    "COVERAGE_FILE",
+    "PYTEST_CURRENT_TEST",
+    "RYJIN_TEST_PYTHON",
+    "RYJIN_REPLAY_EXPLAIN_ALL",
+    "PYTEST_XDIST_WORKER",
+    "PYTEST_XDIST_WORKER_COUNT",
+    "PYTEST_XDIST_TESTRUNUID",
+})
 
 _SKIP_DIR_NAMES = frozenset({
     ".git",
@@ -104,7 +132,7 @@ def _resolve_real_with_tail(path_str: str) -> str:
     cur = os.path.abspath(path_str)
     tail: list[str] = []
     while True:
-        if os.path.lexists(cur):
+        if _ORIG_OSP_LEXISTS(cur):
             real = _strip_win_verbatim(os.path.realpath(cur))
             if tail:
                 return os.path.normpath(os.path.join(real, *reversed(tail)))
@@ -148,8 +176,8 @@ def _hash_bytes(data: bytes) -> str:
 
 def _should_skip_dir_entry(name: str) -> bool:
     return (
-        name in _SKIP_DIR_NAMES
-        or name.startswith((".venv", ".coverage"))
+        name in _DIR_LISTING_SKIP_NAMES
+        or name.startswith(".coverage")
         or name.endswith((".pyc", ".pyo", ".pyd", ".ryjin_tmp"))
     )
 
@@ -176,7 +204,14 @@ def compute_dir_listing_hash(dir_path: str) -> str:
                         kind = b"O"
                 except OSError:
                     continue
-                entries.append((name.encode("utf-8", "surrogateescape"), kind))
+                if os.name == "nt":
+                    try:
+                        name_bytes = name.encode("utf-8", "surrogatepass")
+                    except UnicodeEncodeError:
+                        name_bytes = name.encode("utf-8", "replace")
+                else:
+                    name_bytes = os.fsencode(name)
+                entries.append((name_bytes, kind))
         entries.sort()
         h = hashlib.blake2b(digest_size=32)
         for name_bytes, kind in entries:
@@ -204,6 +239,57 @@ def _caller_is_importlib(depth: int = 2) -> bool:
         fname.endswith(("zygote_host.py", "/zygote_host.py", "\\zygote_host.py"))
         and mod_name in ("__main__", "zygote_host")
     )
+
+
+def _is_internal_runner_call(start_depth: int = 2) -> bool:
+    """Return True when the nearest non-stdlib caller belongs to pytest, pluggy, importlib, or ryjin."""
+    prev = _in_hook()
+    _REPLAY_TLS.in_hook = True
+    try:
+        try:
+            fr: Any = sys._getframe(start_depth)
+        except ValueError:
+            return False
+        sink = _ACTIVE_FS_SINK[0]
+        this_cmp = _path_cmp_key(_THIS_FILE_REAL)
+        depth = 0
+        while fr is not None and depth < 64:
+            fname = fr.f_code.co_filename or ""
+            if fname == __file__ or (fname and not fname.startswith("<") and _path_cmp_key(_resolve_real_with_tail(fname)) == this_cmp):
+                fr = fr.f_back
+                depth += 1
+                continue
+            mod_name = str(fr.f_globals.get("__name__", "") or "")
+            if mod_name in _IMPORTLIB_MODS:
+                return True
+            if mod_name in ("_pytest", "pluggy", "pytest") or mod_name.startswith(("_pytest.", "pluggy.", "pytest.")):
+                return True
+            if (
+                fname.endswith(("zygote_host.py", "/zygote_host.py", "\\zygote_host.py"))
+                and mod_name in ("__main__", "zygote_host")
+            ):
+                return True
+            if "site-packages" in fname or "dist-packages" in fname:
+                return False
+            if fname and not fname.startswith("<"):
+                if sink is not None and hasattr(sink, "_rel_if_workspace"):
+                    pair = sink._rel_if_workspace(fname)
+                    if pair is not None:
+                        _real, rel = pair
+                        if (
+                            rel != "."
+                            and rel.endswith(".py")
+                            and not sink._is_cache_or_pycache(rel)
+                            and not sink._is_inside_venv_or_pkg_metadata(rel)
+                        ):
+                            return False
+                elif _match_workspace_rel(fname) is not None:
+                    return False
+            fr = fr.f_back
+            depth += 1
+        return False
+    finally:
+        _REPLAY_TLS.in_hook = prev
 
 
 def _ensure_audit_hook() -> None:
@@ -356,7 +442,7 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
             _REPLAY_TLS.in_hook = False
 
     def _handle_stat(orig_fn: Any, path: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        if _in_hook() or _caller_is_importlib(3):
+        if _in_hook() or _is_internal_runner_call(2):
             return orig_fn(path, *args, **kwargs)
         eff_path: Any = path
         dir_fd = kwargs.get("dir_fd")
@@ -400,6 +486,96 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
     def _wrap_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
         return _handle_stat(orig_lstat, path, args, kwargs)
 
+    if os.name == "nt":
+        saved["osp_hooks"] = (
+            os.path.exists,
+            os.path.lexists,
+            os.path.isfile,
+            os.path.isdir,
+            os.path.islink,
+        )
+
+        def _make_win_osp_wrapper(orig_fn: Any, stat_fn: Any) -> Any:
+            def _wrap_osp(path: Any) -> Any:
+                if _in_hook():
+                    return orig_fn(path)
+                res = orig_fn(path)
+                if not isinstance(path, int) and not _is_internal_runner_call(2):
+                    _REPLAY_TLS.in_hook = True
+                    try:
+                        try:
+                            st = stat_fn(path)
+                        except (OSError, ValueError, TypeError):
+                            st = None
+                        if st is not None or isinstance(path, (str, bytes, os.PathLike)):
+                            sink.on_stat(path, st)
+                    finally:
+                        _REPLAY_TLS.in_hook = False
+                return res
+
+            return _wrap_osp
+
+        os.path.exists = _make_win_osp_wrapper(_ORIG_OSP_EXISTS, _ORIG_OS_STAT)  # type: ignore[assignment]
+        os.path.lexists = _make_win_osp_wrapper(_ORIG_OSP_LEXISTS, _ORIG_OS_LSTAT)  # type: ignore[assignment]
+        os.path.isfile = _make_win_osp_wrapper(_ORIG_OSP_ISFILE, _ORIG_OS_STAT)  # type: ignore[assignment]
+        os.path.isdir = _make_win_osp_wrapper(_ORIG_OSP_ISDIR, _ORIG_OS_STAT)  # type: ignore[assignment]
+        os.path.islink = _make_win_osp_wrapper(_ORIG_OSP_ISLINK, _ORIG_OS_LSTAT)  # type: ignore[assignment]
+
+    env_classes: list[type[Any]] = [type(os.environ)]
+    if hasattr(os, "environb") and type(os.environb) is not type(os.environ):
+        env_classes.append(type(os.environb))
+    env_cls_hooks: list[tuple[type[Any], Any, Any, Any]] = []
+    for env_cls in env_classes:
+        orig_gi = env_cls.__getitem__
+        orig_it = env_cls.__iter__
+        orig_ln = env_cls.__len__
+        env_cls_hooks.append((env_cls, orig_gi, orig_it, orig_ln))
+
+        def _make_env_gi(orig_fn: Any) -> Any:
+            def _wrap_env_gi(env_self: Any, key: Any) -> Any:
+                if not _in_hook() and not _is_internal_runner_call(2):
+                    _REPLAY_TLS.in_hook = True
+                    try:
+                        k_str: str | None
+                        if isinstance(key, str):
+                            k_str = key
+                        elif isinstance(key, bytes):
+                            try:
+                                k_str = key.decode("utf-8")
+                            except UnicodeDecodeError:
+                                k_str = None
+                        else:
+                            k_str = None
+                        if k_str is None:
+                            sink.on_env_all()
+                        elif k_str not in _INTERNAL_IGNORED_ENV_KEYS:
+                            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in k_str):
+                                sink.on_env_all()
+                            else:
+                                sink.on_env_key(k_str)
+                    finally:
+                        _REPLAY_TLS.in_hook = False
+                return orig_fn(env_self, key)
+
+            return _wrap_env_gi
+
+        def _make_env_all(orig_fn: Any) -> Any:
+            def _wrap_env_all(env_self: Any) -> Any:
+                if not _in_hook() and not _is_internal_runner_call(2):
+                    _REPLAY_TLS.in_hook = True
+                    try:
+                        sink.on_env_all()
+                    finally:
+                        _REPLAY_TLS.in_hook = False
+                return orig_fn(env_self)
+
+            return _wrap_env_all
+
+        env_cls.__getitem__ = _make_env_gi(orig_gi)
+        env_cls.__iter__ = _make_env_all(orig_it)
+        env_cls.__len__ = _make_env_all(orig_ln)
+    saved["env_cls_hooks"] = env_cls_hooks
+
     _ACTIVE_FS_SINK[0] = sink
     builtins.open = _wrap_bo  # type: ignore[assignment]
     io.open = _wrap_io  # type: ignore[assignment]
@@ -422,14 +598,61 @@ def _restore_fs_hooks(saved: dict[str, Any] | None) -> None:
     os.listdir = saved["listdir"]
     os.stat = saved["stat"]
     os.lstat = saved["lstat"]
+    osp_hooks = saved.get("osp_hooks")
+    if osp_hooks is not None:
+        (
+            os.path.exists,
+            os.path.lexists,
+            os.path.isfile,
+            os.path.isdir,
+            os.path.islink,
+        ) = osp_hooks
+    for env_cls, orig_gi, orig_it, orig_ln in saved.get("env_cls_hooks") or ():
+        env_cls.__getitem__ = orig_gi
+        env_cls.__iter__ = orig_it
+        env_cls.__len__ = orig_ln
 
 
-def _merge_data_read_into(dst: dict[str, dict[str, Any]], entry: dict[str, Any]) -> None:
+def _merge_data_read_into(dst: dict[str, dict[str, Any]], entry: dict[str, Any]) -> bool:
     rel = entry["rel_path"]
     prev = dst.get(rel)
-    if prev is not None and not str(prev["blake3"]).startswith("stat:") and str(entry["blake3"]).startswith("stat:"):
-        return
+    if prev is None:
+        dst[rel] = entry
+        return True
+    pb = str(prev["blake3"])
+    eb = str(entry["blake3"])
+    if (pb == "missing") != (eb == "missing") or (pb == "stat:dir") != (eb == "stat:dir"):
+        return False
+    if pb == "missing":
+        return True
+    pm = int(prev["mtime_ns"])
+    em = int(entry["mtime_ns"])
+    if pb == "stat:dir":
+        if pm != 0 and em != 0 and pm != em:
+            return False
+        if pm == 0 and em != 0:
+            dst[rel] = entry
+        return True
+    p_is_stat = pb.startswith("stat:file:")
+    e_is_stat = eb.startswith("stat:file:")
+    if p_is_stat != e_is_stat:
+        if int(prev["size"]) != int(entry["size"]):
+            return False
+        if pm != 0 and em != 0 and pm != em:
+            return False
+        if p_is_stat:
+            dst[rel] = entry
+        return True
+    if p_is_stat and e_is_stat:
+        if pb != eb or (pm != 0 and em != 0 and pm != em):
+            return False
+        if pm == 0 and em != 0:
+            dst[rel] = entry
+        return True
+    if pb != eb:
+        return False
     dst[rel] = entry
+    return True
 
 
 def _append_reason(reasons: list[str], reason: str) -> None:
@@ -445,6 +668,8 @@ class _LruDepSlice:
         "data_reads",
         "dir_reads",
         "used_binaries",
+        "runtime_env_keys",
+        "runtime_env_all",
         "non_hermetic_reasons",
         "cov_lines",
         "branch_arcs",
@@ -457,6 +682,8 @@ class _LruDepSlice:
         data_reads: tuple[dict[str, Any], ...],
         dir_reads: tuple[dict[str, Any], ...],
         used_binaries: tuple[dict[str, Any], ...],
+        runtime_env_keys: tuple[str, ...],
+        runtime_env_all: bool,
         non_hermetic_reasons: tuple[str, ...],
         cov_lines: tuple[tuple[str, tuple[int, ...]], ...],
         branch_arcs: tuple[tuple[str, tuple[tuple[int, int], ...]], ...],
@@ -466,6 +693,8 @@ class _LruDepSlice:
         self.data_reads = data_reads
         self.dir_reads = dir_reads
         self.used_binaries = used_binaries
+        self.runtime_env_keys = runtime_env_keys
+        self.runtime_env_all = runtime_env_all
         self.non_hermetic_reasons = non_hermetic_reasons
         self.cov_lines = cov_lines
         self.branch_arcs = branch_arcs
@@ -478,6 +707,8 @@ class _LruMissFrame:
         "data_reads",
         "dir_reads",
         "used_binaries",
+        "runtime_env_keys",
+        "runtime_env_all",
         "non_hermetic_reasons",
         "cov_lines",
         "branch_arcs",
@@ -489,6 +720,8 @@ class _LruMissFrame:
         self.data_reads: dict[str, dict[str, Any]] = {}
         self.dir_reads: dict[str, dict[str, Any]] = {}
         self.used_binaries: dict[str, dict[str, Any]] = {}
+        self.runtime_env_keys: set[str] = set()
+        self.runtime_env_all = False
         self.non_hermetic_reasons: list[str] = []
         self.cov_lines: dict[str, set[int]] = {}
         self.branch_arcs: dict[str, set[tuple[int, int]]] = {}
@@ -500,6 +733,8 @@ class _LruMissFrame:
             data_reads=tuple(self.data_reads[k] for k in sorted(self.data_reads)),
             dir_reads=tuple(self.dir_reads[k] for k in sorted(self.dir_reads)),
             used_binaries=tuple(self.used_binaries[k] for k in sorted(self.used_binaries)),
+            runtime_env_keys=tuple(sorted(self.runtime_env_keys)),
+            runtime_env_all=bool(self.runtime_env_all),
             non_hermetic_reasons=tuple(self.non_hermetic_reasons),
             cov_lines=tuple((k, tuple(sorted(v))) for k, v in sorted(self.cov_lines.items()) if v),
             branch_arcs=tuple((k, tuple(sorted(v))) for k, v in sorted(self.branch_arcs.items()) if v),
@@ -509,11 +744,15 @@ class _LruMissFrame:
         self.touched_symbols.update(dep.touched_symbols)
         self.touched_modules.update(dep.touched_modules)
         for dr in dep.data_reads:
-            _merge_data_read_into(self.data_reads, dr)
+            if not _merge_data_read_into(self.data_reads, dr):
+                _append_reason(self.non_hermetic_reasons, f"conflicting file state: {dr['rel_path']}")
         for dd in dep.dir_reads:
             self.dir_reads[dd["rel_path"]] = dd
         for ub in dep.used_binaries:
             self.used_binaries[ub["path"]] = ub
+        self.runtime_env_keys.update(dep.runtime_env_keys)
+        if dep.runtime_env_all:
+            self.runtime_env_all = True
         for r in dep.non_hermetic_reasons:
             _append_reason(self.non_hermetic_reasons, r)
         for k, lines in dep.cov_lines:
@@ -554,7 +793,7 @@ def _match_workspace_rel(file_path: str) -> str | None:
         in_venv = False
         for part in parts[:-1]:
             cur = os.path.join(cur, part)
-            if os.path.isfile(os.path.join(cur, "pyvenv.cfg")):
+            if _ORIG_OSP_ISFILE(os.path.join(cur, "pyvenv.cfg")):
                 in_venv = True
                 break
         if in_venv:
@@ -681,8 +920,8 @@ def install_replay_lru_cache_hook(root_real: str) -> None:
                 code = getattr(user_fn, "__code__", None)
                 fn_rel = _match_workspace_rel(code.co_filename) if code is not None else None
                 if fn_rel is not None and code is not None:
-                    return _wrap_workspace_lru_fn(user_fn, 128, False, fn_rel, _norm_qualname(code))
-                return _ORIG_FUNCTOOLS_LRU_CACHE(user_fn)
+                    return _wrap_workspace_lru_fn(user_fn, 128, bool(typed), fn_rel, _norm_qualname(code))
+                return _ORIG_FUNCTOOLS_LRU_CACHE(user_fn, typed=typed)
 
             def _decorating(user_fn: Callable[..., Any]) -> Any:
                 code = getattr(user_fn, "__code__", None)
@@ -880,6 +1119,7 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[dict[str, str], bool]:
     sys_aliases: set[str] = set()
     sys_mod_aliases: set[str] = set()
     module_names: set[str] = set()
+    class_attrs: dict[str, set[str]] = {}
     const_names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -892,6 +1132,17 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[dict[str, str], bool]:
             for alias in node.names:
                 if alias.name == "system":
                     sys_aliases.add(alias.asname or "system")
+        elif isinstance(node, ast.ClassDef):
+            module_names.add(node.name)
+            attrs: set[str] = set()
+            for child in node.body:
+                if isinstance(child, ast.Assign):
+                    for tgt in child.targets:
+                        if isinstance(tgt, ast.Name):
+                            attrs.add(tgt.id)
+                elif isinstance(child, (ast.AnnAssign, ast.AugAssign)) and isinstance(child.target, ast.Name):
+                    attrs.add(child.target.id)
+            class_attrs[node.name] = attrs
         elif isinstance(node, ast.Assign):
             is_c = _is_constant_expr(node.value, const_names)
             for tgt in node.targets:
@@ -913,7 +1164,57 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[dict[str, str], bool]:
         _STATIC_NON_HERMETIC_CACHE[key] = result
         return result
 
-    def _scan_body(body: list[ast.stmt]) -> tuple[str, bool, set[str]]:
+    def _scan_body(
+        body: list[ast.stmt],
+        cls_name: str | None = None,
+        first_arg: str | None = None,
+        is_cls_method: bool = False,
+    ) -> tuple[str, bool, set[str]]:
+        cls_attr_set = class_attrs.get(cls_name, set()) if cls_name is not None else set()
+
+        def _is_shared_cls_attr_expr(expr: ast.AST) -> bool:
+            if not isinstance(expr, ast.Attribute) or not first_arg:
+                return False
+            if isinstance(expr.value, ast.Name) and expr.value.id == first_arg:
+                return is_cls_method or (expr.attr in cls_attr_set)
+            if (
+                isinstance(expr.value, ast.Attribute)
+                and isinstance(expr.value.value, ast.Name)
+                and expr.value.value.id == first_arg
+                and expr.value.attr == "__class__"
+            ):
+                return True
+            if (
+                isinstance(expr.value, ast.Call)
+                and isinstance(expr.value.func, ast.Name)
+                and expr.value.func.id == "type"
+                and len(expr.value.args) == 1
+                and isinstance(expr.value.args[0], ast.Name)
+                and expr.value.args[0].id == first_arg
+            ):
+                return True
+            return False
+
+        def _target_mutates_shared(tgt: ast.AST) -> bool:
+            cur_t = tgt
+            while isinstance(cur_t, (ast.Subscript, ast.Attribute)):
+                if _is_shared_cls_attr_expr(cur_t):
+                    return True
+                if isinstance(cur_t.value, ast.Name) and cur_t.value.id in module_names:
+                    return True
+                if (
+                    isinstance(cur_t, ast.Subscript)
+                    and isinstance(cur_t.value, ast.Attribute)
+                    and isinstance(cur_t.value.value, ast.Name)
+                    and (
+                        (cur_t.value.value.id in os_aliases and cur_t.value.attr in ("environ", "environb"))
+                        or (cur_t.value.value.id in sys_mod_aliases and cur_t.value.attr == "modules")
+                    )
+                ):
+                    return True
+                cur_t = cur_t.value
+            return False
+
         direct_reason = ""
         mutates_mod = False
         callees: set[str] = set()
@@ -948,21 +1249,7 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[dict[str, str], bool]:
                 else:
                     tgts.append(cur.target)
                 for tgt in tgts:
-                    if (
-                        isinstance(tgt, (ast.Subscript, ast.Attribute))
-                        and isinstance(tgt.value, ast.Name)
-                        and tgt.value.id in module_names
-                    ):
-                        mutates_mod = True
-                    elif (
-                        isinstance(tgt, ast.Subscript)
-                        and isinstance(tgt.value, ast.Attribute)
-                        and isinstance(tgt.value.value, ast.Name)
-                        and (
-                            (tgt.value.value.id in os_aliases and tgt.value.attr == "environ")
-                            or (tgt.value.value.id in sys_mod_aliases and tgt.value.attr == "modules")
-                        )
-                    ):
+                    if _target_mutates_shared(tgt):
                         mutates_mod = True
             elif isinstance(cur, ast.Call):
                 fn = cur.func
@@ -979,11 +1266,15 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[dict[str, str], bool]:
                             mutates_mod = True
                         elif fn.value.id in ("self", "cls"):
                             callees.add(fn.attr)
+                    elif fn.attr in _MUTATING_METHODS and (
+                        _is_shared_cls_attr_expr(fn.value) or _target_mutates_shared(fn.value)
+                    ):
+                        mutates_mod = True
                     elif (
                         isinstance(fn.value, ast.Attribute)
                         and isinstance(fn.value.value, ast.Name)
                         and (
-                            (fn.value.value.id in os_aliases and fn.value.attr == "environ")
+                            (fn.value.value.id in os_aliases and fn.value.attr in ("environ", "environb"))
                             or (fn.value.value.id in sys_mod_aliases and fn.value.attr == "modules")
                         )
                         and fn.attr in _MUTATING_METHODS
@@ -1001,7 +1292,24 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[dict[str, str], bool]:
         elif isinstance(node, ast.ClassDef):
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    dr, mm, cal = _scan_body(child.body)
+                    is_static = any(
+                        (isinstance(d, ast.Name) and d.id == "staticmethod")
+                        or (isinstance(d, ast.Attribute) and d.attr == "staticmethod")
+                        for d in child.decorator_list
+                    )
+                    is_cls_method = any(
+                        (isinstance(d, ast.Name) and d.id == "classmethod")
+                        or (isinstance(d, ast.Attribute) and d.attr == "classmethod")
+                        for d in child.decorator_list
+                    )
+                    all_pos = list(child.args.posonlyargs) + list(child.args.args)
+                    first_arg = None if (is_static or not all_pos) else all_pos[0].arg
+                    dr, mm, cal = _scan_body(
+                        child.body,
+                        cls_name=node.name,
+                        first_arg=first_arg,
+                        is_cls_method=is_cls_method,
+                    )
                     defs_info[f"{node.name}.{child.name}"] = (dr, mm, cal, node.name)
 
     bad: dict[str, str] = {k: dr for k, (dr, _, _, _) in defs_info.items() if dr}
@@ -1120,7 +1428,7 @@ class _WorkspaceFsMixin:
             cur = os.path.join(cur, part)
             cached = self._venv_root_cache.get(cur)
             if cached is None:
-                cached = os.path.isfile(os.path.join(cur, "pyvenv.cfg"))
+                cached = _ORIG_OSP_ISFILE(os.path.join(cur, "pyvenv.cfg"))
                 self._venv_root_cache[cur] = cached
             if cached:
                 return True
@@ -1178,6 +1486,10 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         self.global_dir_reads: dict[str, dict[str, Any]] = {}
         self.module_data_reads: dict[str, dict[str, dict[str, Any]]] = {}
         self.module_dir_reads: dict[str, dict[str, dict[str, Any]]] = {}
+        self.global_env_keys: set[str] = set()
+        self.global_env_all = False
+        self.module_env_keys: dict[str, set[str]] = {}
+        self.module_env_all: set[str] = set()
         self._saved_hooks: dict[str, Any] | None = None
 
     def _find_owner(self) -> tuple[bool, str | None]:
@@ -1313,12 +1625,42 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
     def on_unresolvable_dir_fd(self) -> None:
         pass
 
+    def on_env_key(self, key: str) -> None:
+        is_global, owner_mod = self._find_owner()
+        if is_global or owner_mod is None:
+            self.global_env_keys.add(key)
+        else:
+            self.module_env_keys.setdefault(owner_mod, set()).add(key)
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            lru_stack[-1].runtime_env_keys.add(key)
+
+    def on_env_all(self) -> None:
+        is_global, owner_mod = self._find_owner()
+        if is_global or owner_mod is None:
+            self.global_env_all = True
+        else:
+            self.module_env_all.add(owner_mod)
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            lru_stack[-1].runtime_env_all = True
+
     def absorb_lru_slice(self, dep: _LruDepSlice) -> None:
         is_global, owner_mod = self._find_owner()
         for dr in dep.data_reads:
             self._record_data_entry(dr, is_global, owner_mod)
         for dd in dep.dir_reads:
             self._record_dir_entry(dd, is_global, owner_mod)
+        if dep.runtime_env_all:
+            if is_global or owner_mod is None:
+                self.global_env_all = True
+            else:
+                self.module_env_all.add(owner_mod)
+        for k in dep.runtime_env_keys:
+            if is_global or owner_mod is None:
+                self.global_env_keys.add(k)
+            else:
+                self.module_env_keys.setdefault(owner_mod, set()).add(k)
 
     def __enter__(self) -> CollectionReplayTracker:
         self._saved_hooks = _install_fs_hooks(self)
@@ -1383,6 +1725,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self.data_reads: dict[str, dict[str, Any]] = {}
         self.dir_reads: dict[str, dict[str, Any]] = {}
         self.used_binaries: dict[str, dict[str, Any]] = {}
+        self.runtime_env_keys: set[str] = set()
+        self.runtime_env_all = False
         self.hermetic = True
         self.is_partial_slice = bool(is_partial_slice)
         self.excluded_live_nodes: set[str] = set(excluded_live_nodes or ())
@@ -1395,6 +1739,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self._current_thread_id: int | None = None
         self._attr_to_node = False
         self._paused = False
+        self._paused_thread_id: int | None = None
         self._in_shared_fixture = False
         self._active_shared_fixture_label = ""
         self._saved_hooks: dict[str, Any] | None = None
@@ -1425,6 +1770,27 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         for r in reasons:
             _append_reason(self.non_hermetic_reasons, r)
 
+    def _paused_for_this_thread(self) -> bool:
+        return bool(
+            self._paused
+            and not self._in_shared_fixture
+            and self._paused_thread_id == threading.get_ident()
+        )
+
+    def _record_capsule_data_read(
+        self,
+        entry: dict[str, Any],
+        *,
+        to_capsule: bool,
+        lru_stack: list[_LruMissFrame],
+    ) -> None:
+        if to_capsule and not _merge_data_read_into(self.data_reads, entry):
+            self.hermetic = False
+            self.file_poisoned = True
+            _append_reason(self.non_hermetic_reasons, f"conflicting file state: {entry['rel_path']}")
+        if lru_stack and not _merge_data_read_into(lru_stack[-1].data_reads, entry):
+            _append_reason(lru_stack[-1].non_hermetic_reasons, f"conflicting file state: {entry['rel_path']}")
+
     def _mark_non_hermetic(self, reason: str = "") -> None:
         eff_reason = reason
         if self._in_shared_fixture and self._active_shared_fixture_label:
@@ -1438,6 +1804,10 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             _append_reason(self.non_hermetic_reasons, eff_reason)
             return
         if self._paused:
+            if self._paused_thread_id != threading.get_ident():
+                self.hermetic = False
+                self.file_poisoned = True
+                _append_reason(self.non_hermetic_reasons, eff_reason)
             return
         self.hermetic = False
         _append_reason(self.non_hermetic_reasons, eff_reason)
@@ -1455,6 +1825,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if self._paused:
             return
         self._paused = True
+        self._paused_thread_id = threading.get_ident()
         self._current_nodeid = None
         self._attr_to_node = False
         if self.cov_ctrl is not None:
@@ -1470,13 +1841,15 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                 self.cov_ctrl._bound_code_ids = self._saved_bound_code_ids
                 if self._saved_legacy_first_dst is not None:
                     self.cov_ctrl._legacy_first_dst = self._saved_legacy_first_dst
-            self.cov_ctrl._replay_observer = self._saved_observer
+            # Keep _on_code_start active so @lru_cache misses executed while paused retain callee deps.
+            self.cov_ctrl._replay_observer = self._on_code_start
 
     def resume(self) -> None:
         """Resume per-item recording after a live item completes."""
         if not self._paused:
             return
         self._paused = False
+        self._paused_thread_id = None
         if self.cov_ctrl is not None:
             if self.enable_cov and self._saved_cov_hits is not None:
                 self.cov_ctrl.cov_hits = self.cap_cov
@@ -1577,7 +1950,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         has_sep = os.sep in exe_raw or (bool(os.altsep) and os.altsep in exe_raw)
         if has_sep:
             exe_cand = _resolve_arg_path(exe_raw)
-            if not os.path.isfile(exe_cand):
+            if not _ORIG_OSP_ISFILE(exe_cand):
                 return False
         else:
             found = shutil.which(exe_raw, path=search_path)
@@ -1600,7 +1973,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             ):
                 return not self._is_inside_writable_temp(_resolve_arg_path(val))
             real_v = _resolve_arg_path(val)
-            if _path_cmp_key(real_v).startswith(self.root_prefix_cmp) and os.path.lexists(real_v):
+            if _path_cmp_key(real_v).startswith(self.root_prefix_cmp) and _ORIG_OSP_LEXISTS(real_v):
                 return not self._is_inside_writable_temp(real_v)
             return False
 
@@ -1640,7 +2013,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                     break
                 for cfg_name in ("ruff.toml", ".ruff.toml", "pyproject.toml"):
                     cand = os.path.join(cur, cfg_name)
-                    if os.path.isfile(cand):
+                    if _ORIG_OSP_ISFILE(cand):
                         prev_h = self.hermetic
                         self.on_open(cand, "r", from_audit=False)
                         if not self.hermetic and prev_h:
@@ -1761,20 +2134,23 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             "mtime_ns": mtime_ns,
             "blake3": digest,
         }
-        self.used_binaries[exe_real] = entry
+        if not self._paused_for_this_thread():
+            self.used_binaries[exe_real] = entry
         lru_stack = _get_lru_stack()
         if lru_stack:
             lru_stack[-1].used_binaries[exe_real] = entry
         return True
 
     def on_open(self, file_arg: Any, mode: Any, *, from_audit: bool = False) -> None:
-        if self._paused and not self._in_shared_fixture:
+        is_write = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+        paused_here = self._paused_for_this_thread()
+        lru_stack = _get_lru_stack()
+        if not is_write and paused_here and not lru_stack:
             return
         pair = self._rel_if_workspace(file_arg)
         if pair is None:
             return
         real, rel = pair
-        is_write = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
         if is_write:
             if not self._is_inside_writable_temp(real):
                 self._mark_non_hermetic(f"workspace write: {rel}")
@@ -1783,31 +2159,29 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             return
         if self._is_inside_writable_temp(real) or self._is_inside_venv_or_pkg_metadata(rel):
             return
-        existing = self.data_reads.get(rel)
+        existing = None if paused_here else self.data_reads.get(rel)
         if existing is not None and not str(existing["blake3"]).startswith("stat:"):
-            lru_stack = _get_lru_stack()
             if lru_stack:
-                _merge_data_read_into(lru_stack[-1].data_reads, existing)
+                self._record_capsule_data_read(existing, to_capsule=False, lru_stack=lru_stack)
             return
         try:
             entry = self._read_data_entry(real, rel)
             if entry is None:
                 return
-            _merge_data_read_into(self.data_reads, entry)
-            lru_stack = _get_lru_stack()
-            if lru_stack:
-                _merge_data_read_into(lru_stack[-1].data_reads, entry)
+            self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
         except FileNotFoundError:
             entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
-            _merge_data_read_into(self.data_reads, entry)
-            lru_stack = _get_lru_stack()
-            if lru_stack:
-                _merge_data_read_into(lru_stack[-1].data_reads, entry)
+            self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
         except OSError:
-            self._mark_non_hermetic(f"unreadable workspace path: {rel}")
+            if not paused_here:
+                self._mark_non_hermetic(f"unreadable workspace path: {rel}")
+            elif lru_stack:
+                _append_reason(lru_stack[-1].non_hermetic_reasons, f"unreadable workspace path: {rel}")
 
     def on_dir_read(self, dir_arg: Any, *, from_audit: bool = False) -> None:
-        if self._paused and not self._in_shared_fixture:
+        paused_here = self._paused_for_this_thread()
+        lru_stack = _get_lru_stack()
+        if paused_here and not lru_stack:
             return
         pair = self._rel_if_workspace(dir_arg)
         if pair is None:
@@ -1816,13 +2190,15 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if rel != "." and (self._is_inside_writable_temp(real) or self._is_inside_venv_or_pkg_metadata(rel)):
             return
         entry = {"rel_path": rel, "listing_hash": compute_dir_listing_hash(real)}
-        self.dir_reads[rel] = entry
-        lru_stack = _get_lru_stack()
+        if not paused_here:
+            self.dir_reads[rel] = entry
         if lru_stack:
             lru_stack[-1].dir_reads[rel] = entry
 
     def on_stat(self, file_arg: Any, st_res: Any) -> None:
-        if self._paused and not self._in_shared_fixture:
+        paused_here = self._paused_for_this_thread()
+        lru_stack = _get_lru_stack()
+        if paused_here and not lru_stack:
             return
         pair = self._rel_if_workspace(file_arg)
         if pair is None:
@@ -1847,25 +2223,41 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             }
         else:
             return
-        _merge_data_read_into(self.data_reads, entry)
+        self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
+
+    def on_env_key(self, key: str) -> None:
+        paused_here = self._paused_for_this_thread()
         lru_stack = _get_lru_stack()
+        if not paused_here:
+            self.runtime_env_keys.add(key)
         if lru_stack:
-            _merge_data_read_into(lru_stack[-1].data_reads, entry)
+            lru_stack[-1].runtime_env_keys.add(key)
+
+    def on_env_all(self) -> None:
+        paused_here = self._paused_for_this_thread()
+        lru_stack = _get_lru_stack()
+        if not paused_here:
+            self.runtime_env_all = True
+        if lru_stack:
+            lru_stack[-1].runtime_env_all = True
 
     def on_unresolvable_dir_fd(self) -> None:
         self._mark_non_hermetic("os.open (relative dir_fd)")
 
     def absorb_lru_slice(self, dep: _LruDepSlice) -> None:
-        if self._paused and not self._in_shared_fixture:
+        if self._paused_for_this_thread():
             return
         self.touched_symbols.update(dep.touched_symbols)
         self.touched_modules.update(dep.touched_modules)
         for dr in dep.data_reads:
-            _merge_data_read_into(self.data_reads, dr)
+            self._record_capsule_data_read(dr, to_capsule=True, lru_stack=[])
         for dd in dep.dir_reads:
             self.dir_reads[dd["rel_path"]] = dd
         for ub in dep.used_binaries:
             self.used_binaries[ub["path"]] = ub
+        self.runtime_env_keys.update(dep.runtime_env_keys)
+        if dep.runtime_env_all:
+            self.runtime_env_all = True
         for r in dep.non_hermetic_reasons:
             self._mark_non_hermetic(r)
         if self.enable_cov:
@@ -1878,14 +2270,18 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
     def _on_code_start(self, code: types.CodeType, rel: str) -> None:
         if not rel:
             return
+        paused_here = self._paused_for_this_thread()
+        lru_stack = _get_lru_stack()
+        if paused_here and not lru_stack:
+            return
         if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
             self.on_open(os.path.join(self.root_real, rel), "r", from_audit=False)
             return
-        self.touched_modules.add(rel)
         qn = _norm_qualname(code)
-        if qn:
-            self.touched_symbols.add((rel, qn))
-        lru_stack = _get_lru_stack()
+        if not paused_here:
+            self.touched_modules.add(rel)
+            if qn:
+                self.touched_symbols.add((rel, qn))
         if lru_stack:
             top = lru_stack[-1]
             top.touched_modules.add(rel)
@@ -2037,6 +2433,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             self._fdef_cls = None
         self._current_nodeid = None
         self._attr_to_node = False
+        self._paused = False
+        self._paused_thread_id = None
         if self.cov_ctrl is not None:
             self.cov_ctrl._replay_observer = self._saved_observer
             if self.enable_cov and self._saved_cov_hits is not None:
@@ -2096,6 +2494,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             "data_reads": [self.data_reads[k] for k in sorted(self.data_reads)],
             "dir_reads": [self.dir_reads[k] for k in sorted(self.dir_reads)],
             "used_binaries": [self.used_binaries[k] for k in sorted(self.used_binaries)],
+            "runtime_env_keys": sorted(self.runtime_env_keys),
+            "runtime_env_all": bool(self.runtime_env_all),
             "cov_lines": {k: sorted(v) for k, v in sorted(cov_out.items()) if v},
             "branch_arcs": {
                 k: [[a, b] for (a, b) in sorted(v)] for k, v in sorted(br_out.items()) if v

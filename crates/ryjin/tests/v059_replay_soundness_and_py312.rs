@@ -738,3 +738,215 @@ fn replay_missing_target_returns_exit_code_4() {
         String::from_utf8_lossy(&r2.stderr)
     );
 }
+
+#[test]
+fn replay_review_regressions_env_secrets_stat_mtime_listdir_build_and_class_state() {
+    let repo = TempRepo::new("review_regs");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\nversion = \"0\"\n",
+    );
+    repo.write("src/demo/__init__.py", "");
+    repo.write("src/demo/val.txt", "1");
+    repo.write(
+        "src/demo/helpers.py",
+        r#"
+import functools
+from pathlib import Path
+
+@functools.lru_cache(maxsize=None)
+def load_val() -> int:
+    return int((Path(__file__).parent / "val.txt").read_text(encoding="utf-8").strip())
+
+def _kind_name(x):
+    return type(x).__name__
+
+typed_kind = functools.lru_cache(_kind_name, typed=True)
+"#,
+    );
+    repo.write("tests/data/stamp.txt", "abcd");
+    repo.write("tests/cases/keep.txt", "ok");
+    repo.write(
+        "tests/test_pure.py",
+        "def test_pure() -> None:\n    assert 2 + 2 == 4\n",
+    );
+    repo.write(
+        "tests/test_env_proxy.py",
+        r#"
+import os
+import urllib.request
+
+def test_proxy_and_secret() -> None:
+    proxies = urllib.request.getproxies()
+    assert "https" not in proxies
+    assert os.environ.get("APP_SECRET_TOKEN") == "super_secret_v1"
+    if hasattr(os, "getenvb"):
+        assert os.getenvb(b"APP_BYTES_KEY") in (None, b"ok")
+"#,
+    );
+    repo.write(
+        "tests/test_stat_and_dir.py",
+        r#"
+import os
+from pathlib import Path
+
+def test_stat_mtime_and_listdir_build() -> None:
+    stamp = Path(__file__).parent / "data" / "stamp.txt"
+    mt = stamp.stat().st_mtime_ns
+    assert mt > 0
+    assert "build" not in os.listdir(Path(__file__).parent / "cases")
+"#,
+    );
+    repo.write(
+        "tests/test_paused_lru.py",
+        r#"
+import subprocess
+import sys
+from demo.helpers import load_val, typed_kind
+
+def test_a_live_warmup() -> None:
+    assert load_val() == 1
+    assert typed_kind(1) == "int"
+    assert typed_kind(1.0) == "float"
+    assert subprocess.run([sys.executable, "-c", "pass"], check=True).returncode == 0
+
+def test_b_cached_hit() -> None:
+    assert load_val() == 1
+"#,
+    );
+    repo.write(
+        "tests/test_class_state.py",
+        r#"
+import subprocess
+import sys
+
+class TestShared:
+    items: list[int] = []
+
+    def test_a_mutate(self) -> None:
+        self.items.append(1)
+        assert self.items == [1]
+
+    def test_b_read(self) -> None:
+        assert self.items == [1]
+
+    def test_c_live(self) -> None:
+        assert subprocess.run([sys.executable, "-c", "pass"], check=True).returncode == 0
+"#,
+    );
+
+    let base_env = [("APP_SECRET_TOKEN", "super_secret_v1")];
+    let r1 = repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &base_env,
+    );
+    assert_eq!(
+        r1.status.code(),
+        Some(0),
+        "r1 stdout={}\nstderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    // Tracked env values must be hashed on disk rather than stored in plaintext.
+    let raw_cache = fs::read_to_string(repo.path.join(".ryjin_cache").join("replay_v1.json"))
+        .expect("replay_v1.json must exist");
+    assert!(
+        !raw_cache.contains("super_secret_v1"),
+        "plaintext secret leaked into replay_v1.json"
+    );
+
+    // Confirm warm replay hits pure, proxy/secret, stat/dir, and partial paused_lru slices.
+    let r2 = repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &base_env,
+    );
+    assert_eq!(r2.status.code(), Some(0));
+    let j2 = parse_llm(&r2);
+    assert_eq!(j2["replay_hits"].as_u64(), Some(4), "j2={j2}");
+
+    // Changing HTTPS_PROXY must invalidate test_env_proxy via runtime os._Environ tracking.
+    let r3 = repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &[
+            ("APP_SECRET_TOKEN", "super_secret_v1"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9999"),
+        ],
+    );
+    assert_eq!(r3.status.code(), Some(1), "r3={}", parse_llm(&r3));
+    let j3 = parse_llm(&r3);
+    assert_eq!(j3["failed"].as_u64(), Some(1), "j3={j3}");
+
+    // Changing APP_SECRET_TOKEN must invalidate test_env_proxy without leaking the new secret.
+    let r4 = repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &[("APP_SECRET_TOKEN", "super_secret_v2")],
+    );
+    assert_eq!(r4.status.code(), Some(1), "r4={}", parse_llm(&r4));
+    let raw_cache_after =
+        fs::read_to_string(repo.path.join(".ryjin_cache").join("replay_v1.json")).unwrap();
+    assert!(!raw_cache_after.contains("super_secret_v2"));
+
+    // Restore base_env so test_env_proxy re-records super_secret_v1 cleanly, then verify
+    // touching stamp.txt with identical size alone invalidates stat:file: mtime tracking.
+    let r4_restore = repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &base_env,
+    );
+    assert_eq!(r4_restore.status.code(), Some(0));
+    let j4_restore = parse_llm(&r4_restore);
+    assert_eq!(
+        j4_restore["replay_hits"].as_u64(),
+        Some(3),
+        "j4_restore={j4_restore}"
+    );
+    let stamp = repo.path.join("tests/data/stamp.txt");
+    let new_time = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    fs::File::options()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(new_time)
+        .unwrap();
+    let r5 = repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &base_env,
+    );
+    assert_eq!(r5.status.code(), Some(0), "r5={}", parse_llm(&r5));
+    let j5 = parse_llm(&r5);
+    assert_eq!(j5["replay_hits"].as_u64(), Some(3), "j5={j5}");
+
+    // Adding a `build` subdirectory must invalidate os.listdir tracking.
+    fs::create_dir_all(repo.path.join("tests/cases/build")).unwrap();
+    let r6 = repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &base_env,
+    );
+    assert_eq!(r6.status.code(), Some(1), "r6={}", parse_llm(&r6));
+    let j6 = parse_llm(&r6);
+    assert_eq!(j6["failed"].as_u64(), Some(1), "j6={j6}");
+
+    // Editing the file read inside a paused @lru_cache miss must invalidate the recordable hit.
+    let _ = fs::remove_dir_all(repo.path.join("tests/cases/build"));
+    repo.write("src/demo/val.txt", "2");
+    let r7 = repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &base_env,
+    );
+    assert_eq!(r7.status.code(), Some(1), "r7={}", parse_llm(&r7));
+    let j7 = parse_llm(&r7);
+    assert_eq!(j7["failed"].as_u64(), Some(2), "j7={j7}");
+
+    // Verify shared class-attribute mutation disabled unsafe partial replay.
+    let unreplayed = j2["replay_unreplayed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let cls_row = unreplayed
+        .iter()
+        .find(|row| row["test_file"].as_str() == Some("tests/test_class_state.py"));
+    assert!(
+        cls_row.is_some_and(|r| r["mode"].as_str() == Some("non_hermetic")),
+        "expected test_class_state.py to disable partial replay, got {unreplayed:?}"
+    );
+}

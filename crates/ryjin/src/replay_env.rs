@@ -1,7 +1,7 @@
 //! Alias-aware environment-read tracking, canonical target normalization,
 //! and strict `--test-part` validation for `--replay-cache`.
 
-use super::{ModuleFp, is_volatile_replay_env_key};
+use super::ModuleFp;
 use crate::pytest_config::ActivePytestSettings;
 use heki_ast::raw_ast::visitor::{self, Visitor};
 use heki_ast::raw_ast::{CmpOp, Expr, Stmt};
@@ -87,34 +87,93 @@ pub fn is_runtime_scope_env_key(k: &str) -> bool {
         ))
 }
 
-/// Capture user-visible environment variables plus a hash of non-volatile variables
-/// for `EnvAccess::All` fallback validation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CollectionEnvDeps {
+    #[serde(default)]
+    pub global_keys: Vec<String>,
+    #[serde(default)]
+    pub global_all: bool,
+    #[serde(default)]
+    pub module_keys: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub module_all: BTreeSet<String>,
+}
+
+impl CollectionEnvDeps {
+    pub fn retain_unchanged<F>(&mut self, mod_unchanged: F)
+    where
+        F: Fn(&str) -> bool,
+    {
+        self.module_keys.retain(|m, _| mod_unchanged(m));
+        self.module_all.retain(|m| mod_unchanged(m));
+    }
+
+    pub fn absorb_meta(&mut self, meta: &super::super::CollectionReplayMeta) {
+        if meta.global_env_all {
+            self.global_all = true;
+        }
+        let mut gset: BTreeSet<String> = self.global_keys.iter().cloned().collect();
+        gset.extend(meta.global_env_keys.iter().cloned());
+        self.global_keys = gset.into_iter().collect();
+        for (m, ks) in &meta.module_env_keys {
+            let entry = self.module_keys.entry(m.clone()).or_default();
+            let mut mset: BTreeSet<String> = entry.iter().cloned().collect();
+            mset.extend(ks.iter().cloned());
+            *entry = mset.into_iter().collect();
+        }
+        self.module_all.extend(meta.module_env_all.iter().cloned());
+    }
+}
+
+fn os_str_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        s.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        s.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+fn is_internal_ignored_env_key(k: &[u8]) -> bool {
+    matches!(
+        k,
+        b"_" | b"SHLVL"
+            | b"PWD"
+            | b"OLDPWD"
+            | b"RYJIN_RPC_TOKEN"
+            | b"COVERAGE_FILE"
+            | b"PYTEST_CURRENT_TEST"
+            | b"RYJIN_TEST_PYTHON"
+            | b"RYJIN_REPLAY_EXPLAIN_ALL"
+    )
+}
+
+/// Capture user-visible environment variables plus a digest of all non-internal variables
+/// (including volatile runner keys such as `CI` and `HOME`) for `EnvAccess::All` validation.
 pub fn capture_replay_user_env() -> (BTreeMap<String, String>, String) {
-    let env_map: BTreeMap<String, String> = std::env::vars()
-        .filter(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                "_" | "SHLVL"
-                    | "PWD"
-                    | "OLDPWD"
-                    | "RYJIN_RPC_TOKEN"
-                    | "COVERAGE_FILE"
-                    | "PYTEST_CURRENT_TEST"
-                    | "RYJIN_TEST_PYTHON"
-                    | "RYJIN_REPLAY_EXPLAIN_ALL"
-            )
-        })
-        .collect();
+    let mut env_map = BTreeMap::new();
+    let mut raw_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        let kb = os_str_bytes(&k);
+        if is_internal_ignored_env_key(&kb) {
+            continue;
+        }
+        let vb = os_str_bytes(&v);
+        if let (Ok(ks), Ok(vs)) = (k.into_string(), v.into_string()) {
+            env_map.insert(ks, vs);
+        }
+        raw_pairs.push((kb, vb));
+    }
+    raw_pairs.sort();
     let mut h = blake3::Hasher::new();
-    let non_vol: Vec<(&String, &String)> = env_map
-        .iter()
-        .filter(|(k, _)| !is_volatile_replay_env_key(k))
-        .collect();
-    h.update(&(non_vol.len() as u32).to_le_bytes());
-    for (k, v) in non_vol {
-        h.update(k.as_bytes());
+    h.update(&(raw_pairs.len() as u32).to_le_bytes());
+    for (k, v) in raw_pairs {
+        h.update(&k);
         h.update(b"\0");
-        h.update(v.as_bytes());
+        h.update(&v);
         h.update(b"\0");
     }
     (env_map, h.finalize().to_hex().to_string())
@@ -143,7 +202,9 @@ pub(super) fn collect_env_access_by_symbol(
         fn is_environ_expr(&self, expr: &Expr) -> bool {
             match expr {
                 Expr::Name(n) => self.environ_aliases.contains(n.id.as_str()),
-                Expr::Attribute(a) => a.attr.as_str() == "environ" && self.is_os_expr(&a.value),
+                Expr::Attribute(a) => {
+                    matches!(a.attr.as_str(), "environ" | "environb") && self.is_os_expr(&a.value)
+                }
                 _ => false,
             }
         }
@@ -151,7 +212,9 @@ pub(super) fn collect_env_access_by_symbol(
         fn is_getenv_expr(&self, expr: &Expr) -> bool {
             match expr {
                 Expr::Name(n) => self.getenv_aliases.contains(n.id.as_str()),
-                Expr::Attribute(a) => a.attr.as_str() == "getenv" && self.is_os_expr(&a.value),
+                Expr::Attribute(a) => {
+                    matches!(a.attr.as_str(), "getenv" | "getenvb") && self.is_os_expr(&a.value)
+                }
                 _ => false,
             }
         }
@@ -169,10 +232,20 @@ pub(super) fn collect_env_access_by_symbol(
         }
 
         fn record_key_arg(&mut self, expr: Option<&Expr>) {
-            if let Some(Expr::StringLiteral(s)) = expr {
-                self.access.insert_key(s.value.to_str().to_string());
-            } else {
-                self.access = EnvAccess::All;
+            match expr {
+                Some(Expr::StringLiteral(s)) => {
+                    self.access.insert_key(s.value.to_str().to_string());
+                }
+                Some(Expr::BytesLiteral(b)) => {
+                    let raw: Vec<u8> = b.value.bytes().collect();
+                    match std::str::from_utf8(&raw) {
+                        Ok(s) => self.access.insert_key(s.to_string()),
+                        Err(_) => self.access = EnvAccess::All,
+                    }
+                }
+                _ => {
+                    self.access = EnvAccess::All;
+                }
             }
         }
 
@@ -232,7 +305,9 @@ pub(super) fn collect_env_access_by_symbol(
                             match alias.name.as_str() {
                                 "*" => {
                                     self.environ_aliases.insert("environ".to_string());
+                                    self.environ_aliases.insert("environb".to_string());
                                     self.getenv_aliases.insert("getenv".to_string());
+                                    self.getenv_aliases.insert("getenvb".to_string());
                                     self.os_aliases.insert("os".to_string());
                                 }
                                 "environ" | "environb" => {
@@ -368,7 +443,9 @@ pub(super) fn collect_env_access_by_symbol(
                             match alias.name.as_str() {
                                 "*" => {
                                     v.environ_aliases.insert("environ".to_string());
+                                    v.environ_aliases.insert("environb".to_string());
                                     v.getenv_aliases.insert("getenv".to_string());
+                                    v.getenv_aliases.insert("getenvb".to_string());
                                     v.os_aliases.insert("os".to_string());
                                 }
                                 "environ" | "environb" => {
@@ -679,8 +756,15 @@ pub fn compute_scope_env_access(
     conftest_rels: &BTreeMap<String, String>,
     global_collection_symbols: &[(String, String)],
     fps: &BTreeMap<String, ModuleFp>,
+    env_deps: &CollectionEnvDeps,
 ) -> EnvAccess {
+    if env_deps.global_all {
+        return EnvAccess::All;
+    }
     let mut access = EnvAccess::None;
+    for k in &env_deps.global_keys {
+        access.insert_key(k.clone());
+    }
     for cf in conftest_rels.keys() {
         if let Some(m) = fps.get(cf) {
             access.merge(&m.top_level_env_access);
@@ -702,6 +786,7 @@ pub fn compute_scope_env_access(
     access
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_capsule_env_access(
     cap: &super::super::CapsuleRecord,
     eff_mods: &BTreeSet<String>,
@@ -709,9 +794,24 @@ pub fn compute_capsule_env_access(
     old_fps: &BTreeMap<String, ModuleFp>,
     new_fps: &BTreeMap<String, ModuleFp>,
     current_user_env: &BTreeMap<String, String>,
+    env_deps: &CollectionEnvDeps,
 ) -> EnvAccess {
     let mut access = EnvAccess::None;
+    if cap.runtime_env_all {
+        access = EnvAccess::All;
+    } else {
+        for k in &cap.runtime_env_keys {
+            access.insert_key(k.clone());
+        }
+    }
     for mrel in eff_mods {
+        if env_deps.module_all.contains(mrel) {
+            access = EnvAccess::All;
+        } else if let Some(ks) = env_deps.module_keys.get(mrel) {
+            for k in ks {
+                access.insert_key(k.clone());
+            }
+        }
         if let Some(m) = old_fps.get(mrel) {
             access.merge(&m.top_level_env_access);
         }
@@ -759,6 +859,10 @@ pub fn compute_capsule_env_access(
     access
 }
 
+fn hash_env_val(val: &str) -> String {
+    format!("blake3:{}", blake3::hash(val.as_bytes()).to_hex())
+}
+
 pub fn snapshot_env_values(
     access: &EnvAccess,
     current_user_env: &BTreeMap<String, String>,
@@ -766,7 +870,7 @@ pub fn snapshot_env_values(
     match access {
         EnvAccess::Keys(keys) => keys
             .iter()
-            .map(|k| (k.clone(), current_user_env.get(k).cloned()))
+            .map(|k| (k.clone(), current_user_env.get(k).map(|v| hash_env_val(v))))
             .collect(),
         EnvAccess::None | EnvAccess::All => BTreeMap::new(),
     }
@@ -787,9 +891,10 @@ pub fn env_values_match(
         EnvAccess::None => true,
         EnvAccess::All => recorded_all_env_hash == current_all_env_hash,
         EnvAccess::Keys(keys) => keys.iter().all(|k| {
-            tracked_env_values.get(k).is_some_and(|recorded| {
-                recorded.as_deref() == current_user_env.get(k).map(String::as_str)
-            })
+            let cur_digest = current_user_env.get(k).map(|v| hash_env_val(v));
+            tracked_env_values
+                .get(k)
+                .is_some_and(|recorded| recorded.as_deref() == cur_digest.as_deref())
         }),
     }
 }

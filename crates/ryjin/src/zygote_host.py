@@ -15345,6 +15345,24 @@ def _build_session_and_plan(
                 if col_tracker is not None
                 else {}
             ),
+            "global_env_keys": (
+                sorted(col_tracker.global_env_keys) if col_tracker is not None else []
+            ),
+            "global_env_all": (
+                bool(col_tracker.global_env_all) if col_tracker is not None else False
+            ),
+            "module_env_keys": (
+                {
+                    m: sorted(ks)
+                    for m, ks in sorted(col_tracker.module_env_keys.items())
+                    if ks
+                }
+                if col_tracker is not None
+                else {}
+            ),
+            "module_env_all": (
+                sorted(col_tracker.module_env_all) if col_tracker is not None else []
+            ),
         },
         "collection_data_files": dict(collection_data_files),
         "_lpt_repartition_ctx": lpt_repartition_ctx,
@@ -22574,13 +22592,23 @@ def _collection_replay_meta_changed(meta: dict[str, Any] | None, root_real: str)
                     return True
                 continue
             if digest == "stat:dir":
-                if not os.path.isdir(full):
+                try:
+                    st_d = os.stat(full)
+                    exp_mt = int(entry.get("mtime_ns", 0))
+                    if not stat.S_ISDIR(st_d.st_mode) or (exp_mt != 0 and int(st_d.st_mtime_ns) != exp_mt):
+                        return True
+                except OSError:
                     return True
                 continue
             try:
                 st = os.stat(full)
                 if digest.startswith("stat:file:"):
-                    if not stat.S_ISREG(st.st_mode) or int(st.st_size) != int(digest[10:]):
+                    exp_mt = int(entry.get("mtime_ns", 0))
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or int(st.st_size) != int(digest[10:])
+                        or (exp_mt != 0 and int(st.st_mtime_ns) != exp_mt)
+                    ):
                         return True
                 elif (int(st.st_size), int(st.st_mtime_ns)) != (
                     int(entry.get("size", -1)),
@@ -23153,6 +23181,9 @@ def _serve_loop(
             and expected_key is not None
             and expected_key not in subinterp_pools
             and not _collection_data_files_changed(getattr(pool, "collection_data_files", None))
+            and not _collection_replay_meta_changed(
+                getattr(pool, "replay_collection_meta", None), os.path.realpath(str(root))
+            )
         ):
             subinterp_pools[p_key] = pool
             with bg_lock:

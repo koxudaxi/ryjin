@@ -28,12 +28,21 @@ pub struct CollectionReplayMeta {
     pub module_data_reads: BTreeMap<String, Vec<DataReadEntry>>,
     #[serde(default)]
     pub module_dir_reads: BTreeMap<String, Vec<DirReadEntry>>,
+    #[serde(default)]
+    pub global_env_keys: Vec<String>,
+    #[serde(default)]
+    pub global_env_all: bool,
+    #[serde(default)]
+    pub module_env_keys: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub module_env_all: Vec<String>,
 }
 
 fn should_skip_dir_entry(name: &str) -> bool {
-    fingerprint::SKIP_DIRS.contains(&name)
-        || name.starts_with(".venv")
-        || name.starts_with(".coverage")
+    matches!(
+        name,
+        ".git" | "__pycache__" | ".ryjin_cache" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+    ) || name.starts_with(".coverage")
         || name.ends_with(".pyc")
         || name.ends_with(".pyo")
         || name.ends_with(".pyd")
@@ -169,7 +178,14 @@ pub fn compute_dir_listing_hash(dir_path: &Path) -> String {
         } else {
             b'O'
         };
-        entries.push((name_str.into_owned().into_bytes(), kind));
+        #[cfg(unix)]
+        let name_bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            name.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let name_bytes = name.to_string_lossy().into_owned().into_bytes();
+        entries.push((name_bytes, kind));
     }
     entries.sort();
     let mut buf = Vec::new();
@@ -495,10 +511,64 @@ pub(super) fn merge_sorted_map<T: Ord>(
         .collect()
 }
 
+fn merge_two_data_entries(
+    prev: &DataReadEntry,
+    entry: &DataReadEntry,
+) -> Result<DataReadEntry, ()> {
+    let pb = prev.blake3.as_str();
+    let eb = entry.blake3.as_str();
+    if (pb == "missing") != (eb == "missing") || (pb == "stat:dir") != (eb == "stat:dir") {
+        return Err(());
+    }
+    if pb == "missing" {
+        return Ok(prev.clone());
+    }
+    if pb == "stat:dir" {
+        if prev.mtime_ns != 0 && entry.mtime_ns != 0 && prev.mtime_ns != entry.mtime_ns {
+            return Err(());
+        }
+        return Ok(if prev.mtime_ns == 0 && entry.mtime_ns != 0 {
+            entry.clone()
+        } else {
+            prev.clone()
+        });
+    }
+    let p_is_stat = pb.starts_with("stat:file:");
+    let e_is_stat = eb.starts_with("stat:file:");
+    if p_is_stat != e_is_stat {
+        if prev.size != entry.size
+            || (prev.mtime_ns != 0 && entry.mtime_ns != 0 && prev.mtime_ns != entry.mtime_ns)
+        {
+            return Err(());
+        }
+        return Ok(if p_is_stat {
+            entry.clone()
+        } else {
+            prev.clone()
+        });
+    }
+    if p_is_stat && e_is_stat {
+        if pb != eb
+            || (prev.mtime_ns != 0 && entry.mtime_ns != 0 && prev.mtime_ns != entry.mtime_ns)
+        {
+            return Err(());
+        }
+        return Ok(if prev.mtime_ns == 0 && entry.mtime_ns != 0 {
+            entry.clone()
+        } else {
+            prev.clone()
+        });
+    }
+    if pb != eb {
+        return Err(());
+    }
+    Ok(entry.clone())
+}
+
 pub fn merge_capsule_chunks(a: CapsuleRecord, b: CapsuleRecord) -> CapsuleRecord {
     let mut hermetic = a.hermetic && b.hermetic;
     let is_partial_slice = a.is_partial_slice || b.is_partial_slice;
-    let file_poisoned = a.file_poisoned || b.file_poisoned;
+    let mut file_poisoned = a.file_poisoned || b.file_poisoned;
     let live_nodes = merge_sorted_vec(a.live_nodes, b.live_nodes);
     let mut reasons = a.non_hermetic_reasons;
     for r in b.non_hermetic_reasons {
@@ -509,12 +579,14 @@ pub fn merge_capsule_chunks(a: CapsuleRecord, b: CapsuleRecord) -> CapsuleRecord
     let mut reads_map: BTreeMap<String, DataReadEntry> = BTreeMap::new();
     for entry in a.data_reads.into_iter().chain(b.data_reads) {
         if let Some(prev) = reads_map.get(&entry.rel_path) {
-            if prev.blake3.starts_with("stat:") && !entry.blake3.starts_with("stat:") {
-                reads_map.insert(entry.rel_path.clone(), entry);
-            } else if prev.blake3 != entry.blake3
-                && (!entry.blake3.starts_with("stat:") || prev.blake3.starts_with("stat:"))
-            {
-                hermetic = false;
+            match merge_two_data_entries(prev, &entry) {
+                Ok(merged) => {
+                    reads_map.insert(entry.rel_path.clone(), merged);
+                }
+                Err(()) => {
+                    hermetic = false;
+                    file_poisoned = true;
+                }
             }
         } else {
             reads_map.insert(entry.rel_path.clone(), entry);
@@ -578,6 +650,8 @@ pub fn merge_capsule_chunks(a: CapsuleRecord, b: CapsuleRecord) -> CapsuleRecord
         data_reads: reads_map.into_values().collect(),
         dir_reads: dirs_map.into_values().collect(),
         used_binaries: bins_map.into_values().collect(),
+        runtime_env_keys: merge_sorted_vec(a.runtime_env_keys, b.runtime_env_keys),
+        runtime_env_all: a.runtime_env_all || b.runtime_env_all,
         all_env_hash,
         has_recorded_env,
         tracked_env_values,
@@ -592,30 +666,37 @@ pub fn merge_capsule_chunks(a: CapsuleRecord, b: CapsuleRecord) -> CapsuleRecord
     }
 }
 
-fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
-    if digest == "missing" {
-        return !p.exists();
-    }
-    if digest == "stat:dir" {
-        return p.is_dir();
-    }
-    if let Some(sz_str) = digest.strip_prefix("stat:file:") {
-        return sz_str
-            .parse::<u64>()
-            .ok()
-            .is_some_and(|exp| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == exp));
-    }
-    let Ok(meta) = std::fs::metadata(p) else {
-        return false;
-    };
-    let mtime = meta
-        .modified()
+fn metadata_mtime_ns(meta: &std::fs::Metadata) -> i128 {
+    meta.modified()
         .ok()
         .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
             Ok(d) => d.as_nanos() as i128,
             Err(e) => -(e.duration().as_nanos() as i128),
         })
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
+    if digest == "missing" {
+        return !p.exists();
+    }
+    if digest == "stat:dir" {
+        return std::fs::metadata(p)
+            .is_ok_and(|m| m.is_dir() && (mtime_ns == 0 || metadata_mtime_ns(&m) == mtime_ns));
+    }
+    if let Some(sz_str) = digest.strip_prefix("stat:file:") {
+        return sz_str.parse::<u64>().ok().is_some_and(|exp| {
+            std::fs::metadata(p).is_ok_and(|m| {
+                m.is_file()
+                    && m.len() == exp
+                    && (mtime_ns == 0 || metadata_mtime_ns(&m) == mtime_ns)
+            })
+        });
+    }
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    let mtime = metadata_mtime_ns(&meta);
     if meta.len() == size && mtime == mtime_ns {
         return true;
     }

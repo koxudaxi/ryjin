@@ -21,9 +21,9 @@ mod replay_env;
 pub use super::partial::{blake2b_256_hex, read_replay_allow_pure_binaries, verify_data_digest};
 use replay_env::collect_env_access_by_symbol;
 pub use replay_env::{
-    EnvAccess, capture_replay_user_env, compute_capsule_env_access, compute_scope_env_access,
-    env_values_match, is_collection_sensitive, is_runtime_scope_env_key, normalize_rel_path,
-    snapshot_env_values, validate_and_collect_test_parts,
+    CollectionEnvDeps, EnvAccess, capture_replay_user_env, compute_capsule_env_access,
+    compute_scope_env_access, env_values_match, is_collection_sensitive, is_runtime_scope_env_key,
+    normalize_rel_path, snapshot_env_values, validate_and_collect_test_parts,
 };
 
 #[path = "replay_nondet.rs"]
