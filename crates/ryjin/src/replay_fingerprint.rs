@@ -8,7 +8,7 @@ use crate::semantic_hazards::{
 use heki_ast::{LineIndex, parse_module, read_source};
 use heki_env::project_layout::{detect_project_source_roots, module_of_path};
 use heki_env::{PythonVersion, RuntimeProfile};
-use heki_semantic::{ModuleIdentity, analyze_module, module_fingerprints};
+use heki_semantic::{ModuleIdentity, analyze_module, module_fingerprints, resolve_relative_module};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -18,16 +18,21 @@ use std::path::{Path, PathBuf};
 
 #[path = "replay_env.rs"]
 mod replay_env;
-use replay_env::collect_env_access;
+pub use super::partial::{blake2b_256_hex, read_replay_allow_pure_binaries, verify_data_digest};
+use replay_env::collect_env_access_by_symbol;
 pub use replay_env::{
-    EnvAccess, capture_volatile_replay_env, is_collection_sensitive, normalize_rel_path,
-    validate_and_collect_test_parts, volatile_env_fresh,
+    EnvAccess, capture_replay_user_env, compute_capsule_env_access, compute_scope_env_access,
+    env_values_match, is_collection_sensitive, is_runtime_scope_env_key, normalize_rel_path,
+    snapshot_env_values, validate_and_collect_test_parts,
 };
 
 #[path = "replay_nondet.rs"]
 mod replay_nondet;
 use replay_nondet::analyze_module_nondet;
-pub use replay_nondet::{ModuleNondetInfo, capsule_has_unmocked_nondeterminism};
+pub use replay_nondet::{
+    ModuleNondetInfo, ancestor_conftest_rels, capsule_has_unmocked_nondeterminism,
+    explain_capsule_nondeterminism,
+};
 
 pub const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -58,12 +63,31 @@ pub struct SymbolFp {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FunctionSpanFp {
+    pub qualname: String,
+    pub is_overload: bool,
+    pub ordinal: u32,
+    pub body_fp: String,
+    pub first_lineno: u32,
+    pub end_lineno: u32,
+    pub live_stmt_lines: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModuleFp {
     pub file_hash: String,
     pub top_level_fp: String,
     pub top_level_lines: Vec<u32>,
     pub unsafe_ast_shift: bool,
     pub symbols: BTreeMap<String, SymbolFp>,
+    #[serde(default)]
+    pub class_qualnames: BTreeSet<String>,
+    #[serde(default)]
+    pub type_alias_qualnames: BTreeSet<String>,
+    #[serde(default)]
+    pub function_spans: Vec<FunctionSpanFp>,
+    #[serde(default)]
+    pub direct_imports: BTreeSet<String>,
     #[serde(default)]
     pub module_init_fp: String,
     #[serde(default)]
@@ -72,6 +96,279 @@ pub struct ModuleFp {
     pub nondet: ModuleNondetInfo,
     #[serde(default)]
     pub env_access: EnvAccess,
+    #[serde(default)]
+    pub top_level_env_access: EnvAccess,
+    #[serde(default)]
+    pub symbol_env_access: BTreeMap<String, EnvAccess>,
+}
+
+impl ModuleFp {
+    /// Return true when runtime code execution for `qn` is covered by `top_level_fp`
+    /// (module body, class bodies, PEP 695 type aliases, or synthetic PEP 649/comprehension frames).
+    pub fn is_top_level_covered_qualname(&self, qn: &str) -> bool {
+        if self.symbols.contains_key(qn) {
+            return false;
+        }
+        if qn == "<module>" || qn == "__annotate__" {
+            return true;
+        }
+        if self.class_qualnames.contains(qn) || self.type_alias_qualnames.contains(qn) {
+            return true;
+        }
+        if let Some((prefix, last)) = qn.rsplit_once('.') {
+            if last.starts_with('<')
+                && (self.class_qualnames.contains(prefix)
+                    || self.type_alias_qualnames.contains(prefix))
+            {
+                return true;
+            }
+            if last == "__annotate__"
+                && (self.class_qualnames.contains(prefix)
+                    || self.symbols.contains_key(prefix)
+                    || self.type_alias_qualnames.contains(prefix))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn collect_class_and_type_alias_qualnames(
+    stmts: &[heki_ast::raw_ast::Stmt],
+    class_prefix: Option<&str>,
+    classes: &mut BTreeSet<String>,
+    type_aliases: &mut BTreeSet<String>,
+) {
+    use heki_ast::raw_ast::Stmt;
+    for stmt in stmts {
+        match stmt {
+            Stmt::FunctionDef(_) => {}
+            Stmt::ClassDef(c) => {
+                let qn = match class_prefix {
+                    Some(p) => format!("{p}.{}", c.name.as_str()),
+                    None => c.name.as_str().to_string(),
+                };
+                classes.insert(qn.clone());
+                collect_class_and_type_alias_qualnames(&c.body, Some(&qn), classes, type_aliases);
+            }
+            Stmt::TypeAlias(ta) => {
+                if let heki_ast::raw_ast::Expr::Name(n) = ta.name.as_ref() {
+                    let qn = match class_prefix {
+                        Some(p) => format!("{p}.{}", n.id.as_str()),
+                        None => n.id.as_str().to_string(),
+                    };
+                    type_aliases.insert(qn);
+                }
+            }
+            Stmt::If(i) => {
+                collect_class_and_type_alias_qualnames(
+                    &i.body,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+                for cl in &i.elif_else_clauses {
+                    collect_class_and_type_alias_qualnames(
+                        &cl.body,
+                        class_prefix,
+                        classes,
+                        type_aliases,
+                    );
+                }
+            }
+            Stmt::Try(t) => {
+                collect_class_and_type_alias_qualnames(
+                    &t.body,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+                for h in &t.handlers {
+                    let heki_ast::raw_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    collect_class_and_type_alias_qualnames(
+                        &eh.body,
+                        class_prefix,
+                        classes,
+                        type_aliases,
+                    );
+                }
+                collect_class_and_type_alias_qualnames(
+                    &t.orelse,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+                collect_class_and_type_alias_qualnames(
+                    &t.finalbody,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+            }
+            Stmt::With(w) => {
+                collect_class_and_type_alias_qualnames(
+                    &w.body,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+            }
+            Stmt::For(f) => {
+                collect_class_and_type_alias_qualnames(
+                    &f.body,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+                collect_class_and_type_alias_qualnames(
+                    &f.orelse,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+            }
+            Stmt::While(w) => {
+                collect_class_and_type_alias_qualnames(
+                    &w.body,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+                collect_class_and_type_alias_qualnames(
+                    &w.orelse,
+                    class_prefix,
+                    classes,
+                    type_aliases,
+                );
+            }
+            Stmt::Match(m) => {
+                for case in &m.cases {
+                    collect_class_and_type_alias_qualnames(
+                        &case.body,
+                        class_prefix,
+                        classes,
+                        type_aliases,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct RepoImportIndex {
+    mod_to_rel: FxHashMap<String, String>,
+    pkg_children: FxHashMap<String, Vec<String>>,
+}
+
+fn resolve_direct_imports(
+    self_rel: &str,
+    identity: ModuleIdentity<'_>,
+    model: &heki_semantic::SemanticModel,
+    hazards: &crate::semantic_hazards::ModuleHazardAnalysis,
+    idx: &RepoImportIndex,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let add_prefixes = |mod_name: &str, out: &mut BTreeSet<String>| {
+        let mut prefix = String::new();
+        for part in mod_name.split('.').filter(|s| !s.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('.');
+            }
+            prefix.push_str(part);
+            if let Some(rel) = idx.mod_to_rel.get(&prefix)
+                && rel != self_rel
+            {
+                out.insert(rel.clone());
+            }
+        }
+    };
+    for imp in &model.imports {
+        if imp.in_type_checking && hazards.can_prune_type_checking_binding(&imp.bound_name) {
+            continue;
+        }
+        let base_mod = if imp.level > 0 {
+            resolve_relative_module(
+                identity.name,
+                identity.is_package,
+                imp.level,
+                imp.module.as_deref(),
+                false,
+            )
+        } else {
+            imp.module.clone()
+        };
+        if let Some(base) = base_mod.as_deref().filter(|s| !s.is_empty()) {
+            add_prefixes(base, &mut out);
+            if imp.is_from {
+                if imp.imported_name == "*" {
+                    if let Some(children) = idx.pkg_children.get(base) {
+                        for child_rel in children {
+                            if child_rel != self_rel {
+                                out.insert(child_rel.clone());
+                            }
+                        }
+                    }
+                } else if !imp.imported_name.is_empty() {
+                    let sub = format!("{base}.{}", imp.imported_name);
+                    if let Some(rel) = idx.mod_to_rel.get(&sub)
+                        && rel != self_rel
+                    {
+                        out.insert(rel.clone());
+                    }
+                }
+            }
+        } else if imp.is_from && imp.level == 0 && !imp.imported_name.is_empty() {
+            add_prefixes(&imp.imported_name, &mut out);
+        } else if imp.is_from && imp.level > 0 && imp.imported_name == "*" {
+            if let Some(pkg) =
+                resolve_relative_module(identity.name, identity.is_package, imp.level, None, false)
+                && let Some(children) = idx.pkg_children.get(&pkg)
+            {
+                for child_rel in children {
+                    if child_rel != self_rel {
+                        out.insert(child_rel.clone());
+                    }
+                }
+            }
+        } else if imp.is_from
+            && imp.level > 0
+            && !imp.imported_name.is_empty()
+            && let Some(sub) = resolve_relative_module(
+                identity.name,
+                identity.is_package,
+                imp.level,
+                Some(imp.imported_name.as_str()),
+                false,
+            )
+        {
+            add_prefixes(&sub, &mut out);
+        }
+    }
+    out
+}
+
+pub fn build_transitive_import_closures(
+    fps: &BTreeMap<String, ModuleFp>,
+) -> FxHashMap<String, BTreeSet<String>> {
+    let mut closures: FxHashMap<String, BTreeSet<String>> = FxHashMap::default();
+    for start in fps.keys() {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start.as_str()];
+        seen.insert(start.clone());
+        while let Some(cur) = stack.pop() {
+            if let Some(fp) = fps.get(cur) {
+                for nxt in &fp.direct_imports {
+                    if seen.insert(nxt.clone()) {
+                        stack.push(nxt.as_str());
+                    }
+                }
+            }
+        }
+        closures.insert(start.clone(), seen);
+    }
+    closures
 }
 
 pub struct ModuleLineRemap {
@@ -101,7 +398,11 @@ impl ModuleLineRemap {
     pub fn map_arc_endpoint(&self, endpoint: i64) -> Option<i64> {
         if endpoint < 0 {
             let old_first = (-endpoint) as u32;
-            let &new_first = self.first_map.get(&old_first)?;
+            let new_first = self
+                .first_map
+                .get(&old_first)
+                .copied()
+                .or_else(|| self.line_map.get(&old_first).copied())?;
             Some(-(new_first as i64))
         } else {
             self.map_line(endpoint as u32).map(|ln| ln as i64)
@@ -128,18 +429,22 @@ pub fn fingerprint_module_source_with_profile(src: &str, profile: RuntimeProfile
     fingerprint_module_source_with_identity(
         src,
         profile,
+        "",
         ModuleIdentity {
             name: "",
             is_package: false,
             root_is_package: false,
         },
+        None,
     )
 }
 
 fn fingerprint_module_source_with_identity(
     src: &str,
     profile: RuntimeProfile,
+    self_rel: &str,
     identity: ModuleIdentity<'_>,
+    import_idx: Option<&RepoImportIndex>,
 ) -> ModuleFp {
     let file_hash = blake3::hash(src.as_bytes()).to_hex().to_string();
     let Ok(parsed) = parse_module(src) else {
@@ -149,10 +454,16 @@ fn fingerprint_module_source_with_identity(
             top_level_lines: Vec::new(),
             unsafe_ast_shift: true,
             symbols: BTreeMap::new(),
+            class_qualnames: BTreeSet::new(),
+            type_alias_qualnames: BTreeSet::new(),
+            function_spans: Vec::new(),
+            direct_imports: BTreeSet::new(),
             module_init_fp: file_hash,
             uses_unmocked_nondeterminism: false,
             nondet: ModuleNondetInfo::default(),
             env_access: EnvAccess::All,
+            top_level_env_access: EnvAccess::All,
+            symbol_env_access: BTreeMap::new(),
         };
     };
     let line_idx = LineIndex::from_source(src);
@@ -165,43 +476,37 @@ fn fingerprint_module_source_with_identity(
         || mod_hazards
             .module
             .may(heki_semantic::ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
-    let env_access = collect_env_access(parsed.suite(), introspects);
+    let (top_level_env_access, symbol_env_access) =
+        collect_env_access_by_symbol(parsed.suite(), introspects);
+    let mut env_access = top_level_env_access.clone();
+    for ea in symbol_env_access.values() {
+        env_access.merge(ea);
+    }
     let nondet = analyze_module_nondet(parsed.suite(), &model);
     let uses_unmocked_nondeterminism = nondet.any_unmocked();
 
+    let mut class_qualnames = BTreeSet::new();
+    let mut type_alias_qualnames = BTreeSet::new();
+    collect_class_and_type_alias_qualnames(
+        parsed.suite(),
+        None,
+        &mut class_qualnames,
+        &mut type_alias_qualnames,
+    );
+    let direct_imports = import_idx
+        .map(|idx| resolve_direct_imports(self_rel, identity, &model, &hazards, idx))
+        .unwrap_or_default();
+
     let mfps = module_fingerprints(&parsed, src, &model, identity, profile);
-    let mut non_ov_counts: FxHashMap<&str, u32> = FxHashMap::default();
-    for fp in &mfps.functions {
-        if !fp.is_overload {
-            *non_ov_counts.entry(fp.qualname.as_str()).or_insert(0) += 1;
-        }
-    }
-    let dup_non_overload = non_ov_counts.values().any(|&c| c > 1);
-    let unsafe_ast_shift = introspects || dup_non_overload;
+    let unsafe_ast_shift = introspects;
 
     let mut overload_ordinals: FxHashMap<&str, u32> = FxHashMap::default();
     let mut non_ov_ordinals: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut non_ov_groups: BTreeMap<String, Vec<(u32, SymbolFp)>> = BTreeMap::new();
+    let mut function_spans = Vec::with_capacity(mfps.functions.len());
     let mut symbols = BTreeMap::new();
     for fp in &mfps.functions {
-        let key = if fp.is_overload {
-            let ord = overload_ordinals.entry(fp.qualname.as_str()).or_insert(0);
-            let cur = *ord;
-            *ord += 1;
-            format!("{}@overload#{cur}", fp.qualname)
-        } else if non_ov_counts
-            .get(fp.qualname.as_str())
-            .copied()
-            .unwrap_or(0)
-            > 1
-        {
-            let ord = non_ov_ordinals.entry(fp.qualname.as_str()).or_insert(0);
-            let cur = *ord;
-            *ord += 1;
-            format!("{}#{cur}", fp.qualname)
-        } else {
-            fp.qualname.clone()
-        };
-        let body_fp = if unsafe_ast_shift {
+        let single_body_fp = if unsafe_ast_shift {
             raw_lines_hash(&line_idx, src, fp.first_line, fp.end_line)
         } else {
             let mut h = blake3::Hasher::new();
@@ -209,15 +514,69 @@ fn fingerprint_module_source_with_identity(
             h.update(fp.body.as_bytes());
             h.finalize().to_hex().to_string()
         };
-        symbols.insert(
-            key,
-            SymbolFp {
-                body_fp,
-                first_lineno: fp.first_line,
-                end_lineno: fp.end_line,
-                live_stmt_lines: fp.executable_lines.clone(),
-            },
-        );
+        let ord = if fp.is_overload {
+            let slot = overload_ordinals.entry(fp.qualname.as_str()).or_insert(0);
+            let cur = *slot;
+            *slot += 1;
+            cur
+        } else {
+            let slot = non_ov_ordinals.entry(fp.qualname.as_str()).or_insert(0);
+            let cur = *slot;
+            *slot += 1;
+            cur
+        };
+        let sym_fp = SymbolFp {
+            body_fp: single_body_fp.clone(),
+            first_lineno: fp.first_line,
+            end_lineno: fp.end_line,
+            live_stmt_lines: fp.executable_lines.clone(),
+        };
+        function_spans.push(FunctionSpanFp {
+            qualname: fp.qualname.clone(),
+            is_overload: fp.is_overload,
+            ordinal: ord,
+            body_fp: single_body_fp,
+            first_lineno: fp.first_line,
+            end_lineno: fp.end_line,
+            live_stmt_lines: fp.executable_lines.clone(),
+        });
+        if fp.is_overload {
+            symbols.insert(format!("{}@overload#{ord}", fp.qualname), sym_fp);
+        } else {
+            non_ov_groups
+                .entry(fp.qualname.clone())
+                .or_default()
+                .push((ord, sym_fp));
+        }
+    }
+    for (qn, group) in non_ov_groups {
+        if group.len() == 1 {
+            let (_, only) = group.into_iter().next().unwrap();
+            symbols.insert(qn, only);
+        } else {
+            let mut h = blake3::Hasher::new();
+            h.update(&(group.len() as u32).to_le_bytes());
+            let mut min_first = u32::MAX;
+            let mut max_end = 0u32;
+            let mut lines = BTreeSet::new();
+            for (ord, sym) in &group {
+                h.update(&ord.to_le_bytes());
+                h.update(sym.body_fp.as_bytes());
+                h.update(b"\0");
+                min_first = min_first.min(sym.first_lineno);
+                max_end = max_end.max(sym.end_lineno);
+                lines.extend(sym.live_stmt_lines.iter().copied());
+            }
+            symbols.insert(
+                qn,
+                SymbolFp {
+                    body_fp: h.finalize().to_hex().to_string(),
+                    first_lineno: if min_first == u32::MAX { 0 } else { min_first },
+                    end_lineno: max_end,
+                    live_stmt_lines: lines.into_iter().collect(),
+                },
+            );
+        }
     }
 
     let top_level_fp = if unsafe_ast_shift {
@@ -231,10 +590,16 @@ fn fingerprint_module_source_with_identity(
         top_level_lines: mfps.top_level_lines,
         unsafe_ast_shift,
         symbols,
+        class_qualnames,
+        type_alias_qualnames,
+        function_spans,
+        direct_imports,
         module_init_fp: hazards.module_init_fp,
         uses_unmocked_nondeterminism,
         nondet,
         env_access,
+        top_level_env_access,
+        symbol_env_access,
     }
 }
 
@@ -274,7 +639,7 @@ pub fn scan_repo_module_fps_with_profile(
             }
             true
         });
-    let py_files: Vec<(PathBuf, String, bool)> = walker
+    let py_files: Vec<(PathBuf, String, bool, String, bool)> = walker
         .build()
         .flatten()
         .filter_map(|entry| {
@@ -288,15 +653,8 @@ pub fn scan_repo_module_fps_with_profile(
             let rel_p = path.strip_prefix(root).ok()?;
             let rel = rel_p.to_string_lossy().replace('\\', "/");
             let is_conftest = entry.file_name() == "conftest.py";
-            Some((path.to_path_buf(), rel, is_conftest))
-        })
-        .collect();
-    let results: Vec<(String, ModuleFp, bool)> = py_files
-        .par_iter()
-        .filter_map(|(path, rel, is_conftest)| {
-            let src = read_source(path).ok()?;
-            let (mod_name, is_package) = module_of_path(rel, &source_roots).unwrap_or_else(|| {
-                let no_ext = rel.strip_suffix(".py").unwrap_or(rel);
+            let (mod_name, is_package) = module_of_path(&rel, &source_roots).unwrap_or_else(|| {
+                let no_ext = rel.strip_suffix(".py").unwrap_or(&rel);
                 if let Some(pkg) = no_ext.strip_suffix("/__init__") {
                     (pkg.replace('/', "."), true)
                 } else if no_ext == "__init__" {
@@ -305,14 +663,42 @@ pub fn scan_repo_module_fps_with_profile(
                     (no_ext.replace('/', "."), false)
                 }
             });
+            Some((path.to_path_buf(), rel, is_conftest, mod_name, is_package))
+        })
+        .collect();
+    let mut mod_to_rel: FxHashMap<String, String> = FxHashMap::default();
+    let mut pkg_children: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    for (_, rel, _, mod_name, _) in &py_files {
+        if !mod_name.is_empty() {
+            mod_to_rel
+                .entry(mod_name.clone())
+                .or_insert_with(|| rel.clone());
+            if let Some((parent, _)) = mod_name.rsplit_once('.') {
+                pkg_children
+                    .entry(parent.to_string())
+                    .or_default()
+                    .push(rel.clone());
+            }
+        }
+    }
+    let import_idx = RepoImportIndex {
+        mod_to_rel,
+        pkg_children,
+    };
+    let results: Vec<(String, ModuleFp, bool)> = py_files
+        .par_iter()
+        .filter_map(|(path, rel, is_conftest, mod_name, is_package)| {
+            let src = read_source(path).ok()?;
             let fp = fingerprint_module_source_with_identity(
                 &src,
                 profile,
+                rel,
                 ModuleIdentity {
-                    name: &mod_name,
-                    is_package,
+                    name: mod_name,
+                    is_package: *is_package,
                     root_is_package: false,
                 },
+                Some(&import_idx),
             );
             Some((rel.clone(), fp, *is_conftest))
         })
@@ -506,127 +892,72 @@ pub fn conftest_semantically_equal(
     true
 }
 
-/// Retain only `module_fps` entries referenced by conftests, collection state, or capsules.
+/// Retain only `module_fps` entries referenced by conftests, collection state, capsules,
+/// or their transitive first-party import closures.
+#[allow(clippy::too_many_arguments)]
 pub fn prune_unused_module_fps(
     fps: &BTreeMap<String, ModuleFp>,
     conftest_hashes: &BTreeMap<String, String>,
     collection_symbols: &BTreeSet<(String, String)>,
     collection_cov_lines: &BTreeMap<String, Vec<u32>>,
     collection_branch_arcs: &BTreeMap<String, Vec<[i64; 2]>>,
+    module_data_reads: &BTreeMap<String, Vec<super::DataReadEntry>>,
+    module_dir_reads: &BTreeMap<String, Vec<super::DirReadEntry>>,
     capsules: &BTreeMap<String, super::CapsuleRecord>,
 ) -> BTreeMap<String, ModuleFp> {
-    let mut needed: BTreeSet<&str> = BTreeSet::new();
+    let mut needed: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut mark = |m: &str| {
+        if needed.insert(m.to_string()) {
+            stack.push(m.to_string());
+        }
+    };
     for k in conftest_hashes.keys() {
-        needed.insert(k.as_str());
+        mark(k);
     }
     for (mrel, _) in collection_symbols {
-        needed.insert(mrel.as_str());
+        mark(mrel);
     }
     for k in collection_cov_lines.keys() {
-        needed.insert(k.as_str());
+        mark(k);
     }
     for k in collection_branch_arcs.keys() {
-        needed.insert(k.as_str());
+        mark(k);
+    }
+    for k in module_data_reads.keys() {
+        mark(k);
+    }
+    for k in module_dir_reads.keys() {
+        mark(k);
     }
     for cap in capsules.values() {
-        needed.insert(cap.test_file.as_str());
+        mark(&cap.test_file);
         for m in &cap.touched_modules {
-            needed.insert(m.as_str());
+            mark(m);
         }
         for (m, _) in &cap.touched_symbols {
-            needed.insert(m.as_str());
+            mark(m);
         }
         for m in cap.cov_lines.keys() {
-            needed.insert(m.as_str());
+            mark(m);
         }
         for m in cap.branch_arcs.keys() {
-            needed.insert(m.as_str());
+            mark(m);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        if let Some(fp) = fps.get(&cur) {
+            for dep in &fp.direct_imports {
+                if needed.insert(dep.clone()) {
+                    stack.push(dep.clone());
+                }
+            }
         }
     }
     fps.iter()
         .filter(|(k, _)| needed.contains(k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
-}
-
-/// Read opt-in `[tool.ryjin.replay].allow_pure_binaries` from `pyproject.toml`,
-/// normalized to sorted, deduplicated lowercase executable basenames.
-pub fn read_replay_allow_pure_binaries(root: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(root.join("pyproject.toml")) else {
-        return Vec::new();
-    };
-    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(arr) = doc
-        .get("tool")
-        .and_then(|v| v.get("ryjin"))
-        .and_then(|v| v.get("replay"))
-        .and_then(|v| v.get("allow_pure_binaries"))
-        .and_then(toml::Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = arr
-        .iter()
-        .filter_map(toml::Value::as_str)
-        .map(|s| {
-            let trimmed = s.trim();
-            trimmed
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(trimmed)
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .filter(|s| !s.is_empty())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-pub fn parse_u32_map(val: Option<&serde_json::Value>) -> BTreeMap<String, Vec<u32>> {
-    let mut out = BTreeMap::new();
-    if let Some(obj) = val.and_then(serde_json::Value::as_object) {
-        for (k, v) in obj {
-            if let Some(arr) = v.as_array() {
-                let nums: Vec<u32> = arr
-                    .iter()
-                    .filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
-                    .collect();
-                if !nums.is_empty() {
-                    out.insert(k.clone(), nums);
-                }
-            }
-        }
-    }
-    out
-}
-
-pub fn parse_arc_map(val: Option<&serde_json::Value>) -> BTreeMap<String, Vec<[i64; 2]>> {
-    let mut out = BTreeMap::new();
-    if let Some(obj) = val.and_then(serde_json::Value::as_object) {
-        for (k, v) in obj {
-            if let Some(arr) = v.as_array() {
-                let arcs: Vec<[i64; 2]> = arr
-                    .iter()
-                    .filter_map(|x| {
-                        let pair = x.as_array()?;
-                        if pair.len() == 2 {
-                            Some([pair[0].as_i64()?, pair[1].as_i64()?])
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if !arcs.is_empty() {
-                    out.insert(k.clone(), arcs);
-                }
-            }
-        }
-    }
-    out
 }
 
 pub type RemappedCovMaps = (BTreeMap<String, Vec<u32>>, BTreeMap<String, Vec<[i64; 2]>>);
@@ -722,39 +1053,99 @@ pub fn build_line_remap(old: &ModuleFp, new: &ModuleFp) -> Option<ModuleLineRema
     for (&ol, &nl) in old.top_level_lines.iter().zip(new.top_level_lines.iter()) {
         line_map.insert(ol, nl);
     }
-    for (qn, osym) in &old.symbols {
-        let Some(nsym) = new.symbols.get(qn) else {
-            changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
-            continue;
-        };
-        let is_overload_stub = qn.contains("@overload#");
-        if !is_overload_stub {
-            first_map.insert(osym.first_lineno, nsym.first_lineno);
+    if !old.function_spans.is_empty() || !new.function_spans.is_empty() {
+        let mut old_counts: FxHashMap<(&str, bool), u32> = FxHashMap::default();
+        let mut new_counts: FxHashMap<(&str, bool), u32> = FxHashMap::default();
+        let mut new_by_key: FxHashMap<(&str, bool, u32), &FunctionSpanFp> = FxHashMap::default();
+        for sp in &old.function_spans {
+            *old_counts
+                .entry((sp.qualname.as_str(), sp.is_overload))
+                .or_insert(0) += 1;
         }
-        if osym.body_fp == nsym.body_fp && osym.live_stmt_lines.len() == nsym.live_stmt_lines.len()
-        {
-            let mut uniform_delta: Option<i64> = None;
-            let mut is_uniform = !is_overload_stub && !osym.live_stmt_lines.is_empty();
-            for (&ol, &nl) in osym.live_stmt_lines.iter().zip(nsym.live_stmt_lines.iter()) {
-                line_map.insert(ol, nl);
-                let d = nl as i64 - ol as i64;
-                if let Some(prev) = uniform_delta {
-                    if prev != d {
-                        is_uniform = false;
-                    }
-                } else {
-                    uniform_delta = Some(d);
-                }
+        for sp in &new.function_spans {
+            *new_counts
+                .entry((sp.qualname.as_str(), sp.is_overload))
+                .or_insert(0) += 1;
+            new_by_key.insert((sp.qualname.as_str(), sp.is_overload, sp.ordinal), sp);
+        }
+        for osym in &old.function_spans {
+            let group_key = (osym.qualname.as_str(), osym.is_overload);
+            if old_counts.get(&group_key) != new_counts.get(&group_key) {
+                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
+                continue;
             }
-            if is_uniform
-                && let Some(delta) = uniform_delta
-                && (nsym.first_lineno as i64 - osym.first_lineno as i64) == delta
-                && (nsym.end_lineno as i64 - osym.end_lineno as i64) == delta
+            let Some(nsym) =
+                new_by_key.get(&(osym.qualname.as_str(), osym.is_overload, osym.ordinal))
+            else {
+                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
+                continue;
+            };
+            if !osym.is_overload {
+                first_map.insert(osym.first_lineno, nsym.first_lineno);
+            }
+            if osym.body_fp == nsym.body_fp
+                && osym.live_stmt_lines.len() == nsym.live_stmt_lines.len()
             {
-                uniform_spans.push((osym.first_lineno, osym.end_lineno, delta));
+                let mut uniform_delta: Option<i64> = None;
+                let mut is_uniform = !osym.is_overload && !osym.live_stmt_lines.is_empty();
+                for (&ol, &nl) in osym.live_stmt_lines.iter().zip(nsym.live_stmt_lines.iter()) {
+                    line_map.insert(ol, nl);
+                    let d = nl as i64 - ol as i64;
+                    if let Some(prev) = uniform_delta {
+                        if prev != d {
+                            is_uniform = false;
+                        }
+                    } else {
+                        uniform_delta = Some(d);
+                    }
+                }
+                if is_uniform
+                    && let Some(delta) = uniform_delta
+                    && (nsym.first_lineno as i64 - osym.first_lineno as i64) == delta
+                    && (nsym.end_lineno as i64 - osym.end_lineno as i64) == delta
+                {
+                    uniform_spans.push((osym.first_lineno, osym.end_lineno, delta));
+                }
+            } else {
+                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
             }
-        } else {
-            changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
+        }
+    } else {
+        for (qn, osym) in &old.symbols {
+            let Some(nsym) = new.symbols.get(qn) else {
+                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
+                continue;
+            };
+            let is_overload_stub = qn.contains("@overload#");
+            if !is_overload_stub {
+                first_map.insert(osym.first_lineno, nsym.first_lineno);
+            }
+            if osym.body_fp == nsym.body_fp
+                && osym.live_stmt_lines.len() == nsym.live_stmt_lines.len()
+            {
+                let mut uniform_delta: Option<i64> = None;
+                let mut is_uniform = !is_overload_stub && !osym.live_stmt_lines.is_empty();
+                for (&ol, &nl) in osym.live_stmt_lines.iter().zip(nsym.live_stmt_lines.iter()) {
+                    line_map.insert(ol, nl);
+                    let d = nl as i64 - ol as i64;
+                    if let Some(prev) = uniform_delta {
+                        if prev != d {
+                            is_uniform = false;
+                        }
+                    } else {
+                        uniform_delta = Some(d);
+                    }
+                }
+                if is_uniform
+                    && let Some(delta) = uniform_delta
+                    && (nsym.first_lineno as i64 - osym.first_lineno as i64) == delta
+                    && (nsym.end_lineno as i64 - osym.end_lineno as i64) == delta
+                {
+                    uniform_spans.push((osym.first_lineno, osym.end_lineno, delta));
+                }
+            } else {
+                changed_old_lines.extend(osym.live_stmt_lines.iter().copied());
+            }
         }
     }
     Some(ModuleLineRemap {
@@ -763,130 +1154,4 @@ pub fn build_line_remap(old: &ModuleFp, new: &ModuleFp) -> Option<ModuleLineRema
         uniform_spans,
         changed_old_lines,
     })
-}
-
-const BLAKE2B_IV: [u64; 8] = [
-    0x6a09_e667_f3bc_c908,
-    0xbb67_ae85_84ca_a73b,
-    0x3c6e_f372_fe94_f82b,
-    0xa54f_f53a_5f1d_36f1,
-    0x510e_527f_ade6_82d1,
-    0x9b05_688c_2b3e_6c1f,
-    0x1f83_d9ab_fb41_bd6b,
-    0x5be0_cd19_137e_2179,
-];
-
-const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
-    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
-    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
-    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
-    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
-    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
-    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
-    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
-    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-];
-
-fn blake2b_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
-    v[d] = (v[d] ^ v[a]).rotate_right(32);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(24);
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
-    v[d] = (v[d] ^ v[a]).rotate_right(16);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(63);
-}
-
-fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
-    let mut m = [0u64; 16];
-    for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
-        m[i] = u64::from_le_bytes(*chunk);
-    }
-    let mut v = [0u64; 16];
-    v[..8].copy_from_slice(h);
-    v[8..].copy_from_slice(&BLAKE2B_IV);
-    v[12] ^= t as u64;
-    v[13] ^= (t >> 64) as u64;
-    if last {
-        v[14] = !v[14];
-    }
-    for r in 0..12 {
-        let s = &BLAKE2B_SIGMA[r % 10];
-        blake2b_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-        blake2b_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-        blake2b_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-        blake2b_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-        blake2b_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-        blake2b_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-        blake2b_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-        blake2b_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-    }
-    for i in 0..8 {
-        h[i] ^= v[i] ^ v[i + 8];
-    }
-}
-
-/// Compute unkeyed BLAKE2b-256 (32-byte digest) lowercase hex string.
-pub fn blake2b_256_hex(data: &[u8]) -> String {
-    let mut h = BLAKE2B_IV;
-    h[0] ^= 0x0101_0020;
-    let mut offset = 0usize;
-    while offset + 128 < data.len() {
-        let mut block = [0u8; 128];
-        block.copy_from_slice(&data[offset..offset + 128]);
-        offset += 128;
-        blake2b_compress(&mut h, &block, offset as u128, false);
-    }
-    let mut last_block = [0u8; 128];
-    let rem = &data[offset..];
-    last_block[..rem.len()].copy_from_slice(rem);
-    blake2b_compress(&mut h, &last_block, data.len() as u128, true);
-    let mut out = String::with_capacity(64);
-    for word in &h[..4] {
-        for b in word.to_le_bytes() {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-    }
-    out
-}
-
-pub fn verify_data_digest(bytes: &[u8], expected: &str) -> bool {
-    if let Some(hex) = expected.strip_prefix("blake3:") {
-        blake3::hash(bytes).to_hex().as_str() == hex
-    } else if let Some(hex) = expected.strip_prefix("blake2b:") {
-        blake2b_256_hex(bytes) == hex
-    } else if expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        blake3::hash(bytes).to_hex().as_str() == expected
-    } else {
-        false
-    }
-}
-
-pub fn strip_test_part_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--test-part" {
-            i += if i + 1 < args.len() { 2 } else { 1 };
-            continue;
-        }
-        if arg.starts_with("--test-part=") {
-            i += 1;
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    out
-}
-
-pub fn has_test_shard_flag(tokens: &[String]) -> bool {
-    tokens
-        .iter()
-        .any(|t| t == "--test-shard" || t.starts_with("--test-shard="))
 }

@@ -1,14 +1,16 @@
 """Opt-in hermetic per-file test capsule recorder for `--replay-cache`.
 
 Records executed `(rel_path, qualname)` symbols, touched modules, non-Python
-data reads, hermeticity status (rejecting workspace writes outside cache/basetemp),
-and exact line/branch coverage slices without adding an extra `sys.monitoring` tool ID.
+data reads, directory listings, stat/existence probes, first-party `@lru_cache`
+hit dependencies, hermeticity status with concrete reasons, and exact
+line/branch coverage slices without adding an extra `sys.monitoring` tool ID.
 """
 
 from __future__ import annotations
 
 import ast
 import builtins
+import functools
 import hashlib
 import io
 import os
@@ -30,6 +32,63 @@ try:
     import blake3 as _blake3  # type: ignore[import-not-found]
 except Exception:
     _blake3 = None
+
+_ORIG_BUILTIN_OPEN = builtins.open
+_ORIG_IO_OPEN = io.open
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_SCANDIR = os.scandir
+_ORIG_OS_LISTDIR = os.listdir
+_ORIG_OS_STAT = os.stat
+_ORIG_OS_LSTAT = os.lstat
+_ORIG_FUNCTOOLS_LRU_CACHE = functools.lru_cache
+_ORIG_FUNCTOOLS_CACHE = functools.cache
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+_SKIP_DIR_NAMES = frozenset({
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    ".ryjin_cache",
+    ".pytest_cache",
+    "target",
+    "build",
+    "dist",
+    ".tox",
+    ".nox",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".eggs",
+    "site-packages",
+})
+_IMPORTLIB_MODS = frozenset({
+    "_frozen_importlib",
+    "_frozen_importlib_external",
+    "importlib._bootstrap",
+    "importlib._bootstrap_external",
+    "_pytest.assertion.rewrite",
+    "linecache",
+})
+_THIS_FILE_REAL = os.path.normcase(os.path.realpath(__file__)) if os.name == "nt" else os.path.realpath(__file__)
+
+_REPLAY_TLS = threading.local()
+_ACTIVE_FS_SINK: list[Any] = [None]
+_AUDIT_HOOK_INSTALLED: list[bool] = [False]
+_LRU_HOOK_STATE: dict[str, Any] = {"installed": False, "roots": []}
+
+
+def _in_hook() -> bool:
+    return bool(getattr(_REPLAY_TLS, "in_hook", False))
+
+
+def _get_lru_stack() -> list[_LruMissFrame]:
+    stack = getattr(_REPLAY_TLS, "lru_stack", None)
+    if stack is None:
+        stack = []
+        _REPLAY_TLS.lru_stack = stack
+    return stack
 
 
 def _strip_win_verbatim(path_str: str) -> str:
@@ -87,6 +146,592 @@ def _hash_bytes(data: bytes) -> str:
     return f"blake2b:{hashlib.blake2b(data, digest_size=32).hexdigest()}"
 
 
+def _should_skip_dir_entry(name: str) -> bool:
+    return (
+        name in _SKIP_DIR_NAMES
+        or name.startswith((".venv", ".coverage"))
+        or name.endswith((".pyc", ".pyo", ".pyd", ".ryjin_tmp"))
+    )
+
+
+def compute_dir_listing_hash(dir_path: str) -> str:
+    """Compute a canonical BLAKE2b-256 digest matching `replay_partial.rs::compute_dir_listing_hash`."""
+    prev = _in_hook()
+    _REPLAY_TLS.in_hook = True
+    try:
+        entries: list[tuple[bytes, bytes]] = []
+        with _ORIG_OS_SCANDIR(dir_path) as it:
+            for entry in it:
+                name = entry.name
+                if _should_skip_dir_entry(name):
+                    continue
+                try:
+                    if entry.is_symlink():
+                        kind = b"L"
+                    elif entry.is_dir(follow_symlinks=False):
+                        kind = b"D"
+                    elif entry.is_file(follow_symlinks=False):
+                        kind = b"F"
+                    else:
+                        kind = b"O"
+                except OSError:
+                    continue
+                entries.append((name.encode("utf-8", "surrogateescape"), kind))
+        entries.sort()
+        h = hashlib.blake2b(digest_size=32)
+        for name_bytes, kind in entries:
+            h.update(kind)
+            h.update(b":")
+            h.update(name_bytes)
+            h.update(b"\n")
+        return f"dir_b2:{h.hexdigest()}"
+    except OSError:
+        return "missing"
+    finally:
+        _REPLAY_TLS.in_hook = prev
+
+
+def _caller_is_importlib(depth: int = 2) -> bool:
+    try:
+        fr = sys._getframe(depth)
+    except ValueError:
+        return False
+    mod_name = fr.f_globals.get("__name__", "")
+    if mod_name in _IMPORTLIB_MODS:
+        return True
+    fname = fr.f_code.co_filename
+    return (
+        fname.endswith(("zygote_host.py", "/zygote_host.py", "\\zygote_host.py"))
+        and mod_name in ("__main__", "zygote_host")
+    )
+
+
+def _ensure_audit_hook() -> None:
+    if _AUDIT_HOOK_INSTALLED[0]:
+        return
+
+    def _ryjin_audit_hook(event: str, args: tuple[Any, ...]) -> None:
+        sink = _ACTIVE_FS_SINK[0]
+        if sink is None or _in_hook():
+            return
+        if event not in ("open", "os.scandir", "os.listdir"):
+            return
+        if _caller_is_importlib(2):
+            return
+        _REPLAY_TLS.in_hook = True
+        try:
+            if event == "open" and len(args) >= 3:
+                path_arg, mode_arg, flags_arg = args[0], args[1], args[2]
+                if isinstance(path_arg, int):
+                    return
+                if isinstance(mode_arg, str) and mode_arg:
+                    eff_mode = mode_arg
+                elif isinstance(flags_arg, int) and (flags_arg & _WRITE_FLAGS):
+                    eff_mode = "w"
+                else:
+                    eff_mode = "r"
+                sink.on_open(path_arg, eff_mode, from_audit=True)
+            elif event in ("os.scandir", "os.listdir") and len(args) >= 1:
+                path_arg = args[0]
+                if isinstance(path_arg, int):
+                    base = _resolve_dir_fd_path(path_arg)
+                    if base is not None:
+                        sink.on_dir_read(base, from_audit=True)
+                    else:
+                        sink.on_unresolvable_dir_fd()
+                    return
+                sink.on_dir_read(os.getcwd() if path_arg is None else path_arg, from_audit=True)
+        finally:
+            _REPLAY_TLS.in_hook = False
+
+    sys.addaudithook(_ryjin_audit_hook)
+    _AUDIT_HOOK_INSTALLED[0] = True
+
+
+def _install_fs_hooks(sink: Any) -> dict[str, Any]:
+    _ensure_audit_hook()
+    saved = {
+        "prev_sink": _ACTIVE_FS_SINK[0],
+        "bo": builtins.open,
+        "io": io.open,
+        "os_open": os.open,
+        "scandir": os.scandir,
+        "listdir": os.listdir,
+        "stat": os.stat,
+        "lstat": os.lstat,
+    }
+    orig_bo = saved["bo"]
+    orig_io = saved["io"]
+    orig_os_open = saved["os_open"]
+    orig_scandir = saved["scandir"]
+    orig_listdir = saved["listdir"]
+    orig_stat = saved["stat"]
+    orig_lstat = saved["lstat"]
+
+    def _wrap_bo(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if _in_hook():
+            return orig_bo(file, mode, *args, **kwargs)
+        _REPLAY_TLS.in_hook = True
+        try:
+            if not _caller_is_importlib(2):
+                sink.on_open(file, mode, from_audit=False)
+            return orig_bo(file, mode, *args, **kwargs)
+        finally:
+            _REPLAY_TLS.in_hook = False
+
+    def _wrap_io(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if _in_hook():
+            return orig_io(file, mode, *args, **kwargs)
+        _REPLAY_TLS.in_hook = True
+        try:
+            if not _caller_is_importlib(2):
+                sink.on_open(file, mode, from_audit=False)
+            return orig_io(file, mode, *args, **kwargs)
+        finally:
+            _REPLAY_TLS.in_hook = False
+
+    def _wrap_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if _in_hook():
+            return orig_os_open(path, flags, *args, **kwargs)
+        _REPLAY_TLS.in_hook = True
+        try:
+            if not _caller_is_importlib(2):
+                mode_str = "w" if (flags & _WRITE_FLAGS) else "r"
+                dir_fd = kwargs.get("dir_fd")
+                if dir_fd is not None:
+                    try:
+                        raw_p = os.fsdecode(path)
+                    except Exception:
+                        raw_p = ""
+                    if not raw_p:
+                        sink.on_unresolvable_dir_fd()
+                    elif os.path.isabs(raw_p):
+                        sink.on_open(path, mode_str, from_audit=False)
+                    else:
+                        base_dir = _resolve_dir_fd_path(dir_fd)
+                        if base_dir is not None:
+                            sink.on_open(os.path.join(base_dir, raw_p), mode_str, from_audit=False)
+                        else:
+                            sink.on_unresolvable_dir_fd()
+                else:
+                    sink.on_open(path, mode_str, from_audit=False)
+            return orig_os_open(path, flags, *args, **kwargs)
+        finally:
+            _REPLAY_TLS.in_hook = False
+
+    def _wrap_scandir(path: Any = None) -> Any:
+        if _in_hook():
+            return orig_scandir(path)
+        _REPLAY_TLS.in_hook = True
+        try:
+            if not _caller_is_importlib(2):
+                if isinstance(path, int):
+                    base_dir = _resolve_dir_fd_path(path)
+                    if base_dir is not None:
+                        sink.on_dir_read(base_dir, from_audit=False)
+                    else:
+                        sink.on_unresolvable_dir_fd()
+                else:
+                    sink.on_dir_read(os.getcwd() if path is None else path, from_audit=False)
+            return orig_scandir(path)
+        finally:
+            _REPLAY_TLS.in_hook = False
+
+    def _wrap_listdir(path: Any = None) -> Any:
+        if _in_hook():
+            return orig_listdir(path)
+        _REPLAY_TLS.in_hook = True
+        try:
+            if not _caller_is_importlib(2):
+                if isinstance(path, int):
+                    base_dir = _resolve_dir_fd_path(path)
+                    if base_dir is not None:
+                        sink.on_dir_read(base_dir, from_audit=False)
+                    else:
+                        sink.on_unresolvable_dir_fd()
+                else:
+                    sink.on_dir_read(os.getcwd() if path is None else path, from_audit=False)
+            return orig_listdir(path)
+        finally:
+            _REPLAY_TLS.in_hook = False
+
+    def _handle_stat(orig_fn: Any, path: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        if _in_hook() or _caller_is_importlib(3):
+            return orig_fn(path, *args, **kwargs)
+        eff_path: Any = path
+        dir_fd = kwargs.get("dir_fd")
+        skip_rec = isinstance(path, int)
+        if not skip_rec and dir_fd is not None:
+            try:
+                raw_p = os.fsdecode(path)
+            except Exception:
+                raw_p = ""
+            if raw_p and os.path.isabs(raw_p):
+                eff_path = path
+            elif raw_p:
+                base_dir = _resolve_dir_fd_path(dir_fd)
+                if base_dir is not None:
+                    eff_path = os.path.join(base_dir, raw_p)
+                else:
+                    skip_rec = True
+            else:
+                skip_rec = True
+        try:
+            st = orig_fn(path, *args, **kwargs)
+        except FileNotFoundError:
+            if not skip_rec:
+                _REPLAY_TLS.in_hook = True
+                try:
+                    sink.on_stat(eff_path, None)
+                finally:
+                    _REPLAY_TLS.in_hook = False
+            raise
+        if not skip_rec:
+            _REPLAY_TLS.in_hook = True
+            try:
+                sink.on_stat(eff_path, st)
+            finally:
+                _REPLAY_TLS.in_hook = False
+        return st
+
+    def _wrap_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        return _handle_stat(orig_stat, path, args, kwargs)
+
+    def _wrap_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        return _handle_stat(orig_lstat, path, args, kwargs)
+
+    _ACTIVE_FS_SINK[0] = sink
+    builtins.open = _wrap_bo  # type: ignore[assignment]
+    io.open = _wrap_io  # type: ignore[assignment]
+    os.open = _wrap_os_open  # type: ignore[assignment]
+    os.scandir = _wrap_scandir  # type: ignore[assignment]
+    os.listdir = _wrap_listdir  # type: ignore[assignment]
+    os.stat = _wrap_stat  # type: ignore[assignment]
+    os.lstat = _wrap_lstat  # type: ignore[assignment]
+    return saved
+
+
+def _restore_fs_hooks(saved: dict[str, Any] | None) -> None:
+    if not saved:
+        return
+    _ACTIVE_FS_SINK[0] = saved["prev_sink"]
+    builtins.open = saved["bo"]
+    io.open = saved["io"]
+    os.open = saved["os_open"]
+    os.scandir = saved["scandir"]
+    os.listdir = saved["listdir"]
+    os.stat = saved["stat"]
+    os.lstat = saved["lstat"]
+
+
+def _merge_data_read_into(dst: dict[str, dict[str, Any]], entry: dict[str, Any]) -> None:
+    rel = entry["rel_path"]
+    prev = dst.get(rel)
+    if prev is not None and not str(prev["blake3"]).startswith("stat:") and str(entry["blake3"]).startswith("stat:"):
+        return
+    dst[rel] = entry
+
+
+def _append_reason(reasons: list[str], reason: str) -> None:
+    clean = reason.strip()
+    if clean and clean not in reasons and len(reasons) < 8:
+        reasons.append(clean)
+
+
+class _LruDepSlice:
+    __slots__ = (
+        "touched_symbols",
+        "touched_modules",
+        "data_reads",
+        "dir_reads",
+        "used_binaries",
+        "non_hermetic_reasons",
+        "cov_lines",
+        "branch_arcs",
+    )
+
+    def __init__(
+        self,
+        touched_symbols: tuple[tuple[str, str], ...],
+        touched_modules: tuple[str, ...],
+        data_reads: tuple[dict[str, Any], ...],
+        dir_reads: tuple[dict[str, Any], ...],
+        used_binaries: tuple[dict[str, Any], ...],
+        non_hermetic_reasons: tuple[str, ...],
+        cov_lines: tuple[tuple[str, tuple[int, ...]], ...],
+        branch_arcs: tuple[tuple[str, tuple[tuple[int, int], ...]], ...],
+    ) -> None:
+        self.touched_symbols = touched_symbols
+        self.touched_modules = touched_modules
+        self.data_reads = data_reads
+        self.dir_reads = dir_reads
+        self.used_binaries = used_binaries
+        self.non_hermetic_reasons = non_hermetic_reasons
+        self.cov_lines = cov_lines
+        self.branch_arcs = branch_arcs
+
+
+class _LruMissFrame:
+    __slots__ = (
+        "touched_symbols",
+        "touched_modules",
+        "data_reads",
+        "dir_reads",
+        "used_binaries",
+        "non_hermetic_reasons",
+        "cov_lines",
+        "branch_arcs",
+    )
+
+    def __init__(self, fn_rel: str, fn_qn: str) -> None:
+        self.touched_symbols: set[tuple[str, str]] = {(fn_rel, fn_qn)} if (fn_rel and fn_qn) else set()
+        self.touched_modules: set[str] = {fn_rel} if fn_rel else set()
+        self.data_reads: dict[str, dict[str, Any]] = {}
+        self.dir_reads: dict[str, dict[str, Any]] = {}
+        self.used_binaries: dict[str, dict[str, Any]] = {}
+        self.non_hermetic_reasons: list[str] = []
+        self.cov_lines: dict[str, set[int]] = {}
+        self.branch_arcs: dict[str, set[tuple[int, int]]] = {}
+
+    def to_slice(self) -> _LruDepSlice:
+        return _LruDepSlice(
+            touched_symbols=tuple(sorted(self.touched_symbols)),
+            touched_modules=tuple(sorted(self.touched_modules)),
+            data_reads=tuple(self.data_reads[k] for k in sorted(self.data_reads)),
+            dir_reads=tuple(self.dir_reads[k] for k in sorted(self.dir_reads)),
+            used_binaries=tuple(self.used_binaries[k] for k in sorted(self.used_binaries)),
+            non_hermetic_reasons=tuple(self.non_hermetic_reasons),
+            cov_lines=tuple((k, tuple(sorted(v))) for k, v in sorted(self.cov_lines.items()) if v),
+            branch_arcs=tuple((k, tuple(sorted(v))) for k, v in sorted(self.branch_arcs.items()) if v),
+        )
+
+    def absorb_slice(self, dep: _LruDepSlice) -> None:
+        self.touched_symbols.update(dep.touched_symbols)
+        self.touched_modules.update(dep.touched_modules)
+        for dr in dep.data_reads:
+            _merge_data_read_into(self.data_reads, dr)
+        for dd in dep.dir_reads:
+            self.dir_reads[dd["rel_path"]] = dd
+        for ub in dep.used_binaries:
+            self.used_binaries[ub["path"]] = ub
+        for r in dep.non_hermetic_reasons:
+            _append_reason(self.non_hermetic_reasons, r)
+        for k, lines in dep.cov_lines:
+            self.cov_lines.setdefault(k, set()).update(lines)
+        for k, arcs in dep.branch_arcs:
+            self.branch_arcs.setdefault(k, set()).update(arcs)
+
+
+def _norm_qualname(code: types.CodeType) -> str:
+    qn = getattr(code, "co_qualname", None) or getattr(code, "co_name", "")
+    if not qn or qn == "<module>":
+        return ""
+    if ".<locals>." in qn:
+        qn = qn.split(".<locals>.", 1)[0]
+    return "" if qn.startswith("<") else qn
+
+
+def _match_workspace_rel(file_path: str) -> str | None:
+    if not file_path or file_path.startswith("<"):
+        return None
+    real = _resolve_real_with_tail(file_path)
+    real_cmp = _path_cmp_key(real)
+    if real_cmp == _path_cmp_key(_THIS_FILE_REAL):
+        return None
+    if os.path.basename(real) == "zygote_host.py":
+        return None
+    for root_real, root_prefix, root_prefix_cmp in _LRU_HOOK_STATE["roots"]:
+        if not real_cmp.startswith(root_prefix_cmp):
+            continue
+        rel = real[len(root_prefix) :].replace("\\", "/")
+        parts = rel.split("/")
+        if any(
+            p in _SKIP_DIR_NAMES or p.startswith(".venv") or p.endswith((".dist-info", ".egg-info"))
+            for p in parts
+        ):
+            return None
+        cur = root_real
+        in_venv = False
+        for part in parts[:-1]:
+            cur = os.path.join(cur, part)
+            if os.path.isfile(os.path.join(cur, "pyvenv.cfg")):
+                in_venv = True
+                break
+        if in_venv:
+            return None
+        return rel
+    return None
+
+
+def _wrap_workspace_lru_fn(user_fn: Callable[..., Any], maxsize: Any, typed: bool, fn_rel: str, fn_qn: str) -> Any:
+    def _inner(*args: Any, **kwargs: Any) -> tuple[Any, _LruDepSlice]:
+        frame = _LruMissFrame(fn_rel, fn_qn)
+        stack = _get_lru_stack()
+        stack.append(frame)
+        sink = _ACTIVE_FS_SINK[0]
+        cov_ctrl = getattr(sink, "cov_ctrl", None) if sink is not None else None
+        swapped_cov = False
+        saved_cov: tuple[Any, ...] | None = None
+        if cov_ctrl is not None:
+            enable_cov = bool(getattr(sink, "enable_cov", False))
+            if enable_cov and hasattr(cov_ctrl, "cov_hits"):
+                saved_cov = (
+                    cov_ctrl.cov_hits,
+                    cov_ctrl.branch_arcs,
+                    cov_ctrl._code_hit_sets,
+                    cov_ctrl._code_arc_sets,
+                    cov_ctrl._bound_code_ids,
+                    getattr(cov_ctrl, "_legacy_first_dst", None),
+                )
+                cov_ctrl.cov_hits = frame.cov_lines
+                cov_ctrl.branch_arcs = frame.branch_arcs
+                cov_ctrl._code_hit_sets = {}
+                cov_ctrl._code_arc_sets = {}
+                cov_ctrl._bound_code_ids = set()
+                if saved_cov[5] is not None:
+                    cov_ctrl._legacy_first_dst = {}
+                swapped_cov = True
+            mon = getattr(cov_ctrl, "_mon", None)
+            if mon is not None:
+                try:
+                    mon.restart_events()
+                except Exception:
+                    pass
+        try:
+            res = user_fn(*args, **kwargs)
+        finally:
+            stack.pop()
+            if swapped_cov and cov_ctrl is not None and saved_cov is not None:
+                prev_hits, prev_br, prev_ch, prev_ca, prev_ids, prev_leg = saved_cov
+                for k, lines in frame.cov_lines.items():
+                    prev_hits.setdefault(k, set()).update(lines)
+                for k, arcs in frame.branch_arcs.items():
+                    prev_br.setdefault(k, set()).update(arcs)
+                cov_ctrl.cov_hits = prev_hits
+                cov_ctrl.branch_arcs = prev_br
+                cov_ctrl._code_hit_sets = prev_ch
+                cov_ctrl._code_arc_sets = prev_ca
+                cov_ctrl._bound_code_ids = prev_ids
+                if prev_leg is not None:
+                    cov_ctrl._legacy_first_dst = prev_leg
+                mon = getattr(cov_ctrl, "_mon", None)
+                if mon is not None:
+                    try:
+                        mon.restart_events()
+                    except Exception:
+                        pass
+        dep_slice = frame.to_slice()
+        if stack:
+            stack[-1].absorb_slice(dep_slice)
+        return res, dep_slice
+
+    c_cached = _ORIG_FUNCTOOLS_LRU_CACHE(maxsize=maxsize, typed=typed)(_inner)
+
+    def _outer(*args: Any, **kwargs: Any) -> Any:
+        res, dep_slice = c_cached(*args, **kwargs)
+        stack = _get_lru_stack()
+        if stack:
+            stack[-1].absorb_slice(dep_slice)
+        sink = _ACTIVE_FS_SINK[0]
+        if sink is not None:
+            sink.absorb_lru_slice(dep_slice)
+        return res
+
+    functools.update_wrapper(_outer, user_fn)
+    _outer.cache_info = c_cached.cache_info  # type: ignore[attr-defined]
+    _outer.cache_clear = c_cached.cache_clear  # type: ignore[attr-defined]
+    _outer.cache_parameters = c_cached.cache_parameters  # type: ignore[attr-defined]
+    _outer._ryjin_lru_wrapped = True  # type: ignore[attr-defined]
+    return _outer
+
+
+def _maybe_wrap_existing_lru_obj(obj: Any) -> Any:
+    if obj is None or getattr(obj, "_ryjin_lru_wrapped", False):
+        return obj
+    if not (hasattr(obj, "cache_parameters") and hasattr(obj, "cache_clear") and hasattr(obj, "__wrapped__")):
+        return obj
+    user_fn = getattr(obj, "__wrapped__", None)
+    code = getattr(user_fn, "__code__", None)
+    if code is None:
+        return obj
+    fn_rel = _match_workspace_rel(code.co_filename)
+    if fn_rel is None:
+        return obj
+    try:
+        params = obj.cache_parameters()
+        maxsize = params.get("maxsize", 128)
+        typed = bool(params.get("typed", False))
+        obj.cache_clear()
+    except Exception:
+        return obj
+    return _wrap_workspace_lru_fn(user_fn, maxsize, typed, fn_rel, _norm_qualname(code))
+
+
+def install_replay_lru_cache_hook(root_real: str) -> None:
+    """Wrap first-party `functools.lru_cache` / `functools.cache` callables to propagate replay deps."""
+    rr = _resolve_real_with_tail(root_real)
+    prefix = rr if rr.endswith(os.sep) else rr + os.sep
+    entry = (rr, prefix, _path_cmp_key(prefix))
+    if entry not in _LRU_HOOK_STATE["roots"]:
+        _LRU_HOOK_STATE["roots"].append(entry)
+    if not _LRU_HOOK_STATE["installed"]:
+        def _hooked_lru_cache(maxsize: Any = 128, typed: bool = False) -> Any:
+            if callable(maxsize) and not isinstance(maxsize, bool):
+                user_fn = maxsize
+                code = getattr(user_fn, "__code__", None)
+                fn_rel = _match_workspace_rel(code.co_filename) if code is not None else None
+                if fn_rel is not None and code is not None:
+                    return _wrap_workspace_lru_fn(user_fn, 128, False, fn_rel, _norm_qualname(code))
+                return _ORIG_FUNCTOOLS_LRU_CACHE(user_fn)
+
+            def _decorating(user_fn: Callable[..., Any]) -> Any:
+                code = getattr(user_fn, "__code__", None)
+                fn_rel = _match_workspace_rel(code.co_filename) if code is not None else None
+                if fn_rel is not None and code is not None:
+                    return _wrap_workspace_lru_fn(user_fn, maxsize, typed, fn_rel, _norm_qualname(code))
+                return _ORIG_FUNCTOOLS_LRU_CACHE(maxsize=maxsize, typed=typed)(user_fn)
+
+            return _decorating
+
+        def _hooked_cache(user_fn: Callable[..., Any]) -> Any:
+            return _hooked_lru_cache(maxsize=None)(user_fn)
+
+        functools.lru_cache = _hooked_lru_cache  # type: ignore[assignment]
+        functools.cache = _hooked_cache  # type: ignore[assignment]
+        _LRU_HOOK_STATE["installed"] = True
+
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not isinstance(mod_file, str) or _match_workspace_rel(mod_file) is None:
+            continue
+        mod_dict = getattr(mod, "__dict__", None)
+        if not isinstance(mod_dict, dict):
+            continue
+        for attr_name, attr_val in list(mod_dict.items()):
+            wrapped = _maybe_wrap_existing_lru_obj(attr_val)
+            if wrapped is not attr_val:
+                try:
+                    setattr(mod, attr_name, wrapped)
+                except Exception:
+                    pass
+            elif isinstance(attr_val, type) and getattr(attr_val, "__module__", None) == getattr(mod, "__name__", None):
+                for cname, cval in list(vars(attr_val).items()):
+                    if isinstance(cval, (staticmethod, classmethod)):
+                        inner_w = _maybe_wrap_existing_lru_obj(cval.__func__)
+                        if inner_w is not cval.__func__:
+                            try:
+                                setattr(attr_val, cname, type(cval)(inner_w))
+                            except Exception:
+                                pass
+                    else:
+                        cw = _maybe_wrap_existing_lru_obj(cval)
+                        if cw is not cval:
+                            try:
+                                setattr(attr_val, cname, cw)
+                            except Exception:
+                                pass
+
+
 _BINARY_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 _PURE_BIN_SUBCOMMANDS = frozenset({"format", "check", "version"})
 _PURE_BIN_SCALAR_VALUE_FLAGS = frozenset({
@@ -115,7 +760,7 @@ _PURE_BIN_SCALAR_VALUE_FLAGS = frozenset({
 _PURE_BIN_PATH_WRITE_FLAGS = frozenset({"-o", "--output-file", "--cache-dir"})
 
 
-_STATIC_NON_HERMETIC_CACHE: dict[tuple[str, int, int], tuple[frozenset[str], bool]] = {}
+_STATIC_NON_HERMETIC_CACHE: dict[tuple[str, int, int], tuple[dict[str, str], bool]] = {}
 _STATIC_SUBPROC_NAMES = frozenset({
     "subprocess",
     "Popen",
@@ -214,22 +859,22 @@ def _has_dynamic_parametrize_or_scan(tree: ast.Module, const_names: set[str]) ->
     return False
 
 
-def _analyze_file_partial_safety(file_path: str) -> tuple[frozenset[str], bool]:
-    """Return `(static_non_hermetic_defs, allows_partial_replay)` for `file_path`."""
+def _analyze_file_partial_safety(file_path: str) -> tuple[dict[str, str], bool]:
+    """Return `(static_non_hermetic_def_reasons, allows_partial_replay)` for `file_path`."""
     file_path = os.path.normpath(file_path)
     try:
-        st = os.stat(file_path)
+        st = _ORIG_OS_STAT(file_path)
         key = (file_path, int(st.st_size), int(st.st_mtime_ns))
     except OSError:
-        return frozenset(), False
+        return {}, False
     cached = _STATIC_NON_HERMETIC_CACHE.get(key)
     if cached is not None:
         return cached
     try:
-        with open(file_path, "rb") as fh:
+        with _ORIG_BUILTIN_OPEN(file_path, "rb") as fh:
             tree = ast.parse(fh.read(), filename=file_path)
     except Exception:
-        return frozenset(), False
+        return {}, False
 
     os_aliases: set[str] = set()
     sys_aliases: set[str] = set()
@@ -264,12 +909,12 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[frozenset[str], bool]:
                 const_names.discard(node.target.id)
 
     if _has_dynamic_parametrize_or_scan(tree, const_names):
-        result = (frozenset(), False)
+        result: tuple[dict[str, str], bool] = ({}, False)
         _STATIC_NON_HERMETIC_CACHE[key] = result
         return result
 
-    def _scan_body(body: list[ast.stmt]) -> tuple[bool, bool, set[str]]:
-        direct_bad = False
+    def _scan_body(body: list[ast.stmt]) -> tuple[str, bool, set[str]]:
+        direct_reason = ""
         mutates_mod = False
         callees: set[str] = set()
         stack: list[ast.AST] = list(body)
@@ -279,7 +924,7 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[frozenset[str], bool]:
                 mutates_mod = True
             elif isinstance(cur, ast.Import):
                 if any(a.name == "subprocess" or a.name.startswith("subprocess.") for a in cur.names):
-                    direct_bad = True
+                    direct_reason = direct_reason or "subprocess"
             elif isinstance(cur, ast.ImportFrom):
                 mod = cur.module or ""
                 if (
@@ -287,13 +932,13 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[frozenset[str], bool]:
                     or mod.startswith("subprocess.")
                     or any(a.name in _STATIC_SUBPROC_NAMES for a in cur.names)
                 ):
-                    direct_bad = True
+                    direct_reason = direct_reason or "subprocess"
                 elif mod == "os" and any(a.name == "system" for a in cur.names):
-                    direct_bad = True
+                    direct_reason = direct_reason or "os.system"
             elif isinstance(cur, ast.Name) and cur.id in _STATIC_SUBPROC_NAMES:
-                direct_bad = True
+                direct_reason = direct_reason or "subprocess"
             elif isinstance(cur, ast.Attribute) and cur.attr in _STATIC_SUBPROC_NAMES:
-                direct_bad = True
+                direct_reason = direct_reason or "subprocess"
             elif isinstance(cur, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
                 tgts: list[ast.AST] = []
                 if isinstance(cur, ast.Assign):
@@ -323,13 +968,13 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[frozenset[str], bool]:
                 fn = cur.func
                 if isinstance(fn, ast.Name):
                     if fn.id in sys_aliases:
-                        direct_bad = True
+                        direct_reason = direct_reason or "os.system"
                     else:
                         callees.add(fn.id)
                 elif isinstance(fn, ast.Attribute):
                     if isinstance(fn.value, ast.Name):
                         if fn.value.id in os_aliases and fn.attr == "system":
-                            direct_bad = True
+                            direct_reason = direct_reason or "os.system"
                         elif fn.value.id in module_names and fn.attr in _MUTATING_METHODS:
                             mutates_mod = True
                         elif fn.value.id in ("self", "cls"):
@@ -346,20 +991,20 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[frozenset[str], bool]:
                         mutates_mod = True
             if not isinstance(cur, ast.ClassDef):
                 stack.extend(ast.iter_child_nodes(cur))
-        return direct_bad, mutates_mod, callees
+        return direct_reason, mutates_mod, callees
 
-    defs_info: dict[str, tuple[bool, bool, set[str], str | None]] = {}
+    defs_info: dict[str, tuple[str, bool, set[str], str | None]] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            db, mm, cal = _scan_body(node.body)
-            defs_info[node.name] = (db, mm, cal, None)
+            dr, mm, cal = _scan_body(node.body)
+            defs_info[node.name] = (dr, mm, cal, None)
         elif isinstance(node, ast.ClassDef):
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    db, mm, cal = _scan_body(child.body)
-                    defs_info[f"{node.name}.{child.name}"] = (db, mm, cal, node.name)
+                    dr, mm, cal = _scan_body(child.body)
+                    defs_info[f"{node.name}.{child.name}"] = (dr, mm, cal, node.name)
 
-    bad: set[str] = {k for k, (db, _, _, _) in defs_info.items() if db}
+    bad: dict[str, str] = {k: dr for k, (dr, _, _, _) in defs_info.items() if dr}
     mut_keys: set[str] = {k for k, (_, mm, _, _) in defs_info.items() if mm}
     changed = True
     while changed:
@@ -374,16 +1019,16 @@ def _analyze_file_partial_safety(file_path: str) -> tuple[frozenset[str], bool]:
                 if resolved is None:
                     continue
                 if k not in bad and resolved in bad:
-                    bad.add(k)
+                    bad[k] = bad[resolved]
                     changed = True
                 if k not in mut_keys and resolved in mut_keys:
                     mut_keys.add(k)
                     changed = True
 
     if mut_keys:
-        result = (frozenset(), False)
+        result = ({}, False)
     else:
-        result = (frozenset(bad), True)
+        result = (bad, True)
     _STATIC_NON_HERMETIC_CACHE[key] = result
     return result
 
@@ -392,27 +1037,299 @@ def file_allows_partial_replay(file_path: str) -> bool:
     return _analyze_file_partial_safety(file_path)[1]
 
 
-def find_static_non_hermetic_nodeids(
+def find_static_non_hermetic_nodeids_with_reasons(
     file_path: str,
     all_items: Sequence[Any],
     indices: Sequence[int],
-) -> set[str]:
-    """Return nodeids from `indices` whose test function statically invokes subprocess or os.system."""
+) -> tuple[set[str], list[str]]:
+    """Return `(nodeids, reasons)` for items statically invoking subprocess or os.system."""
     bad_defs, allows_partial = _analyze_file_partial_safety(file_path)
     if not allows_partial or not bad_defs:
-        return set()
+        return set(), []
     matched: set[str] = set()
+    reasons: list[str] = []
     for idx in indices:
         it = all_items[idx]
         cls_obj = getattr(it, "cls", None)
         cls_name = cls_obj.__name__ if cls_obj is not None else None
         orig = getattr(it, "originalname", None) or str(getattr(it, "name", "")).split("[", 1)[0]
-        if (cls_name is not None and f"{cls_name}.{orig}" in bad_defs) or orig in bad_defs:
+        if cls_name is not None and f"{cls_name}.{orig}" in bad_defs:
             matched.add(it.nodeid)
-    return matched
+            _append_reason(reasons, bad_defs[f"{cls_name}.{orig}"])
+        elif orig in bad_defs:
+            matched.add(it.nodeid)
+            _append_reason(reasons, bad_defs[orig])
+    return matched, reasons
 
 
-class CapsuleReplayRecorder:
+def find_static_non_hermetic_nodeids(
+    file_path: str,
+    all_items: Sequence[Any],
+    indices: Sequence[int],
+) -> set[str]:
+    return find_static_non_hermetic_nodeids_with_reasons(file_path, all_items, indices)[0]
+
+
+def _describe_disallowed_popen(args: tuple[Any, ...], kwargs: dict[str, Any], allow_pure_binaries: frozenset[str]) -> str:
+    if kwargs.get("shell"):
+        return "subprocess (shell=True)"
+    raw_args = kwargs["args"] if "args" in kwargs else (args[0] if args else None)
+    exe_kw = kwargs.get("executable")
+    bin_raw = ""
+    if exe_kw is not None and isinstance(exe_kw, (str, bytes, os.PathLike)):
+        try:
+            bin_raw = os.fsdecode(exe_kw)
+        except Exception:
+            bin_raw = ""
+    elif isinstance(raw_args, (list, tuple)) and raw_args and isinstance(raw_args[0], (str, bytes, os.PathLike)):
+        try:
+            bin_raw = os.fsdecode(raw_args[0])
+        except Exception:
+            bin_raw = ""
+    elif isinstance(raw_args, (str, bytes, os.PathLike)):
+        try:
+            bin_raw = os.fsdecode(raw_args).split(None, 1)[0]
+        except Exception:
+            bin_raw = ""
+    base = os.path.basename(bin_raw).strip() if bin_raw else ""
+    if not base:
+        return "subprocess"
+    low = base.lower()
+    low_no_exe = low[:-4] if (os.name == "nt" and low.endswith(".exe")) else low
+    if low in allow_pure_binaries or low_no_exe in allow_pure_binaries:
+        return f"subprocess: {base} (disallowed args)"
+    return f"subprocess: {base}"
+
+
+class _WorkspaceFsMixin:
+    root_real: str
+    root_prefix: str
+    root_prefix_cmp: str
+    _venv_root_cache: dict[str, bool]
+
+    def _is_inside_venv_or_pkg_metadata(self, rel: str) -> bool:
+        parts = rel.split("/")
+        if any(
+            p in (".tox", ".nox", "site-packages", "dist-packages", ".eggs")
+            or p.endswith((".dist-info", ".egg-info"))
+            for p in parts
+        ):
+            return True
+        cur = self.root_real
+        for part in parts[:-1]:
+            cur = os.path.join(cur, part)
+            cached = self._venv_root_cache.get(cur)
+            if cached is None:
+                cached = os.path.isfile(os.path.join(cur, "pyvenv.cfg"))
+                self._venv_root_cache[cur] = cached
+            if cached:
+                return True
+        return False
+
+    def _is_cache_or_pycache(self, rel: str) -> bool:
+        parts = rel.split("/")
+        return any(p in (".ryjin_cache", ".pytest_cache", "__pycache__") for p in parts)
+
+    def _rel_if_workspace(self, file_arg: Any) -> tuple[str, str] | None:
+        if not isinstance(file_arg, (str, bytes, os.PathLike)):
+            return None
+        try:
+            raw = os.fsdecode(file_arg)
+        except Exception:
+            return None
+        if not raw:
+            return None
+        real = _resolve_real_with_tail(raw)
+        real_cmp = _path_cmp_key(real)
+        if real_cmp == _path_cmp_key(self.root_real):
+            return real, "."
+        if not real_cmp.startswith(self.root_prefix_cmp):
+            return None
+        rel = real[len(self.root_prefix) :].replace("\\", "/")
+        return real, rel
+
+    def _read_data_entry(self, raw_path: str, rel: str) -> dict[str, Any] | None:
+        st = _ORIG_OS_STAT(raw_path)
+        if stat.S_ISDIR(st.st_mode):
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("non-regular file")
+        with _ORIG_BUILTIN_OPEN(raw_path, "rb") as f:
+            digest = _hash_bytes(f.read())
+        return {
+            "rel_path": rel,
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+            "blake3": digest,
+        }
+
+
+class CollectionReplayTracker(_WorkspaceFsMixin):
+    """Captures data files, directory listings, and stat probes read during pytest collection."""
+
+    def __init__(self, root_real: str, cov_ctrl: Any = None, enable_cov: bool = False) -> None:
+        self.root_real = _resolve_real_with_tail(root_real)
+        self.root_prefix = self.root_real if self.root_real.endswith(os.sep) else self.root_real + os.sep
+        self.root_prefix_cmp = _path_cmp_key(self.root_prefix)
+        self.cov_ctrl = cov_ctrl
+        self.enable_cov = bool(enable_cov)
+        self._venv_root_cache: dict[str, bool] = {}
+        self.global_data_reads: dict[str, dict[str, Any]] = {}
+        self.global_dir_reads: dict[str, dict[str, Any]] = {}
+        self.module_data_reads: dict[str, dict[str, dict[str, Any]]] = {}
+        self.module_dir_reads: dict[str, dict[str, dict[str, Any]]] = {}
+        self._saved_hooks: dict[str, Any] | None = None
+
+    def _find_owner(self) -> tuple[bool, str | None]:
+        """Return `(is_global_or_none, owner_module_rel)` from the current call stack."""
+        try:
+            fr: Any = sys._getframe(2)
+        except ValueError:
+            return True, None
+        innermost: str | None = None
+        saw_conftest = False
+        depth = 0
+        while fr is not None and depth < 120:
+            fname = fr.f_code.co_filename
+            if fname and not fname.startswith("<"):
+                pair = self._rel_if_workspace(fname)
+                if pair is not None:
+                    _real, rel = pair
+                    if (
+                        rel != "."
+                        and rel.endswith(".py")
+                        and not self._is_cache_or_pycache(rel)
+                        and not self._is_inside_venv_or_pkg_metadata(rel)
+                        and os.path.basename(rel) != "zygote_host.py"
+                        and _path_cmp_key(_real) != _path_cmp_key(_THIS_FILE_REAL)
+                    ):
+                        if innermost is None:
+                            innermost = rel
+                        if rel == "conftest.py" or rel.endswith("/conftest.py"):
+                            saw_conftest = True
+            fr = fr.f_back
+            depth += 1
+        if innermost is None:
+            return True, None
+        if saw_conftest:
+            return True, innermost
+        return False, innermost
+
+    def _record_data_entry(self, entry: dict[str, Any], has_owner: bool, owner_mod: str | None) -> None:
+        if has_owner or owner_mod is None:
+            _merge_data_read_into(self.global_data_reads, entry)
+        else:
+            _merge_data_read_into(self.module_data_reads.setdefault(owner_mod, {}), entry)
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            _merge_data_read_into(lru_stack[-1].data_reads, entry)
+
+    def _record_dir_entry(self, entry: dict[str, Any], has_owner: bool, owner_mod: str | None) -> None:
+        if has_owner or owner_mod is None:
+            self.global_dir_reads[entry["rel_path"]] = entry
+        else:
+            self.module_dir_reads.setdefault(owner_mod, {})[entry["rel_path"]] = entry
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            lru_stack[-1].dir_reads[entry["rel_path"]] = entry
+
+    def on_open(self, file_arg: Any, mode: Any, *, from_audit: bool = False) -> None:
+        is_write = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+        if is_write:
+            return
+        pair = self._rel_if_workspace(file_arg)
+        if pair is None:
+            return
+        real, rel = pair
+        if rel == "." or rel.endswith((".pyc", ".pyo")):
+            return
+        if self._is_cache_or_pycache(rel) or self._is_inside_venv_or_pkg_metadata(rel):
+            return
+        is_global, owner_mod = self._find_owner()
+        if is_global and owner_mod is None and rel.endswith(".py") and not (
+            rel == "tests/data" or rel.startswith("tests/data/")
+        ):
+            return
+        try:
+            entry = self._read_data_entry(real, rel)
+            if entry is not None:
+                self._record_data_entry(entry, is_global, owner_mod)
+        except FileNotFoundError:
+            self._record_data_entry(
+                {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"},
+                is_global,
+                owner_mod,
+            )
+        except OSError:
+            pass
+
+    def on_dir_read(self, dir_arg: Any, *, from_audit: bool = False) -> None:
+        pair = self._rel_if_workspace(dir_arg)
+        if pair is None:
+            return
+        real, rel = pair
+        if rel != "." and (self._is_cache_or_pycache(rel) or self._is_inside_venv_or_pkg_metadata(rel)):
+            return
+        is_global, owner_mod = self._find_owner()
+        if is_global and owner_mod is None:
+            return
+        entry = {"rel_path": rel, "listing_hash": compute_dir_listing_hash(real)}
+        self._record_dir_entry(entry, is_global, owner_mod)
+
+    def on_stat(self, file_arg: Any, st_res: Any) -> None:
+        pair = self._rel_if_workspace(file_arg)
+        if pair is None:
+            return
+        _real, rel = pair
+        if rel == "." or rel.endswith((".pyc", ".pyo")):
+            return
+        if self._is_cache_or_pycache(rel) or self._is_inside_venv_or_pkg_metadata(rel):
+            return
+        is_global, owner_mod = self._find_owner()
+        if is_global and owner_mod is None:
+            return
+        if st_res is None:
+            digest = "missing"
+            size = 0
+            mtime_ns = 0
+        elif stat.S_ISDIR(st_res.st_mode):
+            digest = "stat:dir"
+            size = 0
+            mtime_ns = int(st_res.st_mtime_ns)
+        elif stat.S_ISREG(st_res.st_mode):
+            if rel.endswith(".py") and not (rel == "tests/data" or rel.startswith("tests/data/")):
+                return
+            digest = f"stat:file:{int(st_res.st_size)}"
+            size = int(st_res.st_size)
+            mtime_ns = int(st_res.st_mtime_ns)
+        else:
+            return
+        self._record_data_entry(
+            {"rel_path": rel, "size": size, "mtime_ns": mtime_ns, "blake3": digest},
+            is_global,
+            owner_mod,
+        )
+
+    def on_unresolvable_dir_fd(self) -> None:
+        pass
+
+    def absorb_lru_slice(self, dep: _LruDepSlice) -> None:
+        is_global, owner_mod = self._find_owner()
+        for dr in dep.data_reads:
+            self._record_data_entry(dr, is_global, owner_mod)
+        for dd in dep.dir_reads:
+            self._record_dir_entry(dd, is_global, owner_mod)
+
+    def __enter__(self) -> CollectionReplayTracker:
+        self._saved_hooks = _install_fs_hooks(self)
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        _restore_fs_hooks(self._saved_hooks)
+        self._saved_hooks = None
+
+
+class CapsuleReplayRecorder(_WorkspaceFsMixin):
     """Captures execution dependencies and coverage for one test-file capsule."""
 
     def __init__(
@@ -430,6 +1347,7 @@ class CapsuleReplayRecorder:
         allow_pure_binaries: Sequence[str] = (),
         is_partial_slice: bool = False,
         excluded_live_nodes: Sequence[str] = (),
+        excluded_live_reasons: Sequence[str] = (),
     ) -> None:
         self.root_real = _resolve_real_with_tail(root_real)
         self.root_prefix = self.root_real if self.root_real.endswith(os.sep) else self.root_real + os.sep
@@ -463,20 +1381,23 @@ class CapsuleReplayRecorder:
         self.cap_cov: dict[str, set[int]] = {}
         self.cap_branches: dict[str, set[tuple[int, int]]] = {}
         self.data_reads: dict[str, dict[str, Any]] = {}
+        self.dir_reads: dict[str, dict[str, Any]] = {}
         self.used_binaries: dict[str, dict[str, Any]] = {}
         self.hermetic = True
         self.is_partial_slice = bool(is_partial_slice)
         self.excluded_live_nodes: set[str] = set(excluded_live_nodes or ())
         self.non_hermetic_nodes: set[str] = set()
+        self.non_hermetic_reasons: list[str] = []
+        for r in excluded_live_reasons or ():
+            _append_reason(self.non_hermetic_reasons, r)
         self.file_poisoned = False
         self._current_nodeid: str | None = None
         self._current_thread_id: int | None = None
         self._attr_to_node = False
         self._paused = False
         self._in_shared_fixture = False
-        self._orig_builtin_open: Any = None
-        self._orig_io_open: Any = None
-        self._orig_os_open: Any = None
+        self._active_shared_fixture_label = ""
+        self._saved_hooks: dict[str, Any] | None = None
         self._orig_popen: Any = None
         self._orig_os_system: Any = None
         self._orig_fdef_execute: Any = None
@@ -498,18 +1419,28 @@ class CapsuleReplayRecorder:
         self._current_thread_id = threading.get_ident() if (nodeid and attributable) else None
         self._attr_to_node = bool(nodeid and attributable)
 
-    def add_excluded_live_nodes(self, nodeids: Sequence[str]) -> None:
+    def add_excluded_live_nodes(self, nodeids: Sequence[str], reasons: Sequence[str] = ()) -> None:
         if nodeids:
             self.excluded_live_nodes.update(nodeids)
+        for r in reasons:
+            _append_reason(self.non_hermetic_reasons, r)
 
-    def _mark_non_hermetic(self) -> None:
+    def _mark_non_hermetic(self, reason: str = "") -> None:
+        eff_reason = reason
+        if self._in_shared_fixture and self._active_shared_fixture_label:
+            eff_reason = f"shared fixture ({self._active_shared_fixture_label}): {reason or 'non-hermetic side effect'}"
+        lru_stack = _get_lru_stack()
+        if lru_stack and eff_reason:
+            _append_reason(lru_stack[-1].non_hermetic_reasons, eff_reason)
         if self._in_shared_fixture:
             self.hermetic = False
             self.file_poisoned = True
+            _append_reason(self.non_hermetic_reasons, eff_reason)
             return
         if self._paused:
             return
         self.hermetic = False
+        _append_reason(self.non_hermetic_reasons, eff_reason)
         if (
             self._attr_to_node
             and self._current_nodeid
@@ -563,25 +1494,6 @@ class CapsuleReplayRecorder:
                 except Exception:
                     pass
 
-    def _is_inside_venv_or_pkg_metadata(self, rel: str) -> bool:
-        parts = rel.split("/")
-        if any(
-            p in (".tox", ".nox", "site-packages", "dist-packages", ".eggs")
-            or p.endswith((".dist-info", ".egg-info"))
-            for p in parts
-        ):
-            return True
-        cur = self.root_real
-        for part in parts[:-1]:
-            cur = os.path.join(cur, part)
-            cached = self._venv_root_cache.get(cur)
-            if cached is None:
-                cached = os.path.isfile(os.path.join(cur, "pyvenv.cfg"))
-                self._venv_root_cache[cur] = cached
-            if cached:
-                return True
-        return False
-
     def _is_inside_writable_temp(self, real: str) -> bool:
         real_cmp = _path_cmp_key(real)
         if self.basetemp_cmp and self.basetemp_pre_cmp:
@@ -590,8 +1502,7 @@ class CapsuleReplayRecorder:
         if not real_cmp.startswith(self.root_prefix_cmp):
             return False
         rel = real[len(self.root_prefix) :].replace("\\", "/")
-        parts = rel.split("/")
-        return any(p in (".ryjin_cache", ".pytest_cache", "__pycache__") for p in parts)
+        return self._is_cache_or_pycache(rel)
 
     def _bin_name_allowed(self, name: str) -> bool:
         low = os.path.basename(name).lower()
@@ -677,8 +1588,6 @@ class CapsuleReplayRecorder:
         if not self._bin_name_allowed(exe_real):
             return False
 
-        open_fn = self._orig_builtin_open or builtins.open
-
         def _looks_like_disallowed_path(val: str) -> bool:
             if not val:
                 return False
@@ -700,14 +1609,14 @@ class CapsuleReplayRecorder:
                 return False
             cfg_real = _resolve_arg_path(cfg_raw)
             try:
-                st_cfg = os.stat(cfg_real)
+                st_cfg = _ORIG_OS_STAT(cfg_real)
             except OSError:
                 return False
             if not stat.S_ISREG(st_cfg.st_mode):
                 return False
             if _path_cmp_key(cfg_real).startswith(self.root_prefix_cmp):
                 prev_h = self.hermetic
-                self._inspect_open(cfg_real, "r")
+                self.on_open(cfg_real, "r", from_audit=False)
                 if not self.hermetic and prev_h:
                     return False
                 if not self._is_inside_writable_temp(cfg_real):
@@ -723,9 +1632,7 @@ class CapsuleReplayRecorder:
                 return True
             target_real = _resolve_arg_path(fname_raw)
             if not _path_cmp_key(target_real).startswith(self.root_prefix_cmp):
-                if self._is_inside_writable_temp(target_real):
-                    return True
-                return False
+                return self._is_inside_writable_temp(target_real)
             cur = os.path.dirname(target_real)
             while True:
                 cur_cmp = _path_cmp_key(cur)
@@ -735,7 +1642,7 @@ class CapsuleReplayRecorder:
                     cand = os.path.join(cur, cfg_name)
                     if os.path.isfile(cand):
                         prev_h = self.hermetic
-                        self._inspect_open(cand, "r")
+                        self.on_open(cand, "r", from_audit=False)
                         if not self.hermetic and prev_h:
                             return False
                 parent = os.path.dirname(cur)
@@ -779,16 +1686,12 @@ class CapsuleReplayRecorder:
                 i += 1
                 continue
             if tok == "--stdin-filename":
-                if not has_stdin_dash or i + 1 >= len(rest):
-                    return False
-                if not _audit_stdin_filename(rest[i + 1]):
+                if not has_stdin_dash or i + 1 >= len(rest) or not _audit_stdin_filename(rest[i + 1]):
                     return False
                 i += 2
                 continue
             if tok.startswith("--stdin-filename="):
-                if not has_stdin_dash:
-                    return False
-                if not _audit_stdin_filename(tok.split("=", 1)[1]):
+                if not has_stdin_dash or not _audit_stdin_filename(tok.split("=", 1)[1]):
                     return False
                 i += 1
                 continue
@@ -838,7 +1741,7 @@ class CapsuleReplayRecorder:
             return False
 
         try:
-            st = os.stat(exe_real)
+            st = _ORIG_OS_STAT(exe_real)
             if not stat.S_ISREG(st.st_mode):
                 return False
             size = int(st.st_size)
@@ -846,138 +1749,151 @@ class CapsuleReplayRecorder:
             cache_key = (exe_real, size, mtime_ns)
             digest = _BINARY_HASH_CACHE.get(cache_key)
             if digest is None:
-                with open_fn(exe_real, "rb") as fh:
+                with _ORIG_BUILTIN_OPEN(exe_real, "rb") as fh:
                     digest = _hash_bytes(fh.read())
                 _BINARY_HASH_CACHE[cache_key] = digest
         except OSError:
             return False
 
-        self.used_binaries[exe_real] = {
+        entry = {
             "path": exe_real,
             "size": size,
             "mtime_ns": mtime_ns,
             "blake3": digest,
         }
+        self.used_binaries[exe_real] = entry
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            lru_stack[-1].used_binaries[exe_real] = entry
         return True
 
-    def _inspect_open(self, file_arg: Any, mode: Any) -> None:
+    def on_open(self, file_arg: Any, mode: Any, *, from_audit: bool = False) -> None:
         if self._paused and not self._in_shared_fixture:
             return
-        if not isinstance(file_arg, (str, bytes, os.PathLike)):
+        pair = self._rel_if_workspace(file_arg)
+        if pair is None:
             return
-        try:
-            raw = os.fsdecode(file_arg)
-        except Exception:
-            return
-        if not raw:
-            return
-        real = _resolve_real_with_tail(raw)
-        if not _path_cmp_key(real).startswith(self.root_prefix_cmp):
-            return
+        real, rel = pair
         is_write = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
         if is_write:
             if not self._is_inside_writable_temp(real):
-                self._mark_non_hermetic()
+                self._mark_non_hermetic(f"workspace write: {rel}")
             return
-        if raw.endswith((".py", ".pyc", ".pyo")):
-            rel_check = real[len(self.root_prefix) :].replace("\\", "/")
-            if not (rel_check == "tests/data" or rel_check.startswith("tests/data/")):
-                return
-        if self._is_inside_writable_temp(real):
+        if rel == "." or rel.endswith((".pyc", ".pyo")):
             return
-        rel = real[len(self.root_prefix) :].replace("\\", "/")
-        if self._is_inside_venv_or_pkg_metadata(rel):
+        if self._is_inside_writable_temp(real) or self._is_inside_venv_or_pkg_metadata(rel):
             return
-        if rel in self.data_reads:
+        existing = self.data_reads.get(rel)
+        if existing is not None and not str(existing["blake3"]).startswith("stat:"):
+            lru_stack = _get_lru_stack()
+            if lru_stack:
+                _merge_data_read_into(lru_stack[-1].data_reads, existing)
             return
         try:
-            st = os.stat(raw)
-            if stat.S_ISDIR(st.st_mode):
+            entry = self._read_data_entry(real, rel)
+            if entry is None:
                 return
-            if not stat.S_ISREG(st.st_mode):
-                self._mark_non_hermetic()
-                return
-            open_fn = self._orig_builtin_open or builtins.open
-            with open_fn(raw, "rb") as f:
-                digest = _hash_bytes(f.read())
-            self.data_reads[rel] = {
-                "rel_path": rel,
-                "size": int(st.st_size),
-                "mtime_ns": int(st.st_mtime_ns),
-                "blake3": digest,
-            }
+            _merge_data_read_into(self.data_reads, entry)
+            lru_stack = _get_lru_stack()
+            if lru_stack:
+                _merge_data_read_into(lru_stack[-1].data_reads, entry)
         except FileNotFoundError:
-            self.data_reads[rel] = {
-                "rel_path": rel,
-                "size": 0,
-                "mtime_ns": 0,
-                "blake3": "missing",
-            }
+            entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
+            _merge_data_read_into(self.data_reads, entry)
+            lru_stack = _get_lru_stack()
+            if lru_stack:
+                _merge_data_read_into(lru_stack[-1].data_reads, entry)
         except OSError:
-            self._mark_non_hermetic()
+            self._mark_non_hermetic(f"unreadable workspace path: {rel}")
+
+    def on_dir_read(self, dir_arg: Any, *, from_audit: bool = False) -> None:
+        if self._paused and not self._in_shared_fixture:
+            return
+        pair = self._rel_if_workspace(dir_arg)
+        if pair is None:
+            return
+        real, rel = pair
+        if rel != "." and (self._is_inside_writable_temp(real) or self._is_inside_venv_or_pkg_metadata(rel)):
+            return
+        entry = {"rel_path": rel, "listing_hash": compute_dir_listing_hash(real)}
+        self.dir_reads[rel] = entry
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            lru_stack[-1].dir_reads[rel] = entry
+
+    def on_stat(self, file_arg: Any, st_res: Any) -> None:
+        if self._paused and not self._in_shared_fixture:
+            return
+        pair = self._rel_if_workspace(file_arg)
+        if pair is None:
+            return
+        real, rel = pair
+        if rel == "." or rel.endswith((".pyc", ".pyo")):
+            return
+        if self._is_inside_writable_temp(real) or self._is_inside_venv_or_pkg_metadata(rel):
+            return
+        if st_res is None:
+            entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
+        elif stat.S_ISDIR(st_res.st_mode):
+            entry = {"rel_path": rel, "size": 0, "mtime_ns": int(st_res.st_mtime_ns), "blake3": "stat:dir"}
+        elif stat.S_ISREG(st_res.st_mode):
+            if rel.endswith(".py") and not (rel == "tests/data" or rel.startswith("tests/data/")):
+                return
+            entry = {
+                "rel_path": rel,
+                "size": int(st_res.st_size),
+                "mtime_ns": int(st_res.st_mtime_ns),
+                "blake3": f"stat:file:{int(st_res.st_size)}",
+            }
+        else:
+            return
+        _merge_data_read_into(self.data_reads, entry)
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            _merge_data_read_into(lru_stack[-1].data_reads, entry)
+
+    def on_unresolvable_dir_fd(self) -> None:
+        self._mark_non_hermetic("os.open (relative dir_fd)")
+
+    def absorb_lru_slice(self, dep: _LruDepSlice) -> None:
+        if self._paused and not self._in_shared_fixture:
+            return
+        self.touched_symbols.update(dep.touched_symbols)
+        self.touched_modules.update(dep.touched_modules)
+        for dr in dep.data_reads:
+            _merge_data_read_into(self.data_reads, dr)
+        for dd in dep.dir_reads:
+            self.dir_reads[dd["rel_path"]] = dd
+        for ub in dep.used_binaries:
+            self.used_binaries[ub["path"]] = ub
+        for r in dep.non_hermetic_reasons:
+            self._mark_non_hermetic(r)
+        if self.enable_cov:
+            for k, lines in dep.cov_lines:
+                self.cap_cov.setdefault(k, set()).update(lines)
+            if self.cov_branch:
+                for k, arcs in dep.branch_arcs:
+                    self.cap_branches.setdefault(k, set()).update(arcs)
 
     def _on_code_start(self, code: types.CodeType, rel: str) -> None:
         if not rel:
             return
-        if (
-            not rel.endswith(".py")
-            or rel == "tests/data"
-            or rel.startswith("tests/data/")
-        ):
-            self._inspect_open(os.path.join(self.root_real, rel), "r")
+        if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
+            self.on_open(os.path.join(self.root_real, rel), "r", from_audit=False)
             return
         self.touched_modules.add(rel)
-        qn = getattr(code, "co_qualname", None) or getattr(code, "co_name", "")
-        if not qn or qn == "<module>":
-            return
-        if ".<locals>." in qn:
-            qn = qn.split(".<locals>.", 1)[0]
-        if qn and not qn.startswith("<"):
+        qn = _norm_qualname(code)
+        if qn:
             self.touched_symbols.add((rel, qn))
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            top = lru_stack[-1]
+            top.touched_modules.add(rel)
+            if qn:
+                top.touched_symbols.add((rel, qn))
 
     def __enter__(self) -> CapsuleReplayRecorder:
-        self._orig_builtin_open = builtins.open
-        self._orig_io_open = io.open
-        self._orig_os_open = os.open
-        inspect_open = self._inspect_open
-        orig_bo = self._orig_builtin_open
-        orig_io = self._orig_io_open
-        orig_os_open = self._orig_os_open
-        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-
-        def _wrap_bo(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-            inspect_open(file, mode)
-            return orig_bo(file, mode, *args, **kwargs)
-
-        def _wrap_io(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-            inspect_open(file, mode)
-            return orig_io(file, mode, *args, **kwargs)
-
-        def _wrap_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-            mode_str = "w" if (flags & write_flags) else "r"
-            dir_fd = kwargs.get("dir_fd")
-            if dir_fd is not None:
-                try:
-                    raw_p = os.fsdecode(path)
-                except Exception:
-                    raw_p = ""
-                if not raw_p:
-                    self._mark_non_hermetic()
-                elif os.path.isabs(raw_p):
-                    inspect_open(path, mode_str)
-                else:
-                    base_dir = _resolve_dir_fd_path(dir_fd)
-                    if base_dir is not None:
-                        inspect_open(os.path.join(base_dir, raw_p), mode_str)
-                    else:
-                        self._mark_non_hermetic()
-            else:
-                inspect_open(path, mode_str)
-            return orig_os_open(path, flags, *args, **kwargs)
-
-        builtins.open = _wrap_bo  # type: ignore[assignment]
-        io.open = _wrap_io  # type: ignore[assignment]
-        os.open = _wrap_os_open  # type: ignore[assignment]
+        self._saved_hooks = _install_fs_hooks(self)
         self._orig_popen = subprocess.Popen
         self._orig_os_system = os.system
         orig_popen = self._orig_popen
@@ -986,12 +1902,20 @@ class CapsuleReplayRecorder:
 
         class _HermeticGuardPopen(orig_popen):  # type: ignore[misc,valid-type]
             def __init__(self, *args: Any, **kwargs: Any) -> None:
-                if not rec_self._audit_allowed_popen(args, kwargs):
-                    rec_self._mark_non_hermetic()
+                prev = _in_hook()
+                _REPLAY_TLS.in_hook = True
+                try:
+                    allowed = rec_self._audit_allowed_popen(args, kwargs)
+                finally:
+                    _REPLAY_TLS.in_hook = prev
+                if not allowed:
+                    rec_self._mark_non_hermetic(
+                        _describe_disallowed_popen(args, kwargs, rec_self.allow_pure_binaries)
+                    )
                 super().__init__(*args, **kwargs)
 
         def _wrap_system(cmd: Any) -> int:
-            rec_self._mark_non_hermetic()
+            rec_self._mark_non_hermetic("os.system")
             return orig_system(cmd)
 
         subprocess.Popen = _HermeticGuardPopen  # type: ignore[misc]
@@ -1009,40 +1933,58 @@ class CapsuleReplayRecorder:
                 orig_fin = self._orig_fdef_finish
 
                 def _wrap_fdef_execute(fdef_self: Any, request: Any) -> Any:
-                    is_shared = getattr(fdef_self, "scope", "function") != "function"
+                    scope = str(getattr(fdef_self, "scope", "function"))
+                    is_shared = scope != "function"
+                    argname = str(getattr(fdef_self, "argname", "fixture"))
                     prev_attr = rec_self._attr_to_node
                     prev_shared = rec_self._in_shared_fixture
+                    prev_label = rec_self._active_shared_fixture_label
                     if is_shared:
                         rec_self._attr_to_node = False
                         rec_self._in_shared_fixture = True
+                        rec_self._active_shared_fixture_label = f"{scope} {argname}"
                     try:
                         return orig_exec(fdef_self, request)
                     except BaseException:
                         if is_shared:
                             rec_self.hermetic = False
                             rec_self.file_poisoned = True
+                            _append_reason(
+                                rec_self.non_hermetic_reasons,
+                                f"shared fixture exception ({scope} {argname})",
+                            )
                         raise
                     finally:
                         rec_self._attr_to_node = prev_attr
                         rec_self._in_shared_fixture = prev_shared
+                        rec_self._active_shared_fixture_label = prev_label
 
                 def _wrap_fdef_finish(fdef_self: Any, request: Any) -> Any:
-                    is_shared = getattr(fdef_self, "scope", "function") != "function"
+                    scope = str(getattr(fdef_self, "scope", "function"))
+                    is_shared = scope != "function"
+                    argname = str(getattr(fdef_self, "argname", "fixture"))
                     prev_attr = rec_self._attr_to_node
                     prev_shared = rec_self._in_shared_fixture
+                    prev_label = rec_self._active_shared_fixture_label
                     if is_shared:
                         rec_self._attr_to_node = False
                         rec_self._in_shared_fixture = True
+                        rec_self._active_shared_fixture_label = f"{scope} {argname}"
                     try:
                         return orig_fin(fdef_self, request)
                     except BaseException:
                         if is_shared:
                             rec_self.hermetic = False
                             rec_self.file_poisoned = True
+                            _append_reason(
+                                rec_self.non_hermetic_reasons,
+                                f"shared fixture exception ({scope} {argname})",
+                            )
                         raise
                     finally:
                         rec_self._attr_to_node = prev_attr
                         rec_self._in_shared_fixture = prev_shared
+                        rec_self._active_shared_fixture_label = prev_label
 
                 fdef_cls.execute = _wrap_fdef_execute
                 fdef_cls.finish = _wrap_fdef_finish
@@ -1071,22 +2013,14 @@ class CapsuleReplayRecorder:
             mon = getattr(self.cov_ctrl, "_mon", None)
             if mon is not None:
                 try:
-                    # Restart events strictly at capsule boundaries during replay recording.
                     mon.restart_events()
                 except Exception:
                     pass
         return self
 
     def __exit__(self, *_: Any) -> None:
-        if self._orig_builtin_open is not None:
-            builtins.open = self._orig_builtin_open
-            self._orig_builtin_open = None
-        if self._orig_io_open is not None:
-            io.open = self._orig_io_open
-            self._orig_io_open = None
-        if self._orig_os_open is not None:
-            os.open = self._orig_os_open
-            self._orig_os_open = None
+        _restore_fs_hooks(self._saved_hooks)
+        self._saved_hooks = None
         if self._orig_popen is not None:
             subprocess.Popen = self._orig_popen
             self._orig_popen = None
@@ -1156,9 +2090,11 @@ class CapsuleReplayRecorder:
             "is_partial_slice": bool(self.is_partial_slice),
             "live_nodes": sorted(self.excluded_live_nodes | self.non_hermetic_nodes),
             "file_poisoned": bool(self.file_poisoned),
+            "non_hermetic_reasons": list(self.non_hermetic_reasons),
             "touched_symbols": sorted([a, b] for (a, b) in self.touched_symbols),
             "touched_modules": sorted(self.touched_modules),
             "data_reads": [self.data_reads[k] for k in sorted(self.data_reads)],
+            "dir_reads": [self.dir_reads[k] for k in sorted(self.dir_reads)],
             "used_binaries": [self.used_binaries[k] for k in sorted(self.used_binaries)],
             "cov_lines": {k: sorted(v) for k, v in sorted(cov_out.items()) if v},
             "branch_arcs": {

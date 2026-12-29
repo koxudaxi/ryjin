@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-fn target_path_exists(root: &Path, target: &str) -> bool {
+pub(crate) fn target_path_exists(root: &Path, target: &str) -> bool {
     let file_part = target.split("::").next().unwrap_or(target);
     let p = Path::new(file_part);
     if p.is_absolute() {

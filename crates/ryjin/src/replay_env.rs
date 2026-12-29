@@ -43,20 +43,6 @@ impl EnvAccess {
     }
 }
 
-/// Return all current volatile CI/runner environment variables whose values
-/// may affect test execution if a module reads them (excluding shell metadata).
-pub fn capture_volatile_replay_env() -> BTreeMap<String, String> {
-    std::env::vars()
-        .filter(|(k, _)| {
-            is_volatile_replay_env_key(k)
-                && !matches!(
-                    k.as_str(),
-                    "_" | "SHLVL" | "PWD" | "OLDPWD" | "RYJIN_RPC_TOKEN"
-                )
-        })
-        .collect()
-}
-
 pub fn is_collection_sensitive(
     settings: &ActivePytestSettings,
     fps: &BTreeMap<String, ModuleFp>,
@@ -68,9 +54,78 @@ pub fn is_collection_sensitive(
         })
 }
 
-pub(super) fn collect_env_access(stmts: &[Stmt], unsafe_ast_shift: bool) -> EnvAccess {
+/// Return true for environment keys that directly alter Python, pytest, or ryjin
+/// runtime semantics across the entire replay scope key.
+pub fn is_runtime_scope_env_key(k: &str) -> bool {
+    matches!(
+        k,
+        "PYTHONPATH"
+            | "PYTHONHASHSEED"
+            | "PYTHONWARNINGS"
+            | "PYTHONUTF8"
+            | "PYTHONIOENCODING"
+            | "PYTHONDEVMODE"
+            | "PYTHONOPTIMIZE"
+            | "PYTHONSAFEPATH"
+            | "PYTHONNOUSERSITE"
+            | "PYTHONDONTWRITEBYTECODE"
+            | "PYTHONCOERCECLOCALE"
+            | "PYTHONMALLOC"
+            | "PYTHONFAULTHANDLER"
+            | "PYTHONINTMAXSTRDIGITS"
+            | "TZ"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "LANG"
+            | "PYTEST_ADDOPTS"
+            | "PYTEST_PLUGINS"
+            | "PYTEST_DISABLE_PLUGIN_AUTOLOAD"
+    ) || (k.starts_with("RYJIN_")
+        && !matches!(
+            k,
+            "RYJIN_RPC_TOKEN" | "RYJIN_TEST_PYTHON" | "RYJIN_REPLAY_EXPLAIN_ALL"
+        ))
+}
+
+/// Capture user-visible environment variables plus a hash of non-volatile variables
+/// for `EnvAccess::All` fallback validation.
+pub fn capture_replay_user_env() -> (BTreeMap<String, String>, String) {
+    let env_map: BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "_" | "SHLVL"
+                    | "PWD"
+                    | "OLDPWD"
+                    | "RYJIN_RPC_TOKEN"
+                    | "COVERAGE_FILE"
+                    | "PYTEST_CURRENT_TEST"
+                    | "RYJIN_TEST_PYTHON"
+                    | "RYJIN_REPLAY_EXPLAIN_ALL"
+            )
+        })
+        .collect();
+    let mut h = blake3::Hasher::new();
+    let non_vol: Vec<(&String, &String)> = env_map
+        .iter()
+        .filter(|(k, _)| !is_volatile_replay_env_key(k))
+        .collect();
+    h.update(&(non_vol.len() as u32).to_le_bytes());
+    for (k, v) in non_vol {
+        h.update(k.as_bytes());
+        h.update(b"\0");
+        h.update(v.as_bytes());
+        h.update(b"\0");
+    }
+    (env_map, h.finalize().to_hex().to_string())
+}
+
+pub(super) fn collect_env_access_by_symbol(
+    stmts: &[Stmt],
+    unsafe_ast_shift: bool,
+) -> (EnvAccess, BTreeMap<String, EnvAccess>) {
     if unsafe_ast_shift {
-        return EnvAccess::All;
+        return (EnvAccess::All, BTreeMap::new());
     }
 
     struct EnvVisitor {
@@ -118,6 +173,30 @@ pub(super) fn collect_env_access(stmts: &[Stmt], unsafe_ast_shift: bool) -> EnvA
                 self.access.insert_key(s.value.to_str().to_string());
             } else {
                 self.access = EnvAccess::All;
+            }
+        }
+
+        fn record_target_mutation(&mut self, target: &Expr) -> bool {
+            if self.is_environ_expr(target) {
+                self.access = EnvAccess::All;
+                return true;
+            }
+            if let Expr::Subscript(s) = target
+                && self.is_environ_expr(&s.value)
+            {
+                self.record_key_arg(Some(&s.slice));
+                self.visit_expr(&s.slice);
+                return true;
+            }
+            false
+        }
+
+        fn clone_aliases(&self) -> Self {
+            Self {
+                os_aliases: self.os_aliases.clone(),
+                environ_aliases: self.environ_aliases.clone(),
+                getenv_aliases: self.getenv_aliases.clone(),
+                access: EnvAccess::None,
             }
         }
     }
@@ -171,30 +250,29 @@ pub(super) fn collect_env_access(stmts: &[Stmt], unsafe_ast_shift: bool) -> EnvA
                     }
                 }
                 Stmt::Assign(a) => {
-                    if a.targets.iter().any(|t| {
-                        self.is_environ_expr(t)
-                            || matches!(t, Expr::Subscript(s) if self.is_environ_expr(&s.value))
-                    }) {
-                        self.access = EnvAccess::All;
+                    let mut handled = false;
+                    for t in &a.targets {
+                        handled |= self.record_target_mutation(t);
+                    }
+                    if handled {
+                        self.visit_expr(&a.value);
                         return;
                     }
                     visitor::walk_stmt(self, stmt);
                 }
                 Stmt::AugAssign(a) => {
-                    if self.is_environ_expr(&a.target)
-                        || matches!(&*a.target, Expr::Subscript(s) if self.is_environ_expr(&s.value))
-                    {
-                        self.access = EnvAccess::All;
+                    if self.record_target_mutation(&a.target) {
+                        self.visit_expr(&a.value);
                         return;
                     }
                     visitor::walk_stmt(self, stmt);
                 }
                 Stmt::Delete(d) => {
-                    if d.targets.iter().any(|t| {
-                        self.is_environ_expr(t)
-                            || matches!(t, Expr::Subscript(s) if self.is_environ_expr(&s.value))
-                    }) {
-                        self.access = EnvAccess::All;
+                    let mut handled = false;
+                    for t in &d.targets {
+                        handled |= self.record_target_mutation(t);
+                    }
+                    if handled {
                         return;
                     }
                     visitor::walk_stmt(self, stmt);
@@ -262,19 +340,211 @@ pub(super) fn collect_env_access(stmts: &[Stmt], unsafe_ast_shift: bool) -> EnvA
         }
     }
 
-    let mut v = EnvVisitor {
+    fn collect_aliases_pass(stmts: &[Stmt], v: &mut EnvVisitor) {
+        for s in stmts {
+            match s {
+                Stmt::Import(imp) => {
+                    for alias in &imp.names {
+                        if matches!(alias.name.as_str(), "os" | "posix" | "nt") {
+                            let local = alias
+                                .asname
+                                .as_ref()
+                                .map(|a| a.as_str())
+                                .unwrap_or(alias.name.as_str());
+                            v.os_aliases.insert(local.to_string());
+                        }
+                    }
+                }
+                Stmt::ImportFrom(imp) => {
+                    if imp.level == 0
+                        && matches!(imp.module.as_deref(), Some("os" | "posix" | "nt"))
+                    {
+                        for alias in &imp.names {
+                            let local = alias
+                                .asname
+                                .as_ref()
+                                .map(|a| a.as_str())
+                                .unwrap_or(alias.name.as_str());
+                            match alias.name.as_str() {
+                                "*" => {
+                                    v.environ_aliases.insert("environ".to_string());
+                                    v.getenv_aliases.insert("getenv".to_string());
+                                    v.os_aliases.insert("os".to_string());
+                                }
+                                "environ" | "environb" => {
+                                    v.environ_aliases.insert(local.to_string());
+                                }
+                                "getenv" | "getenvb" => {
+                                    v.getenv_aliases.insert(local.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Stmt::If(i) => {
+                    collect_aliases_pass(&i.body, v);
+                    for c in &i.elif_else_clauses {
+                        collect_aliases_pass(&c.body, v);
+                    }
+                }
+                Stmt::Try(t) => {
+                    collect_aliases_pass(&t.body, v);
+                    for h in &t.handlers {
+                        let heki_ast::raw_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        collect_aliases_pass(&eh.body, v);
+                    }
+                    collect_aliases_pass(&t.orelse, v);
+                    collect_aliases_pass(&t.finalbody, v);
+                }
+                Stmt::With(w) => collect_aliases_pass(&w.body, v),
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_stmt_scoped(
+        stmt: &Stmt,
+        class_prefix: Option<&str>,
+        base_aliases: &EnvVisitor,
+        top_access: &mut EnvAccess,
+        sym_access: &mut BTreeMap<String, EnvAccess>,
+    ) {
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                let mut hdr = base_aliases.clone_aliases();
+                for d in &f.decorator_list {
+                    hdr.visit_expr(&d.expression);
+                }
+                for p in f
+                    .parameters
+                    .posonlyargs
+                    .iter()
+                    .chain(&f.parameters.args)
+                    .chain(&f.parameters.kwonlyargs)
+                {
+                    if let Some(ref def) = p.default {
+                        hdr.visit_expr(def);
+                    }
+                    if let Some(ref ann) = p.parameter.annotation {
+                        hdr.visit_expr(ann);
+                    }
+                }
+                if let Some(ref ret) = f.returns {
+                    hdr.visit_expr(ret);
+                }
+                top_access.merge(&hdr.access);
+
+                let qn = match class_prefix {
+                    Some(p) => format!("{p}.{}", f.name.as_str()),
+                    None => f.name.as_str().to_string(),
+                };
+                let mut fv = base_aliases.clone_aliases();
+                for bs in &f.body {
+                    fv.visit_stmt(bs);
+                    if matches!(fv.access, EnvAccess::All) {
+                        break;
+                    }
+                }
+                if !matches!(fv.access, EnvAccess::None) {
+                    sym_access.entry(qn).or_default().merge(&fv.access);
+                }
+            }
+            Stmt::ClassDef(c) => {
+                let mut hdr = base_aliases.clone_aliases();
+                for d in &c.decorator_list {
+                    hdr.visit_expr(&d.expression);
+                }
+                if let Some(ref args) = c.arguments {
+                    for a in &args.args {
+                        hdr.visit_expr(a);
+                    }
+                    for kw in &args.keywords {
+                        hdr.visit_expr(&kw.value);
+                    }
+                }
+                top_access.merge(&hdr.access);
+                let next_prefix = match class_prefix {
+                    Some(p) => format!("{p}.{}", c.name.as_str()),
+                    None => c.name.as_str().to_string(),
+                };
+                let mut cls_aliases = base_aliases.clone_aliases();
+                collect_aliases_pass(&c.body, &mut cls_aliases);
+                for bs in &c.body {
+                    walk_stmt_scoped(bs, Some(&next_prefix), &cls_aliases, top_access, sym_access);
+                }
+            }
+            Stmt::If(i) => {
+                let mut tv = base_aliases.clone_aliases();
+                tv.visit_expr(&i.test);
+                top_access.merge(&tv.access);
+                for bs in &i.body {
+                    walk_stmt_scoped(bs, class_prefix, base_aliases, top_access, sym_access);
+                }
+                for cl in &i.elif_else_clauses {
+                    if let Some(ref t) = cl.test {
+                        let mut cv = base_aliases.clone_aliases();
+                        cv.visit_expr(t);
+                        top_access.merge(&cv.access);
+                    }
+                    for bs in &cl.body {
+                        walk_stmt_scoped(bs, class_prefix, base_aliases, top_access, sym_access);
+                    }
+                }
+            }
+            Stmt::Try(t) => {
+                for bs in &t.body {
+                    walk_stmt_scoped(bs, class_prefix, base_aliases, top_access, sym_access);
+                }
+                for h in &t.handlers {
+                    let heki_ast::raw_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ref ty) = eh.type_ {
+                        let mut hv = base_aliases.clone_aliases();
+                        hv.visit_expr(ty);
+                        top_access.merge(&hv.access);
+                    }
+                    for bs in &eh.body {
+                        walk_stmt_scoped(bs, class_prefix, base_aliases, top_access, sym_access);
+                    }
+                }
+                for bs in &t.orelse {
+                    walk_stmt_scoped(bs, class_prefix, base_aliases, top_access, sym_access);
+                }
+                for bs in &t.finalbody {
+                    walk_stmt_scoped(bs, class_prefix, base_aliases, top_access, sym_access);
+                }
+            }
+            Stmt::With(w) => {
+                let mut wv = base_aliases.clone_aliases();
+                for item in &w.items {
+                    wv.visit_expr(&item.context_expr);
+                }
+                top_access.merge(&wv.access);
+                for bs in &w.body {
+                    walk_stmt_scoped(bs, class_prefix, base_aliases, top_access, sym_access);
+                }
+            }
+            _ => {
+                let mut tv = base_aliases.clone_aliases();
+                tv.visit_stmt(stmt);
+                top_access.merge(&tv.access);
+            }
+        }
+    }
+
+    let mut base_aliases = EnvVisitor {
         os_aliases: FxHashSet::default(),
         environ_aliases: FxHashSet::default(),
         getenv_aliases: FxHashSet::default(),
         access: EnvAccess::None,
     };
+    collect_aliases_pass(stmts, &mut base_aliases);
+    let mut top_access = EnvAccess::None;
+    let mut sym_access = BTreeMap::new();
     for s in stmts {
-        v.visit_stmt(s);
-        if matches!(v.access, EnvAccess::All) {
-            break;
-        }
+        walk_stmt_scoped(s, None, &base_aliases, &mut top_access, &mut sym_access);
     }
-    v.access
+    (top_access, sym_access)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -360,38 +630,166 @@ pub fn validate_and_collect_test_parts(
     Some(())
 }
 
-pub fn volatile_env_fresh(
+fn merge_binary_env_keys(
+    access: &mut EnvAccess,
+    used_binaries: &[super::super::UsedBinaryEntry],
+    current_user_env: &BTreeMap<String, String>,
+    tracked_env_values: &BTreeMap<String, Option<String>>,
+) {
+    if used_binaries.is_empty() {
+        return;
+    }
+    for fixed in ["NO_COLOR", "FORCE_COLOR", "XDG_CONFIG_HOME"] {
+        access.insert_key(fixed.to_string());
+    }
+    let prefixes: Vec<String> = used_binaries
+        .iter()
+        .filter_map(|entry| {
+            let base = entry
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&entry.path)
+                .trim();
+            let stem = base
+                .strip_suffix(".exe")
+                .or_else(|| base.strip_suffix(".EXE"))
+                .unwrap_or(base);
+            let clean: String = stem
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            (!clean.is_empty()).then(|| format!("{clean}_"))
+        })
+        .collect();
+    for k in current_user_env.keys().chain(tracked_env_values.keys()) {
+        if prefixes.iter().any(|p| k.starts_with(p)) {
+            access.insert_key(k.clone());
+        }
+    }
+}
+
+pub fn compute_scope_env_access(
+    conftest_rels: &BTreeMap<String, String>,
+    global_collection_symbols: &[(String, String)],
+    fps: &BTreeMap<String, ModuleFp>,
+) -> EnvAccess {
+    let mut access = EnvAccess::None;
+    for cf in conftest_rels.keys() {
+        if let Some(m) = fps.get(cf) {
+            access.merge(&m.top_level_env_access);
+            for (qn, ea) in &m.symbol_env_access {
+                if qn.starts_with("pytest_") {
+                    access.merge(ea);
+                }
+            }
+        }
+    }
+    for (mrel, qn) in global_collection_symbols {
+        if let Some(m) = fps.get(mrel) {
+            access.merge(&m.top_level_env_access);
+            if let Some(ea) = m.symbol_env_access.get(qn) {
+                access.merge(ea);
+            }
+        }
+    }
+    access
+}
+
+pub fn compute_capsule_env_access(
     cap: &super::super::CapsuleRecord,
+    eff_mods: &BTreeSet<String>,
+    ancestors: &[&str],
     old_fps: &BTreeMap<String, ModuleFp>,
     new_fps: &BTreeMap<String, ModuleFp>,
-    conftest_rels: &BTreeMap<String, String>,
-    current_volatile_env: &BTreeMap<String, String>,
-) -> bool {
-    if !cap.used_binaries.is_empty() {
-        return cap.has_volatile_env && cap.volatile_env == *current_volatile_env;
-    }
+    current_user_env: &BTreeMap<String, String>,
+) -> EnvAccess {
     let mut access = EnvAccess::None;
-    for mrel in cap.touched_modules.iter().chain(conftest_rels.keys()) {
-        if let Some(old_m) = old_fps.get(mrel) {
-            access.merge(&old_m.env_access);
+    for mrel in eff_mods {
+        if let Some(m) = old_fps.get(mrel) {
+            access.merge(&m.top_level_env_access);
         }
-        if let Some(new_m) = new_fps.get(mrel) {
-            access.merge(&new_m.env_access);
+        if let Some(m) = new_fps.get(mrel) {
+            access.merge(&m.top_level_env_access);
         }
+    }
+    for cf in ancestors {
+        for m in [old_fps.get(*cf), new_fps.get(*cf)].into_iter().flatten() {
+            access.merge(&m.top_level_env_access);
+            for (qn, ea) in &m.symbol_env_access {
+                if qn.starts_with("pytest_") {
+                    access.merge(ea);
+                }
+            }
+        }
+    }
+    if cap.touched_symbols.is_empty() {
+        if let Some(m) = old_fps.get(&cap.test_file) {
+            access.merge(&m.env_access);
+        }
+        if let Some(m) = new_fps.get(&cap.test_file) {
+            access.merge(&m.env_access);
+        }
+    } else {
+        for (mrel, qn) in &cap.touched_symbols {
+            if let Some(m) = old_fps.get(mrel)
+                && let Some(ea) = m.symbol_env_access.get(qn)
+            {
+                access.merge(ea);
+            }
+            if let Some(m) = new_fps.get(mrel)
+                && let Some(ea) = m.symbol_env_access.get(qn)
+            {
+                access.merge(ea);
+            }
+        }
+    }
+    merge_binary_env_keys(
+        &mut access,
+        &cap.used_binaries,
+        current_user_env,
+        &cap.tracked_env_values,
+    );
+    access
+}
+
+pub fn snapshot_env_values(
+    access: &EnvAccess,
+    current_user_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, Option<String>> {
+    match access {
+        EnvAccess::Keys(keys) => keys
+            .iter()
+            .map(|k| (k.clone(), current_user_env.get(k).cloned()))
+            .collect(),
+        EnvAccess::None | EnvAccess::All => BTreeMap::new(),
+    }
+}
+
+pub fn env_values_match(
+    access: &EnvAccess,
+    has_recorded_env: bool,
+    recorded_all_env_hash: &str,
+    tracked_env_values: &BTreeMap<String, Option<String>>,
+    current_user_env: &BTreeMap<String, String>,
+    current_all_env_hash: &str,
+) -> bool {
+    if !has_recorded_env {
+        return false;
     }
     match access {
         EnvAccess::None => true,
-        EnvAccess::All => cap.has_volatile_env && cap.volatile_env == *current_volatile_env,
-        EnvAccess::Keys(keys) => {
-            let needs_check = keys.iter().any(|k| is_volatile_replay_env_key(k));
-            if !needs_check {
-                return true;
-            }
-            cap.has_volatile_env
-                && keys.iter().all(|k| {
-                    !is_volatile_replay_env_key(k)
-                        || cap.volatile_env.get(k) == current_volatile_env.get(k)
-                })
-        }
+        EnvAccess::All => recorded_all_env_hash == current_all_env_hash,
+        EnvAccess::Keys(keys) => keys.iter().all(|k| {
+            tracked_env_values.get(k).is_some_and(|recorded| {
+                recorded.as_deref() == current_user_env.get(k).map(String::as_str)
+            })
+        }),
     }
 }
