@@ -349,8 +349,8 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heki_ast"
-version = "0.42.0"
-source = "git+https://github.com/koxudaxi/heki?tag=v0.43.0#47bf6abd2991fdaac60310fafa0feb8eb07c30a8"
+version = "0.43.1"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.43.2#db22311e2e0450d6befe0f882ab321066b8c2495"
 dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
@@ -362,8 +362,8 @@ dependencies = [
 
 [[package]]
 name = "heki_env"
-version = "0.42.0"
-source = "git+https://github.com/koxudaxi/heki?tag=v0.43.0#47bf6abd2991fdaac60310fafa0feb8eb07c30a8"
+version = "0.43.1"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.43.2#db22311e2e0450d6befe0f882ab321066b8c2495"
 dependencies = [
  "blake3",
  "glob",
@@ -377,8 +377,8 @@ dependencies = [
 
 [[package]]
 name = "heki_semantic"
-version = "0.42.0"
-source = "git+https://github.com/koxudaxi/heki?tag=v0.43.0#47bf6abd2991fdaac60310fafa0feb8eb07c30a8"
+version = "0.43.1"
+source = "git+https://github.com/koxudaxi/heki?tag=v0.43.2#db22311e2e0450d6befe0f882ab321066b8c2495"
 dependencies = [
  "blake3",
  "heki_ast",
