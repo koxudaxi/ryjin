@@ -36,6 +36,8 @@ pub struct CollectionReplayMeta {
     pub module_env_keys: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub module_env_all: Vec<String>,
+    #[serde(default)]
+    pub module_import_symbols: BTreeMap<String, Vec<(String, String)>>,
 }
 
 fn should_skip_dir_entry(name: &str) -> bool {
@@ -221,11 +223,14 @@ pub(super) fn merge_data_reads(
 ) -> Vec<DataReadEntry> {
     let mut map: BTreeMap<String, DataReadEntry> = BTreeMap::new();
     for e in existing.into_iter().chain(incoming) {
-        match map.get(&e.rel_path) {
-            Some(prev) if !prev.blake3.starts_with("stat:") && e.blake3.starts_with("stat:") => {}
-            _ => {
+        if let Some(prev) = map.get(&e.rel_path) {
+            if let Ok(merged) = merge_two_data_entries(prev, &e) {
+                map.insert(e.rel_path.clone(), merged);
+            } else {
                 map.insert(e.rel_path.clone(), e);
             }
+        } else {
+            map.insert(e.rel_path.clone(), e);
         }
     }
     map.into_values().collect()
@@ -511,26 +516,97 @@ pub(super) fn merge_sorted_map<T: Ord>(
         .collect()
 }
 
+pub(super) fn capsule_symbols_fresh(
+    cap: &CapsuleRecord,
+    eff_mods: &BTreeSet<String>,
+    old_fps: &BTreeMap<String, ModuleFp>,
+    new_fps: &BTreeMap<String, ModuleFp>,
+    module_import_symbols: &BTreeMap<String, Vec<(String, String)>>,
+) -> bool {
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut work: Vec<(String, String)> = cap.touched_symbols.clone();
+    for mrel in eff_mods {
+        if let Some(syms) = module_import_symbols.get(mrel) {
+            work.extend(syms.iter().cloned());
+        }
+        if let Some(syms) = cap.module_import_symbols.get(mrel) {
+            work.extend(syms.iter().cloned());
+        }
+    }
+    while let Some((mrel, qn)) = work.pop() {
+        if !visited.insert((mrel.clone(), qn.clone())) {
+            continue;
+        }
+        let (Some(old_m), Some(new_m)) = (old_fps.get(&mrel), new_fps.get(&mrel)) else {
+            return false;
+        };
+        if let Some(callees) = old_m.stateful_symbol_callees.get(&qn) {
+            work.extend(callees.iter().cloned());
+        }
+        if let Some(callees) = new_m.stateful_symbol_callees.get(&qn) {
+            work.extend(callees.iter().cloned());
+        }
+        if old_m.file_hash == new_m.file_hash {
+            continue;
+        }
+        if old_m.unsafe_ast_shift || new_m.unsafe_ast_shift {
+            return false;
+        }
+        if old_m.is_top_level_covered_qualname(&qn) && new_m.is_top_level_covered_qualname(&qn) {
+            continue;
+        }
+        let (Some(o_sym), Some(n_sym)) = (old_m.symbols.get(&qn), new_m.symbols.get(&qn)) else {
+            return false;
+        };
+        if o_sym.body_fp != n_sym.body_fp {
+            return false;
+        }
+    }
+    true
+}
+
 fn merge_two_data_entries(
     prev: &DataReadEntry,
     entry: &DataReadEntry,
 ) -> Result<DataReadEntry, ()> {
     let pb = prev.blake3.as_str();
     let eb = entry.blake3.as_str();
+    if let (Some(pm), Some(em)) = (prev.mode, entry.mode)
+        && pm != em
+    {
+        return Err(());
+    }
+    let merged_mode = prev.mode.or(entry.mode);
+    if (pb.starts_with("symlink:") || eb.starts_with("symlink:")) && pb != eb {
+        return Err(());
+    }
+    if pb.starts_with("symlink:") {
+        return Ok(DataReadEntry {
+            mode: merged_mode,
+            ..prev.clone()
+        });
+    }
     if (pb == "missing") != (eb == "missing") || (pb == "stat:dir") != (eb == "stat:dir") {
         return Err(());
     }
     if pb == "missing" {
-        return Ok(prev.clone());
+        return Ok(DataReadEntry {
+            mode: merged_mode,
+            ..prev.clone()
+        });
     }
     if pb == "stat:dir" {
         if prev.mtime_ns != 0 && entry.mtime_ns != 0 && prev.mtime_ns != entry.mtime_ns {
             return Err(());
         }
-        return Ok(if prev.mtime_ns == 0 && entry.mtime_ns != 0 {
+        let base = if prev.mtime_ns == 0 && entry.mtime_ns != 0 {
             entry.clone()
         } else {
             prev.clone()
+        };
+        return Ok(DataReadEntry {
+            mode: merged_mode,
+            ..base
         });
     }
     let p_is_stat = pb.starts_with("stat:file:");
@@ -541,10 +617,14 @@ fn merge_two_data_entries(
         {
             return Err(());
         }
-        return Ok(if p_is_stat {
+        let base = if p_is_stat {
             entry.clone()
         } else {
             prev.clone()
+        };
+        return Ok(DataReadEntry {
+            mode: merged_mode,
+            ..base
         });
     }
     if p_is_stat && e_is_stat {
@@ -553,16 +633,23 @@ fn merge_two_data_entries(
         {
             return Err(());
         }
-        return Ok(if prev.mtime_ns == 0 && entry.mtime_ns != 0 {
+        let base = if prev.mtime_ns == 0 && entry.mtime_ns != 0 {
             entry.clone()
         } else {
             prev.clone()
+        };
+        return Ok(DataReadEntry {
+            mode: merged_mode,
+            ..base
         });
     }
     if pb != eb {
         return Err(());
     }
-    Ok(entry.clone())
+    Ok(DataReadEntry {
+        mode: merged_mode,
+        ..entry.clone()
+    })
 }
 
 pub fn merge_capsule_chunks(a: CapsuleRecord, b: CapsuleRecord) -> CapsuleRecord {
@@ -652,6 +739,16 @@ pub fn merge_capsule_chunks(a: CapsuleRecord, b: CapsuleRecord) -> CapsuleRecord
         used_binaries: bins_map.into_values().collect(),
         runtime_env_keys: merge_sorted_vec(a.runtime_env_keys, b.runtime_env_keys),
         runtime_env_all: a.runtime_env_all || b.runtime_env_all,
+        module_import_symbols: {
+            let mut m = a.module_import_symbols;
+            for (k, v) in b.module_import_symbols {
+                let entry = m.entry(k).or_default();
+                let mut s: BTreeSet<(String, String)> = entry.iter().cloned().collect();
+                s.extend(v);
+                *entry = s.into_iter().collect();
+            }
+            m
+        },
         all_env_hash,
         has_recorded_env,
         tracked_env_values,
@@ -676,19 +773,50 @@ fn metadata_mtime_ns(meta: &std::fs::Metadata) -> i128 {
         .unwrap_or(0)
 }
 
-fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
+fn mode_matches(meta: &std::fs::Metadata, expected_mode: Option<u32>) -> bool {
+    let Some(exp) = expected_mode else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.mode() & 0o7777) == exp
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, exp);
+        true
+    }
+}
+
+fn file_entry_fresh_with_mode(
+    p: &Path,
+    size: u64,
+    mtime_ns: i128,
+    digest: &str,
+    expected_mode: Option<u32>,
+) -> bool {
+    if let Some(expected_target) = digest.strip_prefix("symlink:") {
+        return std::fs::read_link(p)
+            .ok()
+            .is_some_and(|t| t.to_string_lossy() == expected_target);
+    }
     if digest == "missing" {
         return !p.exists();
     }
     if digest == "stat:dir" {
-        return std::fs::metadata(p)
-            .is_ok_and(|m| m.is_dir() && (mtime_ns == 0 || metadata_mtime_ns(&m) == mtime_ns));
+        return std::fs::metadata(p).is_ok_and(|m| {
+            m.is_dir()
+                && mode_matches(&m, expected_mode)
+                && (mtime_ns == 0 || metadata_mtime_ns(&m) == mtime_ns)
+        });
     }
     if let Some(sz_str) = digest.strip_prefix("stat:file:") {
         return sz_str.parse::<u64>().ok().is_some_and(|exp| {
             std::fs::metadata(p).is_ok_and(|m| {
                 m.is_file()
                     && m.len() == exp
+                    && mode_matches(&m, expected_mode)
                     && (mtime_ns == 0 || metadata_mtime_ns(&m) == mtime_ns)
             })
         });
@@ -696,6 +824,9 @@ fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
     let Ok(meta) = std::fs::metadata(p) else {
         return false;
     };
+    if !mode_matches(&meta, expected_mode) {
+        return false;
+    }
     let mtime = metadata_mtime_ns(&meta);
     if meta.len() == size && mtime == mtime_ns {
         return true;
@@ -705,16 +836,32 @@ fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
         .is_some_and(|bytes| verify_data_digest(&bytes, digest))
 }
 
+fn file_entry_fresh(p: &Path, size: u64, mtime_ns: i128, digest: &str) -> bool {
+    file_entry_fresh_with_mode(p, size, mtime_ns, digest, None)
+}
+
 pub fn data_reads_fresh(root: &Path, reads: &[DataReadEntry]) -> bool {
     if reads.len() >= 16 {
         use rayon::prelude::*;
-        reads
-            .par_iter()
-            .all(|e| file_entry_fresh(&root.join(&e.rel_path), e.size, e.mtime_ns, &e.blake3))
+        reads.par_iter().all(|e| {
+            file_entry_fresh_with_mode(
+                &root.join(&e.rel_path),
+                e.size,
+                e.mtime_ns,
+                &e.blake3,
+                e.mode,
+            )
+        })
     } else {
-        reads
-            .iter()
-            .all(|e| file_entry_fresh(&root.join(&e.rel_path), e.size, e.mtime_ns, &e.blake3))
+        reads.iter().all(|e| {
+            file_entry_fresh_with_mode(
+                &root.join(&e.rel_path),
+                e.size,
+                e.mtime_ns,
+                &e.blake3,
+                e.mode,
+            )
+        })
     }
 }
 

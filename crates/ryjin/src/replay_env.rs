@@ -97,6 +97,8 @@ pub struct CollectionEnvDeps {
     pub module_keys: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub module_all: BTreeSet<String>,
+    #[serde(default)]
+    pub module_import_symbols: BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl CollectionEnvDeps {
@@ -106,6 +108,7 @@ impl CollectionEnvDeps {
     {
         self.module_keys.retain(|m, _| mod_unchanged(m));
         self.module_all.retain(|m| mod_unchanged(m));
+        self.module_import_symbols.retain(|m, _| mod_unchanged(m));
     }
 
     pub fn absorb_meta(&mut self, meta: &super::super::CollectionReplayMeta) {
@@ -122,7 +125,209 @@ impl CollectionEnvDeps {
             *entry = mset.into_iter().collect();
         }
         self.module_all.extend(meta.module_env_all.iter().cloned());
+        self.absorb_import_symbols(&meta.module_import_symbols);
     }
+
+    pub fn absorb_import_symbols(&mut self, incoming: &BTreeMap<String, Vec<(String, String)>>) {
+        for (m, syms) in incoming {
+            let entry = self.module_import_symbols.entry(m.clone()).or_default();
+            let mut set: BTreeSet<(String, String)> = entry.iter().cloned().collect();
+            set.extend(syms.iter().cloned());
+            *entry = set.into_iter().collect();
+        }
+    }
+}
+
+pub(super) fn collect_stateful_symbol_callees(
+    stmts: &[Stmt],
+    model: &heki_semantic::SemanticModel,
+    mod_hazards: &heki_semantic::ModuleHazards,
+    self_rel: &str,
+    identity: heki_semantic::ModuleIdentity<'_>,
+    import_idx: Option<&super::RepoImportIndex>,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    let stateful_qns: FxHashSet<&str> = mod_hazards
+        .functions
+        .iter()
+        .filter(|f| {
+            f.hazards
+                .may(heki_semantic::ModuleHazardFlags::MUTATES_SHARED_STATE)
+        })
+        .map(|f| f.qualname.as_str())
+        .collect();
+    if stateful_qns.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut imported_symbols: rustc_hash::FxHashMap<String, (String, String)> =
+        rustc_hash::FxHashMap::default();
+    let mut imported_modules: rustc_hash::FxHashMap<String, String> =
+        rustc_hash::FxHashMap::default();
+    if let Some(idx) = import_idx {
+        for imp in &model.imports {
+            let base_mod = if imp.level > 0 {
+                heki_semantic::resolve_relative_module(
+                    identity.name,
+                    identity.is_package,
+                    imp.level,
+                    imp.module.as_deref(),
+                    false,
+                )
+            } else {
+                imp.module.clone()
+            };
+            if imp.is_from && imp.imported_name != "*" {
+                if let Some(base) = base_mod.as_deref() {
+                    let sub_mod = format!("{base}.{}", imp.imported_name);
+                    if let Some(rel) = idx.mod_to_rel.get(&sub_mod) {
+                        imported_modules.insert(imp.bound_name.clone(), rel.clone());
+                    } else if let Some(rel) = idx.mod_to_rel.get(base) {
+                        imported_symbols.insert(
+                            imp.bound_name.clone(),
+                            (rel.clone(), imp.imported_name.clone()),
+                        );
+                    }
+                }
+            } else if !imp.is_from
+                && let Some(base) = base_mod.as_deref()
+                && let Some(rel) = idx.mod_to_rel.get(base)
+            {
+                imported_modules.insert(imp.bound_name.clone(), rel.clone());
+            }
+        }
+    }
+
+    fn collect_fn_bodies<'a>(
+        stmts: &'a [Stmt],
+        cls_prefix: Option<&str>,
+        out: &mut rustc_hash::FxHashMap<String, (Option<String>, &'a [Stmt])>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::FunctionDef(f) => {
+                    let qn = match cls_prefix {
+                        Some(p) => format!("{p}.{}", f.name.as_str()),
+                        None => f.name.as_str().to_string(),
+                    };
+                    out.insert(qn, (cls_prefix.map(str::to_string), f.body.as_slice()));
+                }
+                Stmt::ClassDef(c) => {
+                    let next = match cls_prefix {
+                        Some(p) => format!("{p}.{}", c.name.as_str()),
+                        None => c.name.as_str().to_string(),
+                    };
+                    collect_fn_bodies(&c.body, Some(&next), out);
+                }
+                Stmt::If(i) => {
+                    collect_fn_bodies(&i.body, cls_prefix, out);
+                    for cl in &i.elif_else_clauses {
+                        collect_fn_bodies(&cl.body, cls_prefix, out);
+                    }
+                }
+                Stmt::Try(t) => {
+                    collect_fn_bodies(&t.body, cls_prefix, out);
+                    collect_fn_bodies(&t.orelse, cls_prefix, out);
+                    collect_fn_bodies(&t.finalbody, cls_prefix, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    struct CalleeCollector<'a, 'b> {
+        self_rel: &'a str,
+        cls_prefix: Option<&'a str>,
+        fn_bodies: &'b rustc_hash::FxHashMap<String, (Option<String>, &'b [Stmt])>,
+        imported_symbols: &'b rustc_hash::FxHashMap<String, (String, String)>,
+        imported_modules: &'b rustc_hash::FxHashMap<String, String>,
+        deps: BTreeSet<(String, String)>,
+        local_queue: Vec<String>,
+    }
+
+    impl<'a, 'b, 'c> Visitor<'c> for CalleeCollector<'a, 'b> {
+        fn visit_expr(&mut self, expr: &'c Expr) {
+            if let Expr::Call(call) = expr {
+                match call.func.as_ref() {
+                    Expr::Name(n) => {
+                        let name = n.id.as_str();
+                        if self.fn_bodies.contains_key(name) {
+                            self.deps
+                                .insert((self.self_rel.to_string(), name.to_string()));
+                            self.local_queue.push(name.to_string());
+                        } else if let Some((trel, tsym)) = self.imported_symbols.get(name) {
+                            self.deps.insert((trel.clone(), tsym.clone()));
+                        }
+                    }
+                    Expr::Attribute(a) => {
+                        if let Expr::Name(n) = a.value.as_ref() {
+                            let base = n.id.as_str();
+                            let attr = a.attr.as_str();
+                            if matches!(base, "self" | "cls")
+                                && let Some(cls) = self.cls_prefix
+                            {
+                                let qn = format!("{cls}.{attr}");
+                                if self.fn_bodies.contains_key(&qn) {
+                                    self.deps.insert((self.self_rel.to_string(), qn.clone()));
+                                    self.local_queue.push(qn);
+                                }
+                            } else if let Some(trel) = self.imported_modules.get(base) {
+                                self.deps.insert((trel.clone(), attr.to_string()));
+                            } else {
+                                let qn = format!("{base}.{attr}");
+                                if self.fn_bodies.contains_key(&qn) {
+                                    self.deps.insert((self.self_rel.to_string(), qn.clone()));
+                                    self.local_queue.push(qn);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+
+    let mut fn_bodies = rustc_hash::FxHashMap::default();
+    collect_fn_bodies(stmts, None, &mut fn_bodies);
+    let mut out = BTreeMap::new();
+    for root_qn in stateful_qns {
+        if !fn_bodies.contains_key(root_qn) {
+            continue;
+        }
+        let mut visited: FxHashSet<String> = FxHashSet::default();
+        let mut deps = BTreeSet::new();
+        let mut work = vec![root_qn.to_string()];
+        visited.insert(root_qn.to_string());
+        while let Some(cur_qn) = work.pop() {
+            let Some((cls_opt, body)) = fn_bodies.get(&cur_qn) else {
+                continue;
+            };
+            let mut collector = CalleeCollector {
+                self_rel,
+                cls_prefix: cls_opt.as_deref(),
+                fn_bodies: &fn_bodies,
+                imported_symbols: &imported_symbols,
+                imported_modules: &imported_modules,
+                deps: BTreeSet::new(),
+                local_queue: Vec::new(),
+            };
+            for s in *body {
+                collector.visit_stmt(s);
+            }
+            deps.extend(collector.deps);
+            for next in collector.local_queue {
+                if visited.insert(next.clone()) {
+                    work.push(next);
+                }
+            }
+        }
+        deps.remove(&(self_rel.to_string(), root_qn.to_string()));
+        if !deps.is_empty() {
+            out.insert(root_qn.to_string(), deps.into_iter().collect());
+        }
+    }
+    out
 }
 
 fn os_str_bytes(s: &std::ffi::OsStr) -> Vec<u8> {

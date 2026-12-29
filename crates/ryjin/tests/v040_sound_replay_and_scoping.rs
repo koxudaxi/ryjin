@@ -355,6 +355,7 @@ fn blake2b_fallback_matches_stdlib_and_invalidates_on_data_mutation() {
             size: 0,
             mtime_ns: 0,
             blake3: digest.clone(),
+            mode: None,
         };
         assert!(
             data_reads_fresh(&repo.path, std::slice::from_ref(&entry)),
@@ -372,6 +373,7 @@ fn blake2b_fallback_matches_stdlib_and_invalidates_on_data_mutation() {
             size: 0,
             mtime_ns: 0,
             blake3: digest.clone(),
+            mode: None,
         };
         assert!(
             !data_reads_fresh(&repo.path, std::slice::from_ref(&entry)),

@@ -4,7 +4,38 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.9] - Unreleased
+## [0.5.10] - Unreleased
+
+### Changed
+
+- Cached per-file and per-frame path classification inside `--replay-cache` (`_find_owner`,
+  `_is_internal_runner_call`, `_match_workspace_rel`) and short-circuited empty/repeated
+  `@lru_cache` dependency slices so import-time cached calls no longer trigger redundant
+  `realpath`/`lstat` storms.
+- Decoupled ordinary variable-name `getattr(obj, name)` / `hasattr(obj, name)` from
+  `INTROSPECTS_SOURCE_OR_DOC` and decoupled `EnvAccess::All` from introspection flags (relying
+  on runtime `os._Environ` read tracking), eliminating whole-suite invalidations on unrelated
+  edits and environment variables.
+- Propagated replay dependencies across shared pytest fixtures (`scope != "function"`),
+  `functools.cached_property` on shared objects, lazy first-time module imports
+  (`module_import_symbols`), and `MUTATES_SHARED_STATE` dict/global cache helpers (callees and
+  observed worker symbol I/O).
+- Scoped cross-module `unsafe_ast_shift` invalidation to capsules touching any introspecting
+  module so `co_firstlineno` and `__doc__` assertions invalidate across module boundaries.
+
+### Fixed
+
+- Treated `multiprocessing` / process-spawn audit events (`_posixsubprocess.fork_exec`,
+  `os.fork`, `os.posix_spawn*`, `os.spawn`, `winapi.CreateProcess`) as non-hermetic outside
+  allowlisted pure binaries.
+- Tracked missing module probes via `importlib.machinery.PathFinder.find_spec` and invalidated
+  capsules when `direct_imports` changes.
+- Tracked `sqlite3.connect` database files (and `-wal` / `-shm` sidecars), symlink target
+  chains (`symlink:`), and `os.access` permission mode bits (`mode`).
+- Installed `threading.settrace` inside `_SettraceHub` so Python 3.11 `sys.settrace` replay
+  tracking observes functions executed in worker threads.
+
+## [0.5.9] - 2026-12-29
 
 ### Added
 
@@ -513,6 +544,7 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.5.9]: https://github.com/koxudaxi/ryjin/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/koxudaxi/ryjin/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/koxudaxi/ryjin/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/koxudaxi/ryjin/compare/v0.5.5...v0.5.6

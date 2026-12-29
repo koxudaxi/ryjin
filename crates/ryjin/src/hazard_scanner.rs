@@ -482,20 +482,12 @@ impl<'a, 'm> Visitor<'a> for HazardScanner<'m> {
                 if !in_tc {
                     if let Some(dotted) = self.resolve_dotted(&call.func) {
                         self.record_dotted_hazard(&dotted, true);
-                        if matches!(dotted.as_str(), "getattr" | "hasattr") {
-                            match call.arguments.args.get(1) {
-                                Some(Expr::StringLiteral(sl)) => {
-                                    if INTROSPECTION_NAMES.contains(&sl.value.to_str()) {
-                                        self.flags
-                                            .insert(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
-                                    }
-                                }
-                                Some(_) => {
-                                    self.flags
-                                        .insert(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
-                                }
-                                None => {}
-                            }
+                        if matches!(dotted.as_str(), "getattr" | "hasattr")
+                            && let Some(Expr::StringLiteral(sl)) = call.arguments.args.get(1)
+                            && INTROSPECTION_NAMES.contains(&sl.value.to_str())
+                        {
+                            self.flags
+                                .insert(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
                         }
                     }
                     if let Expr::Attribute(attr) = &*call.func {

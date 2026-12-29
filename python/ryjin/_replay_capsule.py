@@ -12,6 +12,7 @@ import ast
 import builtins
 import functools
 import hashlib
+import importlib.machinery
 import io
 import os
 import shutil
@@ -20,6 +21,8 @@ import subprocess
 import sys
 import threading
 import types
+import urllib.parse
+import weakref
 from collections.abc import Sequence
 from typing import Any, Callable
 
@@ -40,6 +43,7 @@ _ORIG_OS_SCANDIR = os.scandir
 _ORIG_OS_LISTDIR = os.listdir
 _ORIG_OS_STAT = os.stat
 _ORIG_OS_LSTAT = os.lstat
+_ORIG_OS_ACCESS = os.access
 _ORIG_OSP_EXISTS = os.path.exists
 _ORIG_OSP_LEXISTS = os.path.lexists
 _ORIG_OSP_ISFILE = os.path.isfile
@@ -47,7 +51,43 @@ _ORIG_OSP_ISDIR = os.path.isdir
 _ORIG_OSP_ISLINK = os.path.islink
 _ORIG_FUNCTOOLS_LRU_CACHE = functools.lru_cache
 _ORIG_FUNCTOOLS_CACHE = functools.cache
+_ORIG_FUNCTOOLS_CACHED_PROPERTY = functools.cached_property
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+
+def _orig_isfile(path: str) -> bool:
+    try:
+        return stat.S_ISREG(_ORIG_OS_STAT(path).st_mode)
+    except OSError:
+        return False
+
+
+def _orig_lexists(path: str) -> bool:
+    try:
+        _ORIG_OS_LSTAT(path)
+        return True
+    except OSError:
+        return False
+
+
+def _orig_islink(path: str) -> bool:
+    try:
+        return stat.S_ISLNK(_ORIG_OS_LSTAT(path).st_mode)
+    except OSError:
+        return False
+_PROCESS_SPAWN_EVENTS = frozenset({
+    "_posixsubprocess.fork_exec",
+    "os.fork",
+    "os.posix_spawn",
+    "os.posix_spawnp",
+    "os.spawn",
+    "winapi.CreateProcess",
+})
+_MATCH_WORKSPACE_REL_CACHE: dict[tuple[str, int], str | None] = {}
+_SHARED_FIXTURE_DEPS: dict[int, Any] = {}
+_MODULE_IMPORT_DEPS: dict[str, Any] = {}
+_WORKER_SYMBOL_IO: dict[tuple[str, str], dict[str, Any]] = {}
+_EXEC_MODULE_HOOK_INSTALLED: list[bool] = [False]
 
 _DIR_LISTING_SKIP_NAMES = frozenset({
     ".git",
@@ -129,19 +169,24 @@ def _strip_win_verbatim(path_str: str) -> str:
 
 
 def _resolve_real_with_tail(path_str: str) -> str:
-    cur = os.path.abspath(path_str)
-    tail: list[str] = []
-    while True:
-        if _ORIG_OSP_LEXISTS(cur):
-            real = _strip_win_verbatim(os.path.realpath(cur))
-            if tail:
-                return os.path.normpath(os.path.join(real, *reversed(tail)))
-            return real
-        parent, name = os.path.split(cur)
-        if not name or parent == cur:
-            return _strip_win_verbatim(os.path.realpath(path_str))
-        tail.append(name)
-        cur = parent
+    prev = _in_hook()
+    _REPLAY_TLS.in_hook = True
+    try:
+        cur = os.path.abspath(path_str)
+        tail: list[str] = []
+        while True:
+            if _orig_lexists(cur):
+                real = _strip_win_verbatim(os.path.realpath(cur))
+                if tail:
+                    return os.path.normpath(os.path.join(real, *reversed(tail)))
+                return real
+            parent, name = os.path.split(cur)
+            if not name or parent == cur:
+                return _strip_win_verbatim(os.path.realpath(path_str))
+            tail.append(name)
+            cur = parent
+    finally:
+        _REPLAY_TLS.in_hook = prev
 
 
 def _path_cmp_key(path_str: str) -> str:
@@ -251,27 +296,46 @@ def _is_internal_runner_call(start_depth: int = 2) -> bool:
         except ValueError:
             return False
         sink = _ACTIVE_FS_SINK[0]
+        rc_cache: dict[tuple[str, str], int] | None = (
+            getattr(sink, "_runner_call_cache", None) if sink is not None else None
+        )
         this_cmp = _path_cmp_key(_THIS_FILE_REAL)
         depth = 0
         while fr is not None and depth < 64:
             fname = fr.f_code.co_filename or ""
-            if fname == __file__ or (fname and not fname.startswith("<") and _path_cmp_key(_resolve_real_with_tail(fname)) == this_cmp):
+            if fname == __file__:
                 fr = fr.f_back
                 depth += 1
                 continue
             mod_name = str(fr.f_globals.get("__name__", "") or "")
             if mod_name in _IMPORTLIB_MODS:
                 return True
-            if mod_name in ("_pytest", "pluggy", "pytest") or mod_name.startswith(("_pytest.", "pluggy.", "pytest.")):
+            if mod_name in ("_pytest", "pluggy", "pytest") or mod_name.startswith(
+                ("_pytest.", "pluggy.", "pytest.")
+            ):
                 return True
-            if (
+            if rc_cache is not None:
+                ck = (fname, mod_name)
+                cached = rc_cache.get(ck)
+                if cached is not None:
+                    if cached == 1:
+                        return True
+                    if cached == 2:
+                        return False
+                    fr = fr.f_back
+                    depth += 1
+                    continue
+            verdict = 0
+            if fname and not fname.startswith("<") and _path_cmp_key(_resolve_real_with_tail(fname)) == this_cmp:
+                verdict = 0
+            elif (
                 fname.endswith(("zygote_host.py", "/zygote_host.py", "\\zygote_host.py"))
                 and mod_name in ("__main__", "zygote_host")
             ):
-                return True
-            if "site-packages" in fname or "dist-packages" in fname:
-                return False
-            if fname and not fname.startswith("<"):
+                verdict = 1
+            elif "site-packages" in fname or "dist-packages" in fname:
+                verdict = 2
+            elif fname and not fname.startswith("<"):
                 if sink is not None and hasattr(sink, "_rel_if_workspace"):
                     pair = sink._rel_if_workspace(fname)
                     if pair is not None:
@@ -282,14 +346,36 @@ def _is_internal_runner_call(start_depth: int = 2) -> bool:
                             and not sink._is_cache_or_pycache(rel)
                             and not sink._is_inside_venv_or_pkg_metadata(rel)
                         ):
-                            return False
+                            verdict = 2
                 elif _match_workspace_rel(fname) is not None:
-                    return False
+                    verdict = 2
+            if rc_cache is not None:
+                rc_cache[(fname, mod_name)] = verdict
+            if verdict == 1:
+                return True
+            if verdict == 2:
+                return False
             fr = fr.f_back
             depth += 1
         return False
     finally:
         _REPLAY_TLS.in_hook = prev
+
+
+def _sqlite_uri_to_path(raw_str: str) -> str | None:
+    if not raw_str or raw_str == ":memory:":
+        return None
+    if not raw_str.startswith("file:"):
+        return raw_str
+    parsed = urllib.parse.urlparse(raw_str)
+    if "mode=memory" in parsed.query.split("&"):
+        return None
+    db_path = urllib.parse.unquote(parsed.path or "")
+    if not db_path:
+        return None
+    if os.name == "nt" and len(db_path) >= 3 and db_path[0] == "/" and db_path[2] == ":":
+        db_path = db_path[1:]
+    return db_path
 
 
 def _ensure_audit_hook() -> None:
@@ -300,13 +386,41 @@ def _ensure_audit_hook() -> None:
         sink = _ACTIVE_FS_SINK[0]
         if sink is None or _in_hook():
             return
-        if event not in ("open", "os.scandir", "os.listdir"):
+        if event in _PROCESS_SPAWN_EVENTS:
+            if getattr(_REPLAY_TLS, "in_allowed_popen", False):
+                return
+            if _is_internal_runner_call(2):
+                return
+            _REPLAY_TLS.in_hook = True
+            try:
+                if hasattr(sink, "on_process_spawn"):
+                    sink.on_process_spawn(event)
+            finally:
+                _REPLAY_TLS.in_hook = False
+            return
+        if event not in ("open", "os.scandir", "os.listdir", "sqlite3.connect"):
             return
         if _caller_is_importlib(2):
             return
         _REPLAY_TLS.in_hook = True
         try:
-            if event == "open" and len(args) >= 3:
+            if event == "sqlite3.connect" and len(args) >= 1:
+                raw_db = args[0]
+                if not isinstance(raw_db, (str, bytes, os.PathLike)):
+                    return
+                try:
+                    raw_str = os.fsdecode(raw_db)
+                except Exception:
+                    return
+                db_path = _sqlite_uri_to_path(raw_str)
+                if not db_path:
+                    return
+                sink.on_open(db_path, "r", from_audit=True)
+                for suffix in ("-wal", "-shm"):
+                    side = db_path + suffix
+                    if _orig_isfile(side):
+                        sink.on_open(side, "r", from_audit=True)
+            elif event == "open" and len(args) >= 3:
                 path_arg, mode_arg, flags_arg = args[0], args[1], args[2]
                 if isinstance(path_arg, int):
                     return
@@ -576,6 +690,82 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
         env_cls.__len__ = _make_env_all(orig_ln)
     saved["env_cls_hooks"] = env_cls_hooks
 
+    def _wrap_access(path: Any, mode: int, *args: Any, **kwargs: Any) -> bool:
+        res = orig_access(path, mode, *args, **kwargs)
+        if not _in_hook() and not isinstance(path, int) and not _is_internal_runner_call(2):
+            _REPLAY_TLS.in_hook = True
+            try:
+                eff_path: Any = path
+                dir_fd = kwargs.get("dir_fd")
+                skip_rec = False
+                if dir_fd is not None:
+                    try:
+                        raw_p = os.fsdecode(path)
+                    except Exception:
+                        raw_p = ""
+                    if raw_p and os.path.isabs(raw_p):
+                        eff_path = path
+                    elif raw_p:
+                        base_dir = _resolve_dir_fd_path(dir_fd)
+                        if base_dir is not None:
+                            eff_path = os.path.join(base_dir, raw_p)
+                        else:
+                            skip_rec = True
+                    else:
+                        skip_rec = True
+                if not skip_rec and hasattr(sink, "on_access"):
+                    follow = bool(kwargs.get("follow_symlinks", True))
+                    try:
+                        st = _ORIG_OS_STAT(eff_path) if follow else _ORIG_OS_LSTAT(eff_path)
+                    except FileNotFoundError:
+                        st = None
+                    except (OSError, ValueError, TypeError):
+                        st = None
+                        skip_rec = True
+                    if not skip_rec:
+                        sink.on_access(eff_path, st)
+            finally:
+                _REPLAY_TLS.in_hook = False
+        return res
+
+    pf_cls = importlib.machinery.PathFinder
+    orig_find_spec_desc = pf_cls.__dict__["find_spec"]
+    orig_find_spec_fn = orig_find_spec_desc.__func__
+
+    @classmethod
+    def _wrap_find_spec(cls: Any, fullname: str, path: Any = None, target: Any = None) -> Any:
+        spec = orig_find_spec_fn(cls, fullname, path, target)
+        if spec is None and not _in_hook():
+            _REPLAY_TLS.in_hook = True
+            try:
+                tail = fullname.rsplit(".", 1)[-1]
+                if tail and hasattr(sink, "_rel_if_workspace"):
+                    search_paths = list(path) if path is not None else list(sys.path)
+                    for base_dir in search_paths:
+                        if not isinstance(base_dir, (str, bytes, os.PathLike)):
+                            continue
+                        bpair = sink._rel_if_workspace(base_dir)
+                        if bpair is None:
+                            continue
+                        b_real, b_rel = bpair
+                        if b_rel != "." and (
+                            sink._is_cache_or_pycache(b_rel)
+                            or sink._is_inside_venv_or_pkg_metadata(b_rel)
+                        ):
+                            continue
+                        for cand in (
+                            os.path.join(b_real, f"{tail}.py"),
+                            os.path.join(b_real, tail, "__init__.py"),
+                        ):
+                            sink.on_stat(cand, None)
+            finally:
+                _REPLAY_TLS.in_hook = False
+        return spec
+
+    orig_access = _ORIG_OS_ACCESS
+    saved["os_access"] = os.access
+    saved["pf_find_spec"] = orig_find_spec_desc
+
     _ACTIVE_FS_SINK[0] = sink
     builtins.open = _wrap_bo  # type: ignore[assignment]
     io.open = _wrap_io  # type: ignore[assignment]
@@ -584,6 +774,8 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
     os.listdir = _wrap_listdir  # type: ignore[assignment]
     os.stat = _wrap_stat  # type: ignore[assignment]
     os.lstat = _wrap_lstat  # type: ignore[assignment]
+    os.access = _wrap_access  # type: ignore[assignment]
+    pf_cls.find_spec = _wrap_find_spec  # type: ignore[method-assign]
     return saved
 
 
@@ -598,6 +790,10 @@ def _restore_fs_hooks(saved: dict[str, Any] | None) -> None:
     os.listdir = saved["listdir"]
     os.stat = saved["stat"]
     os.lstat = saved["lstat"]
+    if "os_access" in saved:
+        os.access = saved["os_access"]
+    if "pf_find_spec" in saved:
+        importlib.machinery.PathFinder.find_spec = saved["pf_find_spec"]
     osp_hooks = saved.get("osp_hooks")
     if osp_hooks is not None:
         (
@@ -619,8 +815,19 @@ def _merge_data_read_into(dst: dict[str, dict[str, Any]], entry: dict[str, Any])
     if prev is None:
         dst[rel] = entry
         return True
+    p_mode = prev.get("mode")
+    e_mode = entry.get("mode")
+    if p_mode is not None and e_mode is not None and int(p_mode) != int(e_mode):
+        return False
+    merged_mode = p_mode if p_mode is not None else e_mode
     pb = str(prev["blake3"])
     eb = str(entry["blake3"])
+    if (pb.startswith("symlink:") or eb.startswith("symlink:")) and pb != eb:
+        return False
+    if pb.startswith("symlink:"):
+        if merged_mode is not None and p_mode is None:
+            dst[rel] = {**prev, "mode": merged_mode}
+        return True
     if (pb == "missing") != (eb == "missing") or (pb == "stat:dir") != (eb == "stat:dir"):
         return False
     if pb == "missing":
@@ -630,8 +837,8 @@ def _merge_data_read_into(dst: dict[str, dict[str, Any]], entry: dict[str, Any])
     if pb == "stat:dir":
         if pm != 0 and em != 0 and pm != em:
             return False
-        if pm == 0 and em != 0:
-            dst[rel] = entry
+        base = entry if (pm == 0 and em != 0) else prev
+        dst[rel] = {**base, "mode": merged_mode} if merged_mode is not None else base
         return True
     p_is_stat = pb.startswith("stat:file:")
     e_is_stat = eb.startswith("stat:file:")
@@ -640,18 +847,18 @@ def _merge_data_read_into(dst: dict[str, dict[str, Any]], entry: dict[str, Any])
             return False
         if pm != 0 and em != 0 and pm != em:
             return False
-        if p_is_stat:
-            dst[rel] = entry
+        base = entry if p_is_stat else prev
+        dst[rel] = {**base, "mode": merged_mode} if merged_mode is not None else base
         return True
     if p_is_stat and e_is_stat:
         if pb != eb or (pm != 0 and em != 0 and pm != em):
             return False
-        if pm == 0 and em != 0:
-            dst[rel] = entry
+        base = entry if (pm == 0 and em != 0) else prev
+        dst[rel] = {**base, "mode": merged_mode} if merged_mode is not None else base
         return True
     if pb != eb:
         return False
-    dst[rel] = entry
+    dst[rel] = {**entry, "mode": merged_mode} if merged_mode is not None else entry
     return True
 
 
@@ -773,33 +980,36 @@ def _norm_qualname(code: types.CodeType) -> str:
 def _match_workspace_rel(file_path: str) -> str | None:
     if not file_path or file_path.startswith("<"):
         return None
+    ck = (file_path, len(_LRU_HOOK_STATE["roots"]))
+    if ck in _MATCH_WORKSPACE_REL_CACHE:
+        return _MATCH_WORKSPACE_REL_CACHE[ck]
     real = _resolve_real_with_tail(file_path)
     real_cmp = _path_cmp_key(real)
-    if real_cmp == _path_cmp_key(_THIS_FILE_REAL):
-        return None
-    if os.path.basename(real) == "zygote_host.py":
-        return None
-    for root_real, root_prefix, root_prefix_cmp in _LRU_HOOK_STATE["roots"]:
-        if not real_cmp.startswith(root_prefix_cmp):
-            continue
-        rel = real[len(root_prefix) :].replace("\\", "/")
-        parts = rel.split("/")
-        if any(
-            p in _SKIP_DIR_NAMES or p.startswith(".venv") or p.endswith((".dist-info", ".egg-info"))
-            for p in parts
-        ):
-            return None
-        cur = root_real
-        in_venv = False
-        for part in parts[:-1]:
-            cur = os.path.join(cur, part)
-            if _ORIG_OSP_ISFILE(os.path.join(cur, "pyvenv.cfg")):
-                in_venv = True
+    res: str | None = None
+    if real_cmp != _path_cmp_key(_THIS_FILE_REAL) and os.path.basename(real) != "zygote_host.py":
+        for root_real, root_prefix, root_prefix_cmp in _LRU_HOOK_STATE["roots"]:
+            if not real_cmp.startswith(root_prefix_cmp):
+                continue
+            rel = real[len(root_prefix) :].replace("\\", "/")
+            parts = rel.split("/")
+            if any(
+                p in _SKIP_DIR_NAMES or p.startswith(".venv") or p.endswith((".dist-info", ".egg-info"))
+                for p in parts
+            ):
                 break
-        if in_venv:
-            return None
-        return rel
-    return None
+            cur = root_real
+            in_venv = False
+            for part in parts[:-1]:
+                cur = os.path.join(cur, part)
+                if _orig_isfile(os.path.join(cur, "pyvenv.cfg")):
+                    in_venv = True
+                    break
+            if in_venv:
+                break
+            res = rel
+            break
+    _MATCH_WORKSPACE_REL_CACHE[ck] = res
+    return res
 
 
 def _wrap_workspace_lru_fn(user_fn: Callable[..., Any], maxsize: Any, typed: bool, fn_rel: str, fn_qn: str) -> Any:
@@ -906,13 +1116,232 @@ def _maybe_wrap_existing_lru_obj(obj: Any) -> Any:
     return _wrap_workspace_lru_fn(user_fn, maxsize, typed, fn_rel, _norm_qualname(code))
 
 
+def _wrap_cov_ctrl_swap(sink: Any, frame: _LruMissFrame) -> tuple[bool, Any, tuple[Any, ...] | None]:
+    cov_ctrl = getattr(sink, "cov_ctrl", None) if sink is not None else None
+    if cov_ctrl is None:
+        return False, None, None
+    swapped_cov = False
+    saved_cov: tuple[Any, ...] | None = None
+    enable_cov = bool(getattr(sink, "enable_cov", False))
+    if enable_cov and hasattr(cov_ctrl, "cov_hits"):
+        saved_cov = (
+            cov_ctrl.cov_hits,
+            cov_ctrl.branch_arcs,
+            cov_ctrl._code_hit_sets,
+            cov_ctrl._code_arc_sets,
+            cov_ctrl._bound_code_ids,
+            getattr(cov_ctrl, "_legacy_first_dst", None),
+        )
+        cov_ctrl.cov_hits = frame.cov_lines
+        cov_ctrl.branch_arcs = frame.branch_arcs
+        cov_ctrl._code_hit_sets = {}
+        cov_ctrl._code_arc_sets = {}
+        cov_ctrl._bound_code_ids = set()
+        if saved_cov[5] is not None:
+            cov_ctrl._legacy_first_dst = {}
+        swapped_cov = True
+    mon = getattr(cov_ctrl, "_mon", None)
+    if mon is not None:
+        try:
+            mon.restart_events()
+        except Exception:
+            pass
+    return swapped_cov, cov_ctrl, saved_cov
+
+
+def _restore_cov_ctrl_swap(swapped_cov: bool, cov_ctrl: Any, saved_cov: tuple[Any, ...] | None, frame: _LruMissFrame) -> None:
+    if not swapped_cov or cov_ctrl is None or saved_cov is None:
+        return
+    prev_hits, prev_br, prev_ch, prev_ca, prev_ids, prev_leg = saved_cov
+    for k, lines in frame.cov_lines.items():
+        prev_hits.setdefault(k, set()).update(lines)
+    for k, arcs in frame.branch_arcs.items():
+        prev_br.setdefault(k, set()).update(arcs)
+    cov_ctrl.cov_hits = prev_hits
+    cov_ctrl.branch_arcs = prev_br
+    cov_ctrl._code_hit_sets = prev_ch
+    cov_ctrl._code_arc_sets = prev_ca
+    cov_ctrl._bound_code_ids = prev_ids
+    if prev_leg is not None:
+        cov_ctrl._legacy_first_dst = prev_leg
+    mon = getattr(cov_ctrl, "_mon", None)
+    if mon is not None:
+        try:
+            mon.restart_events()
+        except Exception:
+            pass
+
+
+class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[misc]
+    """Data-descriptor wrapper for `functools.cached_property` that replays first-hit deps."""
+
+    def __init__(self, func: Callable[..., Any]) -> None:
+        super().__init__(func)
+        self._ryjin_dep_slices: dict[int, _LruDepSlice] = {}
+        self._ryjin_cp_wrapped = True
+        code = getattr(func, "__code__", None)
+        self._ryjin_rel = _match_workspace_rel(code.co_filename) if code is not None else None
+        self._ryjin_qn = _norm_qualname(code) if code is not None else ""
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
+        if instance is None:
+            return self
+        if self.attrname is None:
+            raise TypeError(
+                "Cannot use cached_property instance without calling __set_name__ on it."
+            )
+        inst_id = id(instance)
+        cache = instance.__dict__
+        if self.attrname in cache:
+            dep = self._ryjin_dep_slices.get(inst_id)
+            if dep is not None:
+                stack = _get_lru_stack()
+                if stack:
+                    stack[-1].absorb_slice(dep)
+                sink = _ACTIVE_FS_SINK[0]
+                if sink is not None:
+                    sink.absorb_lru_slice(dep)
+            return cache[self.attrname]
+        if self._ryjin_rel is None:
+            val = self.func(instance)
+            cache[self.attrname] = val
+            return val
+        frame = _LruMissFrame(self._ryjin_rel, self._ryjin_qn)
+        stack = _get_lru_stack()
+        stack.append(frame)
+        sink = _ACTIVE_FS_SINK[0]
+        swapped_cov, cov_ctrl, saved_cov = _wrap_cov_ctrl_swap(sink, frame)
+        try:
+            val = self.func(instance)
+        finally:
+            stack.pop()
+            _restore_cov_ctrl_swap(swapped_cov, cov_ctrl, saved_cov, frame)
+        dep_slice = frame.to_slice()
+        self._ryjin_dep_slices[inst_id] = dep_slice
+        try:
+            weakref.finalize(instance, self._ryjin_dep_slices.pop, inst_id, None)
+        except TypeError:
+            pass
+        cache[self.attrname] = val
+        if stack:
+            stack[-1].absorb_slice(dep_slice)
+        if sink is not None:
+            sink.absorb_lru_slice(dep_slice)
+        return val
+
+    def __set__(self, instance: Any, value: Any) -> None:
+        if self.attrname is None:
+            raise TypeError("Cannot assign cached_property without attribute name.")
+        instance.__dict__[self.attrname] = value
+        self._ryjin_dep_slices.pop(id(instance), None)
+
+    def __delete__(self, instance: Any) -> None:
+        if self.attrname is None:
+            raise TypeError("Cannot delete cached_property without attribute name.")
+        instance.__dict__.pop(self.attrname, None)
+        self._ryjin_dep_slices.pop(id(instance), None)
+
+
+def _install_exec_module_hooks() -> None:
+    if _EXEC_MODULE_HOOK_INSTALLED[0]:
+        return
+    _EXEC_MODULE_HOOK_INSTALLED[0] = True
+
+    def _wrap_loader_cls(loader_cls: Any) -> None:
+        orig_exec = getattr(loader_cls, "exec_module", None)
+        if orig_exec is None or getattr(orig_exec, "_ryjin_exec_wrapped", False):
+            return
+
+        def _exec_module_wrapped(loader_self: Any, module: types.ModuleType) -> Any:
+            mfile = getattr(module, "__file__", None)
+            mod_rel = _match_workspace_rel(mfile) if isinstance(mfile, str) else None
+            if (
+                mod_rel is None
+                or not mod_rel.endswith(".py")
+                or mod_rel == "tests/data"
+                or mod_rel.startswith("tests/data/")
+            ):
+                return orig_exec(loader_self, module)
+            frame = _LruMissFrame(mod_rel, "")
+            stack = _get_lru_stack()
+            stack.append(frame)
+            try:
+                return orig_exec(loader_self, module)
+            finally:
+                stack.pop()
+                dep_slice = frame.to_slice()
+                _MODULE_IMPORT_DEPS[mod_rel] = dep_slice
+                if stack:
+                    stack[-1].absorb_slice(dep_slice)
+                sink = _ACTIVE_FS_SINK[0]
+                if sink is not None and hasattr(sink, "on_module_imported"):
+                    sink.on_module_imported(mod_rel, dep_slice)
+
+        _exec_module_wrapped._ryjin_exec_wrapped = True  # type: ignore[attr-defined]
+        loader_cls.exec_module = _exec_module_wrapped
+
+    try:
+        import importlib._bootstrap_external as _imp_ext
+
+        _wrap_loader_cls(_imp_ext.SourceFileLoader)
+    except Exception:
+        pass
+    arw_mod = sys.modules.get("_pytest.assertion.rewrite")
+    if arw_mod is not None:
+        hook_cls = getattr(arw_mod, "AssertionRewritingHook", None)
+        if hook_cls is not None:
+            _wrap_loader_cls(hook_cls)
+
+
+def record_shared_fixture_hit(fdef: Any) -> None:
+    """Absorb cached dependency slice when a direct-call path reuses a shared fixture result."""
+    sink = _ACTIVE_FS_SINK[0]
+    if sink is None:
+        return
+    dep = _SHARED_FIXTURE_DEPS.get(id(fdef))
+    if dep is None:
+        return
+    stack = _get_lru_stack()
+    if stack:
+        stack[-1].absorb_slice(dep)
+    if hasattr(sink, "absorb_lru_slice"):
+        sink.absorb_lru_slice(dep)
+
+
+def run_shared_fixture_setup(fdef: Any, fn: Callable[..., Any], args: tuple[Any, ...]) -> Any:
+    """Run a direct-call shared fixture inside a dependency frame and cache its slice."""
+    sink = _ACTIVE_FS_SINK[0]
+    if sink is None:
+        return fn(*args)
+    fix_code = getattr(fn, "__code__", None)
+    fix_rel = _match_workspace_rel(fix_code.co_filename) if fix_code is not None else None
+    fix_qn = _norm_qualname(fix_code) if fix_code is not None else ""
+    fix_frame = _LruMissFrame(fix_rel or "", fix_qn if fix_rel else "")
+    stack = _get_lru_stack()
+    stack.append(fix_frame)
+    swapped_cov, cov_ctrl, saved_cov = _wrap_cov_ctrl_swap(sink, fix_frame)
+    try:
+        return fn(*args)
+    finally:
+        stack.pop()
+        _restore_cov_ctrl_swap(swapped_cov, cov_ctrl, saved_cov, fix_frame)
+        dep_slice = fix_frame.to_slice()
+        _SHARED_FIXTURE_DEPS[id(fdef)] = dep_slice
+        if stack:
+            stack[-1].absorb_slice(dep_slice)
+        if hasattr(sink, "absorb_lru_slice"):
+            sink.absorb_lru_slice(dep_slice)
+
+
 def install_replay_lru_cache_hook(root_real: str) -> None:
-    """Wrap first-party `functools.lru_cache` / `functools.cache` callables to propagate replay deps."""
+    """Wrap first-party `lru_cache`, `cache`, `cached_property`, and module imports to propagate replay deps."""
     rr = _resolve_real_with_tail(root_real)
     prefix = rr if rr.endswith(os.sep) else rr + os.sep
     entry = (rr, prefix, _path_cmp_key(prefix))
     if entry not in _LRU_HOOK_STATE["roots"]:
         _LRU_HOOK_STATE["roots"].append(entry)
+        _MATCH_WORKSPACE_REL_CACHE.clear()
+    _install_exec_module_hooks()
     if not _LRU_HOOK_STATE["installed"]:
         def _hooked_lru_cache(maxsize: Any = 128, typed: bool = False) -> Any:
             if callable(maxsize) and not isinstance(maxsize, bool):
@@ -937,6 +1366,7 @@ def install_replay_lru_cache_hook(root_real: str) -> None:
 
         functools.lru_cache = _hooked_lru_cache  # type: ignore[assignment]
         functools.cache = _hooked_cache  # type: ignore[assignment]
+        functools.cached_property = _ReplayCachedProperty  # type: ignore[assignment]
         _LRU_HOOK_STATE["installed"] = True
 
     for mod in list(sys.modules.values()):
@@ -962,6 +1392,16 @@ def install_replay_lru_cache_hook(root_real: str) -> None:
                                 setattr(attr_val, cname, type(cval)(inner_w))
                             except Exception:
                                 pass
+                    elif (
+                        isinstance(cval, _ORIG_FUNCTOOLS_CACHED_PROPERTY)
+                        and not getattr(cval, "_ryjin_cp_wrapped", False)
+                    ):
+                        try:
+                            rcp = _ReplayCachedProperty(cval.func)
+                            rcp.attrname = getattr(cval, "attrname", None) or cname
+                            setattr(attr_val, cname, rcp)
+                        except Exception:
+                            pass
                     else:
                         cw = _maybe_wrap_existing_lru_obj(cval)
                         if cw is not cval:
@@ -1005,6 +1445,8 @@ _STATIC_SUBPROC_NAMES = frozenset({
     "Popen",
     "create_subprocess_exec",
     "create_subprocess_shell",
+    "multiprocessing",
+    "ProcessPoolExecutor",
 })
 _MUTATING_METHODS = frozenset({
     "append",
@@ -1414,6 +1856,78 @@ class _WorkspaceFsMixin:
     root_prefix: str
     root_prefix_cmp: str
     _venv_root_cache: dict[str, bool]
+    _runner_call_cache: dict[tuple[str, str], int]
+    _owner_file_cache: dict[str, tuple[bool, bool, str | None]]
+
+    def _classify_owner_file(self, fname: str) -> tuple[bool, bool, str | None]:
+        """Cached `(is_workspace_py, is_conftest, rel)` classification for a frame filename."""
+        cached = self._owner_file_cache.get(fname)
+        if cached is not None:
+            return cached
+        res: tuple[bool, bool, str | None] = (False, False, None)
+        if fname and not fname.startswith("<"):
+            pair = self._rel_if_workspace(fname)
+            if pair is not None:
+                _real, rel = pair
+                if (
+                    rel != "."
+                    and rel.endswith(".py")
+                    and not self._is_cache_or_pycache(rel)
+                    and not self._is_inside_venv_or_pkg_metadata(rel)
+                    and os.path.basename(rel) != "zygote_host.py"
+                    and _path_cmp_key(_real) != _path_cmp_key(_THIS_FILE_REAL)
+                ):
+                    is_cf = rel == "conftest.py" or rel.endswith("/conftest.py")
+                    res = (True, is_cf, rel)
+        self._owner_file_cache[fname] = res
+        return res
+
+    def _symlink_chain_entries(self, file_arg: Any) -> list[dict[str, Any]]:
+        if not isinstance(file_arg, (str, bytes, os.PathLike)):
+            return []
+        try:
+            raw = os.fsdecode(file_arg)
+        except Exception:
+            return []
+        if not raw:
+            return []
+        abs_p = os.path.normpath(os.path.abspath(raw))
+        abs_cmp = _path_cmp_key(abs_p)
+        rel: str | None = None
+        if abs_cmp.startswith(self.root_prefix_cmp):
+            rel = abs_p[len(self.root_prefix) :].replace("\\", "/")
+        else:
+            parent_real = _resolve_real_with_tail(os.path.dirname(abs_p))
+            cand_abs = os.path.join(parent_real, os.path.basename(abs_p))
+            cand_cmp = _path_cmp_key(cand_abs)
+            if cand_cmp.startswith(self.root_prefix_cmp):
+                rel = cand_abs[len(self.root_prefix) :].replace("\\", "/")
+        if not rel or rel == ".":
+            return []
+        out: list[dict[str, Any]] = []
+        cur = self.root_real
+        cur_rel = ""
+        for part in rel.split("/"):
+            if not part or part == ".":
+                continue
+            cur = os.path.join(cur, part)
+            cur_rel = f"{cur_rel}/{part}" if cur_rel else part
+            if self._is_cache_or_pycache(cur_rel):
+                break
+            try:
+                if _orig_islink(cur):
+                    target = os.readlink(cur)
+                    out.append(
+                        {
+                            "rel_path": cur_rel,
+                            "size": 0,
+                            "mtime_ns": 0,
+                            "blake3": f"symlink:{target}",
+                        }
+                    )
+            except OSError:
+                break
+        return out
 
     def _is_inside_venv_or_pkg_metadata(self, rel: str) -> bool:
         parts = rel.split("/")
@@ -1428,7 +1942,7 @@ class _WorkspaceFsMixin:
             cur = os.path.join(cur, part)
             cached = self._venv_root_cache.get(cur)
             if cached is None:
-                cached = _ORIG_OSP_ISFILE(os.path.join(cur, "pyvenv.cfg"))
+                cached = _orig_isfile(os.path.join(cur, "pyvenv.cfg"))
                 self._venv_root_cache[cur] = cached
             if cached:
                 return True
@@ -1482,6 +1996,8 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         self.cov_ctrl = cov_ctrl
         self.enable_cov = bool(enable_cov)
         self._venv_root_cache: dict[str, bool] = {}
+        self._runner_call_cache: dict[tuple[str, str], int] = {}
+        self._owner_file_cache: dict[str, tuple[bool, bool, str | None]] = {}
         self.global_data_reads: dict[str, dict[str, Any]] = {}
         self.global_dir_reads: dict[str, dict[str, Any]] = {}
         self.module_data_reads: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1490,6 +2006,7 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         self.global_env_all = False
         self.module_env_keys: dict[str, set[str]] = {}
         self.module_env_all: set[str] = set()
+        self.module_import_symbols: dict[str, set[tuple[str, str]]] = {}
         self._saved_hooks: dict[str, Any] | None = None
 
     def _find_owner(self) -> tuple[bool, str | None]:
@@ -1502,23 +2019,12 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         saw_conftest = False
         depth = 0
         while fr is not None and depth < 120:
-            fname = fr.f_code.co_filename
-            if fname and not fname.startswith("<"):
-                pair = self._rel_if_workspace(fname)
-                if pair is not None:
-                    _real, rel = pair
-                    if (
-                        rel != "."
-                        and rel.endswith(".py")
-                        and not self._is_cache_or_pycache(rel)
-                        and not self._is_inside_venv_or_pkg_metadata(rel)
-                        and os.path.basename(rel) != "zygote_host.py"
-                        and _path_cmp_key(_real) != _path_cmp_key(_THIS_FILE_REAL)
-                    ):
-                        if innermost is None:
-                            innermost = rel
-                        if rel == "conftest.py" or rel.endswith("/conftest.py"):
-                            saw_conftest = True
+            is_ws, is_cf, rel = self._classify_owner_file(fr.f_code.co_filename or "")
+            if is_ws and rel is not None:
+                if innermost is None:
+                    innermost = rel
+                if is_cf:
+                    saw_conftest = True
             fr = fr.f_back
             depth += 1
         if innermost is None:
@@ -1558,6 +2064,8 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         if self._is_cache_or_pycache(rel) or self._is_inside_venv_or_pkg_metadata(rel):
             return
         is_global, owner_mod = self._find_owner()
+        for sym_entry in self._symlink_chain_entries(file_arg):
+            self._record_data_entry(sym_entry, is_global, owner_mod)
         if is_global and owner_mod is None and rel.endswith(".py") and not (
             rel == "tests/data" or rel.startswith("tests/data/")
         ):
@@ -1645,7 +2153,59 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         if lru_stack:
             lru_stack[-1].runtime_env_all = True
 
+    def on_access(self, file_arg: Any, st_res: Any) -> None:
+        sym_entries = self._symlink_chain_entries(file_arg)
+        pair = self._rel_if_workspace(file_arg)
+        if pair is None and not sym_entries:
+            return
+        is_global, owner_mod = self._find_owner()
+        if is_global and owner_mod is None:
+            return
+        for sym_entry in sym_entries:
+            self._record_data_entry(sym_entry, is_global, owner_mod)
+        if pair is None:
+            return
+        _real, rel = pair
+        if rel == "." or rel.endswith((".pyc", ".pyo")):
+            return
+        if self._is_cache_or_pycache(rel) or self._is_inside_venv_or_pkg_metadata(rel):
+            return
+        if st_res is None:
+            entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
+        else:
+            mode_bits = int(st_res.st_mode) & 0o7777
+            if stat.S_ISDIR(st_res.st_mode):
+                entry = {"rel_path": rel, "size": 0, "mtime_ns": int(st_res.st_mtime_ns), "blake3": "stat:dir", "mode": mode_bits}
+            elif stat.S_ISREG(st_res.st_mode):
+                entry = {"rel_path": rel, "size": int(st_res.st_size), "mtime_ns": int(st_res.st_mtime_ns), "blake3": f"stat:file:{int(st_res.st_size)}", "mode": mode_bits}
+            else:
+                return
+        self._record_data_entry(entry, is_global, owner_mod)
+
+    def on_process_spawn(self, event: str) -> None:
+        pass
+
+    def on_module_imported(self, mod_rel: str, dep: _LruDepSlice) -> None:
+        if dep.touched_symbols:
+            self.module_import_symbols.setdefault(mod_rel, set()).update(dep.touched_symbols)
+        if dep.data_reads or dep.dir_reads or dep.runtime_env_keys or dep.runtime_env_all:
+            for dr in dep.data_reads:
+                self._record_data_entry(dr, False, mod_rel)
+            for dd in dep.dir_reads:
+                self._record_dir_entry(dd, False, mod_rel)
+            if dep.runtime_env_all:
+                self.module_env_all.add(mod_rel)
+            if dep.runtime_env_keys:
+                self.module_env_keys.setdefault(mod_rel, set()).update(dep.runtime_env_keys)
+
     def absorb_lru_slice(self, dep: _LruDepSlice) -> None:
+        if (
+            not dep.data_reads
+            and not dep.dir_reads
+            and not dep.runtime_env_keys
+            and not dep.runtime_env_all
+        ):
+            return
         is_global, owner_mod = self._find_owner()
         for dr in dep.data_reads:
             self._record_data_entry(dr, is_global, owner_mod)
@@ -1756,6 +2316,11 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self._saved_legacy_first_dst: Any = None
         self._saved_observer: Any = None
         self._venv_root_cache: dict[str, bool] = {}
+        self._runner_call_cache: dict[tuple[str, str], int] = {}
+        self._owner_file_cache: dict[str, tuple[bool, bool, str | None]] = {}
+        self._absorbed_lru_slices: set[_LruDepSlice] = set()
+        self._absorbed_sym_io_keys: set[tuple[str, str]] = set()
+        self.module_import_symbols: dict[str, set[tuple[str, str]]] = {}
 
     def set_active_node(self, nodeid: str | None, *, attributable: bool = False) -> None:
         if self._paused and not self._in_shared_fixture:
@@ -1950,7 +2515,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         has_sep = os.sep in exe_raw or (bool(os.altsep) and os.altsep in exe_raw)
         if has_sep:
             exe_cand = _resolve_arg_path(exe_raw)
-            if not _ORIG_OSP_ISFILE(exe_cand):
+            if not _orig_isfile(exe_cand):
                 return False
         else:
             found = shutil.which(exe_raw, path=search_path)
@@ -1973,7 +2538,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             ):
                 return not self._is_inside_writable_temp(_resolve_arg_path(val))
             real_v = _resolve_arg_path(val)
-            if _path_cmp_key(real_v).startswith(self.root_prefix_cmp) and _ORIG_OSP_LEXISTS(real_v):
+            if _path_cmp_key(real_v).startswith(self.root_prefix_cmp) and _orig_lexists(real_v):
                 return not self._is_inside_writable_temp(real_v)
             return False
 
@@ -2013,7 +2578,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                     break
                 for cfg_name in ("ruff.toml", ".ruff.toml", "pyproject.toml"):
                     cand = os.path.join(cur, cfg_name)
-                    if _ORIG_OSP_ISFILE(cand):
+                    if _orig_isfile(cand):
                         prev_h = self.hermetic
                         self.on_open(cand, "r", from_audit=False)
                         if not self.hermetic and prev_h:
@@ -2141,12 +2706,54 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             lru_stack[-1].used_binaries[exe_real] = entry
         return True
 
+    def _record_symbol_io(
+        self,
+        *,
+        data_entry: dict[str, Any] | None = None,
+        dir_entry: dict[str, Any] | None = None,
+        env_key: str | None = None,
+        env_all: bool = False,
+    ) -> None:
+        """Attribute I/O to active non-test workspace functions so dict/global caches propagate."""
+        try:
+            fr: Any = sys._getframe(2)
+        except ValueError:
+            return
+        depth = 0
+        while fr is not None and depth < 16:
+            is_ws, _is_cf, rel = self._classify_owner_file(fr.f_code.co_filename or "")
+            if is_ws and rel is not None:
+                if rel == self.test_file:
+                    break
+                qn = _norm_qualname(fr.f_code)
+                if qn:
+                    key = (rel, qn)
+                    bucket = _WORKER_SYMBOL_IO.get(key)
+                    if bucket is None:
+                        bucket = {"data": {}, "dirs": {}, "env_keys": set(), "env_all": False}
+                        _WORKER_SYMBOL_IO[key] = bucket
+                    if data_entry is not None:
+                        _merge_data_read_into(bucket["data"], data_entry)
+                    if dir_entry is not None:
+                        bucket["dirs"][dir_entry["rel_path"]] = dir_entry
+                    if env_key is not None:
+                        bucket["env_keys"].add(env_key)
+                    if env_all:
+                        bucket["env_all"] = True
+            fr = fr.f_back
+            depth += 1
+
     def on_open(self, file_arg: Any, mode: Any, *, from_audit: bool = False) -> None:
         is_write = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
         paused_here = self._paused_for_this_thread()
         lru_stack = _get_lru_stack()
         if not is_write and paused_here and not lru_stack:
             return
+        if not is_write:
+            for sym_entry in self._symlink_chain_entries(file_arg):
+                self._record_capsule_data_read(sym_entry, to_capsule=not paused_here, lru_stack=lru_stack)
+                if not lru_stack:
+                    self._record_symbol_io(data_entry=sym_entry)
         pair = self._rel_if_workspace(file_arg)
         if pair is None:
             return
@@ -2163,15 +2770,21 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if existing is not None and not str(existing["blake3"]).startswith("stat:"):
             if lru_stack:
                 self._record_capsule_data_read(existing, to_capsule=False, lru_stack=lru_stack)
+            else:
+                self._record_symbol_io(data_entry=existing)
             return
         try:
             entry = self._read_data_entry(real, rel)
             if entry is None:
                 return
             self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
+            if not lru_stack:
+                self._record_symbol_io(data_entry=entry)
         except FileNotFoundError:
             entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
             self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
+            if not lru_stack:
+                self._record_symbol_io(data_entry=entry)
         except OSError:
             if not paused_here:
                 self._mark_non_hermetic(f"unreadable workspace path: {rel}")
@@ -2183,6 +2796,10 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         lru_stack = _get_lru_stack()
         if paused_here and not lru_stack:
             return
+        for sym_entry in self._symlink_chain_entries(dir_arg):
+            self._record_capsule_data_read(sym_entry, to_capsule=not paused_here, lru_stack=lru_stack)
+            if not lru_stack:
+                self._record_symbol_io(data_entry=sym_entry)
         pair = self._rel_if_workspace(dir_arg)
         if pair is None:
             return
@@ -2194,12 +2811,16 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             self.dir_reads[rel] = entry
         if lru_stack:
             lru_stack[-1].dir_reads[rel] = entry
+        else:
+            self._record_symbol_io(dir_entry=entry)
 
     def on_stat(self, file_arg: Any, st_res: Any) -> None:
         paused_here = self._paused_for_this_thread()
         lru_stack = _get_lru_stack()
         if paused_here and not lru_stack:
             return
+        for sym_entry in self._symlink_chain_entries(file_arg):
+            self._record_capsule_data_read(sym_entry, to_capsule=not paused_here, lru_stack=lru_stack)
         pair = self._rel_if_workspace(file_arg)
         if pair is None:
             return
@@ -2224,6 +2845,45 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         else:
             return
         self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
+        if not lru_stack:
+            self._record_symbol_io(data_entry=entry)
+
+    def on_access(self, file_arg: Any, st_res: Any) -> None:
+        paused_here = self._paused_for_this_thread()
+        lru_stack = _get_lru_stack()
+        if paused_here and not lru_stack:
+            return
+        for sym_entry in self._symlink_chain_entries(file_arg):
+            self._record_capsule_data_read(sym_entry, to_capsule=not paused_here, lru_stack=lru_stack)
+        pair = self._rel_if_workspace(file_arg)
+        if pair is None:
+            return
+        real, rel = pair
+        if rel == "." or rel.endswith((".pyc", ".pyo")):
+            return
+        if self._is_inside_writable_temp(real) or self._is_inside_venv_or_pkg_metadata(rel):
+            return
+        if st_res is None:
+            entry: dict[str, Any] = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
+        else:
+            mode_bits = int(st_res.st_mode) & 0o7777
+            if stat.S_ISDIR(st_res.st_mode):
+                entry = {"rel_path": rel, "size": 0, "mtime_ns": int(st_res.st_mtime_ns), "blake3": "stat:dir", "mode": mode_bits}
+            elif stat.S_ISREG(st_res.st_mode):
+                entry = {"rel_path": rel, "size": int(st_res.st_size), "mtime_ns": int(st_res.st_mtime_ns), "blake3": f"stat:file:{int(st_res.st_size)}", "mode": mode_bits}
+            else:
+                return
+        self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
+        if not lru_stack:
+            self._record_symbol_io(data_entry=entry)
+
+    def on_process_spawn(self, event: str) -> None:
+        self._mark_non_hermetic(f"subprocess / multiprocessing ({event})")
+
+    def on_module_imported(self, mod_rel: str, dep: _LruDepSlice) -> None:
+        if dep.touched_symbols:
+            self.module_import_symbols.setdefault(mod_rel, set()).update(dep.touched_symbols)
+        self.absorb_lru_slice(dep)
 
     def on_env_key(self, key: str) -> None:
         paused_here = self._paused_for_this_thread()
@@ -2232,6 +2892,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             self.runtime_env_keys.add(key)
         if lru_stack:
             lru_stack[-1].runtime_env_keys.add(key)
+        else:
+            self._record_symbol_io(env_key=key)
 
     def on_env_all(self) -> None:
         paused_here = self._paused_for_this_thread()
@@ -2240,13 +2902,16 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             self.runtime_env_all = True
         if lru_stack:
             lru_stack[-1].runtime_env_all = True
+        else:
+            self._record_symbol_io(env_all=True)
 
     def on_unresolvable_dir_fd(self) -> None:
         self._mark_non_hermetic("os.open (relative dir_fd)")
 
     def absorb_lru_slice(self, dep: _LruDepSlice) -> None:
-        if self._paused_for_this_thread():
+        if self._paused_for_this_thread() or dep in self._absorbed_lru_slices:
             return
+        self._absorbed_lru_slices.add(dep)
         self.touched_symbols.update(dep.touched_symbols)
         self.touched_modules.update(dep.touched_modules)
         for dr in dep.data_reads:
@@ -2281,7 +2946,19 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if not paused_here:
             self.touched_modules.add(rel)
             if qn:
-                self.touched_symbols.add((rel, qn))
+                sym_key = (rel, qn)
+                self.touched_symbols.add(sym_key)
+                if sym_key in _WORKER_SYMBOL_IO and sym_key not in self._absorbed_sym_io_keys:
+                    self._absorbed_sym_io_keys.add(sym_key)
+                    bucket = _WORKER_SYMBOL_IO[sym_key]
+                    for dr in bucket["data"].values():
+                        self._record_capsule_data_read(dr, to_capsule=True, lru_stack=[])
+                    for dd in bucket["dirs"].values():
+                        self.dir_reads[dd["rel_path"]] = dd
+                    if bucket["env_keys"]:
+                        self.runtime_env_keys.update(bucket["env_keys"])
+                    if bucket["env_all"]:
+                        self.runtime_env_all = True
         if lru_stack:
             top = lru_stack[-1]
             top.touched_modules.add(rel)
@@ -2308,7 +2985,13 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                     rec_self._mark_non_hermetic(
                         _describe_disallowed_popen(args, kwargs, rec_self.allow_pure_binaries)
                     )
-                super().__init__(*args, **kwargs)
+                prev_allowed = getattr(_REPLAY_TLS, "in_allowed_popen", False)
+                if allowed:
+                    _REPLAY_TLS.in_allowed_popen = True
+                try:
+                    super().__init__(*args, **kwargs)
+                finally:
+                    _REPLAY_TLS.in_allowed_popen = prev_allowed
 
         def _wrap_system(cmd: Any) -> int:
             rec_self._mark_non_hermetic("os.system")
@@ -2335,12 +3018,31 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                     prev_attr = rec_self._attr_to_node
                     prev_shared = rec_self._in_shared_fixture
                     prev_label = rec_self._active_shared_fixture_label
+                    was_cached = is_shared and getattr(fdef_self, "cached_result", None) is not None
+                    fdef_id = id(fdef_self)
+                    fix_frame: _LruMissFrame | None = None
+                    stack = _get_lru_stack()
+                    swapped_cov = False
+                    cov_ctrl: Any = None
+                    saved_cov: tuple[Any, ...] | None = None
                     if is_shared:
                         rec_self._attr_to_node = False
                         rec_self._in_shared_fixture = True
                         rec_self._active_shared_fixture_label = f"{scope} {argname}"
+                        if not was_cached:
+                            fix_fn = getattr(fdef_self, "func", None)
+                            fix_code = getattr(fix_fn, "__code__", None)
+                            fix_rel = (
+                                _match_workspace_rel(fix_code.co_filename)
+                                if fix_code is not None
+                                else None
+                            )
+                            fix_qn = _norm_qualname(fix_code) if fix_code is not None else ""
+                            fix_frame = _LruMissFrame(fix_rel or "", fix_qn if fix_rel else "")
+                            stack.append(fix_frame)
+                            swapped_cov, cov_ctrl, saved_cov = _wrap_cov_ctrl_swap(rec_self, fix_frame)
                     try:
-                        return orig_exec(fdef_self, request)
+                        res = orig_exec(fdef_self, request)
                     except BaseException:
                         if is_shared:
                             rec_self.hermetic = False
@@ -2351,9 +3053,24 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                             )
                         raise
                     finally:
+                        if fix_frame is not None:
+                            stack.pop()
+                            _restore_cov_ctrl_swap(swapped_cov, cov_ctrl, saved_cov, fix_frame)
+                            dep_slice = fix_frame.to_slice()
+                            _SHARED_FIXTURE_DEPS[fdef_id] = dep_slice
+                            if stack:
+                                stack[-1].absorb_slice(dep_slice)
+                            rec_self.absorb_lru_slice(dep_slice)
                         rec_self._attr_to_node = prev_attr
                         rec_self._in_shared_fixture = prev_shared
                         rec_self._active_shared_fixture_label = prev_label
+                    if is_shared and was_cached:
+                        dep = _SHARED_FIXTURE_DEPS.get(fdef_id)
+                        if dep is not None:
+                            if stack:
+                                stack[-1].absorb_slice(dep)
+                            rec_self.absorb_lru_slice(dep)
+                    return res
 
                 def _wrap_fdef_finish(fdef_self: Any, request: Any) -> Any:
                     scope = str(getattr(fdef_self, "scope", "function"))
@@ -2378,6 +3095,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                             )
                         raise
                     finally:
+                        if is_shared:
+                            _SHARED_FIXTURE_DEPS.pop(id(fdef_self), None)
                         rec_self._attr_to_node = prev_attr
                         rec_self._in_shared_fixture = prev_shared
                         rec_self._active_shared_fixture_label = prev_label
@@ -2496,6 +3215,11 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             "used_binaries": [self.used_binaries[k] for k in sorted(self.used_binaries)],
             "runtime_env_keys": sorted(self.runtime_env_keys),
             "runtime_env_all": bool(self.runtime_env_all),
+            "module_import_symbols": {
+                m: sorted([a, b] for (a, b) in syms)
+                for m, syms in sorted(self.module_import_symbols.items())
+                if syms
+            },
             "cov_lines": {k: sorted(v) for k, v in sorted(cov_out.items()) if v},
             "branch_arcs": {
                 k: [[a, b] for (a, b) in sorted(v)] for k, v in sorted(br_out.items()) if v

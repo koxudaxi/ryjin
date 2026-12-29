@@ -31,7 +31,7 @@ use partial::{
 };
 
 const CACHE_FILE: &str = "replay_v1.json";
-const STORE_VERSION: u32 = 6;
+const STORE_VERSION: u32 = 7;
 
 pub fn env_replay_enabled() -> bool {
     std::env::var("RYJIN_REPLAY_CACHE").ok().is_some_and(|v| {
@@ -73,6 +73,8 @@ pub struct DataReadEntry {
     pub size: u64,
     pub mtime_ns: i128,
     pub blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +113,8 @@ pub struct CapsuleRecord {
     pub runtime_env_keys: Vec<String>,
     #[serde(default)]
     pub runtime_env_all: bool,
+    #[serde(default)]
+    pub module_import_symbols: BTreeMap<String, Vec<(String, String)>>,
     #[serde(default)]
     pub all_env_hash: String,
     #[serde(default)]
@@ -369,12 +373,18 @@ fn try_remap_capsule(
     {
         return None;
     }
+    let capsule_introspects = eff_mods.iter().any(|m| {
+        old_fps.get(m).is_some_and(|fp| fp.unsafe_ast_shift)
+            || new_fps.get(m).is_some_and(|fp| fp.unsafe_ast_shift)
+    });
     for mrel in &eff_mods {
         let (old_m, new_m) = (old_fps.get(mrel)?, new_fps.get(mrel)?);
-        if old_m.top_level_fp != new_m.top_level_fp {
+        if old_m.top_level_fp != new_m.top_level_fp || old_m.direct_imports != new_m.direct_imports
+        {
             return None;
         }
-        if old_m.file_hash != new_m.file_hash && (old_m.unsafe_ast_shift || new_m.unsafe_ast_shift)
+        if old_m.file_hash != new_m.file_hash
+            && (capsule_introspects || old_m.unsafe_ast_shift || new_m.unsafe_ast_shift)
         {
             return None;
         }
@@ -389,20 +399,14 @@ fn try_remap_capsule(
             return None;
         }
     }
-    for (mrel, qn) in &cap.touched_symbols {
-        let (old_m, new_m) = (old_fps.get(mrel)?, new_fps.get(mrel)?);
-        if old_m.file_hash == new_m.file_hash {
-            continue;
-        }
-        if old_m.unsafe_ast_shift || new_m.unsafe_ast_shift {
-            return None;
-        }
-        if old_m.is_top_level_covered_qualname(qn) && new_m.is_top_level_covered_qualname(qn) {
-            continue;
-        }
-        if old_m.symbols.get(qn)?.body_fp != new_m.symbols.get(qn)?.body_fp {
-            return None;
-        }
+    if !partial::capsule_symbols_fresh(
+        cap,
+        &eff_mods,
+        old_fps,
+        new_fps,
+        &collection_env_deps.module_import_symbols,
+    ) {
+        return None;
     }
 
     let mut remapped = cap.clone();
@@ -928,6 +932,7 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
             cap.has_recorded_env = true;
             cap.tracked_env_values =
                 fingerprint::snapshot_env_values(&cap_env_access, &current_user_env);
+            col_env_deps.absorb_import_symbols(&cap.module_import_symbols);
             new_capsules.insert(tf, cap);
         }
     }
