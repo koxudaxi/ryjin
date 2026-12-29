@@ -202,6 +202,31 @@ def test_grp(i, worker_id):
         "expected xdist_group reason note, got: {xg_stderr}"
     );
     assert_eq!(read_workers(&xg_log).len(), 1);
+
+    // 5. `--dist=no` with explicit `-n 2` still reports the worker-cap reason note.
+    let _ = fs::remove_file(&log_path);
+    let dist_no = repo.run(&[
+        "--cold",
+        "--backend",
+        "fork",
+        "-n",
+        "2",
+        "--dist=no",
+        "tests/test_locked.py",
+    ]);
+    assert_eq!(
+        dist_no.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&dist_no.stdout),
+        String::from_utf8_lossy(&dist_no.stderr)
+    );
+    let dist_no_stderr = String::from_utf8_lossy(&dist_no.stderr);
+    assert!(
+        dist_no_stderr.contains("running with workers=1 (--dist=no)"),
+        "expected --dist=no reason note, got: {dist_no_stderr}"
+    );
+    assert_eq!(read_workers(&log_path).len(), 1);
 }
 
 #[test]
@@ -223,17 +248,49 @@ fn warm_plan_cache_distinguishes_bare_and_explicit_n() {
     repo.write("tests/test_warm_locked.py", &body);
     let log_path = repo.path.join("workers.txt");
 
+    let plan_out = Command::new(env!("CARGO_BIN_EXE_ryjin"))
+        .args([
+            "plan",
+            "--json",
+            "--python",
+            &repo.python,
+            "tests/test_warm_locked.py",
+        ])
+        .current_dir(&repo.path)
+        .output()
+        .expect("failed to execute ryjin plan");
+    assert_eq!(
+        plan_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&plan_out.stdout),
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan_json: serde_json::Value =
+        serde_json::from_slice(&plan_out.stdout).expect("invalid ryjin plan JSON");
+    let bare_workers = plan_json["workers"].as_u64().unwrap_or(0);
+    assert!(
+        bare_workers >= 2,
+        "expected bare plan to resolve >= 2 workers, got {plan_json}"
+    );
+    let bare_workers_str = bare_workers.to_string();
+
     let bare = repo.run(&["--warm", "tests/test_warm_locked.py"]);
     assert_eq!(bare.status.code(), Some(0));
     assert_eq!(read_workers(&log_path).len(), 1);
 
     let _ = fs::remove_file(&log_path);
-    let n4 = repo.run(&["--warm", "-n", "4", "tests/test_warm_locked.py"]);
-    assert_eq!(n4.status.code(), Some(0));
-    let n4_workers = read_workers(&log_path);
+    let explicit = repo.run(&[
+        "--warm",
+        "-n",
+        &bare_workers_str,
+        "tests/test_warm_locked.py",
+    ]);
+    assert_eq!(explicit.status.code(), Some(0));
+    let explicit_workers = read_workers(&log_path);
     assert!(
-        n4_workers.len() >= 2,
-        "warm explicit -n 4 must not reuse bare plan cache entry: {n4_workers:?}"
+        explicit_workers.len() >= 2,
+        "warm explicit -n {bare_workers_str} must not reuse bare plan cache entry: {explicit_workers:?}"
     );
 }
 
@@ -253,7 +310,7 @@ def _recurse(n: int) -> int:
     return 1 + _recurse(n - 1)
 
 def test_deep_recursion():
-    assert _recurse(850) == 850
+    assert _recurse(980) == 980
 "#,
     );
     let rec_out = repo.run(&[

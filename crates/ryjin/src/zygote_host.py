@@ -127,54 +127,36 @@ def _file_mutates_session_fixtures(
     return mutates
 
 
-def _py311_frame_stack_bytes() -> int:
-    total = 0
-    frame = sys._getframe(1)
-    while frame is not None:
-        code = frame.f_code
-        n_lp = code.co_nlocals + len(code.co_cellvars) + len(code.co_freevars)
-        total += (9 + n_lp + code.co_stacksize) * 8
-        frame = frame.f_back
-    return total
+_PY311_FRESH_CHUNK_CALLER: Any = None
 
 
-def _call_on_fresh_py311_chunk(fn: Any) -> Any:
-    """Start worker execution near the bottom of a fresh 16 KiB CPython 3.11 frame chunk.
+def _get_py311_fresh_chunk_caller() -> Any:
+    """Return a single-frame wrapper that enters a fresh 64 KiB CPython 3.11 frame chunk.
 
-    CPython 3.11 frees `_PyStackChunk` slabs immediately when popped without hysteresis
-    (fixed in 3.12+), so oscillating across the 16 KiB boundary triggers millions of minor
-    page faults in forked workers whose parent frames are deeper than pytest's.
+    CPython 3.11 frees 16 KiB `_PyStackChunk` slabs immediately when popped without
+    hysteresis (fixed in 3.12+). A single frame with 3,200 dead-branch locals exceeds
+    16 KiB (`~25.7 KiB`) so `_PyThreadState_BumpFramePointerSlow` allocates a 64 KiB
+    chunk (`~38 KiB` contiguous headroom) while adding only one frame to the call stack
+    and keeping `sys.getrecursionlimit()` untouched.
     """
-    __tracebackhide__ = True
     if sys.version_info[:2] != (3, 11):
-        return fn()
-    chunk_usable = 16360
-    used_in_chunk = _py311_frame_stack_bytes() % chunk_usable
-    if used_in_chunk < 2560:
-        return fn()
-
-    def _pad(n: int) -> Any:
-        __tracebackhide__ = True
-        _0 = _1 = _2 = _3 = _4 = _5 = _6 = _7 = _8 = _9 = _10 = _11 = None
-        _12 = _13 = _14 = _15 = _16 = _17 = _18 = _19 = _20 = _21 = _22 = _23 = None
-        _24 = _25 = _26 = _27 = _28 = _29 = _30 = _31 = _32 = _33 = _34 = _35 = None
-        _36 = _37 = _38 = _39 = _40 = _41 = _42 = _43 = _44 = _45 = _46 = _47 = None
-        _48 = _49 = _50 = _51 = _52 = _53 = _54 = _55 = _56 = _57 = _58 = _59 = None
-        _60 = _61 = _62 = _63 = _64 = _65 = _66 = _67 = _68 = _69 = _70 = _71 = None
-        _72 = _73 = _74 = _75 = _76 = _77 = _78 = _79 = _80 = _81 = _82 = _83 = None
-        _84 = _85 = _86 = _87 = _88 = _89 = _90 = _91 = _92 = _93 = _94 = _95 = None
-        if n <= 0:
-            return fn()
-        return _pad(n - 1)
-
-    pad_code = _pad.__code__
-    frame_bytes = max(
-        256,
-        (9 + pad_code.co_nlocals + len(pad_code.co_cellvars) + len(pad_code.co_freevars) + pad_code.co_stacksize) * 8,
-    )
-    rem_bytes = chunk_usable - used_in_chunk
-    pad_frames = max(1, min(20, (rem_bytes // frame_bytes) + 2))
-    return _pad(pad_frames)
+        return None
+    global _PY311_FRESH_CHUNK_CALLER
+    caller = _PY311_FRESH_CHUNK_CALLER
+    if caller is None:
+        ns: dict[str, Any] = {}
+        vars_code = "; ".join(f"_p{i} = None" for i in range(3200))
+        exec(
+            "def _call_on_fresh_py311_chunk(fn):\n"
+            "    __tracebackhide__ = True\n"
+            "    if False:\n"
+            f"        {vars_code}\n"
+            "    return fn()\n",
+            ns,
+        )
+        caller = ns["_call_on_fresh_py311_chunk"]
+        _PY311_FRESH_CHUNK_CALLER = caller
+    return caller
 
 
 def _is_unraisable_warning_exc(exc: BaseException) -> bool:
@@ -17024,7 +17006,11 @@ def _execute_shard_in_current_subinterp(
                         curr_u_idx = work_q.get()
                     _set_sub_prefetched_u(None)
 
-            _call_on_fresh_py311_chunk(_run_sub_units)
+            _py311_caller = _get_py311_fresh_chunk_caller()
+            if _py311_caller is not None:
+                _py311_caller(_run_sub_units)
+            else:
+                _run_sub_units()
         finally:
             _flush_active_replay(sys.exc_info())
 
@@ -19423,10 +19409,10 @@ def _execute_plan_spawned(
     }
     if session_exit_code is not None:
         res_sp["session_exit_code"] = session_exit_code
-    if actual_workers == 1 and requested_workers > 1 and plan.get("worker_cap_reason"):
-        res_sp["worker_cap_reason"] = plan.get("worker_cap_reason")
         if session_exit_reason:
             res_sp["session_exit_reason"] = session_exit_reason
+    if actual_workers == 1 and requested_workers > 1 and plan.get("worker_cap_reason"):
+        res_sp["worker_cap_reason"] = plan.get("worker_cap_reason")
     return res_sp
 
 
@@ -21351,7 +21337,11 @@ def _execute_plan_forked(
                                 finally:
                                     _flush_active_replay_f(sys.exc_info())
 
-                            _call_on_fresh_py311_chunk(_run_forked_units)
+                            _py311_caller = _get_py311_fresh_chunk_caller()
+                            if _py311_caller is not None:
+                                _py311_caller(_run_forked_units)
+                            else:
+                                _run_forked_units()
                         except _PytestExit as _exit_exc:
                             child_exit_code = _pytest_exit_code(_exit_exc)
                             child_exit_reason = _scrub_secrets_in_text(
@@ -22576,6 +22566,7 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "no_src_path": bool(req.get("no_src_path", False)),
         "dist": req.get("dist"),
         "workers_explicit": bool(req.get("workers_explicit", False)),
+        "requested_workers": max(1, int(req.get("requested_workers", req.get("workers", 1)))),
         "plugins": list(req.get("plugins") or []),
         "disable_plugin_autoload": (
             bool(req["disable_plugin_autoload"])
@@ -23241,6 +23232,12 @@ def _serve_loop(
                         opts["requested_backend"], _get_conftest_hooks()
                     )
                     mutating_snap_srv = _is_mutating_inline_snapshot_mode(opts["inline_snapshot_mode"])
+                    eff_dist_srv = _resolve_effective_dist(
+                        root,
+                        opts["dist"],
+                        override_ini=opts["override_ini"],
+                        config_file=opts["config_file"],
+                    )
                     use_pep734 = (
                         not prefer_cow_fork
                         and not daemon_pep734_cext_incompatible
@@ -23393,13 +23390,8 @@ def _serve_loop(
                         last_pep734_key = None
                         requested_backend = opts["requested_backend"]
                         use_spawn = _needs_spawn_backend(requested_backend)
-                        mutating_snap = _is_mutating_inline_snapshot_mode(opts["inline_snapshot_mode"])
-                        eff_dist_req = _resolve_effective_dist(
-                            root,
-                            opts["dist"],
-                            override_ini=opts["override_ini"],
-                            config_file=opts["config_file"],
-                        )
+                        mutating_snap = mutating_snap_srv
+                        eff_dist_req = eff_dist_srv
                         eff_workers_req = 1 if (eff_dist_req == "no" or mutating_snap) else opts["workers"]
                         if (
                             last_fork_xdist_workers is not None
@@ -23634,6 +23626,8 @@ def _serve_loop(
                         if fallback_reason:
                             res["fallback_reason"] = fallback_reason
 
+                    _attach_pre_plan_worker_cap_reason(res, opts, eff_dist_srv, mutating_snap_srv)
+
                     if res.get("ok") is False and "usage_error" in res:
                         with send_lock:
                             _send_msg(
@@ -23725,6 +23719,33 @@ def serve_daemon_tcp(endpoint_path: str, root_dir: str) -> None:
         pass
     os.replace(tmp_path, endpoint_path)
     _serve_loop(srv, root, endpoint_path, boot_ms, manifest, auth_token=token)
+
+
+def _attach_pre_plan_worker_cap_reason(
+    res: dict[str, Any] | None,
+    opts: dict[str, Any],
+    eff_dist: str | None,
+    mutating_snap: bool,
+) -> None:
+    if (
+        res is None
+        or not res.get("ok")
+        or res.get("worker_cap_reason")
+        or max(int(opts.get("workers", 1)), int(opts.get("requested_workers", 1))) <= 1
+        or int(res.get("workers_used", 0)) != 1
+    ):
+        return
+    total_tests = (
+        int(res.get("passed", 0))
+        + int(res.get("failed", 0))
+        + int(res.get("skipped", 0))
+    )
+    if total_tests <= 1:
+        return
+    if eff_dist == "no":
+        res["worker_cap_reason"] = "--dist=no"
+    elif mutating_snap:
+        res["worker_cap_reason"] = "--inline-snapshot"
 
 
 def run_cold_cli(root_dir: str, resp_path: str) -> None:
@@ -24078,6 +24099,8 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 )
             if fallback_reason:
                 res["fallback_reason"] = fallback_reason
+
+        _attach_pre_plan_worker_cap_reason(res, opts, eff_dist_cold, mutating_snap_cold)
 
         if not (res.get("ok") is False and "usage_error" in res):
             res.pop("_force_daemon_exit", None)
