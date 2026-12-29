@@ -629,6 +629,7 @@ fn execute_run(root: &Path, cfg: &RunConfig, raw_args: &[String]) -> Result<()> 
                 emit_test_cases: emit_tc,
                 track_dyn_reach: !changed_files.is_empty(),
                 replay_record: replay_plan.is_some(),
+                replay_split_live_nodes: replay_plan.as_ref().map(|rp| &rp.replay_split_live_nodes),
                 cache_dir: &lf_opts.cache_dir,
                 allow_pytest_cache,
                 python_files: Some(&active_py_files),

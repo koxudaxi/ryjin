@@ -7,6 +7,7 @@ and exact line/branch coverage slices without adding an extra `sys.monitoring` t
 
 from __future__ import annotations
 
+import ast
 import builtins
 import hashlib
 import io
@@ -113,6 +114,130 @@ _PURE_BIN_SCALAR_VALUE_FLAGS = frozenset({
 _PURE_BIN_PATH_WRITE_FLAGS = frozenset({"-o", "--output-file", "--cache-dir"})
 
 
+_STATIC_NON_HERMETIC_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_STATIC_SUBPROC_NAMES = frozenset({
+    "subprocess",
+    "Popen",
+    "create_subprocess_exec",
+    "create_subprocess_shell",
+})
+
+
+def _collect_ast_non_hermetic_defs(file_path: str) -> frozenset[str]:
+    """Return function/method keys in `file_path` that statically invoke subprocess or os.system."""
+    try:
+        st = os.stat(file_path)
+        key = (file_path, int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return frozenset()
+    cached = _STATIC_NON_HERMETIC_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with open(file_path, "rb") as fh:
+            tree = ast.parse(fh.read(), filename=file_path)
+    except Exception:
+        return frozenset()
+
+    os_aliases: set[str] = set()
+    sys_aliases: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    os_aliases.add(alias.asname or "os")
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            for alias in node.names:
+                if alias.name == "system":
+                    sys_aliases.add(alias.asname or "system")
+
+    def _scan_body(body: list[ast.stmt]) -> tuple[bool, set[str]]:
+        direct_bad = False
+        callees: set[str] = set()
+        stack: list[ast.AST] = list(body)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, ast.Import):
+                if any(a.name == "subprocess" or a.name.startswith("subprocess.") for a in cur.names):
+                    direct_bad = True
+            elif isinstance(cur, ast.ImportFrom):
+                mod = cur.module or ""
+                if (
+                    mod == "subprocess"
+                    or mod.startswith("subprocess.")
+                    or any(a.name in _STATIC_SUBPROC_NAMES for a in cur.names)
+                ):
+                    direct_bad = True
+                elif mod == "os" and any(a.name == "system" for a in cur.names):
+                    direct_bad = True
+            elif isinstance(cur, ast.Name) and cur.id in _STATIC_SUBPROC_NAMES:
+                direct_bad = True
+            elif isinstance(cur, ast.Attribute) and cur.attr in _STATIC_SUBPROC_NAMES:
+                direct_bad = True
+            elif isinstance(cur, ast.Call):
+                fn = cur.func
+                if isinstance(fn, ast.Name):
+                    if fn.id in sys_aliases:
+                        direct_bad = True
+                    else:
+                        callees.add(fn.id)
+                elif isinstance(fn, ast.Attribute):
+                    if isinstance(fn.value, ast.Name) and fn.value.id in os_aliases and fn.attr == "system":
+                        direct_bad = True
+                    elif isinstance(fn.value, ast.Name) and fn.value.id in ("self", "cls"):
+                        callees.add(fn.attr)
+            if not isinstance(cur, ast.ClassDef):
+                stack.extend(ast.iter_child_nodes(cur))
+        return direct_bad, callees
+
+    defs_info: dict[str, tuple[bool, set[str], str | None]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            db, cal = _scan_body(node.body)
+            defs_info[node.name] = (db, cal, None)
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    db, cal = _scan_body(child.body)
+                    defs_info[f"{node.name}.{child.name}"] = (db, cal, node.name)
+
+    bad: set[str] = {k for k, (db, _, _) in defs_info.items() if db}
+    changed = True
+    while changed:
+        changed = False
+        for k, (_, cal, cls_name) in defs_info.items():
+            if k in bad:
+                continue
+            for c in cal:
+                if c in bad or (cls_name is not None and f"{cls_name}.{c}" in bad):
+                    bad.add(k)
+                    changed = True
+                    break
+    result = frozenset(bad)
+    _STATIC_NON_HERMETIC_CACHE[key] = result
+    return result
+
+
+def find_static_non_hermetic_nodeids(
+    file_path: str,
+    all_items: Sequence[Any],
+    indices: Sequence[int],
+) -> set[str]:
+    """Return nodeids from `indices` whose test function statically invokes subprocess or os.system."""
+    bad_defs = _collect_ast_non_hermetic_defs(file_path)
+    if not bad_defs:
+        return set()
+    matched: set[str] = set()
+    for idx in indices:
+        it = all_items[idx]
+        cls_obj = getattr(it, "cls", None)
+        cls_name = cls_obj.__name__ if cls_obj is not None else None
+        orig = getattr(it, "originalname", None) or str(getattr(it, "name", "")).split("[", 1)[0]
+        if (cls_name is not None and f"{cls_name}.{orig}" in bad_defs) or orig in bad_defs:
+            matched.add(it.nodeid)
+    return matched
+
+
 class CapsuleReplayRecorder:
     """Captures execution dependencies and coverage for one test-file capsule."""
 
@@ -129,6 +254,8 @@ class CapsuleReplayRecorder:
         global_collection_symbols: set[tuple[str, str]] | None = None,
         classify_fn: Callable[[str | None], tuple[bool, bool, str]] | None = None,
         allow_pure_binaries: Sequence[str] = (),
+        is_partial_slice: bool = False,
+        excluded_live_nodes: Sequence[str] = (),
     ) -> None:
         self.root_real = _resolve_real_with_tail(root_real)
         self.root_prefix = self.root_real if self.root_real.endswith(os.sep) else self.root_real + os.sep
@@ -164,11 +291,20 @@ class CapsuleReplayRecorder:
         self.data_reads: dict[str, dict[str, Any]] = {}
         self.used_binaries: dict[str, dict[str, Any]] = {}
         self.hermetic = True
+        self.is_partial_slice = bool(is_partial_slice)
+        self.excluded_live_nodes: set[str] = set(excluded_live_nodes or ())
+        self.non_hermetic_nodes: set[str] = set()
+        self.file_poisoned = False
+        self._current_nodeid: str | None = None
+        self._attr_to_node = False
         self._orig_builtin_open: Any = None
         self._orig_io_open: Any = None
         self._orig_os_open: Any = None
         self._orig_popen: Any = None
         self._orig_os_system: Any = None
+        self._orig_fdef_execute: Any = None
+        self._orig_fdef_finish: Any = None
+        self._fdef_cls: Any = None
         self._saved_cov_hits: Any = None
         self._saved_branch_arcs: Any = None
         self._saved_code_hits: Any = None
@@ -177,6 +313,21 @@ class CapsuleReplayRecorder:
         self._saved_legacy_first_dst: Any = None
         self._saved_observer: Any = None
         self._venv_root_cache: dict[str, bool] = {}
+
+    def set_active_node(self, nodeid: str | None, *, attributable: bool = False) -> None:
+        self._current_nodeid = nodeid
+        self._attr_to_node = bool(nodeid and attributable)
+
+    def add_excluded_live_nodes(self, nodeids: Sequence[str]) -> None:
+        if nodeids:
+            self.excluded_live_nodes.update(nodeids)
+
+    def _mark_non_hermetic(self) -> None:
+        self.hermetic = False
+        if self._attr_to_node and self._current_nodeid:
+            self.non_hermetic_nodes.add(self._current_nodeid)
+        else:
+            self.file_poisoned = True
 
     def _is_inside_venv_or_pkg_metadata(self, rel: str) -> bool:
         parts = rel.split("/")
@@ -490,7 +641,7 @@ class CapsuleReplayRecorder:
         is_write = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
         if is_write:
             if not self._is_inside_writable_temp(real):
-                self.hermetic = False
+                self._mark_non_hermetic()
             return
         if raw.endswith((".py", ".pyc", ".pyo")):
             rel_check = real[len(self.root_prefix) :].replace("\\", "/")
@@ -508,7 +659,7 @@ class CapsuleReplayRecorder:
             if stat.S_ISDIR(st.st_mode):
                 return
             if not stat.S_ISREG(st.st_mode):
-                self.hermetic = False
+                self._mark_non_hermetic()
                 return
             open_fn = self._orig_builtin_open or builtins.open
             with open_fn(raw, "rb") as f:
@@ -527,7 +678,7 @@ class CapsuleReplayRecorder:
                 "blake3": "missing",
             }
         except OSError:
-            self.hermetic = False
+            self._mark_non_hermetic()
 
     def _on_code_start(self, code: types.CodeType, rel: str) -> None:
         if not rel:
@@ -575,7 +726,7 @@ class CapsuleReplayRecorder:
                 except Exception:
                     raw_p = ""
                 if not raw_p:
-                    self.hermetic = False
+                    self._mark_non_hermetic()
                 elif os.path.isabs(raw_p):
                     inspect_open(path, mode_str)
                 else:
@@ -583,7 +734,7 @@ class CapsuleReplayRecorder:
                     if base_dir is not None:
                         inspect_open(os.path.join(base_dir, raw_p), mode_str)
                     else:
-                        self.hermetic = False
+                        self._mark_non_hermetic()
             else:
                 inspect_open(path, mode_str)
             return orig_os_open(path, flags, *args, **kwargs)
@@ -600,15 +751,51 @@ class CapsuleReplayRecorder:
         class _HermeticGuardPopen(orig_popen):  # type: ignore[misc,valid-type]
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 if not rec_self._audit_allowed_popen(args, kwargs):
-                    rec_self.hermetic = False
+                    rec_self._mark_non_hermetic()
                 super().__init__(*args, **kwargs)
 
         def _wrap_system(cmd: Any) -> int:
-            rec_self.hermetic = False
+            rec_self._mark_non_hermetic()
             return orig_system(cmd)
 
         subprocess.Popen = _HermeticGuardPopen  # type: ignore[misc]
         os.system = _wrap_system  # type: ignore[assignment]
+
+        try:
+            import _pytest.fixtures as _pt_fixtures  # type: ignore[import-not-found]
+
+            fdef_cls = getattr(_pt_fixtures, "FixtureDef", None)
+            if fdef_cls is not None and hasattr(fdef_cls, "execute") and hasattr(fdef_cls, "finish"):
+                self._fdef_cls = fdef_cls
+                self._orig_fdef_execute = fdef_cls.execute
+                self._orig_fdef_finish = fdef_cls.finish
+                orig_exec = self._orig_fdef_execute
+                orig_fin = self._orig_fdef_finish
+
+                def _wrap_fdef_execute(fdef_self: Any, request: Any) -> Any:
+                    prev_attr = rec_self._attr_to_node
+                    if getattr(fdef_self, "scope", "function") != "function":
+                        rec_self._attr_to_node = False
+                    try:
+                        return orig_exec(fdef_self, request)
+                    finally:
+                        rec_self._attr_to_node = prev_attr
+
+                def _wrap_fdef_finish(fdef_self: Any, request: Any) -> Any:
+                    prev_attr = rec_self._attr_to_node
+                    if getattr(fdef_self, "scope", "function") != "function":
+                        rec_self._attr_to_node = False
+                    try:
+                        return orig_fin(fdef_self, request)
+                    finally:
+                        rec_self._attr_to_node = prev_attr
+
+                fdef_cls.execute = _wrap_fdef_execute
+                fdef_cls.finish = _wrap_fdef_finish
+        except Exception:
+            self._fdef_cls = None
+            self._orig_fdef_execute = None
+            self._orig_fdef_finish = None
 
         if self.cov_ctrl is not None:
             self._saved_cov_hits = self.cov_ctrl.cov_hits
@@ -652,6 +839,16 @@ class CapsuleReplayRecorder:
         if self._orig_os_system is not None:
             os.system = self._orig_os_system
             self._orig_os_system = None
+        if self._fdef_cls is not None:
+            if self._orig_fdef_execute is not None:
+                self._fdef_cls.execute = self._orig_fdef_execute
+                self._orig_fdef_execute = None
+            if self._orig_fdef_finish is not None:
+                self._fdef_cls.finish = self._orig_fdef_finish
+                self._orig_fdef_finish = None
+            self._fdef_cls = None
+        self._current_nodeid = None
+        self._attr_to_node = False
         if self.cov_ctrl is not None:
             self.cov_ctrl._replay_observer = self._saved_observer
             if self.enable_cov and self._saved_cov_hits is not None:
@@ -702,6 +899,9 @@ class CapsuleReplayRecorder:
             "reruns": int(reruns),
             "flaky": int(flaky),
             "hermetic": bool(self.hermetic),
+            "is_partial_slice": bool(self.is_partial_slice),
+            "live_nodes": sorted(self.excluded_live_nodes | self.non_hermetic_nodes),
+            "file_poisoned": bool(self.file_poisoned),
             "touched_symbols": sorted([a, b] for (a, b) in self.touched_symbols),
             "touched_modules": sorted(self.touched_modules),
             "data_reads": [self.data_reads[k] for k in sorted(self.data_reads)],

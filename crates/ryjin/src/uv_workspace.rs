@@ -1120,6 +1120,7 @@ pub fn try_execute_workspace(params: &WorkspaceExecParams<'_>) -> Result<Option<
             emit_test_cases,
             track_dyn_reach: !changed_files.is_empty(),
             replay_record: false,
+            replay_split_live_nodes: None,
             cache_dir: &lf_opts.cache_dir,
             allow_pytest_cache,
             python_files: Some(&m_settings.python_files),

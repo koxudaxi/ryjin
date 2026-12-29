@@ -16016,6 +16016,9 @@ def _new_replay_recorder(
     cov_branch: bool,
     parent_base: Any,
     plan: dict[str, Any],
+    *,
+    is_partial_slice: bool = False,
+    excluded_live_nodes: list[str] | tuple[str, ...] = (),
 ) -> Any:
     from ryjin._replay_capsule import CapsuleReplayRecorder
 
@@ -16030,6 +16033,37 @@ def _new_replay_recorder(
         import_cov=plan.get("import_cov") or {},
         import_branches=plan.get("import_branches") or {},
         allow_pure_binaries=plan.get("replay_allow_pure_binaries") or (),
+        is_partial_slice=is_partial_slice,
+        excluded_live_nodes=excluded_live_nodes,
+    )
+
+
+def _resolve_replay_live_set(
+    g_rel: str,
+    all_items: list[Any],
+    all_items_by_rel: dict[str, list[int]],
+    root_real: str,
+    plan: dict[str, Any],
+    replay_split_live_nodes: dict[str, list[str]] | None,
+) -> set[str]:
+    if replay_split_live_nodes and g_rel in replay_split_live_nodes:
+        return set(replay_split_live_nodes[g_rel])
+    if plan.get("replay_allow_pure_binaries"):
+        return set()
+    file_idxs = all_items_by_rel.get(g_rel)
+    if file_idxs is None:
+        file_idxs = [
+            i
+            for i, it_x in enumerate(all_items)
+            if _normalize_rel_posix(str(it_x.path), root_real) == g_rel
+        ]
+        all_items_by_rel[g_rel] = file_idxs
+    from ryjin._replay_capsule import find_static_non_hermetic_nodeids
+
+    return find_static_non_hermetic_nodeids(
+        os.path.join(root_real, g_rel),
+        all_items,
+        file_idxs,
     )
 
 
@@ -16094,10 +16128,16 @@ def _enter_replay_group(
     replay_capsules: list[dict[str, Any]],
     all_items: list[Any],
     sess: Any,
+    is_partial_slice: bool = False,
+    excluded_live_nodes: list[str] | tuple[str, ...] = (),
 ) -> None:
     st = active_rec_state[0]
     if st is not None and st[0] == g_rel:
         st[12].extend(g_idxs)
+        if is_partial_slice:
+            st[1].is_partial_slice = True
+        if excluded_live_nodes:
+            st[1].add_excluded_live_nodes(excluded_live_nodes)
         return
     if st is not None:
         _flush_active_replay_recorder(
@@ -16114,7 +16154,15 @@ def _enter_replay_group(
             sess=sess,
         )
     rec_cap = _new_replay_recorder(
-        root_real, g_rel, cov_ctrl, enable_cov, cov_branch, parent_base, plan
+        root_real,
+        g_rel,
+        cov_ctrl,
+        enable_cov,
+        cov_branch,
+        parent_base,
+        plan,
+        is_partial_slice=is_partial_slice,
+        excluded_live_nodes=excluded_live_nodes,
     )
     p0, s0, x0, f0 = counts[0], counts[1], counts[2], len(failures)
     r0, fl0, tc0, pd0 = reruns_total, flaky_total, len(test_cases), len(phase_durations)
@@ -16177,6 +16225,7 @@ def _execute_shard_in_current_subinterp(
     no_fast_asgi: bool = False,
     subproc_zygote_cfg: dict[str, Any] | None = None,
     replay_record: bool = False,
+    replay_split_live_nodes: dict[str, list[str]] | None = None,
     async_io_concurrency: int = 1,
     hermetic_async_files: list[str] | None = None,
     cov_context: str | None = None,
@@ -16653,6 +16702,9 @@ def _execute_shard_in_current_subinterp(
             prev_ok_total = counts[0] + counts[1] + counts[2]
             cov_ctrl.reset_item_project_hit()
             active_tracker.set_active(it.nodeid)
+            _rec_st = active_rec_state[0]
+            if _rec_st is not None:
+                _rec_st[1].set_active_node(it.nodeid, attributable=True)
             try:
                 if _can_direct(k):
                     cls_p = it.getparent(Class)
@@ -16798,6 +16850,9 @@ def _execute_shard_in_current_subinterp(
                         if _saved_pt_xdist_s is not None:
                             _restore_xdist_environ(_saved_pt_xdist_s, interp_local_only=_in_sub_s)
             finally:
+                _rec_st = active_rec_state[0]
+                if _rec_st is not None:
+                    _rec_st[1].set_active_node(None)
                 active_tracker.clear()
                 dt_ms = (time.perf_counter() - t_it0) * 1000.0
                 _record_item_duration(file_durations_ms, rel_it, it, dt_ms)
@@ -16811,6 +16866,7 @@ def _execute_shard_in_current_subinterp(
             pos_i += 1
 
     active_rec_state: list[Any] = [None]
+    replay_all_items_by_rel: dict[str, list[int]] = {}
 
     def _flush_active_replay(exc_info: tuple[Any, Any, Any] = (None, None, None)) -> None:
         _flush_active_replay_recorder(
@@ -16844,28 +16900,50 @@ def _execute_shard_in_current_subinterp(
                 groups_by_rel.append((r_rel, [idx_r]))
         for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
             nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else next_after_unit
-            _enter_replay_group(
-                active_rec_state,
+            live_set = _resolve_replay_live_set(
                 g_rel,
-                g_idxs,
-                root_real=root_real,
-                cov_ctrl=cov_ctrl,
-                enable_cov=enable_cov,
-                cov_branch=cov_branch,
-                parent_base=parent_base,
-                plan=plan,
-                counts=counts,
-                failures=failures,
-                reruns_total=reruns_total,
-                flaky_total=flaky_total,
-                test_cases=test_cases,
-                phase_durations=phase_durations,
-                cleared_lastfailed=cleared_lastfailed,
-                replay_capsules=replay_capsules,
-                all_items=all_items,
-                sess=sess,
+                all_items,
+                replay_all_items_by_rel,
+                root_real,
+                plan,
+                replay_split_live_nodes,
             )
-            run_std_indices(g_idxs, nxt_after)
+            if live_set:
+                herm_idxs = [idx_r for idx_r in g_idxs if all_items[idx_r].nodeid not in live_set]
+                live_idxs = [idx_r for idx_r in g_idxs if all_items[idx_r].nodeid in live_set]
+            else:
+                herm_idxs = g_idxs
+                live_idxs = []
+            if herm_idxs:
+                nxt_h = all_items[live_idxs[0]] if live_idxs else nxt_after
+                _enter_replay_group(
+                    active_rec_state,
+                    g_rel,
+                    herm_idxs,
+                    root_real=root_real,
+                    cov_ctrl=cov_ctrl,
+                    enable_cov=enable_cov,
+                    cov_branch=cov_branch,
+                    parent_base=parent_base,
+                    plan=plan,
+                    counts=counts,
+                    failures=failures,
+                    reruns_total=reruns_total,
+                    flaky_total=flaky_total,
+                    test_cases=test_cases,
+                    phase_durations=phase_durations,
+                    cleared_lastfailed=cleared_lastfailed,
+                    replay_capsules=replay_capsules,
+                    all_items=all_items,
+                    sess=sess,
+                    is_partial_slice=bool(live_set),
+                    excluded_live_nodes=sorted(live_set) if live_set else (),
+                )
+                run_std_indices(herm_idxs, nxt_h)
+            if live_idxs:
+                _flush_active_replay()
+                run_std_indices(live_idxs, nxt_after)
+                _clear_module_requests([all_items[idx_m] for idx_m in live_idxs], not sess._setupstate.stack)
 
     def _next_after_unit(next_u_idx: int) -> Any:
         if next_u_idx < 0 or next_u_idx >= n_units:
@@ -17352,6 +17430,7 @@ try:
         no_fast_asgi=bool(_ryjin_no_fast_asgi),
         subproc_zygote_cfg=(json.loads(_ryjin_subproc_zygote_cfg_json) if _ryjin_subproc_zygote_cfg_json else None),
         replay_record=bool(_ryjin_replay_record),
+        replay_split_live_nodes=(json.loads(_ryjin_replay_split_json) if _ryjin_replay_split_json else None),
         async_io_concurrency=int(_ryjin_async_io_concurrency),
         hermetic_async_files=list(_ryjin_hermetic_async_files),
         cov_context=_ryjin_cov_context,
@@ -17844,6 +17923,7 @@ class SubInterpreterPlanPool:
         no_fast_asgi: bool = False,
         subproc_zygote_cfg: dict[str, Any] | None = None,
         replay_record: bool = False,
+        replay_split_live_nodes: dict[str, list[str]] | None = None,
         subproc_zygote_mgr: Any = None,
         async_io_concurrency: int = 1,
         hermetic_async_files: list[str] | None = None,
@@ -18055,6 +18135,9 @@ class SubInterpreterPlanPool:
                                 json.dumps(subproc_zygote_cfg) if subproc_zygote_cfg is not None else ""
                             ),
                             _ryjin_replay_record=bool(replay_record),
+                            _ryjin_replay_split_json=(
+                                json.dumps(replay_split_live_nodes) if replay_split_live_nodes else ""
+                            ),
                             _ryjin_async_io_concurrency=max(1, int(async_io_concurrency or 1)),
                             _ryjin_hermetic_async_files=tuple(hermetic_async_files or ()),
                             _ryjin_cov_context=cov_context,
@@ -18896,6 +18979,7 @@ def _execute_plan_spawned(
         "no_fast_asgi": no_fast_asgi,
         "subproc_zygote_cfg": opts.get("subproc_zygote_cfg"),
         "replay_record": bool(opts.get("replay_record", False)),
+        "replay_split_live_nodes": dict(opts.get("replay_split_live_nodes") or {}),
         "async_io_concurrency": int(opts.get("async_io_concurrency", 1)),
         "hermetic_async_files": list(opts.get("hermetic_async_files") or ()),
         "cov_context": opts.get("cov_context"),
@@ -19642,6 +19726,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
             no_fast_asgi=bool(spec.get("no_fast_asgi", False)),
             subproc_zygote_cfg=spec.get("subproc_zygote_cfg"),
             replay_record=bool(spec.get("replay_record", False)),
+            replay_split_live_nodes=(dict(spec["replay_split_live_nodes"]) if spec.get("replay_split_live_nodes") else None),
             async_io_concurrency=int(spec.get("async_io_concurrency", 1)),
             hermetic_async_files=list(spec.get("hermetic_async_files") or ()),
             cov_context=spec.get("cov_context"),
@@ -19902,6 +19987,7 @@ def _execute_plan_forked(
     no_fast_asgi: bool = False,
     subproc_zygote_cfg: dict[str, Any] | None = None,
     replay_record: bool = False,
+    replay_split_live_nodes: dict[str, list[str]] | None = None,
     subproc_zygote_mgr: Any = None,
     async_io_concurrency: int = 1,
     hermetic_async_files: list[str] | None = None,
@@ -20112,6 +20198,7 @@ def _execute_plan_forked(
                                     no_fast_asgi=no_fast_asgi,
                                     subproc_zygote_cfg=subproc_zygote_cfg,
                                     replay_record=replay_record,
+                                    replay_split_live_nodes=replay_split_live_nodes,
                                     async_io_concurrency=async_io_concurrency,
                                     hermetic_async_files=hermetic_async_files,
                                     cov_context=cov_context,
@@ -20202,6 +20289,7 @@ def _execute_plan_forked(
                         no_fast_asgi=no_fast_asgi,
                         subproc_zygote_cfg=subproc_zygote_cfg,
                         replay_record=replay_record,
+                        replay_split_live_nodes=replay_split_live_nodes,
                         async_io_concurrency=async_io_concurrency,
                         hermetic_async_files=hermetic_async_files,
                         cov_context=cov_context,
@@ -20993,6 +21081,9 @@ def _execute_plan_forked(
                                 prev_ok_total = counts[0] + counts[1] + counts[2]
                                 cov_ctrl.reset_item_project_hit()
                                 active_tracker.set_active(it.nodeid)
+                                _rec_st = active_rec_state[0]
+                                if _rec_st is not None:
+                                    _rec_st[1].set_active_node(it.nodeid, attributable=True)
                                 try:
                                     if _can_direct(k):
                                         cls_p = it.getparent(Class)
@@ -21144,6 +21235,9 @@ def _execute_plan_forked(
                                                     _saved_pt_xdist, interp_local_only=False
                                                 )
                                 finally:
+                                    _rec_st = active_rec_state[0]
+                                    if _rec_st is not None:
+                                        _rec_st[1].set_active_node(None)
                                     active_tracker.clear()
                                     dt_ms = (time.perf_counter() - t_it0) * 1000.0
                                     _record_item_duration(file_durations_ms, rel_it, it, dt_ms)
@@ -21157,6 +21251,7 @@ def _execute_plan_forked(
                                 pos_i += 1
 
                         active_rec_state: list[Any] = [None]
+                        replay_all_items_by_rel: dict[str, list[int]] = {}
 
                         def _flush_active_replay_f(
                             exc_info: tuple[Any, Any, Any] = (None, None, None),
@@ -21192,28 +21287,50 @@ def _execute_plan_forked(
                                     groups_by_rel.append((r_rel, [idx_r]))
                             for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
                                 nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else unit_next
-                                _enter_replay_group(
-                                    active_rec_state,
+                                live_set = _resolve_replay_live_set(
                                     g_rel,
-                                    g_idxs,
-                                    root_real=root_real,
-                                    cov_ctrl=cov_ctrl,
-                                    enable_cov=enable_cov,
-                                    cov_branch=cov_branch,
-                                    parent_base=parent_base,
-                                    plan=plan,
-                                    counts=counts,
-                                    failures=failures,
-                                    reruns_total=reruns_total,
-                                    flaky_total=flaky_total,
-                                    test_cases=test_cases,
-                                    phase_durations=phase_durations,
-                                    cleared_lastfailed=cleared_lastfailed,
-                                    replay_capsules=replay_capsules,
-                                    all_items=all_items,
-                                    sess=sess,
+                                    all_items,
+                                    replay_all_items_by_rel,
+                                    root_real,
+                                    plan,
+                                    replay_split_live_nodes,
                                 )
-                                run_std_indices(g_idxs, nxt_after)
+                                if live_set:
+                                    herm_idxs = [idx_r for idx_r in g_idxs if all_items[idx_r].nodeid not in live_set]
+                                    live_idxs = [idx_r for idx_r in g_idxs if all_items[idx_r].nodeid in live_set]
+                                else:
+                                    herm_idxs = g_idxs
+                                    live_idxs = []
+                                if herm_idxs:
+                                    nxt_h = all_items[live_idxs[0]] if live_idxs else nxt_after
+                                    _enter_replay_group(
+                                        active_rec_state,
+                                        g_rel,
+                                        herm_idxs,
+                                        root_real=root_real,
+                                        cov_ctrl=cov_ctrl,
+                                        enable_cov=enable_cov,
+                                        cov_branch=cov_branch,
+                                        parent_base=parent_base,
+                                        plan=plan,
+                                        counts=counts,
+                                        failures=failures,
+                                        reruns_total=reruns_total,
+                                        flaky_total=flaky_total,
+                                        test_cases=test_cases,
+                                        phase_durations=phase_durations,
+                                        cleared_lastfailed=cleared_lastfailed,
+                                        replay_capsules=replay_capsules,
+                                        all_items=all_items,
+                                        sess=sess,
+                                        is_partial_slice=bool(live_set),
+                                        excluded_live_nodes=sorted(live_set) if live_set else (),
+                                    )
+                                    run_std_indices(herm_idxs, nxt_h)
+                                if live_idxs:
+                                    _flush_active_replay_f()
+                                    run_std_indices(live_idxs, nxt_after)
+                                    _clear_module_requests([all_items[idx_m] for idx_m in live_idxs], not sess._setupstate.stack)
 
                         pending_u: int | None = None
                         next_u_path = active_next_u_paths[w]
@@ -21942,6 +22059,7 @@ def _execute_plan_forked(
                                         no_fast_asgi=no_fast_asgi,
                                         subproc_zygote_cfg=None,
                                         replay_record=replay_record,
+                                        replay_split_live_nodes=replay_split_live_nodes,
                                         async_io_concurrency=async_io_concurrency,
                                         hermetic_async_files=hermetic_async_files,
                                         cov_context=cov_context,
@@ -22548,6 +22666,7 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "no_fast_asgi": bool(req.get("no_fast_asgi", False)),
         "no_subproc_zygote": bool(req.get("no_subproc_zygote", False)) or _is_env_truthy("RYJIN_NO_SUBPROC_ZYGOTE"),
         "replay_record": bool(req.get("replay_record", False)),
+        "replay_split_live_nodes": dict(req.get("replay_split_live_nodes") or {}),
         "extra_cli_args": extra_cli_args,
         "cov_sources": list(req.get("cov_sources") or []),
         "cov_paths": [list(g) for g in (req.get("cov_paths") or []) if isinstance(g, list)],
@@ -23375,6 +23494,7 @@ def _serve_loop(
                                 no_fast_asgi=opts["no_fast_asgi"],
                                 subproc_zygote_cfg=opts["subproc_zygote_cfg"],
                                 replay_record=opts["replay_record"],
+                                replay_split_live_nodes=opts["replay_split_live_nodes"],
                                 subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                                 async_io_concurrency=opts["async_io_concurrency"],
                                 hermetic_async_files=opts["hermetic_async_files"],
@@ -23616,6 +23736,7 @@ def _serve_loop(
                                     no_fast_asgi=opts["no_fast_asgi"],
                                     subproc_zygote_cfg=opts["subproc_zygote_cfg"],
                                     replay_record=opts["replay_record"],
+                                    replay_split_live_nodes=opts["replay_split_live_nodes"],
                                     subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                                     async_io_concurrency=opts["async_io_concurrency"],
                                     hermetic_async_files=opts["hermetic_async_files"],
@@ -23965,6 +24086,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     no_fast_asgi=opts["no_fast_asgi"],
                     subproc_zygote_cfg=opts["subproc_zygote_cfg"],
                     replay_record=opts["replay_record"],
+                    replay_split_live_nodes=opts["replay_split_live_nodes"],
                     subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                     async_io_concurrency=opts["async_io_concurrency"],
                     hermetic_async_files=opts["hermetic_async_files"],
@@ -24090,6 +24212,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                     no_fast_asgi=opts["no_fast_asgi"],
                     subproc_zygote_cfg=opts["subproc_zygote_cfg"],
                     replay_record=opts["replay_record"],
+                    replay_split_live_nodes=opts["replay_split_live_nodes"],
                     subproc_zygote_mgr=opts["subproc_zygote_mgr"],
                     async_io_concurrency=opts["async_io_concurrency"],
                     hermetic_async_files=opts["hermetic_async_files"],

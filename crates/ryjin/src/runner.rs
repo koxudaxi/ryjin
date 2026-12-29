@@ -290,6 +290,7 @@ pub struct SuiteRunInput<'a> {
     pub emit_test_cases: bool,
     pub track_dyn_reach: bool,
     pub replay_record: bool,
+    pub replay_split_live_nodes: Option<&'a std::collections::BTreeMap<String, Vec<String>>>,
     pub cache_dir: &'a str,
     pub allow_pytest_cache: bool,
     pub python_files: Option<&'a [String]>,
@@ -662,6 +663,11 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
     req_payload["no_fast_asgi"] = json!(no_fast_asgi);
     req_payload["no_subproc_zygote"] = json!(no_subproc_zygote);
     req_payload["replay_record"] = json!(input.replay_record);
+    if let Some(split_map) = input.replay_split_live_nodes
+        && !split_map.is_empty()
+    {
+        req_payload["replay_split_live_nodes"] = json!(split_map);
+    }
     req_payload["idle_ttl_sec"] = json!(cfg.daemon_ttl_sec);
     let starting_daemon = !run_cold && !daemon::endpoint_for(input.root, py_override).exists();
     if run_cold {
