@@ -22659,9 +22659,11 @@ def _collection_replay_meta_changed(meta: dict[str, Any] | None, root_real: str)
                 try:
                     st_d = os.stat(full)
                     exp_mode = entry.get("mode")
+                    exp_mt = int(entry.get("mtime_ns", 0))
                     if (
                         not stat.S_ISDIR(st_d.st_mode)
                         or (exp_mode is not None and (int(st_d.st_mode) & 0o7777) != int(exp_mode))
+                        or (exp_mt != 0 and int(st_d.st_mtime_ns) != exp_mt)
                     ):
                         return True
                 except OSError:

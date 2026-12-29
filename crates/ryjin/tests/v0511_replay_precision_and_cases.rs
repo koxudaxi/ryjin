@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -11,20 +11,31 @@ fn ryjin_bin() -> PathBuf {
 }
 
 fn find_python() -> String {
-    if let Ok(p) = std::env::var("RYJIN_TEST_PYTHON")
-        && !p.trim().is_empty()
-    {
-        return p;
-    }
-    let venv_unix = Path::new(".venv/bin/python");
-    if venv_unix.exists() {
-        return venv_unix.to_string_lossy().into_owned();
-    }
-    let venv_win = Path::new(".venv/Scripts/python.exe");
-    if venv_win.exists() {
-        return venv_win.to_string_lossy().into_owned();
-    }
-    "python3".to_string()
+    std::env::var("RYJIN_TEST_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            for rel in [".venv/bin/python", ".venv/Scripts/python.exe"] {
+                let cand = repo_root.join(rel);
+                if cand.exists() {
+                    let abs = std::path::absolute(&cand).unwrap_or(cand);
+                    return abs.to_string_lossy().to_string();
+                }
+            }
+            if Command::new("python3")
+                .args(["-c", "import pytest"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                "python3".to_string()
+            } else {
+                "python".to_string()
+            }
+        })
 }
 
 struct TempRepo {
@@ -58,11 +69,14 @@ impl TempRepo {
 
     fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(ryjin_bin());
-        cmd.arg("run")
+        cmd.arg("--root")
+            .arg(&self.path)
             .arg("--python")
             .arg(&self.python)
             .args(args)
-            .current_dir(&self.path);
+            .current_dir(&self.path)
+            .env_remove("PYTEST_ADDOPTS")
+            .stdin(Stdio::null());
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -232,6 +246,56 @@ fn replay_scope_unused_introspect_exec_env_and_fresh_checkout_pycache() {
         "r2={}",
         parse_llm(&r2)
     );
+
+    // Explicit os.stat(dir) retains directory mtime_ns and invalidates when it changes.
+    let dstat_repo = TempRepo::new("explicit_dir_stat");
+    dstat_repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    dstat_repo.write("tests/samples/dstat/.keep", "");
+    dstat_repo.write(
+        "tests/test_dstat.py",
+        "import os, pathlib\nD = pathlib.Path(__file__).parent / 'samples' / 'dstat'\ndef test_dstat():\n    assert os.stat(D).st_mtime_ns > 0\n",
+    );
+    assert_eq!(
+        dstat_repo
+            .run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"])
+            .status
+            .code(),
+        Some(0)
+    );
+    let ds2 = dstat_repo.run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"]);
+    assert_eq!(ds2.status.code(), Some(0));
+    assert_eq!(
+        parse_llm(&ds2)["replay_hits"].as_u64(),
+        Some(1),
+        "ds2={}",
+        parse_llm(&ds2)
+    );
+    let dstat_dir = dstat_repo.path.join("tests/samples/dstat");
+    let before_mod = fs::metadata(&dstat_dir).unwrap().modified().unwrap();
+    let bump = dstat_dir.join("bump.tmp");
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&bump, "x").unwrap();
+        fs::remove_file(&bump).unwrap();
+        if fs::metadata(&dstat_dir).unwrap().modified().unwrap() != before_mod {
+            break;
+        }
+    }
+    assert_ne!(
+        fs::metadata(&dstat_dir).unwrap().modified().unwrap(),
+        before_mod
+    );
+    let ds3 = dstat_repo.run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"]);
+    assert_eq!(ds3.status.code(), Some(0));
+    assert_eq!(
+        parse_llm(&ds3)["replay_hits"].as_u64(),
+        Some(0),
+        "ds3={}",
+        parse_llm(&ds3)
+    );
 }
 
 #[test]
@@ -350,6 +414,30 @@ fn replay_stateful_patterns_non_data_py_probes_and_code_introspection() {
         "class C:\n    _v = None\n    def v(self):\n        if self._v is None:\n            self._v = make()\n        return self._v\ndef make():\n    return 1\nONE = C()\n",
     );
     repo.write(
+        "src/pkg/a1s.py",
+        "import pathlib\nclass Slotted:\n    __slots__ = ('_v',)\n    def __init__(self):\n        self._v = None\n    def v(self):\n        if self._v is None:\n            self._v = (pathlib.Path(__file__).parent / 'a1s.txt').read_text().strip()\n        return self._v\nONE = Slotted()\n",
+    );
+    repo.write("src/pkg/a1s.txt", "ok\n");
+    repo.write(
+        "src/pkg/a1sa.py",
+        "import pathlib\nclass SetattrCache:\n    def v(self):\n        if not hasattr(self, '_v'):\n            setattr(self, '_v', (pathlib.Path(__file__).parent / 'a1sa.txt').read_text().strip())\n        return self._v\nONE = SetattrCache()\n",
+    );
+    repo.write("src/pkg/a1sa.txt", "ok\n");
+    repo.write(
+        "src/pkg/a1cls.py",
+        "import pathlib\nclass ClsCache:\n    cache = {}\n    def get(self):\n        if 'v' not in self.cache:\n            self.cache['v'] = (pathlib.Path(__file__).parent / 'a1cls.txt').read_text().strip()\n        return self.cache['v']\n",
+    );
+    repo.write("src/pkg/a1cls.txt", "ok\n");
+    repo.write(
+        "src/pkg/a3sib.py",
+        "import pathlib\ndef make_pair():\n    value = None\n    def fill():\n        nonlocal value\n        value = (pathlib.Path(__file__).parent / 'a3sib.txt').read_text().strip()\n    def get():\n        if value is None:\n            fill()\n        return value\n    return get\nget = make_pair()\n",
+    );
+    repo.write("src/pkg/a3sib.txt", "ok\n");
+    repo.write(
+        "src/pkg/sdesc.py",
+        "class Desc:\n    def __get__(self, inst, owner=None):\n        return 'descriptor'\nclass Base:\n    value = Desc()\nclass Sub(Base):\n    def via_super(self):\n        return super().value\n",
+    );
+    repo.write(
         "src/pkg/a2.py",
         "class C:\n    _v = {}\n    @classmethod\n    def v(cls):\n        if 'x' not in cls._v:\n            cls._v['x'] = make()\n        return cls._v['x']\ndef make():\n    return 1\n",
     );
@@ -385,12 +473,30 @@ fn replay_stateful_patterns_non_data_py_probes_and_code_introspection() {
         "src/pkg/i8.py",
         "import warnings\ndef f():\n    warnings.warn('x', stacklevel=1)\n",
     );
+    repo.write("src/pkg/ipos.py", "def f():\n    return 1\n");
     repo.write("tests/samples/l1.py", "X = 1\n");
+    repo.write("tests/samples/l1imp.py", "X = 1\n");
     repo.write("tests/samples/l2.py", "X = 1\n");
     for i in 0..3 {
         repo.write(
             &format!("tests/test_a1_{i}.py"),
             "from pkg.a1 import ONE\ndef test_a1():\n    assert ONE.v() == 1\n",
+        );
+        repo.write(
+            &format!("tests/test_a1s_{i}.py"),
+            "from pkg.a1s import ONE\ndef test_a1s():\n    assert ONE.v() == 'ok'\n",
+        );
+        repo.write(
+            &format!("tests/test_a1sa_{i}.py"),
+            "from pkg.a1sa import ONE\ndef test_a1sa():\n    assert ONE.v() == 'ok'\n",
+        );
+        repo.write(
+            &format!("tests/test_a1cls_{i}.py"),
+            "from pkg.a1cls import ClsCache\ndef test_a1cls():\n    assert ClsCache().get() == 'ok'\n",
+        );
+        repo.write(
+            &format!("tests/test_a3sib_{i}.py"),
+            "from pkg.a3sib import get\ndef test_a3sib():\n    assert get() == 'ok'\n",
         );
         repo.write(
             &format!("tests/test_a2_{i}.py"),
@@ -430,8 +536,20 @@ fn replay_stateful_patterns_non_data_py_probes_and_code_introspection() {
         "import pytest\nfrom pkg.i8 import f\ndef test_i8():\n    with pytest.warns(UserWarning) as w:\n        f()\n    assert w[0].lineno == 3\n",
     );
     repo.write(
+        "tests/test_ipos.py",
+        "import pkg.ipos\ndef test_ipos():\n    pos = [p for p in pkg.ipos.f.__code__.co_positions() if p[0] == 2 and p[2] is not None]\n    assert pos[0][2] == 11\n",
+    );
+    repo.write(
         "tests/test_l1.py",
         "import pathlib\ndef test_l1():\n    assert (pathlib.Path(__file__).parent / 'samples' / 'l1.py').stat().st_size == 6\n",
+    );
+    repo.write(
+        "tests/test_l1imp.py",
+        "import importlib.util, pathlib\nP = pathlib.Path(__file__).parent / 'samples' / 'l1imp.py'\nspec = importlib.util.spec_from_file_location('l1imp_mod', P)\nmod = importlib.util.module_from_spec(spec)\nimport sys; sys.modules['l1imp_mod'] = mod\nspec.loader.exec_module(mod)\ndef test_l1imp():\n    assert P.stat().st_size == 6\n",
+    );
+    repo.write(
+        "tests/test_sdesc.py",
+        "from pkg.sdesc import Sub\ndef test_sdesc():\n    s = Sub()\n    s.__dict__['value'] = 'shadow'\n    assert s.value == 'shadow'\n    assert s.via_super() == 'descriptor'\n",
     );
     repo.write(
         "tests/test_l2.py",
@@ -446,6 +564,10 @@ fn replay_stateful_patterns_non_data_py_probes_and_code_introspection() {
     );
     let checks: &[(&str, &str, &str, u64)] = &[
         ("src/pkg/a1.py", "return 1\n", "return 2\n", 3),
+        ("src/pkg/a1s.txt", "ok", "bad", 3),
+        ("src/pkg/a1sa.txt", "ok", "bad", 3),
+        ("src/pkg/a1cls.txt", "ok", "bad", 3),
+        ("src/pkg/a3sib.txt", "ok", "bad", 3),
         ("src/pkg/a2.py", "return 1\n", "return 2\n", 3),
         ("src/pkg/a3.py", "return 1\n", "return 2\n", 3),
         ("src/pkg/a3n.py", "return 1\n", "return 2\n", 3),
@@ -455,7 +577,9 @@ fn replay_stateful_patterns_non_data_py_probes_and_code_introspection() {
         ("src/pkg/i3.py", "'one'", "'two'", 1),
         ("src/pkg/i4.py", "len(", "str(", 1),
         ("src/pkg/i8.py", "def f", "# note\ndef f", 1),
+        ("src/pkg/ipos.py", "return 1", "return   1", 1),
         ("tests/samples/l1.py", "X = 1", "X = 100", 1),
+        ("tests/samples/l1imp.py", "X = 1", "X = 1\n# note", 1),
     ];
     for &(rel, from, to, expected_fail) in checks {
         let p = repo.path.join(rel);
@@ -474,4 +598,33 @@ fn replay_stateful_patterns_non_data_py_probes_and_code_introspection() {
         "remove l2.py: {}",
         parse_llm(&rl2)
     );
+
+    // Unhooked direct posix/nt.environ reads keep static env dependency tracking.
+    let raw_env_repo = TempRepo::new("unhooked_raw_env");
+    raw_env_repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    #[cfg(unix)]
+    raw_env_repo.write(
+        "tests/test_raw_env.py",
+        "import posix\ndef test_raw_env():\n    assert posix.environ.get(b'MINI_RAW') is None\n",
+    );
+    #[cfg(windows)]
+    raw_env_repo.write(
+        "tests/test_raw_env.py",
+        "import nt\ndef test_raw_env():\n    assert nt.environ.get('MINI_RAW') is None\n",
+    );
+    assert_eq!(
+        raw_env_repo
+            .run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"])
+            .status
+            .code(),
+        Some(0)
+    );
+    let r_raw = raw_env_repo.run_with_env(
+        &["--cold", "--replay-cache", "--llm", "-n", "1", "tests"],
+        &[("MINI_RAW", "boom")],
+    );
+    assert_eq!(r_raw.status.code(), Some(1), "{}", parse_llm(&r_raw));
 }

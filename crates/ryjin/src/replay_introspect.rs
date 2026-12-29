@@ -160,6 +160,9 @@ impl<'m> IntrospectScanner<'m> {
 
     fn visit_class_body(&mut self, class_qn: &str, body: &[Stmt]) {
         for s in body {
+            if self.sem.in_type_checking(s.range().start().to_u32()) {
+                continue;
+            }
             match s {
                 Stmt::FunctionDef(f) => self.visit_function(Some(class_qn), f),
                 Stmt::ClassDef(c) => {
@@ -178,6 +181,56 @@ impl<'m> IntrospectScanner<'m> {
                     let prev = self.current_qn.take();
                     self.visit_class_body(&nested_qn, &c.body);
                     self.current_qn = prev;
+                }
+                Stmt::If(i) => {
+                    self.visit_expr(&i.test);
+                    self.visit_class_body(class_qn, &i.body);
+                    for cl in &i.elif_else_clauses {
+                        if let Some(ref t) = cl.test {
+                            self.visit_expr(t);
+                        }
+                        self.visit_class_body(class_qn, &cl.body);
+                    }
+                }
+                Stmt::Try(t) => {
+                    self.visit_class_body(class_qn, &t.body);
+                    for heki_ast::raw_ast::ExceptHandler::ExceptHandler(hnd) in &t.handlers {
+                        if let Some(ref ty) = hnd.type_ {
+                            self.visit_expr(ty);
+                        }
+                        self.visit_class_body(class_qn, &hnd.body);
+                    }
+                    self.visit_class_body(class_qn, &t.orelse);
+                    self.visit_class_body(class_qn, &t.finalbody);
+                }
+                Stmt::With(w) => {
+                    for item in &w.items {
+                        self.visit_expr(&item.context_expr);
+                        if let Some(ref opt) = item.optional_vars {
+                            self.visit_expr(opt);
+                        }
+                    }
+                    self.visit_class_body(class_qn, &w.body);
+                }
+                Stmt::For(f) => {
+                    self.visit_expr(&f.target);
+                    self.visit_expr(&f.iter);
+                    self.visit_class_body(class_qn, &f.body);
+                    self.visit_class_body(class_qn, &f.orelse);
+                }
+                Stmt::While(w) => {
+                    self.visit_expr(&w.test);
+                    self.visit_class_body(class_qn, &w.body);
+                    self.visit_class_body(class_qn, &w.orelse);
+                }
+                Stmt::Match(m) => {
+                    self.visit_expr(&m.subject);
+                    for case in &m.cases {
+                        if let Some(ref guard) = case.guard {
+                            self.visit_expr(guard);
+                        }
+                        self.visit_class_body(class_qn, &case.body);
+                    }
                 }
                 other => self.visit_stmt(other),
             }
@@ -361,10 +414,13 @@ fn collect_stmt_docstrings(stmts: &[Stmt], prefix: Option<&str>, h: &mut blake3:
                 collect_stmt_docstrings(&c.body, Some(&qn), h);
             }
             Stmt::FunctionDef(f) => {
+                let qn = qualified(f.name.as_str());
                 h.update(b"F");
-                h.update(qualified(f.name.as_str()).as_bytes());
+                h.update(qn.as_bytes());
                 h.update(b"\0");
                 hash_optional_doc(h, leading_docstring(&f.body));
+                let nested = format!("{qn}.<locals>");
+                collect_stmt_docstrings(&f.body, Some(&nested), h);
             }
             Stmt::If(i) => {
                 collect_stmt_docstrings(&i.body, prefix, h);
@@ -491,16 +547,7 @@ pub fn capsule_introspection_fresh(
             return false;
         }
         if (active_bits & introspect_bits::CODE_INTERNALS) != 0
-            && (old_m.attr_meta_fp != new_m.attr_meta_fp
-                || old_m.symbols.len() != new_m.symbols.len()
-                || old_m.symbols.iter().any(|(k, o)| {
-                    new_m.symbols.get(k).is_none_or(|n| {
-                        o.body_fp != n.body_fp
-                            || o.first_lineno != n.first_lineno
-                            || o.end_lineno != n.end_lineno
-                            || o.live_stmt_lines != n.live_stmt_lines
-                    })
-                }))
+            && old_m.file_hash != new_m.file_hash
         {
             return false;
         }
@@ -531,6 +578,7 @@ pub fn capsule_introspection_fresh(
 struct AnchorCollector<'a> {
     line_idx: &'a LineIndex,
     anchors: Vec<(u8, u32, u32)>,
+    multiline_depth: u32,
 }
 
 impl<'a> AnchorCollector<'a> {
@@ -597,8 +645,15 @@ impl<'a> AnchorCollector<'a> {
                 }
             }
             other => {
-                self.push(TAG_STMT, other.range());
+                let (s, e) = self.span_lines(other.range());
+                self.anchors.push((TAG_STMT, s, e));
+                if e > s {
+                    self.multiline_depth += 1;
+                }
                 visitor::walk_stmt(self, other);
+                if e > s {
+                    self.multiline_depth -= 1;
+                }
             }
         }
     }
@@ -624,12 +679,26 @@ impl<'a, 'b> Visitor<'b> for AnchorCollector<'a> {
                 }
             }
             Stmt::ClassDef(c) => {
-                self.push(TAG_CLASS, c.range());
+                let (s, e) = self.span_lines(c.range());
+                self.anchors.push((TAG_CLASS, s, e));
+                if e > s {
+                    self.multiline_depth += 1;
+                }
                 visitor::walk_stmt(self, stmt);
+                if e > s {
+                    self.multiline_depth -= 1;
+                }
             }
             other => {
-                self.push(TAG_STMT, other.range());
+                let (s, e) = self.span_lines(other.range());
+                self.anchors.push((TAG_STMT, s, e));
+                if e > s {
+                    self.multiline_depth += 1;
+                }
                 visitor::walk_stmt(self, other);
+                if e > s {
+                    self.multiline_depth -= 1;
+                }
             }
         }
     }
@@ -643,10 +712,16 @@ impl<'a, 'b> Visitor<'b> for AnchorCollector<'a> {
             _ => TAG_EXPR,
         };
         let (s, e) = self.span_lines(expr.range());
-        if tag != TAG_EXPR || e > s {
+        if tag != TAG_EXPR || e > s || self.multiline_depth > 0 {
             self.anchors.push((tag, s, e));
         }
+        if e > s {
+            self.multiline_depth += 1;
+        }
         visitor::walk_expr(self, expr);
+        if e > s {
+            self.multiline_depth -= 1;
+        }
     }
 }
 
@@ -654,6 +729,7 @@ pub(super) fn collect_top_anchors(stmts: &[Stmt], line_idx: &LineIndex) -> Vec<(
     let mut c = AnchorCollector {
         line_idx,
         anchors: Vec::new(),
+        multiline_depth: 0,
     };
     for s in stmts {
         c.walk_stmt_shallow(s);
@@ -703,6 +779,7 @@ pub(super) fn collect_function_inner_anchors(
                     let mut c = AnchorCollector {
                         line_idx,
                         anchors: Vec::new(),
+                        multiline_depth: 0,
                     };
                     for bs in &f.body {
                         c.visit_stmt(bs);
@@ -841,8 +918,17 @@ fn apply_anchor_pairs(
         if matches!(tag, TAG_CLASS | TAG_LAMBDA | TAG_COMP) {
             first_map.entry(os).or_insert(ns);
         }
-        if ne.saturating_sub(ns) == oe.saturating_sub(os) {
-            uniform_spans.push((os, oe, ns as i64 - os as i64));
+        let delta = ns as i64 - os as i64;
+        if ne.saturating_sub(ns) == oe.saturating_sub(os)
+            && old_anchors
+                .iter()
+                .zip(new_anchors.iter())
+                .all(|(&(_, ios, ioe), &(_, ins, ine))| {
+                    !(ios >= os && ioe <= oe)
+                        || (ins as i64 - ios as i64 == delta && ine as i64 - ioe as i64 == delta)
+                })
+        {
+            uniform_spans.push((os, oe, delta));
         }
     }
 }

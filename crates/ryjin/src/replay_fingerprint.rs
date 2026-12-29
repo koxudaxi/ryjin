@@ -113,6 +113,8 @@ pub struct ModuleFp {
     #[serde(default)]
     pub symbol_env_access: BTreeMap<String, EnvAccess>,
     #[serde(default)]
+    pub has_unhooked_env: bool,
+    #[serde(default)]
     pub stateful_symbol_callees: BTreeMap<String, Vec<(String, String)>>,
     #[serde(default)]
     pub has_dynamic_attr: bool,
@@ -438,6 +440,7 @@ fn fingerprint_module_source_with_identity(
             env_access: EnvAccess::All,
             top_level_env_access: EnvAccess::All,
             symbol_env_access: BTreeMap::new(),
+            has_unhooked_env: true,
             stateful_symbol_callees: BTreeMap::new(),
             has_dynamic_attr: true,
             attr_meta_fp: file_hash,
@@ -455,7 +458,7 @@ fn fingerprint_module_source_with_identity(
     let top_anchors = collect_top_anchors(parsed.suite(), &line_idx);
     let mut fn_inner_anchors = collect_function_inner_anchors(parsed.suite(), &line_idx);
     // Keep env analysis decoupled from introspection; runtime os._Environ hooks capture dynamic reads.
-    let (top_level_env_access, symbol_env_access) =
+    let (top_level_env_access, symbol_env_access, has_unhooked_env) =
         collect_env_access_by_symbol(parsed.suite(), false);
     let stateful_symbol_callees = collect_stateful_symbol_callees(
         parsed.suite(),
@@ -593,6 +596,7 @@ fn fingerprint_module_source_with_identity(
         env_access,
         top_level_env_access,
         symbol_env_access,
+        has_unhooked_env,
         stateful_symbol_callees,
         has_dynamic_attr,
         attr_meta_fp,

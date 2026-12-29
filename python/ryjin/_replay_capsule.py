@@ -90,9 +90,60 @@ _MODULE_IMPORT_DEPS: dict[str, Any] = {}
 _WORKER_SYMBOL_IO: dict[tuple[Any, ...], dict[str, Any]] = {}
 _WORKER_STATEFUL_QNS: set[tuple[str, str]] = set()
 _WORKER_RECV_FINALIZERS: dict[tuple[Any, ...], weakref.finalize] = {}
-_CODE_REPLAY_META: dict[tuple[int, int, str], tuple[str, int, tuple[str, ...]]] = {}
+_CODE_REPLAY_META: dict[tuple[int, int, str], tuple[str, int]] = {}
 _STATEFUL_OPNAMES = frozenset({"STORE_ATTR", "STORE_SUBSCR", "STORE_GLOBAL"})
 _EXEC_MODULE_HOOK_INSTALLED: list[bool] = [False]
+_EXISTENCE_PROBE_FUNCS = frozenset({
+    "exists",
+    "lexists",
+    "isfile",
+    "isdir",
+    "islink",
+    "is_dir",
+    "is_file",
+    "is_symlink",
+    "is_mount",
+    "is_junction",
+    "is_block_device",
+    "is_char_device",
+    "is_fifo",
+    "is_socket",
+})
+
+
+def _is_existence_stat_caller() -> bool:
+    try:
+        fr: Any = sys._getframe(3)
+    except ValueError:
+        return False
+    for _ in range(3):
+        if fr is None:
+            break
+        fn = fr.f_code.co_filename or ""
+        if _match_workspace_rel(fn) is not None:
+            break
+        is_path_mod = (
+            fn.startswith("<frozen ")
+            and any(m in fn for m in ("genericpath", "posixpath", "ntpath"))
+        ) or fn.endswith((
+            "/genericpath.py",
+            "\\genericpath.py",
+            "/posixpath.py",
+            "\\posixpath.py",
+            "/ntpath.py",
+            "\\ntpath.py",
+        ))
+        is_pathlib = (
+            fn.endswith(("/pathlib.py", "\\pathlib.py"))
+            or "/pathlib/" in fn
+            or "\\pathlib\\" in fn
+        )
+        if not is_path_mod and not is_pathlib:
+            break
+        if (fr.f_code.co_name or "") in _EXISTENCE_PROBE_FUNCS:
+            return True
+        fr = fr.f_back
+    return False
 
 _DIR_LISTING_SKIP_NAMES = frozenset({
     ".git",
@@ -594,9 +645,10 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
                     _REPLAY_TLS.in_hook = False
             raise
         if not skip_rec:
+            existence_only = _is_existence_stat_caller()
             _REPLAY_TLS.in_hook = True
             try:
-                sink.on_stat(eff_path, st)
+                sink.on_stat(eff_path, st, existence_only=existence_only)
             finally:
                 _REPLAY_TLS.in_hook = False
         return st
@@ -629,7 +681,7 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
                         except (OSError, ValueError, TypeError):
                             st = None
                         if st is not None or isinstance(path, (str, bytes, os.PathLike)):
-                            sink.on_stat(path, st)
+                            sink.on_stat(path, st, existence_only=True)
                     finally:
                         _REPLAY_TLS.in_hook = False
                 return res
@@ -1260,37 +1312,23 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
             fin.detach()
 
 
-def _collect_rebound_deref_names(code: types.CodeType, out: set[str]) -> None:
-    try:
-        for ins in dis.get_instructions(code):
-            if ins.opname in ("STORE_DEREF", "DELETE_DEREF") and isinstance(ins.argval, str):
-                out.add(ins.argval)
-    except Exception:
-        pass
-    for const in code.co_consts:
-        if isinstance(const, types.CodeType):
-            _collect_rebound_deref_names(const, out)
-
-
-def _get_code_replay_meta(code: types.CodeType) -> tuple[str, int, tuple[str, ...]]:
-    """Return `(norm_qualname, cache_kind, stable_freevars)` where kind is 0=stateless, 1=closure, 2=method, 3=global."""
+def _get_code_replay_meta(code: types.CodeType) -> tuple[str, int]:
+    """Return `(norm_qualname, cache_kind)` where kind is 0=stateless, 1=closure, 2=method, 3=global."""
     ckey = (id(code), code.co_firstlineno, code.co_name)
     cached = _CODE_REPLAY_META.get(ckey)
     if cached is not None:
         return cached
     qn = _norm_qualname(code)
     kind = 0
-    stable_fvs: tuple[str, ...] = ()
     if qn and not qn.endswith(".__init__"):
         if code.co_freevars:
             kind = 1
-            rebound: set[str] = set()
-            _collect_rebound_deref_names(code, rebound)
-            stable_fvs = tuple(fv for fv in code.co_freevars if fv not in rebound)
         else:
             has_global = False
             has_attr_or_subscr = False
-            has_mut_name = bool(_MUTATING_METHODS.intersection(code.co_names))
+            has_mut_name = bool(_MUTATING_METHODS.intersection(code.co_names)) or any(
+                n in code.co_names for n in ("setattr", "delattr", "__setattr__", "__setitem__")
+            )
             try:
                 for ins in dis.get_instructions(code):
                     op = ins.opname
@@ -1307,9 +1345,52 @@ def _get_code_replay_meta(code: types.CodeType) -> tuple[str, int, tuple[str, ..
                 kind = 2
             elif has_attr_or_subscr or has_mut_name:
                 kind = 3
-    res = (qn, kind, stable_fvs)
+    res = (qn, kind)
     _CODE_REPLAY_META[ckey] = res
     return res
+
+
+def _uses_class_mutable_state(cls: type[Any], code: types.CodeType) -> bool:
+    if "__class__" in code.co_names:
+        return True
+    for name in code.co_names:
+        found = False
+        val: Any = None
+        for base in cls.__mro__:
+            if name in base.__dict__:
+                val = base.__dict__[name]
+                found = True
+                break
+        if found and (
+            isinstance(val, (dict, list, set, bytearray))
+            or (
+                val is not None
+                and not isinstance(
+                    val,
+                    (
+                        int,
+                        float,
+                        complex,
+                        str,
+                        bytes,
+                        tuple,
+                        frozenset,
+                        bool,
+                        type,
+                        types.FunctionType,
+                        types.BuiltinFunctionType,
+                        classmethod,
+                        staticmethod,
+                        property,
+                        _ORIG_FUNCTOOLS_CACHED_PROPERTY,
+                        _ReplayCustomDescriptor,
+                    ),
+                )
+                and not hasattr(val, "__get__")
+            )
+        ):
+            return True
+    return False
 
 
 def _cleanup_recv_bucket(key: tuple[Any, ...]) -> None:
@@ -1323,26 +1404,31 @@ def _frame_state_key(
     rel: str,
     qn: str,
     kind: int,
-    stable_fvs: tuple[str, ...] = (),
 ) -> tuple[Any, ...] | None:
     if kind == 3:
         return (rel, qn, 0)
     if kind == 1:
-        f_locals = fr.f_locals
         raw_qn = getattr(code, "co_qualname", None) or code.co_name
-        return (rel, raw_qn, id(code), tuple(id(f_locals.get(fv)) for fv in stable_fvs))
+        return (rel, raw_qn, id(code))
     if kind == 2:
         if not code.co_varnames:
             return None
         recv = fr.f_locals.get(code.co_varnames[0])
         if recv is None:
             return None
+        if isinstance(recv, type):
+            return (rel, qn, "__cls__", recv.__module__, recv.__qualname__)
+        cls = type(recv)
+        if _uses_class_mutable_state(cls, code):
+            return (rel, qn, "__cls__", cls.__module__, cls.__qualname__)
         key = (rel, qn, id(recv))
         if key not in _WORKER_RECV_FINALIZERS:
             try:
                 _WORKER_RECV_FINALIZERS[key] = weakref.finalize(recv, _cleanup_recv_bucket, key)
             except TypeError:
-                return None
+                # Receivers without weakref support (e.g. __slots__ without __weakref__)
+                # share a conservative per-method bucket so dependencies are never dropped.
+                return (rel, qn, "__unweakref__", cls.__module__, cls.__qualname__)
         return key
     return None
 
@@ -1376,6 +1462,33 @@ def _get_or_create_io_bucket(key: tuple[Any, ...]) -> dict[str, Any]:
     return bucket
 
 
+def _is_super_descriptor_caller() -> bool:
+    try:
+        fr: Any = sys._getframe(2)
+    except ValueError:
+        return False
+    if fr is None:
+        return False
+    cur_ins = None
+    try:
+        for ins in dis.get_instructions(fr.f_code):
+            if ins.offset <= fr.f_lasti:
+                cur_ins = ins
+            else:
+                break
+    except Exception:
+        return False
+    if cur_ins is None:
+        return False
+    if cur_ins.opname == "LOAD_SUPER_ATTR":
+        return True
+    return (
+        sys.version_info < (3, 12)
+        and cur_ins.opname == "LOAD_ATTR"
+        and ("super" in fr.f_code.co_names or any(isinstance(v, super) for v in fr.f_locals.values()))
+    )
+
+
 class _ReplayCustomDescriptor:
     """Wraps workspace non-data descriptors that cache into `instance.__dict__`."""
 
@@ -1402,7 +1515,7 @@ class _ReplayCustomDescriptor:
             return self._inner.__get__(None, owner)
         d = getattr(instance, "__dict__", None)
         inst_id = id(instance)
-        if isinstance(d, dict) and self._attrname in d:
+        if isinstance(d, dict) and self._attrname in d and not _is_super_descriptor_caller():
             dep = self._dep_slices.get(inst_id)
             if dep is not None:
                 stack = _get_lru_stack()
@@ -1423,7 +1536,7 @@ class _ReplayCustomDescriptor:
             stack.pop()
             _restore_cov_ctrl_swap(swapped_cov, cov_ctrl, saved_cov, frame)
         dep_slice = frame.to_slice()
-        if isinstance(d, dict) and self._attrname in d:
+        if isinstance(d, dict) and self._attrname in d and not _is_super_descriptor_caller():
             self._dep_slices[inst_id] = dep_slice
             if inst_id not in self._finalizers:
                 try:
@@ -1485,6 +1598,8 @@ def _maybe_wrap_custom_descriptor(attr_val: Any, cname: str) -> Any:
     get_fn = getattr(desc_cls, "__get__", None)
     code = getattr(get_fn, "__code__", None)
     if code is None:
+        return attr_val
+    if not any(n in code.co_names for n in ("__dict__", "setattr", "vars")):
         return attr_val
     rel = _match_workspace_rel(code.co_filename)
     if rel is None:
@@ -2215,6 +2330,37 @@ class _WorkspaceFsMixin:
         parts = rel.split("/")
         return any(p in (".ryjin_cache", ".pytest_cache", "__pycache__") for p in parts)
 
+    def _is_incidental_py_stat_caller(self) -> bool:
+        try:
+            fr: Any = sys._getframe(2)
+        except ValueError:
+            return False
+        depth = 0
+        while fr is not None and depth < 32:
+            fn = fr.f_code.co_filename or ""
+            if fn == __file__:
+                fr = fr.f_back
+                depth += 1
+                continue
+            if self._classify_owner_file(fn)[0]:
+                return False
+            mod_name = str(fr.f_globals.get("__name__", "") or "")
+            if mod_name.startswith((
+                "_frozen_importlib",
+                "importlib",
+                "linecache",
+                "traceback",
+                "warnings",
+                "tokenize",
+                "inspect",
+                "doctest",
+                "zipimport",
+            )):
+                return True
+            fr = fr.f_back
+            depth += 1
+        return False
+
     def _is_imported_module_file(self, real: str, rel: str) -> bool:
         tf = getattr(self, "test_file", None)
         if (tf and rel == tf) or rel == "conftest.py" or rel.endswith("/conftest.py"):
@@ -2378,7 +2524,7 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         entry = {"rel_path": rel, "listing_hash": compute_dir_listing_hash(real)}
         self._record_dir_entry(entry, is_global, owner_mod)
 
-    def on_stat(self, file_arg: Any, st_res: Any) -> None:
+    def on_stat(self, file_arg: Any, st_res: Any, *, existence_only: bool = False) -> None:
         pair = self._rel_if_workspace(file_arg)
         if pair is None:
             return
@@ -2397,9 +2543,13 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         elif stat.S_ISDIR(st_res.st_mode):
             digest = "stat:dir"
             size = 0
-            mtime_ns = 0
+            mtime_ns = 0 if existence_only else int(st_res.st_mtime_ns)
         elif stat.S_ISREG(st_res.st_mode):
-            if rel.endswith(".py") and self._is_imported_module_file(_real, rel):
+            if (
+                rel.endswith(".py")
+                and self._is_imported_module_file(_real, rel)
+                and self._is_incidental_py_stat_caller()
+            ):
                 return
             digest = f"stat:file:{int(st_res.st_size)}"
             size = int(st_res.st_size)
@@ -3010,9 +3160,9 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             if is_ws and rel is not None:
                 if rel == self.test_file:
                     break
-                qn, kind, stable_fvs = _get_code_replay_meta(fr.f_code)
+                qn, kind = _get_code_replay_meta(fr.f_code)
                 if qn and kind != 0:
-                    key = _frame_state_key(fr, fr.f_code, rel, qn, kind, stable_fvs)
+                    key = _frame_state_key(fr, fr.f_code, rel, qn, kind)
                     if key is not None:
                         _WORKER_STATEFUL_QNS.add((rel, qn))
                         bucket = _get_or_create_io_bucket(key)
@@ -3106,7 +3256,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         else:
             self._record_symbol_io(dir_entry=entry)
 
-    def on_stat(self, file_arg: Any, st_res: Any) -> None:
+    def on_stat(self, file_arg: Any, st_res: Any, *, existence_only: bool = False) -> None:
         paused_here = self._paused_for_this_thread()
         lru_stack = _get_lru_stack()
         if paused_here and not lru_stack:
@@ -3124,9 +3274,18 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if st_res is None:
             entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
         elif stat.S_ISDIR(st_res.st_mode):
-            entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "stat:dir"}
+            entry = {
+                "rel_path": rel,
+                "size": 0,
+                "mtime_ns": 0 if existence_only else int(st_res.st_mtime_ns),
+                "blake3": "stat:dir",
+            }
         elif stat.S_ISREG(st_res.st_mode):
-            if rel.endswith(".py") and self._is_imported_module_file(real, rel):
+            if (
+                rel.endswith(".py")
+                and self._is_imported_module_file(real, rel)
+                and self._is_incidental_py_stat_caller()
+            ):
                 return
             entry = {
                 "rel_path": rel,
@@ -3268,7 +3427,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
             self.on_open(os.path.join(self.root_real, rel), "r", from_audit=False)
             return
-        qn, kind, stable_fvs = _get_code_replay_meta(code)
+        qn, kind = _get_code_replay_meta(code)
         if not paused_here:
             self.touched_modules.add(rel)
             if qn:
@@ -3280,7 +3439,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                 elif (rel, qn) in _WORKER_STATEFUL_QNS:
                     cur_fr = _find_frame_for_code(code)
                     if cur_fr is not None:
-                        skey = _frame_state_key(cur_fr, code, rel, qn, kind, stable_fvs)
+                        skey = _frame_state_key(cur_fr, code, rel, qn, kind)
                         if skey is not None:
                             self._absorb_state_bucket(skey, lru_stack)
             if self._saw_stateful_in_capsule and qn:
@@ -3302,9 +3461,9 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                         if is_ws and anc_rel is not None:
                             if anc_rel == self.test_file:
                                 break
-                            anc_qn, anc_kind, anc_stable_fvs = _get_code_replay_meta(fr.f_code)
+                            anc_qn, anc_kind = _get_code_replay_meta(fr.f_code)
                             if anc_qn and anc_kind != 0:
-                                skey = _frame_state_key(fr, fr.f_code, anc_rel, anc_qn, anc_kind, anc_stable_fvs)
+                                skey = _frame_state_key(fr, fr.f_code, anc_rel, anc_qn, anc_kind)
                                 if skey is not None:
                                     _WORKER_STATEFUL_QNS.add((anc_rel, anc_qn))
                                     b = _get_or_create_io_bucket(skey)

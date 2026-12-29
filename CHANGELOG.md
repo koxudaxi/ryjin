@@ -574,6 +574,7 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.5.11]: https://github.com/koxudaxi/ryjin/compare/v0.5.10...HEAD
 [0.5.10]: https://github.com/koxudaxi/ryjin/compare/v0.5.9...v0.5.10
 [0.5.9]: https://github.com/koxudaxi/ryjin/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/koxudaxi/ryjin/compare/v0.5.7...v0.5.8
