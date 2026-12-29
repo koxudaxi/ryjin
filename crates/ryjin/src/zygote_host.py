@@ -127,6 +127,56 @@ def _file_mutates_session_fixtures(
     return mutates
 
 
+def _py311_frame_stack_bytes() -> int:
+    total = 0
+    frame = sys._getframe(1)
+    while frame is not None:
+        code = frame.f_code
+        n_lp = code.co_nlocals + len(code.co_cellvars) + len(code.co_freevars)
+        total += (9 + n_lp + code.co_stacksize) * 8
+        frame = frame.f_back
+    return total
+
+
+def _call_on_fresh_py311_chunk(fn: Any) -> Any:
+    """Start worker execution near the bottom of a fresh 16 KiB CPython 3.11 frame chunk.
+
+    CPython 3.11 frees `_PyStackChunk` slabs immediately when popped without hysteresis
+    (fixed in 3.12+), so oscillating across the 16 KiB boundary triggers millions of minor
+    page faults in forked workers whose parent frames are deeper than pytest's.
+    """
+    __tracebackhide__ = True
+    if sys.version_info[:2] != (3, 11):
+        return fn()
+    chunk_usable = 16360
+    used_in_chunk = _py311_frame_stack_bytes() % chunk_usable
+    if used_in_chunk < 2560:
+        return fn()
+
+    def _pad(n: int) -> Any:
+        __tracebackhide__ = True
+        _0 = _1 = _2 = _3 = _4 = _5 = _6 = _7 = _8 = _9 = _10 = _11 = None
+        _12 = _13 = _14 = _15 = _16 = _17 = _18 = _19 = _20 = _21 = _22 = _23 = None
+        _24 = _25 = _26 = _27 = _28 = _29 = _30 = _31 = _32 = _33 = _34 = _35 = None
+        _36 = _37 = _38 = _39 = _40 = _41 = _42 = _43 = _44 = _45 = _46 = _47 = None
+        _48 = _49 = _50 = _51 = _52 = _53 = _54 = _55 = _56 = _57 = _58 = _59 = None
+        _60 = _61 = _62 = _63 = _64 = _65 = _66 = _67 = _68 = _69 = _70 = _71 = None
+        _72 = _73 = _74 = _75 = _76 = _77 = _78 = _79 = _80 = _81 = _82 = _83 = None
+        _84 = _85 = _86 = _87 = _88 = _89 = _90 = _91 = _92 = _93 = _94 = _95 = None
+        if n <= 0:
+            return fn()
+        return _pad(n - 1)
+
+    pad_code = _pad.__code__
+    frame_bytes = max(
+        256,
+        (9 + pad_code.co_nlocals + len(pad_code.co_cellvars) + len(pad_code.co_freevars) + pad_code.co_stacksize) * 8,
+    )
+    rem_bytes = chunk_usable - used_in_chunk
+    pad_frames = max(1, min(20, (rem_bytes // frame_bytes) + 2))
+    return _pad(pad_frames)
+
+
 def _is_unraisable_warning_exc(exc: BaseException) -> bool:
     if isinstance(exc, ResourceWarning):
         return True
@@ -12966,6 +13016,7 @@ def _build_session_and_plan(
     markexpr: str | None,
     zero_assert_files: list[str],
     n_workers: int,
+    workers_explicit: bool = False,
     in_subinterpreter: bool = False,
     ignores: list[str] | None = None,
     override_ini: list[str] | None = None,
@@ -14432,6 +14483,9 @@ def _build_session_and_plan(
         return stateful
 
     has_hypothesis = False
+    has_gc_introspection = False
+    _gc_checked_paths: set[str] = set()
+    _gc_tokens = ("get_freeze_count", "get_objects", "get_referents", "get_referrers", "gc.freeze", "gc.unfreeze")
     used_custom_session_fixture = autouse_custom_session
     session_mut_cache: dict[tuple[str, frozenset[str]], bool] = {}
     direct_single = [False] * len(all_items)
@@ -14469,6 +14523,16 @@ def _build_session_and_plan(
         fn = getattr(it, "obj", None)
         if fn is not None and hasattr(fn, "is_hypothesis_test"):
             has_hypothesis = True
+        if not has_gc_introspection:
+            _gp = str(getattr(it, "path", ""))
+            if _gp and _gp not in _gc_checked_paths:
+                _gc_checked_paths.add(_gp)
+                try:
+                    _gs = Path(_gp).read_text(encoding="utf-8", errors="ignore")
+                    if "gc" in _gs and any(tok in _gs for tok in _gc_tokens):
+                        has_gc_introspection = True
+                except OSError:
+                    pass
 
         cls_parent = it.getparent(Class)
         mod_parent = it.getparent(Module)
@@ -14592,7 +14656,10 @@ def _build_session_and_plan(
     }
     shard_n_early = shard[1] if shard is not None else 1
     unlock_for_worksteal = (
-        eff_dist in ("worksteal", "load")
+        (
+            eff_dist in ("worksteal", "load")
+            or (eff_dist is None and workers_explicit and n_workers > 1)
+        )
         and randomly_seed is None
         and shard_n_early == 1
         and not mutating_inline_snapshot
@@ -15061,6 +15128,33 @@ def _build_session_and_plan(
     has_any_retry = any(r > 0 for r, _ in item_retry_policies)
     cap_workers_one = bool((syrupy_loaded and snapshot_warn_unused) or eff_dist == "no")
     serialize_syrupy_update = bool(syrupy_loaded and snapshot_update)
+    worker_cap_reason: str | None = None
+    if (
+        n_workers > 1
+        and len(all_items) > 1
+        and (cap_workers_one or (len(units) + (1 if pinned_w0 else 0)) == 1)
+    ):
+        if eff_dist == "no":
+            worker_cap_reason = "--dist=no"
+        elif syrupy_loaded and snapshot_warn_unused:
+            worker_cap_reason = "--snapshot-warn-unused"
+        elif eff_dist in ("loadfile", "loadscope"):
+            worker_cap_reason = f"--dist={eff_dist} with 1 unit"
+        elif locked_rel_set and all(_norm_item_path(it.path) in locked_rel_set for it in all_items):
+            worker_cap_reason = "order-locked file(s); pass -n <N> or --dist=worksteal to split"
+        elif (
+            len(stateful_buckets) == 1
+            and not stateless_cls_buckets
+            and not free_std
+            and not pinned_w0
+            and not sym_units
+            and next(iter(stateful_buckets))[0] == "xdist_group"
+        ):
+            worker_cap_reason = "single xdist_group; pass --dist=worksteal to split"
+        elif pinned_w0 and not units:
+            worker_cap_reason = "shared session-scoped fixture"
+        else:
+            worker_cap_reason = "shared fixture scope or stateful module"
 
     can_reuse_subinterp_plan = (
         hook_direct_ok
@@ -15160,6 +15254,7 @@ def _build_session_and_plan(
         "compiled_only_rerun": compiled_only_rerun,
         "syrupy_loaded": syrupy_loaded,
         "cap_workers_one": cap_workers_one,
+        "worker_cap_reason": worker_cap_reason,
         "s_direct": s_direct,
         "t_direct": t_direct,
         "direct_hook_bundle": direct_hook_bundle,
@@ -15167,6 +15262,7 @@ def _build_session_and_plan(
         "zero_arg_teardown": zero_arg_teardown,
         "base_direct_warn_filters": _compile_base_warning_filters(cfg),
         "has_hypothesis": has_hypothesis,
+        "has_gc_introspection": has_gc_introspection,
         "hyp_plugin_loaded": bool(cfg.pluginmanager.hasplugin("hypothesispytest")),
         "has_custom_sessionfinish": has_custom_sessionfinish or mutating_inline_snapshot or serialize_syrupy_update,
         "has_custom_runtestloop": bool(custom_runtestloop_impls),
@@ -16826,105 +16922,109 @@ def _execute_shard_in_current_subinterp(
     )
     try:
         try:
-            pending_u_idx: int | None = None
-            if wid == 0 and pinned_w0 and not _check_abort():
-                if _prefetch_next:
-                    pending_u_idx = work_q.get()
-                    _set_sub_prefetched_u(pending_u_idx)
-                    _run_file_unit(pinned_w0, _next_after_unit(pending_u_idx))
-                else:
-                    _run_file_unit(pinned_w0, sess)
-                if prog_batcher is not None:
-                    prog_batcher.flush(force=True)
-
-            if _check_abort():
-                curr_u_idx = -1
-            elif pending_u_idx is None:
-                curr_u_idx = work_q.get()
-            else:
-                curr_u_idx = pending_u_idx
-            _set_sub_prefetched_u(None)
-
-            while curr_u_idx >= 0 and not _check_abort():
-                if _prefetch_next:
-                    next_u_idx = work_q.get()
-                    _set_sub_prefetched_u(next_u_idx)
-                    unit_next_item = _next_after_unit(next_u_idx)
-                else:
-                    next_u_idx = -1
-                    unit_next_item = sess
-                if curr_u_idx < n_units:
-                    ukind, upayload = units[curr_u_idx]
-                    if ukind == "sym":
-                        _flush_active_replay()
-                        if sess._setupstate.stack:
-                            sess._setupstate.teardown_exact(sess)
-                        vc = all_items[upayload]
-                        last_item_box[0] = vc
-                        rel_vc = _normalize_rel_posix(str(vc.path), root_real)
-                        active_test_rel[0] = rel_vc
-                        if update_env_test and rel_vc != last_env_rel[0]:
-                            os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_vc
-                            last_env_rel[0] = rel_vc
-                        t_sym0 = time.perf_counter()
-                        active_tracker.set_active(vc.nodeid)
-                        prev_s_out, prev_s_err = sys.stdout, sys.stderr
-                        sys.stdout, sys.stderr = devnull_out, devnull_err
-                        try:
-                            p_a, s_a, x_a, f_a = _run_symbolic_group(
-                                vc,
-                                s_call,
-                                t_call,
-                                root_real=root_real,
-                                llm=llm,
-                                llm_full_tb=llm_full_tb,
-                                capture_locals=capture_locals,
-                                should_abort_fn=_check_abort if eff_maxfail > 0 else None,
-                                on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
-                                prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
-                                cleared_out=cleared_lastfailed if prev_lf_set else None,
-                                rel_vc=rel_vc,
-                                item_hit_project=item_hit_project,
-                                test_cases_out=tc_sink,
-                                devnull_out=devnull_out,
-                                devnull_err=devnull_err,
-                                junit_log_pass=junit_log_pass,
-                            )
-                        finally:
-                            active_tracker.clear()
-                            sys.stdout, sys.stderr = prev_s_out, prev_s_err
-                        file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
-                            (time.perf_counter() - t_sym0) * 1000.0
-                        )
-                        counts[0] += p_a
-                        counts[1] += s_a
-                        counts[2] += x_a
-                        if f_a:
-                            failures.extend(f_a)
-                        if prog_batcher is not None:
-                            prog_batcher.record(
-                                passed=p_a,
-                                failed=len(f_a),
-                                skipped=s_a + x_a,
-                                file=rel_vc,
-                            )
+            def _run_sub_units() -> None:
+                __tracebackhide__ = True
+                pending_u_idx: int | None = None
+                if wid == 0 and pinned_w0 and not _check_abort():
+                    if _prefetch_next:
+                        pending_u_idx = work_q.get()
+                        _set_sub_prefetched_u(pending_u_idx)
+                        _run_file_unit(pinned_w0, _next_after_unit(pending_u_idx))
                     else:
-                        _run_file_unit(upayload, unit_next_item)
+                        _run_file_unit(pinned_w0, sess)
                     if prog_batcher is not None:
                         prog_batcher.flush(force=True)
-                    if devnull_out.tell():
-                        devnull_out.seek(0)
-                        devnull_out.truncate(0)
-                    if devnull_err.tell():
-                        devnull_err.seek(0)
-                        devnull_err.truncate(0)
+
                 if _check_abort():
-                    break
-                if _prefetch_next:
-                    curr_u_idx = next_u_idx
-                else:
+                    curr_u_idx = -1
+                elif pending_u_idx is None:
                     curr_u_idx = work_q.get()
+                else:
+                    curr_u_idx = pending_u_idx
                 _set_sub_prefetched_u(None)
+
+                while curr_u_idx >= 0 and not _check_abort():
+                    if _prefetch_next:
+                        next_u_idx = work_q.get()
+                        _set_sub_prefetched_u(next_u_idx)
+                        unit_next_item = _next_after_unit(next_u_idx)
+                    else:
+                        next_u_idx = -1
+                        unit_next_item = sess
+                    if curr_u_idx < n_units:
+                        ukind, upayload = units[curr_u_idx]
+                        if ukind == "sym":
+                            _flush_active_replay()
+                            if sess._setupstate.stack:
+                                sess._setupstate.teardown_exact(sess)
+                            vc = all_items[upayload]
+                            last_item_box[0] = vc
+                            rel_vc = _normalize_rel_posix(str(vc.path), root_real)
+                            active_test_rel[0] = rel_vc
+                            if update_env_test and rel_vc != last_env_rel[0]:
+                                os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_vc
+                                last_env_rel[0] = rel_vc
+                            t_sym0 = time.perf_counter()
+                            active_tracker.set_active(vc.nodeid)
+                            prev_s_out, prev_s_err = sys.stdout, sys.stderr
+                            sys.stdout, sys.stderr = devnull_out, devnull_err
+                            try:
+                                p_a, s_a, x_a, f_a = _run_symbolic_group(
+                                    vc,
+                                    s_call,
+                                    t_call,
+                                    root_real=root_real,
+                                    llm=llm,
+                                    llm_full_tb=llm_full_tb,
+                                    capture_locals=capture_locals,
+                                    should_abort_fn=_check_abort if eff_maxfail > 0 else None,
+                                    on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
+                                    prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
+                                    cleared_out=cleared_lastfailed if prev_lf_set else None,
+                                    rel_vc=rel_vc,
+                                    item_hit_project=item_hit_project,
+                                    test_cases_out=tc_sink,
+                                    devnull_out=devnull_out,
+                                    devnull_err=devnull_err,
+                                    junit_log_pass=junit_log_pass,
+                                )
+                            finally:
+                                active_tracker.clear()
+                                sys.stdout, sys.stderr = prev_s_out, prev_s_err
+                            file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
+                                (time.perf_counter() - t_sym0) * 1000.0
+                            )
+                            counts[0] += p_a
+                            counts[1] += s_a
+                            counts[2] += x_a
+                            if f_a:
+                                failures.extend(f_a)
+                            if prog_batcher is not None:
+                                prog_batcher.record(
+                                    passed=p_a,
+                                    failed=len(f_a),
+                                    skipped=s_a + x_a,
+                                    file=rel_vc,
+                                )
+                        else:
+                            _run_file_unit(upayload, unit_next_item)
+                        if prog_batcher is not None:
+                            prog_batcher.flush(force=True)
+                        if devnull_out.tell():
+                            devnull_out.seek(0)
+                            devnull_out.truncate(0)
+                        if devnull_err.tell():
+                            devnull_err.seek(0)
+                            devnull_err.truncate(0)
+                    if _check_abort():
+                        break
+                    if _prefetch_next:
+                        curr_u_idx = next_u_idx
+                    else:
+                        curr_u_idx = work_q.get()
+                    _set_sub_prefetched_u(None)
+
+            _call_on_fresh_py311_chunk(_run_sub_units)
         finally:
             _flush_active_replay(sys.exc_info())
 
@@ -17067,6 +17167,7 @@ else:
             markexpr=_ryjin_markexpr,
             zero_assert_files=list(_ryjin_zero_assert),
             n_workers=int(_ryjin_workers),
+            workers_explicit=bool(_ryjin_workers_explicit),
             in_subinterpreter=True,
             ignores=list(_ryjin_ignores),
             override_ini=list(_ryjin_override_ini),
@@ -17193,6 +17294,7 @@ else:
                 "has_conftest_terminal_summary": bool(_RYJIN_PLAN.get("has_conftest_terminal_summary", False)),
                 "report_header_lines": list(_RYJIN_PLAN.get("report_header_lines") or ()),
                 "cap_workers_one": bool(_RYJIN_PLAN.get("cap_workers_one", False)),
+                "worker_cap_reason": _RYJIN_PLAN.get("worker_cap_reason"),
                 "can_reuse": bool(_RYJIN_PLAN["can_reuse_subinterp_plan"]),
                 "sym_cases": _RYJIN_PLAN["sym_cases"],
                 "direct_cases": _RYJIN_PLAN["direct_cases"],
@@ -17365,6 +17467,7 @@ class SubInterpreterPlanPool:
         has_conftest_terminal_summary: bool = False,
         report_header_lines: list[str] | None = None,
         boot_run_uid: str | None = None,
+        worker_cap_reason: str | None = None,
     ) -> None:
         self.root = root
         self.root_real = os.path.realpath(str(root))
@@ -17377,6 +17480,7 @@ class SubInterpreterPlanPool:
         self.has_conftest_terminal_summary = has_conftest_terminal_summary
         self.report_header_lines = list(report_header_lines or ())
         self._pending_boot_uid: str | None = boot_run_uid
+        self.worker_cap_reason: str | None = worker_cap_reason
         self.can_reuse = can_reuse
         self.sym_cases = sym_cases
         self.direct_cases = direct_cases
@@ -17403,6 +17507,7 @@ class SubInterpreterPlanPool:
         markexpr: str | None,
         zero_assert_files: list[str],
         n_workers: int,
+        workers_explicit: bool = False,
         ignores: list[str] | None = None,
         override_ini: list[str] | None = None,
         warnings_filters: list[str] | None = None,
@@ -17511,6 +17616,7 @@ class SubInterpreterPlanPool:
             "_ryjin_markexpr": markexpr,
             "_ryjin_zero_assert": tuple(zero_assert_files),
             "_ryjin_workers": target_workers,
+            "_ryjin_workers_explicit": bool(workers_explicit),
             "_ryjin_boot_uid": boot_run_uid,
             "_ryjin_ignores": tuple(ignores or ()),
             "_ryjin_ignore_globs": tuple(ignore_globs or ()),
@@ -17708,6 +17814,7 @@ class SubInterpreterPlanPool:
                 has_conftest_terminal_summary=bool(meta0.get("has_conftest_terminal_summary", False)),
                 report_header_lines=list(meta0.get("report_header_lines") or ()),
                 boot_run_uid=boot_run_uid,
+                worker_cap_reason=meta0.get("worker_cap_reason"),
             )
             return pool, None, None
         except BaseException as exc:
@@ -18272,6 +18379,8 @@ class SubInterpreterPlanPool:
             res_sub["session_exit_code"] = session_exit_code
             if session_exit_reason:
                 res_sub["session_exit_reason"] = session_exit_reason
+        if n_active == 1 and self.requested_workers > 1 and self.worker_cap_reason:
+            res_sub["worker_cap_reason"] = self.worker_cap_reason
         return res_sub
 
     def close(self) -> None:
@@ -18789,6 +18898,7 @@ def _execute_plan_spawned(
         "disable_warnings": bool(opts["disable_warnings"]),
         "import_mode": opts["import_mode"],
         "dist": opts["dist"],
+        "workers_explicit": bool(opts.get("workers_explicit", False)),
         "plugins": opts["plugins"],
         "disable_plugin_autoload": bool(opts["disable_plugin_autoload"]),
         "override_ini": opts["override_ini"],
@@ -19313,6 +19423,8 @@ def _execute_plan_spawned(
     }
     if session_exit_code is not None:
         res_sp["session_exit_code"] = session_exit_code
+    if actual_workers == 1 and requested_workers > 1 and plan.get("worker_cap_reason"):
+        res_sp["worker_cap_reason"] = plan.get("worker_cap_reason")
         if session_exit_reason:
             res_sp["session_exit_reason"] = session_exit_reason
     return res_sp
@@ -19360,6 +19472,7 @@ def run_spawn_worker_cli(spec_path: str, wid_str: str, out_pkl_path: str) -> Non
         markexpr=spec["markexpr"],
         zero_assert_files=list(spec["zero_assert"]),
         n_workers=requested_workers,
+        workers_explicit=bool(spec.get("workers_explicit", False)),
         in_subinterpreter=False,
         ignores=list(spec["ignores"]),
         override_ini=list(spec["override_ini"]),
@@ -20194,6 +20307,8 @@ def _execute_plan_forked(
             res_serial["session_exit_code"] = int(part["session_exit_code"])
             if part.get("session_exit_reason"):
                 res_serial["session_exit_reason"] = part["session_exit_reason"]
+        if requested_workers > 1 and plan.get("worker_cap_reason"):
+            res_serial["worker_cap_reason"] = plan.get("worker_cap_reason")
         return res_serial
 
     call_setup = (
@@ -20359,6 +20474,7 @@ def _execute_plan_forked(
             if (
                 total_workers >= 2
                 and not plan.get("has_hypothesis", False)
+                and not plan.get("has_gc_introspection", False)
                 and hasattr(gc, "freeze")
             ):
                 gc.collect(0)
@@ -21134,103 +21250,108 @@ def _execute_plan_forked(
 
                         fork_prefetch_next = bool(plan.get("has_shared_scope_units", False))
                         try:
-                            try:
-                                if w == 0 and pinned_w0 and not _check_abort():
-                                    if fork_prefetch_next:
-                                        pending_u = claim_unit()
-                                        _set_prefetched_u(pending_u)
-                                        _run_file_unit_f(pinned_w0, next_after_unit(pending_u))
-                                    else:
-                                        _run_file_unit_f(pinned_w0, sess)
-                                    if prog_batcher is not None:
-                                        prog_batcher.flush(force=True)
+                            def _run_forked_units() -> None:
+                                __tracebackhide__ = True
+                                nonlocal child_exit_code, child_exit_reason, pending_u
+                                try:
+                                    if w == 0 and pinned_w0 and not _check_abort():
+                                        if fork_prefetch_next:
+                                            pending_u = claim_unit()
+                                            _set_prefetched_u(pending_u)
+                                            _run_file_unit_f(pinned_w0, next_after_unit(pending_u))
+                                        else:
+                                            _run_file_unit_f(pinned_w0, sess)
+                                        if prog_batcher is not None:
+                                            prog_batcher.flush(force=True)
 
-                                if _check_abort():
-                                    curr_u = len(units)
-                                elif pending_u is None:
-                                    curr_u = claim_unit()
-                                else:
-                                    curr_u = pending_u
-                                _set_prefetched_u(None)
-                                while curr_u < len(units) and not _check_abort():
-                                    if fork_prefetch_next:
-                                        next_u = claim_unit()
-                                        _set_prefetched_u(next_u)
-                                        f_unit_next = next_after_unit(next_u)
-                                    else:
-                                        next_u = len(units)
-                                        f_unit_next = sess
-                                    ukind, upayload = units[curr_u]
-                                    if ukind == "sym":
-                                        _flush_active_replay_f()
-                                        if sess._setupstate.stack:
-                                            sess._setupstate.teardown_exact(sess)
-                                        vc = all_items[upayload]
-                                        last_item_box[0] = vc
-                                        rel_vc = _normalize_rel_posix(str(vc.path), root_real)
-                                        active_test_rel[0] = rel_vc
-                                        if update_env_test and rel_vc != last_env_rel[0]:
-                                            os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_vc
-                                            last_env_rel[0] = rel_vc
-                                        orig_out, orig_err = sys.stdout, sys.stderr
-                                        sys.stdout, sys.stderr = devnull_out, devnull_err
-                                        t_sym0 = time.perf_counter()
-                                        active_tracker.set_active(vc.nodeid)
-                                        try:
-                                            p_a, s_a, x_a, f_a = _run_symbolic_group(
-                                                vc,
-                                                call_setup,
-                                                call_teardown,
-                                                root_real=root_real,
-                                                llm=llm,
-                                                llm_full_tb=llm_full_tb,
-                                                capture_locals=capture_locals,
-                                                should_abort_fn=_check_abort if eff_maxfail > 0 else None,
-                                                on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
-                                                prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
-                                                cleared_out=cleared_lastfailed if prev_lf_set else None,
-                                                rel_vc=rel_vc,
-                                                item_hit_project=item_hit_project,
-                                                test_cases_out=tc_sink,
-                                                devnull_out=devnull_out,
-                                                devnull_err=devnull_err,
-                                                junit_log_pass=junit_log_pass,
-                                            )
-                                            counts[0] += p_a
-                                            counts[1] += s_a
-                                            counts[2] += x_a
-                                            if f_a:
-                                                failures.extend(f_a)
-                                            if prog_batcher is not None:
-                                                prog_batcher.record(
-                                                    passed=p_a,
-                                                    failed=len(f_a),
-                                                    skipped=s_a + x_a,
-                                                    file=rel_vc,
-                                                )
-                                        finally:
-                                            active_tracker.clear()
-                                            file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
-                                                (time.perf_counter() - t_sym0) * 1000.0
-                                            )
-                                            sys.stdout, sys.stderr = orig_out, orig_err
-                                            if devnull_out.tell():
-                                                devnull_out.seek(0)
-                                                devnull_out.truncate(0)
-                                            if devnull_err.tell():
-                                                devnull_err.seek(0)
-                                                devnull_err.truncate(0)
-                                    else:
-                                        _run_file_unit_f(upayload, f_unit_next)
-                                    if prog_batcher is not None:
-                                        prog_batcher.flush(force=True)
                                     if _check_abort():
-                                        break
-                                    curr_u = next_u if fork_prefetch_next else claim_unit()
-                                    if fork_prefetch_next:
-                                        _set_prefetched_u(None)
-                            finally:
-                                _flush_active_replay_f(sys.exc_info())
+                                        curr_u = len(units)
+                                    elif pending_u is None:
+                                        curr_u = claim_unit()
+                                    else:
+                                        curr_u = pending_u
+                                    _set_prefetched_u(None)
+                                    while curr_u < len(units) and not _check_abort():
+                                        if fork_prefetch_next:
+                                            next_u = claim_unit()
+                                            _set_prefetched_u(next_u)
+                                            f_unit_next = next_after_unit(next_u)
+                                        else:
+                                            next_u = len(units)
+                                            f_unit_next = sess
+                                        ukind, upayload = units[curr_u]
+                                        if ukind == "sym":
+                                            _flush_active_replay_f()
+                                            if sess._setupstate.stack:
+                                                sess._setupstate.teardown_exact(sess)
+                                            vc = all_items[upayload]
+                                            last_item_box[0] = vc
+                                            rel_vc = _normalize_rel_posix(str(vc.path), root_real)
+                                            active_test_rel[0] = rel_vc
+                                            if update_env_test and rel_vc != last_env_rel[0]:
+                                                os.environ["RYJIN_ACTIVE_TEST_FILE"] = rel_vc
+                                                last_env_rel[0] = rel_vc
+                                            orig_out, orig_err = sys.stdout, sys.stderr
+                                            sys.stdout, sys.stderr = devnull_out, devnull_err
+                                            t_sym0 = time.perf_counter()
+                                            active_tracker.set_active(vc.nodeid)
+                                            try:
+                                                p_a, s_a, x_a, f_a = _run_symbolic_group(
+                                                    vc,
+                                                    call_setup,
+                                                    call_teardown,
+                                                    root_real=root_real,
+                                                    llm=llm,
+                                                    llm_full_tb=llm_full_tb,
+                                                    capture_locals=capture_locals,
+                                                    should_abort_fn=_check_abort if eff_maxfail > 0 else None,
+                                                    on_fail_fn=_record_final_failure if eff_maxfail > 0 else None,
+                                                    prev_lastfailed_set=prev_lf_set if prev_lf_set else None,
+                                                    cleared_out=cleared_lastfailed if prev_lf_set else None,
+                                                    rel_vc=rel_vc,
+                                                    item_hit_project=item_hit_project,
+                                                    test_cases_out=tc_sink,
+                                                    devnull_out=devnull_out,
+                                                    devnull_err=devnull_err,
+                                                    junit_log_pass=junit_log_pass,
+                                                )
+                                                counts[0] += p_a
+                                                counts[1] += s_a
+                                                counts[2] += x_a
+                                                if f_a:
+                                                    failures.extend(f_a)
+                                                if prog_batcher is not None:
+                                                    prog_batcher.record(
+                                                        passed=p_a,
+                                                        failed=len(f_a),
+                                                        skipped=s_a + x_a,
+                                                        file=rel_vc,
+                                                    )
+                                            finally:
+                                                active_tracker.clear()
+                                                file_durations_ms[rel_vc] = file_durations_ms.get(rel_vc, 0.0) + (
+                                                    (time.perf_counter() - t_sym0) * 1000.0
+                                                )
+                                                sys.stdout, sys.stderr = orig_out, orig_err
+                                                if devnull_out.tell():
+                                                    devnull_out.seek(0)
+                                                    devnull_out.truncate(0)
+                                                if devnull_err.tell():
+                                                    devnull_err.seek(0)
+                                                    devnull_err.truncate(0)
+                                        else:
+                                            _run_file_unit_f(upayload, f_unit_next)
+                                        if prog_batcher is not None:
+                                            prog_batcher.flush(force=True)
+                                        if _check_abort():
+                                            break
+                                        curr_u = next_u if fork_prefetch_next else claim_unit()
+                                        if fork_prefetch_next:
+                                            _set_prefetched_u(None)
+                                finally:
+                                    _flush_active_replay_f(sys.exc_info())
+
+                            _call_on_fresh_py311_chunk(_run_forked_units)
                         except _PytestExit as _exit_exc:
                             child_exit_code = _pytest_exit_code(_exit_exc)
                             child_exit_reason = _scrub_secrets_in_text(
@@ -22047,6 +22168,8 @@ def _execute_plan_forked(
         res_fork["session_exit_code"] = session_exit_code
         if session_exit_reason:
             res_fork["session_exit_reason"] = session_exit_reason
+    if actual_workers == 1 and requested_workers > 1 and plan.get("worker_cap_reason"):
+        res_fork["worker_cap_reason"] = plan.get("worker_cap_reason")
     return res_fork
 
 
@@ -22452,6 +22575,7 @@ def _extract_run_options(root: Path, req: dict[str, Any]) -> dict[str, Any]:
         "import_mode": req.get("import_mode"),
         "no_src_path": bool(req.get("no_src_path", False)),
         "dist": req.get("dist"),
+        "workers_explicit": bool(req.get("workers_explicit", False)),
         "plugins": list(req.get("plugins") or []),
         "disable_plugin_autoload": (
             bool(req["disable_plugin_autoload"])
@@ -22705,6 +22829,7 @@ def _serve_loop(
                 markexpr=spec_opts["markexpr"],
                 zero_assert_files=spec_opts["zero_assert"],
                 n_workers=spec_opts["workers"],
+                workers_explicit=spec_opts["workers_explicit"],
                 ignores=spec_opts["ignores"],
                 override_ini=spec_opts["override_ini"],
                 warnings_filters=spec_opts["warnings_f"],
@@ -23035,6 +23160,7 @@ def _serve_loop(
                         opts["keyword"] or "",
                         opts["markexpr"] or "",
                         opts["workers"],
+                        bool(opts.get("workers_explicit", False)),
                         opts["enable_cov"],
                         opts["cov_branch"],
                         tuple(opts["cov_sources"]) if opts["enable_cov"] else (),
@@ -23143,6 +23269,7 @@ def _serve_loop(
                                 markexpr=opts["markexpr"],
                                 zero_assert_files=opts["zero_assert"],
                                 n_workers=opts["workers"],
+                                workers_explicit=opts["workers_explicit"],
                                 ignores=opts["ignores"],
                                 override_ini=opts["override_ini"],
                                 warnings_filters=opts["warnings_f"],
@@ -23293,6 +23420,7 @@ def _serve_loop(
                                 markexpr=opts["markexpr"],
                                 zero_assert_files=opts["zero_assert"],
                                 n_workers=eff_workers_req,
+                                workers_explicit=opts["workers_explicit"],
                                 in_subinterpreter=False,
                                 ignores=opts["ignores"],
                                 override_ini=opts["override_ini"],
@@ -23391,6 +23519,7 @@ def _serve_loop(
                                     markexpr=opts["markexpr"],
                                     zero_assert_files=opts["zero_assert"],
                                     n_workers=eff_workers_req,
+                                    workers_explicit=opts["workers_explicit"],
                                     in_subinterpreter=False,
                                     ignores=opts["ignores"],
                                     override_ini=opts["override_ini"],
@@ -23718,6 +23847,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 markexpr=opts["markexpr"],
                 zero_assert_files=opts["zero_assert"],
                 n_workers=eff_workers_req,
+                workers_explicit=opts["workers_explicit"],
                 ignores=opts["ignores"],
                 override_ini=opts["override_ini"],
                 warnings_filters=opts["warnings_f"],
@@ -23842,6 +23972,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
                 markexpr=opts["markexpr"],
                 zero_assert_files=opts["zero_assert"],
                 n_workers=eff_workers_req,
+                workers_explicit=opts["workers_explicit"],
                 in_subinterpreter=False,
                 ignores=opts["ignores"],
                 override_ini=opts["override_ini"],

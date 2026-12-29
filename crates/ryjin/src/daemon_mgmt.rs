@@ -889,6 +889,16 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
             "ryjin: hint: parallel run failed on an unverified repo; try `ryjin -n 1` or `ryjin doctor` to diagnose isolation issues."
         );
     }
+    if c.workers_used == 1
+        && let Some(reason) = c
+            .resp
+            .get("worker_cap_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        eprintln!("ryjin: note: running with workers=1 ({reason})");
+    }
     println!(
         "ryjin: {} passed, {} failed, {} skipped{reruns_note} in {:.1} ms{maxfail_note}{opt_note}{cov_note}",
         c.passed, c.failed, c.skipped, c.wall_ms

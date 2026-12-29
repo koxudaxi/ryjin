@@ -356,10 +356,15 @@ fn worksteal_unlocks_sys_modules_file_and_plan_lists_locked_paths() {
         "expected test_ws.py in stateful_order_locked_paths: {plan_val}"
     );
 
-    // Default `-n 2` (without `--dist=worksteal`) stays order-locked on 1 worker.
+    // Bare `ryjin` (no explicit `-n` or `--dist`) stays order-locked on 1 worker and prints a reason note.
     let _ = fs::remove_file(repo.path.join("workers.txt"));
-    let locked_run = repo.run(&["--cold", "-n", "2", "--python", &repo.python, "tests"]);
+    let locked_run = repo.run(&["--cold", "--python", &repo.python, "tests"]);
     assert_eq!(locked_run.status.code(), Some(0));
+    let locked_stderr = String::from_utf8_lossy(&locked_run.stderr);
+    assert!(
+        locked_stderr.contains("running with workers=1 (order-locked file(s)"),
+        "expected worker cap reason note on stderr, got: {locked_stderr}"
+    );
     let locked_workers: std::collections::BTreeSet<String> =
         fs::read_to_string(repo.path.join("workers.txt"))
             .unwrap()
@@ -369,7 +374,52 @@ fn worksteal_unlocks_sys_modules_file_and_plan_lists_locked_paths() {
     assert_eq!(
         locked_workers.len(),
         1,
-        "default -n 2 should keep locked file on 1 worker: {locked_workers:?}"
+        "bare ryjin should keep locked file on 1 worker: {locked_workers:?}"
+    );
+
+    // Explicit `-n 2` (without `--dist`) matches pytest-xdist default `load` and splits across 2 workers.
+    let _ = fs::remove_file(repo.path.join("workers.txt"));
+    let n2_run = repo.run(&["--cold", "-n", "2", "--python", &repo.python, "tests"]);
+    assert_eq!(n2_run.status.code(), Some(0));
+    let n2_workers: std::collections::BTreeSet<String> =
+        fs::read_to_string(repo.path.join("workers.txt"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+    assert_eq!(
+        n2_workers.len(),
+        2,
+        "explicit -n 2 should split locked file across 2 workers: {n2_workers:?}"
+    );
+
+    // Explicit `--dist=loadfile` stays on 1 worker and prints the `--dist=loadfile` reason note.
+    let _ = fs::remove_file(repo.path.join("workers.txt"));
+    let lf_run = repo.run(&[
+        "--cold",
+        "-n",
+        "2",
+        "--dist=loadfile",
+        "--python",
+        &repo.python,
+        "tests",
+    ]);
+    assert_eq!(lf_run.status.code(), Some(0));
+    let lf_stderr = String::from_utf8_lossy(&lf_run.stderr);
+    assert!(
+        lf_stderr.contains("running with workers=1 (--dist=loadfile"),
+        "expected --dist=loadfile reason note on stderr, got: {lf_stderr}"
+    );
+    let lf_workers: std::collections::BTreeSet<String> =
+        fs::read_to_string(repo.path.join("workers.txt"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+    assert_eq!(
+        lf_workers.len(),
+        1,
+        "--dist=loadfile should keep single file on 1 worker: {lf_workers:?}"
     );
 
     // Explicit `--dist=worksteal` unlocks the file across 2 workers.

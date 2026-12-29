@@ -529,6 +529,7 @@ pub fn execute_single_suite(input: &SuiteRunInput<'_>) -> Result<SuiteRunOutcome
         "shard": shard_val,
         "randomly_seed": seed_val,
     });
+    req_payload["workers_explicit"] = json!(cfg.workers_explicit);
     req_payload["llm"] = json!(cfg.llm);
     req_payload["llm_full_tb"] = json!(cfg.llm_full_tb);
     req_payload["locals"] = json!(cfg.locals);
