@@ -19,11 +19,13 @@ use std::path::{Path, PathBuf};
 #[path = "replay_env.rs"]
 mod replay_env;
 pub use super::partial::{blake2b_256_hex, read_replay_allow_pure_binaries, verify_data_digest};
-use replay_env::collect_env_access_by_symbol;
 pub use replay_env::{
     CollectionEnvDeps, EnvAccess, capture_replay_user_env, compute_capsule_env_access,
     compute_scope_env_access, env_values_match, is_collection_sensitive, is_runtime_scope_env_key,
     normalize_rel_path, snapshot_env_values, validate_and_collect_test_parts,
+};
+use replay_env::{
+    collect_env_access_by_symbol, collect_stateful_symbol_callees, compute_attr_meta_fp,
 };
 
 #[path = "replay_nondet.rs"]
@@ -100,6 +102,12 @@ pub struct ModuleFp {
     pub top_level_env_access: EnvAccess,
     #[serde(default)]
     pub symbol_env_access: BTreeMap<String, EnvAccess>,
+    #[serde(default)]
+    pub stateful_symbol_callees: BTreeMap<String, Vec<(String, String)>>,
+    #[serde(default)]
+    pub has_dynamic_attr: bool,
+    #[serde(default)]
+    pub attr_meta_fp: String,
 }
 
 impl ModuleFp {
@@ -257,7 +265,7 @@ fn collect_class_and_type_alias_qualnames(
     }
 }
 
-struct RepoImportIndex {
+pub(super) struct RepoImportIndex {
     mod_to_rel: FxHashMap<String, String>,
     pkg_children: FxHashMap<String, Vec<String>>,
 }
@@ -458,12 +466,15 @@ fn fingerprint_module_source_with_identity(
             type_alias_qualnames: BTreeSet::new(),
             function_spans: Vec::new(),
             direct_imports: BTreeSet::new(),
-            module_init_fp: file_hash,
+            module_init_fp: file_hash.clone(),
             uses_unmocked_nondeterminism: false,
             nondet: ModuleNondetInfo::default(),
             env_access: EnvAccess::All,
             top_level_env_access: EnvAccess::All,
             symbol_env_access: BTreeMap::new(),
+            stateful_symbol_callees: BTreeMap::new(),
+            has_dynamic_attr: true,
+            attr_meta_fp: file_hash,
         };
     };
     let line_idx = LineIndex::from_source(src);
@@ -476,8 +487,19 @@ fn fingerprint_module_source_with_identity(
         || mod_hazards
             .module
             .may(heki_semantic::ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC);
+    // Keep env analysis decoupled from INTROSPECTS_SOURCE_OR_DOC so modules using
+    // ordinary getattr/doc introspection do not degrade to EnvAccess::All; runtime
+    // os._Environ read hooks capture dynamic env reads soundly.
     let (top_level_env_access, symbol_env_access) =
-        collect_env_access_by_symbol(parsed.suite(), introspects);
+        collect_env_access_by_symbol(parsed.suite(), false);
+    let stateful_symbol_callees = collect_stateful_symbol_callees(
+        parsed.suite(),
+        &model,
+        &mod_hazards,
+        self_rel,
+        identity,
+        import_idx,
+    );
     let mut env_access = top_level_env_access.clone();
     for ea in symbol_env_access.values() {
         env_access.merge(ea);
@@ -579,6 +601,10 @@ fn fingerprint_module_source_with_identity(
         }
     }
 
+    let has_dynamic_attr = hazards
+        .flags
+        .contains(ModuleHazardFlags::DYNAMIC_ATTR_ACCESS);
+    let attr_meta_fp = compute_attr_meta_fp(parsed.suite(), &mfps.functions);
     let top_level_fp = if unsafe_ast_shift {
         file_hash.clone()
     } else {
@@ -600,6 +626,9 @@ fn fingerprint_module_source_with_identity(
         env_access,
         top_level_env_access,
         symbol_env_access,
+        stateful_symbol_callees,
+        has_dynamic_attr,
+        attr_meta_fp,
     }
 }
 

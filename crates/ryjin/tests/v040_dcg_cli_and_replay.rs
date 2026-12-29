@@ -386,6 +386,7 @@ fn merge_capsule_chunks_unions_fields_and_fails_closed_on_digest_conflicts() {
         size: 12,
         mtime_ns: 100,
         blake3: "blake3:aaa".to_string(),
+        mode: None,
     };
     let base_bin = UsedBinaryEntry {
         path: "/usr/bin/ruff".to_string(),

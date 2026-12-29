@@ -1291,8 +1291,11 @@ class _SettraceHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._subscribers: list[Any] = []
+        self._subs_snapshot: tuple[Any, ...] = ()
         self._prev_trace: Any = None
+        self._prev_thread_trace: Any = None
         self._active_dispatcher: Any = None
+        self._active_thread_dispatcher: Any = None
 
     def register(self, fn: Any) -> None:
         with self._lock:
@@ -1301,7 +1304,10 @@ class _SettraceHub:
             if not self._subscribers:
                 prev = sys.gettrace()
                 self._prev_trace = prev if (prev is None or callable(prev)) else None
+                prev_t = getattr(threading, "gettrace", lambda: getattr(threading, "_trace_hook", None))()
+                self._prev_thread_trace = prev_t if (prev_t is None or callable(prev_t)) else None
             self._subscribers.append(fn)
+            self._subs_snapshot = tuple(self._subscribers)
             self._install_locked()
 
     def unregister(self, fn: Any) -> None:
@@ -1309,52 +1315,68 @@ class _SettraceHub:
             if fn not in self._subscribers:
                 return
             self._subscribers.remove(fn)
+            self._subs_snapshot = tuple(self._subscribers)
             if not self._subscribers:
                 if sys.gettrace() is self._active_dispatcher:
                     sys.settrace(self._prev_trace)
+                cur_t = getattr(threading, "gettrace", lambda: getattr(threading, "_trace_hook", None))()
+                if cur_t is self._active_thread_dispatcher:
+                    threading.settrace(self._prev_thread_trace)
                 self._active_dispatcher = None
+                self._active_thread_dispatcher = None
                 self._prev_trace = None
+                self._prev_thread_trace = None
             else:
                 self._install_locked()
 
-    def _install_locked(self) -> None:
-        subs = tuple(self._subscribers)
-        prev = self._prev_trace
-        if len(subs) == 1 and prev is None:
-            disp = subs[0]
-        else:
-            def _dispatch(frame: Any, event: str, arg: Any) -> Any:
-                locals_fns: list[Any] = []
-                for sub in subs:
-                    ret = sub(frame, event, arg)
-                    if ret is not None:
-                        locals_fns.append(ret)
-                if prev is not None:
-                    pret = prev(frame, event, arg)
-                    if pret is not None:
-                        locals_fns.append(pret)
-                if not locals_fns:
+    def _build_dispatcher(self, prev: Any) -> Any:
+        hub = self
+
+        def _dispatch(frame: Any, event: str, arg: Any) -> Any:
+            subs = hub._subs_snapshot
+            locals_entries: list[tuple[Any | None, Any]] = []
+            for sub in subs:
+                ret = sub(frame, event, arg)
+                if ret is not None:
+                    locals_entries.append((sub, ret))
+            if prev is not None:
+                pret = prev(frame, event, arg)
+                if pret is not None:
+                    locals_entries.append((None, pret))
+            if not locals_entries:
+                return None
+            active_locals = list(locals_entries)
+
+            def _local_mux(fr: Any, ev: str, a: Any) -> Any:
+                live = hub._subs_snapshot
+                nxt_entries: list[tuple[Any | None, Any]] = []
+                for owner_sub, lf in active_locals:
+                    if owner_sub is not None and owner_sub not in live:
+                        continue
+                    r = lf(fr, ev, a)
+                    if r is not None:
+                        nxt_entries.append((owner_sub, r))
+                if not nxt_entries:
                     return None
-                if len(locals_fns) == 1:
-                    return locals_fns[0]
-                active_locals = list(locals_fns)
-
-                def _local_mux(fr: Any, ev: str, a: Any) -> Any:
-                    nxt_fns: list[Any] = []
-                    for lf in active_locals:
-                        r = lf(fr, ev, a)
-                        if r is not None:
-                            nxt_fns.append(r)
-                    if not nxt_fns:
-                        return None
-                    active_locals[:] = nxt_fns
-                    return _local_mux
-
+                active_locals[:] = nxt_entries
                 return _local_mux
 
-            disp = _dispatch
-        self._active_dispatcher = disp
-        sys.settrace(disp)
+            return _local_mux
+
+        return _dispatch
+
+    def _install_locked(self) -> None:
+        if self._active_dispatcher is None:
+            disp = self._build_dispatcher(self._prev_trace)
+            t_disp = (
+                disp
+                if self._prev_thread_trace is self._prev_trace
+                else self._build_dispatcher(self._prev_thread_trace)
+            )
+            self._active_dispatcher = disp
+            self._active_thread_dispatcher = t_disp
+        sys.settrace(self._active_dispatcher)
+        threading.settrace(self._active_thread_dispatcher)
 
 
 _SETTRACE_HUB = _SettraceHub()
@@ -11757,9 +11779,13 @@ def _run_direct_item(
             env_vals["pytestconfig"] = cfg
         for sfn, sargs in s_direct:
             sfn(item=it) if "item" in sargs else sfn()
+        _rc_mod = sys.modules.get("ryjin._replay_capsule")
+        _rc_active = _rc_mod is not None and _rc_mod._ACTIVE_FS_SINK[0] is not None
         for s_name, s_fd, s_fn, s_deps in sess_autouse_steps:
             cached = getattr(s_fd, "cached_result", None)
             if cached is not None:
+                if _rc_active:
+                    _rc_mod.record_shared_fixture_hit(s_fd)
                 if len(cached) >= 3 and cached[2] is not None:
                     exc_info = cached[2]
                     if isinstance(exc_info, tuple) and len(exc_info) == 2:
@@ -11769,7 +11795,12 @@ def _run_direct_item(
                 env_vals[s_name] = cached[0]
             else:
                 try:
-                    s_val = s_fn(*(env_vals[d] for d in s_deps))
+                    _s_args = tuple(env_vals[d] for d in s_deps)
+                    s_val = (
+                        _rc_mod.run_shared_fixture_setup(s_fd, s_fn, _s_args)
+                        if _rc_active
+                        else s_fn(*_s_args)
+                    )
                 except BaseException as s_exc:
                     s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
                     raise
@@ -12631,16 +12662,25 @@ def _run_direct_async_batch(
     n_slots = len(batch_indices)
     # Run uninitialized pure session autouse fixtures synchronously once before launching tasks.
     sess_env: dict[str, Any] = {}
+    _rc_mod_b = sys.modules.get("ryjin._replay_capsule")
+    _rc_active_b = _rc_mod_b is not None and _rc_mod_b._ACTIVE_FS_SINK[0] is not None
     for idx in batch_indices:
         dp = direct_plans[idx]
         for s_name, s_fd, s_fn, s_deps in dp[4]:
             cached = getattr(s_fd, "cached_result", None)
             if cached is not None:
+                if _rc_active_b:
+                    _rc_mod_b.record_shared_fixture_hit(s_fd)
                 if not (len(cached) >= 3 and cached[2] is not None):
                     sess_env[s_name] = cached[0]
             else:
                 try:
-                    s_val = s_fn(*(sess_env[d] for d in s_deps))
+                    _s_args = tuple(sess_env[d] for d in s_deps)
+                    s_val = (
+                        _rc_mod_b.run_shared_fixture_setup(s_fd, s_fn, _s_args)
+                        if _rc_active_b
+                        else s_fn(*_s_args)
+                    )
                 except BaseException as s_exc:
                     s_fd.cached_result = (None, None, (s_exc, s_exc.__traceback__))
                 else:
@@ -12741,6 +12781,8 @@ def _run_direct_async_batch(
                 for s_name, s_fd, _s_fn, _s_deps in sess_autouse_steps:
                     cached = getattr(s_fd, "cached_result", None)
                     if cached is not None:
+                        if _rc_active_b:
+                            _rc_mod_b.record_shared_fixture_hit(s_fd)
                         if len(cached) >= 3 and cached[2] is not None:
                             exc_info = cached[2]
                             if isinstance(exc_info, tuple) and len(exc_info) == 2:
@@ -15362,6 +15404,15 @@ def _build_session_and_plan(
             ),
             "module_env_all": (
                 sorted(col_tracker.module_env_all) if col_tracker is not None else []
+            ),
+            "module_import_symbols": (
+                {
+                    m: sorted([a, b] for (a, b) in syms)
+                    for m, syms in sorted(col_tracker.module_import_symbols.items())
+                    if syms
+                }
+                if col_tracker is not None
+                else {}
             ),
         },
         "collection_data_files": dict(collection_data_files),
@@ -22587,6 +22638,13 @@ def _collection_replay_meta_changed(meta: dict[str, Any] | None, root_real: str)
                 continue
             digest = str(entry.get("blake3") or "")
             full = os.path.join(root_real, rel)
+            if digest.startswith("symlink:"):
+                try:
+                    if os.readlink(full) != digest[8:]:
+                        return True
+                except OSError:
+                    return True
+                continue
             if digest == "missing":
                 if os.path.exists(full):
                     return True
@@ -22595,13 +22653,21 @@ def _collection_replay_meta_changed(meta: dict[str, Any] | None, root_real: str)
                 try:
                     st_d = os.stat(full)
                     exp_mt = int(entry.get("mtime_ns", 0))
-                    if not stat.S_ISDIR(st_d.st_mode) or (exp_mt != 0 and int(st_d.st_mtime_ns) != exp_mt):
+                    exp_mode = entry.get("mode")
+                    if (
+                        not stat.S_ISDIR(st_d.st_mode)
+                        or (exp_mt != 0 and int(st_d.st_mtime_ns) != exp_mt)
+                        or (exp_mode is not None and (int(st_d.st_mode) & 0o7777) != int(exp_mode))
+                    ):
                         return True
                 except OSError:
                     return True
                 continue
             try:
                 st = os.stat(full)
+                exp_mode = entry.get("mode")
+                if exp_mode is not None and (int(st.st_mode) & 0o7777) != int(exp_mode):
+                    return True
                 if digest.startswith("stat:file:"):
                     exp_mt = int(entry.get("mtime_ns", 0))
                     if (

@@ -23,9 +23,9 @@ pub fn semantic_hash_source_with_profile(
     let parsed = parse_module(src).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let model = analyze_module(&parsed, src, profile);
     let line_idx = LineIndex::from_source(src);
-    if analyze_module_hazards(&parsed, src, &model)
-        .flags
-        .contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC)
+    let mod_flags = analyze_module_hazards(&parsed, src, &model).flags;
+    if mod_flags.contains(ModuleHazardFlags::INTROSPECTS_SOURCE_OR_DOC)
+        || mod_flags.contains(ModuleHazardFlags::DYNAMIC_ATTR_ACCESS)
         || model
             .module_hazards(&parsed, &line_idx)
             .module
