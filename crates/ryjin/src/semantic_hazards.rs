@@ -32,6 +32,7 @@ impl ModuleHazardFlags {
     pub const HAS_IMPORT_SIDE_EFFECTS: Self = Self(1 << 4);
     pub const USES_NON_DETERMINISTIC_CALLS: Self = Self(1 << 5);
     pub const MOCKS_TIME_OR_RNG: Self = Self(1 << 6);
+    pub const DYNAMIC_ATTR_ACCESS: Self = Self(1 << 7);
 
     pub const fn bits(self) -> u32 {
         self.0

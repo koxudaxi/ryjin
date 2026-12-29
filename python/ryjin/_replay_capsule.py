@@ -1183,15 +1183,7 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
         self._ryjin_rel = _match_workspace_rel(code.co_filename) if code is not None else None
         self._ryjin_qn = _norm_qualname(code) if code is not None else ""
 
-    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
-        if instance is None:
-            return self
-        if self.attrname is None:
-            raise TypeError(
-                "Cannot use cached_property instance without calling __set_name__ on it."
-            )
-        inst_id = id(instance)
-        cache = instance.__dict__
+    def _get_or_compute(self, instance: Any, inst_id: int, cache: dict[str, Any]) -> Any:
         if self.attrname in cache:
             dep = self._ryjin_dep_slices.get(inst_id)
             if dep is not None:
@@ -1228,6 +1220,31 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
         if sink is not None:
             sink.absorb_lru_slice(dep_slice)
         return val
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
+        if instance is None:
+            return self
+        if self.attrname is None:
+            raise TypeError(
+                "Cannot use cached_property instance without calling __set_name__ on it."
+            )
+        inst_id = id(instance)
+        cache = instance.__dict__
+        if self.attrname in cache:
+            dep = self._ryjin_dep_slices.get(inst_id)
+            if dep is not None:
+                stack = _get_lru_stack()
+                if stack:
+                    stack[-1].absorb_slice(dep)
+                sink = _ACTIVE_FS_SINK[0]
+                if sink is not None:
+                    sink.absorb_lru_slice(dep)
+            return cache[self.attrname]
+        lock = getattr(self, "lock", None)
+        if lock is not None:
+            with lock:
+                return self._get_or_compute(instance, inst_id, cache)
+        return self._get_or_compute(instance, inst_id, cache)
 
     def __set__(self, instance: Any, value: Any) -> None:
         if self.attrname is None:

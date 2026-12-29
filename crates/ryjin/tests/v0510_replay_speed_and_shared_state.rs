@@ -155,6 +155,34 @@ fn replay_getattr_variable_and_import_lru_precision() {
     assert_eq!(r4.status.code(), Some(1));
     let j4 = parse_llm(&r4);
     assert_eq!(j4["failed"].as_u64(), Some(1), "j4={j4}");
+
+    // Dynamic getattr(fn, computed_name) must invalidate when a docstring changes.
+    repo.write(
+        "src/reads.py",
+        "def read(value, name):\n    return getattr(value, name)\n\ndef other():\n    return 1\n",
+    );
+    repo.write(
+        "src/doc_target.py",
+        "def helper():\n    \"\"\"v1\"\"\"\n    return 1\n",
+    );
+    repo.write(
+        "tests/test_dyn_doc.py",
+        "import doc_target, reads\n\ndef test_dyn_doc():\n    assert reads.read(doc_target.helper, '__d' + 'oc__') == 'v1'\n",
+    );
+    let r5 = repo.run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"]);
+    assert_eq!(r5.status.code(), Some(0));
+    repo.write(
+        "src/doc_target.py",
+        "def helper():\n    \"\"\"v2\"\"\"\n    return 1\n",
+    );
+    let r6 = repo.run(&["--cold", "--replay-cache", "--llm", "-n", "1", "tests"]);
+    assert_eq!(
+        r6.status.code(),
+        Some(1),
+        "r6={}",
+        String::from_utf8_lossy(&r6.stdout)
+    );
+    assert_eq!(parse_llm(&r6)["failed"].as_u64(), Some(1));
 }
 
 #[test]
@@ -336,7 +364,7 @@ fn replay_edge_cases_missing_mod_sqlite_symlink_access_mp_and_settrace_thread() 
     );
     repo.write(
         "tests/test_sqlite.py",
-        "import pathlib, sqlite3\ndef test_o7():\n    db = pathlib.Path(__file__).parent / 'data' / 'o7.db'\n    c = sqlite3.connect(f'file:{db}?mode=ro', uri=True)\n    assert c.execute('select v from t').fetchone() == (1,)\n    c.close()\n",
+        "import pathlib, sqlite3\ndef test_o7():\n    db = pathlib.Path(__file__).parent / 'data' / 'o7.db'\n    c = sqlite3.connect(f'{db.as_uri()}?mode=ro', uri=True)\n    assert c.execute('select v from t').fetchone() == (1,)\n    c.close()\n",
     );
     repo.write(
         "tests/test_mp.py",
@@ -365,7 +393,8 @@ fn replay_edge_cases_missing_mod_sqlite_symlink_access_mp_and_settrace_thread() 
     assert_eq!(
         r1.status.code(),
         Some(0),
-        "r1 stderr={}",
+        "r1 stdout={}\nr1 stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
         String::from_utf8_lossy(&r1.stderr)
     );
     let j1 = parse_llm(&r1);

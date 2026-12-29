@@ -1103,3 +1103,97 @@ pub fn env_values_match(
         }),
     }
 }
+
+fn leading_docstring(body: &[Stmt]) -> Option<&str> {
+    if let Some(Stmt::Expr(es)) = body.first()
+        && let Expr::StringLiteral(sl) = &*es.value
+    {
+        return Some(sl.value.to_str());
+    }
+    None
+}
+
+fn hash_optional_doc(h: &mut blake3::Hasher, doc: Option<&str>) {
+    match doc {
+        Some(t) => {
+            h.update(b"1");
+            h.update(&(t.len() as u64).to_le_bytes());
+            h.update(t.as_bytes());
+        }
+        None => {
+            h.update(b"0");
+        }
+    }
+}
+
+fn collect_stmt_docstrings(stmts: &[Stmt], prefix: Option<&str>, h: &mut blake3::Hasher) {
+    let qualified = |name: &str| match prefix {
+        Some(p) => format!("{p}.{name}"),
+        None => name.to_string(),
+    };
+    for stmt in stmts {
+        match stmt {
+            Stmt::ClassDef(c) => {
+                let qn = qualified(c.name.as_str());
+                h.update(b"C");
+                h.update(qn.as_bytes());
+                h.update(b"\0");
+                hash_optional_doc(h, leading_docstring(&c.body));
+                collect_stmt_docstrings(&c.body, Some(&qn), h);
+            }
+            Stmt::FunctionDef(f) => {
+                h.update(b"F");
+                h.update(qualified(f.name.as_str()).as_bytes());
+                h.update(b"\0");
+                hash_optional_doc(h, leading_docstring(&f.body));
+            }
+            Stmt::If(i) => {
+                collect_stmt_docstrings(&i.body, prefix, h);
+                for cl in &i.elif_else_clauses {
+                    collect_stmt_docstrings(&cl.body, prefix, h);
+                }
+            }
+            Stmt::Try(t) => {
+                collect_stmt_docstrings(&t.body, prefix, h);
+                for heki_ast::raw_ast::ExceptHandler::ExceptHandler(hnd) in &t.handlers {
+                    collect_stmt_docstrings(&hnd.body, prefix, h);
+                }
+                collect_stmt_docstrings(&t.orelse, prefix, h);
+                collect_stmt_docstrings(&t.finalbody, prefix, h);
+            }
+            Stmt::With(w) => collect_stmt_docstrings(&w.body, prefix, h),
+            Stmt::For(f) => {
+                collect_stmt_docstrings(&f.body, prefix, h);
+                collect_stmt_docstrings(&f.orelse, prefix, h);
+            }
+            Stmt::While(w) => {
+                collect_stmt_docstrings(&w.body, prefix, h);
+                collect_stmt_docstrings(&w.orelse, prefix, h);
+            }
+            Stmt::Match(m) => {
+                for case in &m.cases {
+                    collect_stmt_docstrings(&case.body, prefix, h);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Hash docstrings and function signatures for dynamic `getattr(obj, name)` invalidation.
+pub(crate) fn compute_attr_meta_fp(
+    stmts: &[Stmt],
+    functions: &[heki_semantic::FunctionFingerprint],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"M\0");
+    hash_optional_doc(&mut h, leading_docstring(stmts));
+    collect_stmt_docstrings(stmts, None, &mut h);
+    for fp in functions {
+        h.update(b"S");
+        h.update(fp.qualname.as_bytes());
+        h.update(&[0, u8::from(fp.is_overload)]);
+        h.update(fp.signature.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}

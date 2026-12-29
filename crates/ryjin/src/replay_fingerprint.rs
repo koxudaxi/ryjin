@@ -24,7 +24,9 @@ pub use replay_env::{
     compute_scope_env_access, env_values_match, is_collection_sensitive, is_runtime_scope_env_key,
     normalize_rel_path, snapshot_env_values, validate_and_collect_test_parts,
 };
-use replay_env::{collect_env_access_by_symbol, collect_stateful_symbol_callees};
+use replay_env::{
+    collect_env_access_by_symbol, collect_stateful_symbol_callees, compute_attr_meta_fp,
+};
 
 #[path = "replay_nondet.rs"]
 mod replay_nondet;
@@ -102,6 +104,10 @@ pub struct ModuleFp {
     pub symbol_env_access: BTreeMap<String, EnvAccess>,
     #[serde(default)]
     pub stateful_symbol_callees: BTreeMap<String, Vec<(String, String)>>,
+    #[serde(default)]
+    pub has_dynamic_attr: bool,
+    #[serde(default)]
+    pub attr_meta_fp: String,
 }
 
 impl ModuleFp {
@@ -460,13 +466,15 @@ fn fingerprint_module_source_with_identity(
             type_alias_qualnames: BTreeSet::new(),
             function_spans: Vec::new(),
             direct_imports: BTreeSet::new(),
-            module_init_fp: file_hash,
+            module_init_fp: file_hash.clone(),
             uses_unmocked_nondeterminism: false,
             nondet: ModuleNondetInfo::default(),
             env_access: EnvAccess::All,
             top_level_env_access: EnvAccess::All,
             symbol_env_access: BTreeMap::new(),
             stateful_symbol_callees: BTreeMap::new(),
+            has_dynamic_attr: true,
+            attr_meta_fp: file_hash,
         };
     };
     let line_idx = LineIndex::from_source(src);
@@ -593,6 +601,10 @@ fn fingerprint_module_source_with_identity(
         }
     }
 
+    let has_dynamic_attr = hazards
+        .flags
+        .contains(ModuleHazardFlags::DYNAMIC_ATTR_ACCESS);
+    let attr_meta_fp = compute_attr_meta_fp(parsed.suite(), &mfps.functions);
     let top_level_fp = if unsafe_ast_shift {
         file_hash.clone()
     } else {
@@ -615,6 +627,8 @@ fn fingerprint_module_source_with_identity(
         top_level_env_access,
         symbol_env_access,
         stateful_symbol_callees,
+        has_dynamic_attr,
+        attr_meta_fp,
     }
 }
 

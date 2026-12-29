@@ -31,7 +31,7 @@ use partial::{
 };
 
 const CACHE_FILE: &str = "replay_v1.json";
-const STORE_VERSION: u32 = 7;
+const STORE_VERSION: u32 = 8;
 
 pub fn env_replay_enabled() -> bool {
     std::env::var("RYJIN_REPLAY_CACHE").ok().is_some_and(|v| {
@@ -377,10 +377,17 @@ fn try_remap_capsule(
         old_fps.get(m).is_some_and(|fp| fp.unsafe_ast_shift)
             || new_fps.get(m).is_some_and(|fp| fp.unsafe_ast_shift)
     });
+    let capsule_dynamic_attr = eff_mods.iter().any(|m| {
+        old_fps.get(m).is_some_and(|fp| fp.has_dynamic_attr)
+            || new_fps.get(m).is_some_and(|fp| fp.has_dynamic_attr)
+    });
     for mrel in &eff_mods {
         let (old_m, new_m) = (old_fps.get(mrel)?, new_fps.get(mrel)?);
         if old_m.top_level_fp != new_m.top_level_fp || old_m.direct_imports != new_m.direct_imports
         {
+            return None;
+        }
+        if capsule_dynamic_attr && old_m.attr_meta_fp != new_m.attr_meta_fp {
             return None;
         }
         if old_m.file_hash != new_m.file_hash
