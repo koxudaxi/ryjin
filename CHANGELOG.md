@@ -4,6 +4,22 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.8] - Unreleased
+
+### Changed
+
+- Split order-locked test files across workers on explicit `-n <N>` even when `--dist` is
+  omitted (matching `pytest-xdist` default `load` behavior), while keeping bare `ryjin`
+  fail-closed and keeping `@pytest.mark.xdist_group` pinned without `--dist`.
+- Printed a one-line `ryjin: note: running with workers=1 (<reason>)` message on stderr
+  when a parallel run is capped to a single worker.
+
+### Fixed
+
+- Aligned Python 3.11 worker execution onto a fresh 16 KiB interpreter frame-stack chunk so
+  deep CPU-bound call stacks no longer thrash `tstate->datastack_chunk` boundaries in
+  forked workers.
+
 ## [0.5.7] - 2026-12-28
 
 ### Added
