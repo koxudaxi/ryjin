@@ -14,6 +14,7 @@ pub mod introspect_bits {
     pub const DOC_OR_ATTR_META: u8 = 1 << 1;
     pub const CODE_INTERNALS: u8 = 1 << 2;
     pub const LINE_NUMBERS: u8 = 1 << 3;
+    pub const CODE_POSITIONS: u8 = 1 << 4;
 }
 
 const TAG_STMT: u8 = 1;
@@ -29,16 +30,15 @@ fn introspect_bits_for_attr(attr: &str) -> u8 {
         "getsource" | "getsourcelines" | "findsource" | "linecache" | "doctest" => {
             introspect_bits::RAW_SOURCE
         }
-        "__doc__" | "__annotations__" | "__defaults__" | "__kwdefaults__" => {
-            introspect_bits::DOC_OR_ATTR_META
-        }
+        "__doc__" | "__annotations__" | "__defaults__" | "__kwdefaults__" | "getdoc"
+        | "cleandoc" => introspect_bits::DOC_OR_ATTR_META,
         "__code__" | "co_code" | "co_consts" | "co_names" | "co_varnames" | "co_freevars"
-        | "co_cellvars" | "co_positions" | "co_lines" | "co_lnotab" | "co_linetable"
-        | "co_firstlineno" => introspect_bits::CODE_INTERNALS,
-        "f_lineno" | "tb_lineno" | "lineno" | "format_exc" | "print_exc" | "extract_tb"
-        | "format_tb" | "extract_stack" | "format_stack" | "_getframe" | "currentframe" => {
-            introspect_bits::LINE_NUMBERS
+        | "co_cellvars" => introspect_bits::CODE_INTERNALS,
+        "co_positions" | "co_lines" | "co_lnotab" | "co_linetable" => {
+            introspect_bits::CODE_POSITIONS
         }
+        "co_firstlineno" | "f_lineno" | "tb_lineno" | "format_exc" | "print_exc" | "extract_tb"
+        | "format_tb" | "extract_stack" | "format_stack" => introspect_bits::LINE_NUMBERS,
         _ => 0,
     }
 }
@@ -58,7 +58,10 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
     {
         bits |= introspect_bits::RAW_SOURCE;
     }
-    if dotted == "inspect.signature" {
+    if matches!(
+        dotted,
+        "inspect.signature" | "inspect.getdoc" | "inspect.cleandoc"
+    ) {
         bits |= introspect_bits::DOC_OR_ATTR_META;
     }
     if matches!(dotted, "inspect.stack" | "inspect.trace") {
@@ -72,9 +75,7 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
     }
     if matches!(
         dotted,
-        "sys._getframe"
-            | "inspect.currentframe"
-            | "traceback.format_exc"
+        "traceback.format_exc"
             | "traceback.print_exc"
             | "traceback.extract_tb"
             | "traceback.format_tb"
@@ -92,6 +93,7 @@ struct IntrospectScanner<'m> {
     top_bits: u8,
     sym_bits: BTreeMap<String, u8>,
     current_qn: Option<String>,
+    fn_flags: u8, // bit0: caplog_param, bit1: caplog_attr, bit2: warn_capture, bit3: attr_lineno
 }
 
 impl<'m> IntrospectScanner<'m> {
@@ -123,6 +125,7 @@ impl<'m> IntrospectScanner<'m> {
             top_bits,
             sym_bits: BTreeMap::new(),
             current_qn: None,
+            fn_flags: 0,
         }
     }
 
@@ -272,7 +275,22 @@ impl<'m> IntrospectScanner<'m> {
             None => f.name.as_str().to_string(),
         };
         let target_qn = self.current_qn.clone().unwrap_or(qn);
+        let prev_flags = self.fn_flags;
+        let has_caplog = ps
+            .posonlyargs
+            .iter()
+            .chain(&ps.args)
+            .chain(&ps.kwonlyargs)
+            .any(|p| p.parameter.name.as_str() == "caplog");
+        self.fn_flags = u8::from(has_caplog);
         self.visit_with_qn(Some(target_qn), &f.body);
+        if (self.fn_flags & 0b0011) == 0b0011
+            || (self.fn_flags & 0b1001) == 0b1001
+            || (self.fn_flags & 0b1100) == 0b1100
+        {
+            self.record(introspect_bits::LINE_NUMBERS);
+        }
+        self.fn_flags = prev_flags;
     }
 }
 
@@ -332,16 +350,38 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
         }
         match expr {
             Expr::Name(n) => {
-                let bits = introspect_bits_for_attr(n.id.as_str())
+                let id = n.id.as_str();
+                if matches!(
+                    id,
+                    "warns" | "recwarn" | "catch_warnings" | "WarningMessage"
+                ) {
+                    self.fn_flags |= 0b0100;
+                }
+                let bits = introspect_bits_for_attr(id)
                     | self
                         .aliases
-                        .get(n.id.as_str())
+                        .get(id)
                         .map(|d| introspect_bits_for_dotted(d))
                         .unwrap_or(0);
                 self.record(bits);
             }
             Expr::Attribute(a) => {
-                self.record(introspect_bits_for_attr(a.attr.as_str()));
+                let attr = a.attr.as_str();
+                if attr == "lineno" {
+                    self.fn_flags |= 0b1000;
+                }
+                if matches!(
+                    attr,
+                    "warns" | "recwarn" | "catch_warnings" | "WarningMessage"
+                ) {
+                    self.fn_flags |= 0b0100;
+                }
+                if matches!(attr, "text" | "lineno")
+                    && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "caplog")
+                {
+                    self.fn_flags |= 0b0010;
+                }
+                self.record(introspect_bits_for_attr(attr));
                 if let Some(dotted) = self.resolve_dotted(expr) {
                     self.record(introspect_bits_for_dotted(&dotted));
                 }
@@ -538,7 +578,9 @@ pub fn capsule_introspection_fresh(
         let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
             return false;
         };
-        if (active_bits & introspect_bits::RAW_SOURCE) != 0 && old_m.file_hash != new_m.file_hash {
+        if (active_bits & (introspect_bits::RAW_SOURCE | introspect_bits::CODE_POSITIONS)) != 0
+            && old_m.file_hash != new_m.file_hash
+        {
             return false;
         }
         if (active_bits & introspect_bits::DOC_OR_ATTR_META) != 0
@@ -547,6 +589,8 @@ pub fn capsule_introspection_fresh(
             return false;
         }
         if (active_bits & introspect_bits::CODE_INTERNALS) != 0
+            && (active_bits & introspect_bits::DOC_OR_ATTR_META) != 0
+            && cap.code_inspected_symbols.is_empty()
             && old_m.file_hash != new_m.file_hash
         {
             return false;
@@ -557,8 +601,16 @@ pub fn capsule_introspection_fresh(
             return false;
         }
     }
-    if (active_bits & introspect_bits::LINE_NUMBERS) != 0 {
-        for (mrel, qn) in &active_syms {
+    let check_lines = (active_bits & introspect_bits::LINE_NUMBERS) != 0;
+    let check_dyn_code_lines = (active_bits & introspect_bits::CODE_INTERNALS) != 0
+        && (active_bits & introspect_bits::DOC_OR_ATTR_META) != 0;
+    if check_lines || check_dyn_code_lines {
+        let sym_iter: Box<dyn Iterator<Item = &(String, String)>> = if check_lines {
+            Box::new(active_syms.iter())
+        } else {
+            Box::new(cap.code_inspected_symbols.iter())
+        };
+        for (mrel, qn) in sym_iter {
             let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
                 continue;
             };

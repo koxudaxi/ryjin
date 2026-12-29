@@ -4,6 +4,32 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.12] - Unreleased
+
+### Changed
+
+- Isolated POSIX `--replay-cache` recording into a fresh copy-on-write fork per test-file group
+  inside worker processes, running one-shot `PY_START` observation without per-call frame walking
+  or `lru_cache` / descriptor / fixture `mon.restart_events()` overhead on isolated whole-file
+  capsules.
+- Split `CODE_POSITIONS` (`co_positions`, `co_lines`, `co_linetable`, `co_lnotab`) from
+  `CODE_INTERNALS` (`__code__`, `co_names`, `co_freevars`, `co_consts`, `co_varnames`,
+  `co_cellvars`, `co_code`, `dis`), recorded inspected targets via CPython's `object.__getattr__`
+  audit event for `"__code__"`, and bumped `STORE_VERSION` to `10`.
+- Narrowed `LINE_NUMBERS` introspection by removing bare `lineno`, `sys._getframe`, and
+  `inspect.currentframe` triggers while keeping `co_firstlineno`, `f_lineno`, `tb_lineno`,
+  traceback/stack helpers, warning-capture `.lineno`, and `caplog.text` / `caplog.lineno` checks.
+
+### Fixed
+
+- Restored `inspect.getdoc` and `inspect.cleandoc` tracking in `DOC_OR_ATTR_META` so docstring
+  edits on uncalled methods invalidate replay capsules soundly while comment edits still replay.
+- Detected `caplog.text` / `caplog.lineno` line-number dependencies when a test receives `caplog`.
+- Eliminated cross-file shared-state leakage during POSIX `--replay-cache` recording (including
+  lazy module caches, custom cache objects, `__getattr__`, `dict.__missing__`, `defaultdict`,
+  shared object mutations, `ThreadPoolExecutor` dict caches, `linecache`, and lazy data-file
+  loads) and extended the non-fork fallback to attach I/O to `LOAD_GLOBAL` callers.
+
 ## [0.5.11] - Unreleased
 
 ### Changed
@@ -574,6 +600,7 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.5.12]: https://github.com/koxudaxi/ryjin/compare/v0.5.11...HEAD
 [0.5.11]: https://github.com/koxudaxi/ryjin/compare/v0.5.10...HEAD
 [0.5.10]: https://github.com/koxudaxi/ryjin/compare/v0.5.9...v0.5.10
 [0.5.9]: https://github.com/koxudaxi/ryjin/compare/v0.5.8...v0.5.9

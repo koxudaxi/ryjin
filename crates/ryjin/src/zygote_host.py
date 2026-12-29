@@ -1792,6 +1792,7 @@ class _ScopedCoverageController:
         self.track_dyn_reach = bool(track_dyn_reach)
         self.track_project_hit = bool(track_project_hit)
         self.replay_record = bool(replay_record)
+        self.replay_one_shot = False
         self._replay_observer: Any = None
         self.py_start_calls = 0
         self.branch_cb_calls: int = 0
@@ -2372,8 +2373,9 @@ class _ScopedCoverageController:
             ):
                 return None
             in_dir_cov, in_pkg_cov, in_proj, rel = classify_full(code.co_filename)
+            obs_done = False
             if obs is not None and rel:
-                obs(code, rel)
+                obs_done = bool(obs(code, rel))
             in_cov = in_dir_cov
             if not in_cov and in_pkg_cov and cid not in self._bound_code_ids:
                 if rel in traced_pkg_files:
@@ -2391,7 +2393,7 @@ class _ScopedCoverageController:
                         traced_pkg_files.add(rel)
                         in_cov = True
             if not in_cov and not in_proj:
-                if obs is not None and rel:
+                if obs is not None and rel and not (self.replay_one_shot and obs_done):
                     return None
                 return disable
             if in_cov and cid not in self._bound_code_ids:
@@ -2420,10 +2422,10 @@ class _ScopedCoverageController:
                         except Exception:
                             pass
                     return None
-                if obs is not None and rel:
+                if obs is not None and rel and not (self.replay_one_shot and obs_done):
                     return None
                 return disable
-            if obs is not None and rel:
+            if obs is not None and rel and not (self.replay_one_shot and obs_done):
                 return None
             return disable
 
@@ -16175,6 +16177,7 @@ def _new_replay_recorder(
     is_partial_slice: bool = False,
     excluded_live_nodes: list[str] | tuple[str, ...] = (),
     excluded_live_reasons: list[str] | tuple[str, ...] = (),
+    isolated_fork_file: bool = False,
 ) -> Any:
     from ryjin._replay_capsule import CapsuleReplayRecorder
 
@@ -16192,6 +16195,7 @@ def _new_replay_recorder(
         is_partial_slice=is_partial_slice,
         excluded_live_nodes=excluded_live_nodes,
         excluded_live_reasons=excluded_live_reasons,
+        isolated_fork_file=isolated_fork_file,
     )
 
 
@@ -16260,6 +16264,8 @@ def _flush_active_replay_recorder(
     try:
         rec_cap.__exit__(*exc_info)
     finally:
+        if rec_cap.cov_ctrl is not None:
+            rec_cap.cov_ctrl.replay_one_shot = False
         if exc_info[0] is None:
             replay_capsules.append(
                 rec_cap.build_record(
@@ -16301,6 +16307,7 @@ def _enter_replay_group(
     is_partial_slice: bool = False,
     excluded_live_nodes: list[str] | tuple[str, ...] = (),
     excluded_live_reasons: list[str] | tuple[str, ...] = (),
+    isolated_fork_file: bool = False,
 ) -> None:
     st = active_rec_state[0]
     if st is not None and st[0] == g_rel:
@@ -16335,7 +16342,10 @@ def _enter_replay_group(
         is_partial_slice=is_partial_slice,
         excluded_live_nodes=excluded_live_nodes,
         excluded_live_reasons=excluded_live_reasons,
+        isolated_fork_file=isolated_fork_file,
     )
+    if cov_ctrl is not None:
+        cov_ctrl.replay_one_shot = bool(isolated_fork_file)
     acc: dict[str, Any] = {
         "passed": 0,
         "failed": 0,
@@ -16378,6 +16388,7 @@ def _run_ordered_replay_group(
     replay_capsules: list[dict[str, Any]],
     all_items: list[Any],
     sess: Any,
+    isolated_fork_file: bool = False,
 ) -> None:
     """Execute `g_idxs` in exact collected order while keeping shared-fixture audits open."""
     _enter_replay_group(
@@ -16403,6 +16414,7 @@ def _run_ordered_replay_group(
         is_partial_slice=bool(live_set),
         excluded_live_nodes=sorted(live_set) if live_set else (),
         excluded_live_reasons=static_reasons,
+        isolated_fork_file=isolated_fork_file,
     )
     rec_cap = active_rec_state[0][1]
     if not allow_partial:
@@ -20923,7 +20935,16 @@ def _execute_plan_forked(
                             replay_record=replay_record,
                             basetemp=str(parent_base) if parent_base is not None else None,
                         )
-                        cov_ctrl.install()
+                        replay_fork_per_file = bool(
+                            replay_record
+                            and hasattr(os, "fork")
+                            and hasattr(os, "waitpid")
+                            and fcntl is not None
+                            and not snapshot_update
+                            and not probes
+                        )
+                        if not replay_fork_per_file:
+                            cov_ctrl.install()
                         sz_mod = _install_subproc_zygote_hook(subproc_zygote_cfg)
                         replay_capsules: list[dict[str, Any]] = []
                         fast_asgi_enabled = (not no_fast_asgi) and os.environ.get("RYJIN_NO_FAST_ASGI") != "1"
@@ -21514,6 +21535,22 @@ def _execute_plan_forked(
 
                         active_rec_state: list[Any] = [None]
                         replay_all_items_by_rel: dict[str, list[int]] = {}
+                        active_grandchild_pid: list[int] = [0]
+                        fork_seq: list[int] = [0]
+                        if replay_fork_per_file:
+                            def _fwd_gc_sigterm(_signum: int, _frame: Any) -> None:
+                                gpid_cur = active_grandchild_pid[0]
+                                if gpid_cur > 0:
+                                    try:
+                                        os.kill(gpid_cur, signal.SIGTERM)
+                                    except OSError:
+                                        pass
+                                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            try:
+                                signal.signal(signal.SIGTERM, _fwd_gc_sigterm)
+                            except Exception:
+                                pass
 
                         def _flush_active_replay_f(
                             exc_info: tuple[Any, Any, Any] = (None, None, None),
@@ -21533,6 +21570,268 @@ def _execute_plan_forked(
                                 exc_info=exc_info,
                             )
 
+                        def _run_replay_group_forked_grandchild(
+                            g_rel: str,
+                            g_idxs: list[int],
+                            live_set: set[str],
+                            allow_partial: bool,
+                            static_reasons: list[str] | tuple[str, ...],
+                            isolated_whole_file: bool,
+                        ) -> None:
+                            nonlocal reruns_total, flaky_total, test_cases, tc_sink, tc_stream
+                            nonlocal prog_batcher, phase_durations, child_exit_code, child_exit_reason
+                            nonlocal lf, slot_lf
+                            seq = fork_seq[0]
+                            fork_seq[0] = seq + 1
+                            gc_res_path = os.path.join(tmp_dir, f"gc_{w}_{seq}.pkl")
+                            gc_res_tmp = gc_res_path + ".tmp"
+                            sys.stdout.flush()
+                            sys.stderr.flush()
+                            gpid = os.fork()
+                            if gpid == 0:
+                                try:
+                                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                                except Exception:
+                                    pass
+                                if lf is not None:
+                                    try:
+                                        lf.close()
+                                    except OSError:
+                                        pass
+                                    lf = None
+                                if slot_lf is not None:
+                                    try:
+                                        slot_lf.close()
+                                    except OSError:
+                                        pass
+                                    slot_lf = None
+                                counts[0] = 0
+                                counts[1] = 0
+                                counts[2] = 0
+                                failures.clear()
+                                reruns_total = 0
+                                flaky_total = 0
+                                cleared_lastfailed.clear()
+                                file_durations_ms.clear()
+                                phase_durations.clear()
+                                hidden_durations[0] = 0
+                                replay_capsules.clear()
+                                cov_hits.clear()
+                                branch_arcs.clear()
+                                dyn_reach.clear()
+                                last_item_box[0] = None
+                                child_exit_code = None
+                                child_exit_reason = None
+                                test_cases = []
+                                tc_sink = test_cases if emit_test_cases else None
+                                tc_stream = None
+                                prog_batcher = None
+                                gc_base: Path | None = None
+                                try:
+                                    if _worker_basetemp is not None and hasattr(cfg, "_tmp_path_factory"):
+                                        gc_base = _worker_basetemp / f"f{seq}"
+                                        gc_base.mkdir(parents=True, exist_ok=True)
+                                        cfg._tmp_path_factory._basetemp = gc_base
+                                        cfg._tmp_path_factory._exit_stack = contextlib.ExitStack()
+                                        if hasattr(cfg, "_tmpdirhandler"):
+                                            cfg._tmpdirhandler._basetemp = gc_base
+                                    if cov_ctrl is not None:
+                                        cov_ctrl.install()
+                                    def _exec_gc_group() -> None:
+                                        _run_ordered_replay_group(
+                                            active_rec_state,
+                                            g_rel,
+                                            g_idxs,
+                                            None,
+                                            live_set,
+                                            allow_partial=allow_partial,
+                                            static_reasons=static_reasons,
+                                            run_segment_fn=run_std_indices,
+                                            get_state_fn=lambda: (
+                                                counts[0],
+                                                counts[1] + counts[2],
+                                                len(failures),
+                                                reruns_total,
+                                                flaky_total,
+                                                len(test_cases),
+                                                len(phase_durations),
+                                                set(cleared_lastfailed),
+                                            ),
+                                            root_real=root_real,
+                                            cov_ctrl=cov_ctrl,
+                                            enable_cov=enable_cov,
+                                            cov_branch=cov_branch,
+                                            parent_base=parent_base,
+                                            plan=plan,
+                                            counts=counts,
+                                            failures=failures,
+                                            reruns_total=reruns_total,
+                                            flaky_total=flaky_total,
+                                            test_cases=test_cases,
+                                            phase_durations=phase_durations,
+                                            cleared_lastfailed=cleared_lastfailed,
+                                            replay_capsules=replay_capsules,
+                                            all_items=all_items,
+                                            sess=sess,
+                                            isolated_fork_file=isolated_whole_file,
+                                        )
+                                    _gc_py311 = _get_py311_fresh_chunk_caller()
+                                    try:
+                                        if _gc_py311 is not None:
+                                            _gc_py311(_exec_gc_group)
+                                        else:
+                                            _exec_gc_group()
+                                    except _PytestExit as _gc_exit:
+                                        child_exit_code = _pytest_exit_code(_gc_exit)
+                                        child_exit_reason = _scrub_secrets_in_text(
+                                            str(getattr(_gc_exit, "msg", None) or _gc_exit or ""),
+                                            _collect_exc_secret_values(_gc_exit, root_real),
+                                        )
+                                    pre_td_p, pre_td_s, pre_td_f = counts[0], counts[1] + counts[2], len(failures)
+                                    _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
+                                    if active_rec_state[0] is not None:
+                                        _td_acc = active_rec_state[0][2]
+                                        _td_acc["passed"] += counts[0] - pre_td_p
+                                        _td_acc["skipped"] += (counts[1] + counts[2]) - pre_td_s
+                                        _td_acc["failed"] += len(failures) - pre_td_f
+                                    _flush_active_replay_f()
+                                except BaseException as _gc_exc:
+                                    _flush_active_replay_f(sys.exc_info())
+                                    if not isinstance(_gc_exc, SystemExit):
+                                        failures.append({
+                                            "node_id": f"{g_rel}::<replay_fork>",
+                                            "duration_ms": 0.0,
+                                            "stage": "call",
+                                            "exc_type": type(_gc_exc).__name__,
+                                            "hit_project_code": False,
+                                            "longrepr": _scrub_secrets_in_text(
+                                                "".join(traceback.format_exception(type(_gc_exc), _gc_exc, _gc_exc.__traceback__)).strip()
+                                            ),
+                                        })
+                                finally:
+                                    if fork_fd_cap is not None:
+                                        try:
+                                            fork_fd_cap.close()
+                                        except Exception:
+                                            pass
+                                    if async_runner_box[0] is not None:
+                                        try:
+                                            async_runner_box[0].close()
+                                        except Exception:
+                                            pass
+                                    if cov_ctrl is not None:
+                                        try:
+                                            cov_ctrl.uninstall()
+                                        except Exception:
+                                            pass
+                                    try:
+                                        with open(gc_res_tmp, "wb") as _gf:
+                                            pickle.dump(
+                                                (
+                                                    list(counts),
+                                                    failures,
+                                                    reruns_total,
+                                                    flaky_total,
+                                                    cleared_lastfailed,
+                                                    file_durations_ms,
+                                                    phase_durations,
+                                                    hidden_durations[0],
+                                                    list(test_cases),
+                                                    replay_capsules,
+                                                    cov_hits,
+                                                    branch_arcs if (enable_cov and cov_branch) else {},
+                                                    dyn_reach,
+                                                    child_exit_code,
+                                                    child_exit_reason,
+                                                ),
+                                                _gf,
+                                            )
+                                        os.replace(gc_res_tmp, gc_res_path)
+                                    except BaseException:
+                                        pass
+                                    if gc_base is not None and not failures and gc_base.is_dir():
+                                        shutil.rmtree(gc_base, ignore_errors=True)
+                                os._exit(0)
+                            active_grandchild_pid[0] = gpid
+                            try:
+                                _, wst = os.waitpid(gpid, 0)
+                            finally:
+                                active_grandchild_pid[0] = 0
+                            try:
+                                if not (os.WIFEXITED(wst) and os.WEXITSTATUS(wst) == 0) or not os.path.exists(gc_res_path):
+                                    sig_info = f"signal {os.WTERMSIG(wst)}" if os.WIFSIGNALED(wst) else f"status {os.WEXITSTATUS(wst) if os.WIFEXITED(wst) else wst}"
+                                    failures.append({
+                                        "node_id": f"{g_rel}::<replay_fork>",
+                                        "duration_ms": 0.0,
+                                        "stage": "call",
+                                        "exc_type": "ReplayForkError",
+                                        "hit_project_code": False,
+                                        "longrepr": f"replay recording child for {g_rel} exited unexpectedly ({sig_info})",
+                                    })
+                                    if prog_batcher is not None:
+                                        prog_batcher.record(failed=1, file=g_rel)
+                                    return
+                                with open(gc_res_path, "rb") as _gf:
+                                    (
+                                        gc_counts,
+                                        gc_failures,
+                                        gc_reruns,
+                                        gc_flaky,
+                                        gc_cleared,
+                                        gc_durs,
+                                        gc_phase_durs,
+                                        gc_hidden_durs,
+                                        gc_tcs,
+                                        gc_caps,
+                                        gc_cov,
+                                        gc_br,
+                                        gc_dyn,
+                                        gc_exit_code,
+                                        gc_exit_reason,
+                                    ) = pickle.load(_gf)
+                                counts[0] += gc_counts[0]
+                                counts[1] += gc_counts[1]
+                                counts[2] += gc_counts[2]
+                                if gc_failures:
+                                    failures.extend(gc_failures)
+                                reruns_total += gc_reruns
+                                flaky_total += gc_flaky
+                                if gc_cleared:
+                                    cleared_lastfailed.update(gc_cleared)
+                                for _dk, _dv in gc_durs.items():
+                                    file_durations_ms[_dk] = file_durations_ms.get(_dk, 0.0) + _dv
+                                if gc_phase_durs:
+                                    phase_durations.extend(gc_phase_durs)
+                                hidden_durations[0] += gc_hidden_durs
+                                if gc_tcs:
+                                    test_cases.extend(gc_tcs)
+                                if gc_caps:
+                                    replay_capsules.extend(gc_caps)
+                                for _ck, _cl in gc_cov.items():
+                                    cov_hits.setdefault(_ck, set()).update(_cl)
+                                for _bk, _ba in gc_br.items():
+                                    branch_arcs.setdefault(_bk, set()).update(_ba)
+                                for _rk, _rt in gc_dyn.items():
+                                    dyn_reach.setdefault(_rk, set()).update(_rt)
+                                if prog_batcher is not None:
+                                    prog_batcher.record(
+                                        passed=gc_counts[0],
+                                        failed=len(gc_failures),
+                                        skipped=gc_counts[1] + gc_counts[2],
+                                        file=g_rel,
+                                    )
+                                if gc_exit_code is not None:
+                                    child_exit_code = gc_exit_code
+                                    child_exit_reason = gc_exit_reason
+                                    shm[9] = 1
+                            finally:
+                                for _p_rm in (gc_res_path, gc_res_tmp):
+                                    try:
+                                        if os.path.exists(_p_rm):
+                                            os.unlink(_p_rm)
+                                    except OSError:
+                                        pass
+
                         def _run_file_unit_f(indices: list[int], unit_next: Any = None) -> None:
                             if not indices:
                                 return
@@ -21548,6 +21847,8 @@ def _execute_plan_forked(
                                 else:
                                     groups_by_rel.append((r_rel, [idx_r]))
                             for g_pos, (g_rel, g_idxs) in enumerate(groups_by_rel):
+                                if _check_abort():
+                                    break
                                 nxt_after = all_items[groups_by_rel[g_pos + 1][1][0]] if g_pos + 1 < len(groups_by_rel) else unit_next
                                 live_set, allow_partial, static_reasons = _resolve_replay_live_set(
                                     g_rel,
@@ -21557,6 +21858,18 @@ def _execute_plan_forked(
                                     plan,
                                     replay_split_live_nodes,
                                 )
+                                if replay_fork_per_file and _process_threads_count() == 1:
+                                    _run_replay_group_forked_grandchild(
+                                        g_rel,
+                                        g_idxs,
+                                        live_set,
+                                        allow_partial,
+                                        static_reasons,
+                                        isolated_whole_file=(not bool(live_set)),
+                                    )
+                                    continue
+                                if cov_ctrl is not None and not cov_ctrl._active:
+                                    cov_ctrl.install()
                                 _run_ordered_replay_group(
                                     active_rec_state,
                                     g_rel,
@@ -21613,7 +21926,7 @@ def _execute_plan_forked(
                             except OSError:
                                 pass
 
-                        fork_prefetch_next = bool(plan.get("has_shared_scope_units", False))
+                        fork_prefetch_next = bool(plan.get("has_shared_scope_units", False)) and not replay_fork_per_file
                         try:
                             def _run_forked_units() -> None:
                                 __tracebackhide__ = True
@@ -23719,6 +24032,7 @@ def _serve_loop(
                         and _should_attempt_pep734(opts["requested_backend"])
                         and cache_key not in pep734_incompatible_keys
                         and not mutating_snap_srv
+                        and not (opts["replay_record"] and hasattr(os, "fork") and fcntl is not None)
                     )
                     _install_or_close_bg_pool(
                         p_gen, p_key, bg_pool, manifest_gen, cache_key, use_pep734
@@ -24336,6 +24650,7 @@ def run_cold_cli(root_dir: str, resp_path: str) -> None:
             not prefer_cow_fork
             and not mutating_snap_cold
             and _should_attempt_pep734(opts["requested_backend"])
+            and not (opts["replay_record"] and hasattr(os, "fork") and fcntl is not None)
         ):
             _safe_emit(emit_progress, {"phase": "collecting"})
             pool, col_err_resp, fb_err = SubInterpreterPlanPool.create_and_boot(

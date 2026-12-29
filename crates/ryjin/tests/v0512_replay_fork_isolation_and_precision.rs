@@ -1,0 +1,504 @@
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn ryjin_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ryjin"))
+}
+
+fn find_python() -> String {
+    std::env::var("RYJIN_TEST_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            for rel in [".venv/bin/python", ".venv/Scripts/python.exe"] {
+                let cand = repo_root.join(rel);
+                if cand.exists() {
+                    let abs = std::path::absolute(&cand).unwrap_or(cand);
+                    return abs.to_string_lossy().to_string();
+                }
+            }
+            if Command::new("python3")
+                .args(["-c", "import pytest"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                "python3".to_string()
+            } else {
+                "python".to_string()
+            }
+        })
+}
+
+struct TempRepo {
+    path: PathBuf,
+    python: String,
+}
+
+impl TempRepo {
+    fn new(prefix: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ryjin_v0512_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self {
+            path: dir,
+            python: find_python(),
+        }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.path.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(ryjin_bin());
+        if let Some((first, rest)) = args.split_first()
+            && *first == "run"
+        {
+            cmd.arg(first)
+                .arg("--root")
+                .arg(&self.path)
+                .arg("--python")
+                .arg(&self.python)
+                .args(rest);
+        } else {
+            cmd.arg("--root")
+                .arg(&self.path)
+                .arg("--python")
+                .arg(&self.python)
+                .args(args);
+        }
+        cmd.current_dir(&self.path)
+            .env_remove("PYTEST_ADDOPTS")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ryjin")
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn parse_llm(out: &Output) -> Value {
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| l.contains("\"t\":\"summary\""))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing llm summary:\nstdout={text}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+    serde_json::from_str(line).unwrap()
+}
+
+#[test]
+fn replay_precision_lineno_getframe_code_names_and_local_list() {
+    for (idx, body) in [
+        "return ast.parse(\"1\").body[0].lineno",
+        "return 1 if sys._getframe() else 0",
+        "return 1 if one.__code__.co_names else 0",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let repo = TempRepo::new(&format!("introspect_{idx}"));
+        repo.write(
+            "pyproject.toml",
+            "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        );
+        repo.write(
+            "src/helper.py",
+            &format!("import ast\nimport sys\n\ndef one():\n    {body}\n"),
+        );
+        repo.write(
+            "src/other.py",
+            "def unused():\n    return 1\n\ndef used():\n    return 1\n",
+        );
+        repo.write(
+            "tests/test_slow.py",
+            "import helper\nimport other\n\ndef test_slow():\n    assert helper.one() + other.used() == 2\n",
+        );
+        let rec = parse_llm(&repo.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests",
+        ]));
+        assert_eq!(rec["passed"], 1, "record failed for {body}: {rec}");
+
+        repo.write(
+            "src/other.py",
+            "def unused():\n    # a note\n    return 1\n\ndef used():\n    return 1\n",
+        );
+        let rep = parse_llm(&repo.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests",
+        ]));
+        assert_eq!(rep["passed"], 1, "replay failed for {body}: {rep}");
+        assert_eq!(
+            (rep["replay_hits"].as_u64(), rep["replay_misses"].as_u64()),
+            (Some(1), Some(0)),
+            "expected replay hit on comment edit for {body}: {rep}"
+        );
+
+        if *body == "return 1 if one.__code__.co_names else 0" {
+            repo.write(
+                "src/helper.py",
+                "import ast\nimport sys\n\ndef one():\n    return 0\n",
+            );
+            let inv = parse_llm(&repo.run(&[
+                "run",
+                "--cold",
+                "-n",
+                "1",
+                "--llm",
+                "--replay-cache",
+                "tests",
+            ]));
+            assert_eq!(
+                inv["failed"], 1,
+                "expected body edit invalidation for co_names: {inv}"
+            );
+        }
+    }
+
+    let repo = TempRepo::new("local_list");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo.write(
+        "src/core.py",
+        "def run(work):\n    out = []\n    out.append(work())\n    return out\n",
+    );
+    repo.write("src/a.py", "def work():\n    return 1\n");
+    repo.write("src/b.py", "def work():\n    return 1\n");
+    repo.write(
+        "tests/test_a.py",
+        "import a\nimport core\n\ndef test_a():\n    assert core.run(a.work) != [0]\n",
+    );
+    repo.write(
+        "tests/test_b.py",
+        "import a\nimport b\nimport core\n\ndef test_b():\n    assert core.run(b.work) == [1]\n",
+    );
+    let rec = parse_llm(&repo.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(rec["passed"], 2, "{rec}");
+
+    repo.write("src/a.py", "def work():\n    return 2\n");
+    let rep = parse_llm(&repo.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(rep["passed"], 2, "{rep}");
+    #[cfg(unix)]
+    assert_eq!(
+        rep["replay_misses"], 1,
+        "local list should not leak a.py into test_b: {rep}"
+    );
+}
+
+#[test]
+fn replay_getdoc_caplog_and_lazy_data_fill() {
+    let repo_doc = TempRepo::new("getdoc");
+    repo_doc.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_doc.write("src/pkg/__init__.py", "");
+    repo_doc.write(
+        "src/pkg/d4.py",
+        "class C:\n    def f(self):\n        'one'\n",
+    );
+    repo_doc.write(
+        "tests/test_d4.py",
+        "import inspect, pkg.d4\ndef test_d4():\n    assert inspect.getdoc(pkg.d4.C.f) == 'one'\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_doc.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_doc.write(
+        "src/pkg/d4.py",
+        "class C:\n    # note\n    def f(self):\n        'one'\n",
+    );
+    let hit = parse_llm(&repo_doc.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        (hit["replay_hits"].as_u64(), hit["replay_misses"].as_u64()),
+        (Some(1), Some(0)),
+        "comment edit should replay getdoc: {hit}"
+    );
+    repo_doc.write(
+        "src/pkg/d4.py",
+        "class C:\n    def f(self):\n        'two'\n",
+    );
+    let fail = parse_llm(&repo_doc.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        fail["failed"], 1,
+        "docstring edit must invalidate getdoc: {fail}"
+    );
+
+    let repo_cap = TempRepo::new("caplog");
+    repo_cap.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_cap.write("src/pkg/__init__.py", "");
+    repo_cap.write(
+        "src/pkg/d1.py",
+        "import logging\ndef f():\n    logging.getLogger('x').warning('hi')\n",
+    );
+    repo_cap.write(
+        "tests/test_d1.py",
+        "from pkg.d1 import f\ndef test_d1(caplog):\n    f()\n    assert 'd1.py:3' in caplog.text\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_cap.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_cap.write(
+        "src/pkg/d1.py",
+        "import logging\n# note\ndef f():\n    logging.getLogger('x').warning('hi')\n",
+    );
+    let fail = parse_llm(&repo_cap.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        fail["failed"], 1,
+        "line shift must invalidate caplog.text: {fail}"
+    );
+
+    let repo_c4 = TempRepo::new("c4_lazy_data");
+    repo_c4.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_c4.write("src/pkg/__init__.py", "");
+    repo_c4.write("src/pkg/c4.txt", "one\n");
+    repo_c4.write(
+        "src/pkg/c4.py",
+        "import pathlib\nREG = []\ndef fill():\n    REG.append((pathlib.Path(__file__).parent / 'c4.txt').read_text())\ndef get():\n    if not REG:\n        fill()\n    return REG[0]\n",
+    );
+    for i in 0..3 {
+        repo_c4.write(
+            &format!("tests/test_c4_{i}.py"),
+            "from pkg.c4 import get\ndef test_c4():\n    assert get() == 'one\\n'\n",
+        );
+    }
+    assert_eq!(
+        parse_llm(&repo_c4.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        3
+    );
+    repo_c4.write("src/pkg/c4.txt", "two\n");
+    let fail = parse_llm(&repo_c4.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        fail["failed"], 3,
+        "lazy data fill must invalidate all 3 files: {fail}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_fork_isolation_shared_state_cases() {
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "a1",
+            "REG = []\ndef fill():\n    REG.append(make())\ndef get():\n    if not REG:\n        fill()\n    return REG[0]\ndef make():\n    return 1\n",
+            "from pkg import a1\ndef test_a1():\n    assert a1.get() == 1\n",
+            "    return 1\n",
+            "    return 2\n",
+        ),
+        (
+            "a2",
+            "class Cache:\n    def __init__(self):\n        self.d = {}\n    def look(self, k):\n        return self.d.get(k)\n    def keep(self, k, v):\n        self.d[k] = v\n        return v\nCACHE = Cache()\ndef get():\n    v = CACHE.look(1)\n    return CACHE.keep(1, make()) if v is None else v\ndef make():\n    return 1\n",
+            "from pkg import a2\ndef test_a2():\n    assert a2.get() == 1\n",
+            "    return 1\n",
+            "    return 2\n",
+        ),
+        (
+            "a4",
+            "class C:\n    def __getattr__(self, name):\n        if name != 'v':\n            raise AttributeError(name)\n        self.v = make()\n        return self.v\nONE = C()\ndef make():\n    return 1\n",
+            "from pkg import a4\ndef test_a4():\n    assert a4.ONE.v == 1\n",
+            "    return 1\n",
+            "    return 2\n",
+        ),
+        (
+            "a5",
+            "class D(dict):\n    def __missing__(self, k):\n        v = self[k] = make()\n        return v\nT = D()\ndef make():\n    return 1\n",
+            "from pkg import a5\ndef test_a5():\n    assert a5.T[1] == 1\n",
+            "    return 1\n",
+            "    return 2\n",
+        ),
+        (
+            "a6",
+            "import collections\nT = collections.defaultdict(lambda: make())\ndef make():\n    return 1\n",
+            "from pkg import a6\ndef test_a6():\n    assert a6.T[1] == 1\n",
+            "    return 1\n",
+            "    return 2\n",
+        ),
+        (
+            "a7",
+            "class C:\n    pass\nONE = C()\ndef make():\n    return 1\ndef fill(x):\n    x.v = make()\n",
+            "from pkg.a7 import ONE, fill\ndef test_a7():\n    if not hasattr(ONE, 'v'):\n        fill(ONE)\n    assert ONE.v == 1\n",
+            "return 1",
+            "return 2",
+        ),
+        (
+            "b1",
+            "import concurrent.futures\n_C = {}\ndef get():\n    if 1 not in _C:\n        with concurrent.futures.ThreadPoolExecutor(1) as p:\n            _C[1] = p.submit(make).result()\n    return _C[1]\ndef make():\n    return 1\n",
+            "from pkg import b1\ndef test_b1():\n    assert b1.get() == 1\n",
+            "    return 1\n",
+            "    return 2\n",
+        ),
+    ];
+
+    let repo = TempRepo::new("shared_state");
+    repo.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo.write("src/pkg/__init__.py", "");
+    repo.write("tests/data/c3.txt", "one\n");
+    for i in 0..3 {
+        repo.write(
+            &format!("tests/test_c3_{i}.py"),
+            "import linecache, pathlib\nD = pathlib.Path(__file__).parent / 'data'\ndef test_c3():\n    assert linecache.getline(str(D / 'c3.txt'), 1) == 'one\\n'\n",
+        );
+    }
+    for (name, mod_src, test_src, _, _) in cases {
+        repo.write(&format!("src/pkg/{name}.py"), mod_src);
+        for i in 0..3 {
+            repo.write(&format!("tests/test_{name}_{i}.py"), test_src);
+        }
+    }
+
+    let expected_total = (cases.len() + 1) * 3;
+    let rec = parse_llm(&repo.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(rec["passed"], expected_total as u64, "{rec}");
+
+    repo.write("tests/data/c3.txt", "two\n");
+    for (name, mod_src, _, old_s, new_s) in cases {
+        repo.write(
+            &format!("src/pkg/{name}.py"),
+            &mod_src.replacen(old_s, new_s, 1),
+        );
+    }
+    let rep = parse_llm(&repo.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        rep["failed"], expected_total as u64,
+        "all shared-state files must fail: {rep}"
+    );
+}
