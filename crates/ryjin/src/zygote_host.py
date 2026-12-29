@@ -14564,6 +14564,7 @@ def _build_session_and_plan(
     item_retry_policies: list[tuple[int, float]] = [(0, 0.0)] * len(all_items)
     item_worksteal_unsplittable = [False] * len(all_items)
     item_has_custom_session = [False] * len(all_items)
+    item_has_cross_file_fixture = [False] * len(all_items)
     item_xgroups: list[str | None] = [None] * len(all_items)
     sym_units: list[tuple[str, Any, int]] = []
     pinned_w0: list[int] = []
@@ -14691,6 +14692,12 @@ def _build_session_and_plan(
             use_global_autouse = True
 
         item_has_custom_session[idx] = bool(item_custom_session_names)
+        item_has_cross_file_fixture[idx] = bool(
+            autouse_custom_session
+            or item_has_custom_session[idx]
+            or item_has_pkg
+            or ("request" in fnames and bool(non_autouse_session or pkg_fixtures))
+        )
         xg_name = _xdist_group_name(it)
         item_xgroups[idx] = xg_name
         path_str = str(it.path)
@@ -15317,6 +15324,7 @@ def _build_session_and_plan(
         "_io_split_ctx": io_split_ctx,
         "pinned_w0": pinned_w0,
         "has_shared_scope_units": has_shared_scope_units,
+        "item_has_cross_file_fixture": item_has_cross_file_fixture,
         "direct_single": direct_single,
         "direct_plans": direct_plans,
         "eff_maxfail": eff_maxfail,
@@ -20942,7 +20950,11 @@ def _execute_plan_forked(
                             and fcntl is not None
                             and not snapshot_update
                             and not probes
+                            and not plan.get("has_custom_sessionfinish", False)
                         )
+                        item_has_cross_file_fixture = plan.get("item_has_cross_file_fixture") or ()
+                        any_cross_file_fixture = bool(any(item_has_cross_file_fixture))
+                        worker_ran_inproc: list[bool] = [False]
                         if not replay_fork_per_file:
                             cov_ctrl.install()
                         sz_mod = _install_subproc_zygote_hook(subproc_zygote_cfg)
@@ -21858,7 +21870,16 @@ def _execute_plan_forked(
                                     plan,
                                     replay_split_live_nodes,
                                 )
-                                if replay_fork_per_file and _process_threads_count() == 1:
+                                group_has_cross_file = bool(item_has_cross_file_fixture) and any(
+                                    item_has_cross_file_fixture[i] for i in g_idxs
+                                )
+                                if (
+                                    replay_fork_per_file
+                                    and not group_has_cross_file
+                                    and not worker_ran_inproc[0]
+                                    and not sess._setupstate.stack
+                                    and _process_threads_count() == 1
+                                ):
                                     _run_replay_group_forked_grandchild(
                                         g_rel,
                                         g_idxs,
@@ -21868,6 +21889,7 @@ def _execute_plan_forked(
                                         isolated_whole_file=(not bool(live_set)),
                                     )
                                     continue
+                                worker_ran_inproc[0] = True
                                 if cov_ctrl is not None and not cov_ctrl._active:
                                     cov_ctrl.install()
                                 _run_ordered_replay_group(
@@ -21926,7 +21948,9 @@ def _execute_plan_forked(
                             except OSError:
                                 pass
 
-                        fork_prefetch_next = bool(plan.get("has_shared_scope_units", False)) and not replay_fork_per_file
+                        fork_prefetch_next = bool(plan.get("has_shared_scope_units", False)) and (
+                            not replay_fork_per_file or any_cross_file_fixture
+                        )
                         try:
                             def _run_forked_units() -> None:
                                 __tracebackhide__ = True

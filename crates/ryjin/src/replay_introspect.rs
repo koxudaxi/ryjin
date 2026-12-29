@@ -574,43 +574,41 @@ pub fn capsule_introspection_fresh(
         }
     }
 
+    use introspect_bits as ib;
+    let check_code = (active_bits & ib::CODE_INTERNALS) != 0;
+    let check_doc = (active_bits & ib::DOC_OR_ATTR_META) != 0;
+    let dyn_code = check_code && check_doc;
+    let check_raw = (active_bits & (ib::RAW_SOURCE | ib::CODE_POSITIONS)) != 0;
+    let check_lines = (active_bits & ib::LINE_NUMBERS) != 0;
+    let no_code_syms = cap.code_inspected_symbols.is_empty();
     for mrel in eff_mods {
         let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
             return false;
         };
-        if (active_bits & (introspect_bits::RAW_SOURCE | introspect_bits::CODE_POSITIONS)) != 0
-            && old_m.file_hash != new_m.file_hash
-        {
-            return false;
-        }
-        if (active_bits & introspect_bits::DOC_OR_ATTR_META) != 0
-            && old_m.attr_meta_fp != new_m.attr_meta_fp
-        {
-            return false;
-        }
-        if (active_bits & introspect_bits::CODE_INTERNALS) != 0
-            && (active_bits & introspect_bits::DOC_OR_ATTR_META) != 0
-            && cap.code_inspected_symbols.is_empty()
-            && old_m.file_hash != new_m.file_hash
-        {
-            return false;
-        }
-        if (active_bits & introspect_bits::LINE_NUMBERS) != 0
-            && old_m.top_level_lines != new_m.top_level_lines
+        if ((check_raw || (dyn_code && no_code_syms)) && old_m.file_hash != new_m.file_hash)
+            || ((check_doc || (check_code && no_code_syms))
+                && old_m.attr_meta_fp != new_m.attr_meta_fp)
+            || (check_lines && old_m.top_level_lines != new_m.top_level_lines)
         {
             return false;
         }
     }
-    let check_lines = (active_bits & introspect_bits::LINE_NUMBERS) != 0;
-    let check_dyn_code_lines = (active_bits & introspect_bits::CODE_INTERNALS) != 0
-        && (active_bits & introspect_bits::DOC_OR_ATTR_META) != 0;
-    if check_lines || check_dyn_code_lines {
-        let sym_iter: Box<dyn Iterator<Item = &(String, String)>> = if check_lines {
+    if check_code && !no_code_syms {
+        for (mrel, _) in &cap.code_inspected_symbols {
+            if let (Some(o), Some(n)) = (old_fps.get(mrel), new_fps.get(mrel))
+                && o.attr_meta_fp != n.attr_meta_fp
+            {
+                return false;
+            }
+        }
+    }
+    if check_lines || dyn_code {
+        let syms: Box<dyn Iterator<Item = &(String, String)>> = if check_lines {
             Box::new(active_syms.iter())
         } else {
             Box::new(cap.code_inspected_symbols.iter())
         };
-        for (mrel, qn) in sym_iter {
+        for (mrel, qn) in syms {
             let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
                 continue;
             };

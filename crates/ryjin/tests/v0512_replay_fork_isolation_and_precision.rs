@@ -502,3 +502,118 @@ fn replay_fork_isolation_shared_state_cases() {
         "all shared-state files must fail: {rep}"
     );
 }
+
+#[test]
+fn replay_codex_regressions_co_consts_doc_session_fixture_and_sessionfinish() {
+    let repo_doc = TempRepo::new("co_consts_doc");
+    repo_doc.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_doc.write("src/helper.py", "def f():\n    'one'\n    return 1\n");
+    repo_doc.write("src/other.py", "def unused():\n    return 1\n");
+    repo_doc.write(
+        "tests/test_consts.py",
+        "import helper\nimport other\ndef test_consts():\n    assert helper.f.__code__.co_consts[0] == 'one'\n    assert other.unused() == 1\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_doc.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_doc.write(
+        "src/other.py",
+        "def unused():\n    # comment only\n    return 1\n",
+    );
+    let hit = parse_llm(&repo_doc.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        (hit["replay_hits"].as_u64(), hit["replay_misses"].as_u64()),
+        (Some(1), Some(0)),
+        "unrelated comment edit should replay co_consts check: {hit}"
+    );
+    repo_doc.write("src/helper.py", "def f():\n    'two'\n    return 1\n");
+    let fail = parse_llm(&repo_doc.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        fail["failed"], 1,
+        "docstring edit must invalidate co_consts inspection: {fail}"
+    );
+
+    let repo_sess = TempRepo::new("session_fixture_once");
+    repo_sess.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    repo_sess.write(
+        "tests/conftest.py",
+        "import pathlib, pytest\n@pytest.fixture(scope='session')\ndef counter(tmp_path_factory):\n    p = pathlib.Path(__file__).parent / 'count.txt'\n    n = int(p.read_text()) + 1 if p.exists() else 1\n    p.write_text(str(n))\n    return n\n",
+    );
+    repo_sess.write(
+        "tests/test_one.py",
+        "def test_one(counter):\n    assert counter == 1\n",
+    );
+    repo_sess.write(
+        "tests/test_two.py",
+        "def test_two(counter):\n    assert counter == 1\n",
+    );
+    let sess_res = parse_llm(&repo_sess.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        sess_res["passed"], 2,
+        "session fixture must run once across files: {sess_res}"
+    );
+
+    let repo_fin = TempRepo::new("sessionfinish_state");
+    repo_fin.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    repo_fin.write(
+        "tests/conftest.py",
+        "REPORTS = []\ndef pytest_runtest_logreport(report):\n    if report.when == 'call':\n        REPORTS.append(report.nodeid)\ndef pytest_sessionfinish(session, exitstatus):\n    assert len(REPORTS) == 1, f'expected 1 report, got {REPORTS}'\n",
+    );
+    repo_fin.write("tests/test_only.py", "def test_only():\n    assert True\n");
+    let fin_res = parse_llm(&repo_fin.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        fin_res["passed"], 1,
+        "pytest_sessionfinish must observe plugin state: {fin_res}"
+    );
+    assert_eq!(fin_res["failed"], 0, "{fin_res}");
+}
