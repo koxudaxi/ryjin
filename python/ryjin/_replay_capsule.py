@@ -459,6 +459,7 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
         "listdir": os.listdir,
         "stat": os.stat,
         "lstat": os.lstat,
+        "os_access": os.access,
     }
     orig_bo = saved["bo"]
     orig_io = saved["io"]
@@ -467,6 +468,7 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
     orig_listdir = saved["listdir"]
     orig_stat = saved["stat"]
     orig_lstat = saved["lstat"]
+    orig_access = saved["os_access"]
 
     def _wrap_bo(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
         if _in_hook():
@@ -762,8 +764,6 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
                 _REPLAY_TLS.in_hook = False
         return spec
 
-    orig_access = _ORIG_OS_ACCESS
-    saved["os_access"] = os.access
     saved["pf_find_spec"] = orig_find_spec_desc
 
     _ACTIVE_FS_SINK[0] = sink
@@ -1018,57 +1018,12 @@ def _wrap_workspace_lru_fn(user_fn: Callable[..., Any], maxsize: Any, typed: boo
         stack = _get_lru_stack()
         stack.append(frame)
         sink = _ACTIVE_FS_SINK[0]
-        cov_ctrl = getattr(sink, "cov_ctrl", None) if sink is not None else None
-        swapped_cov = False
-        saved_cov: tuple[Any, ...] | None = None
-        if cov_ctrl is not None:
-            enable_cov = bool(getattr(sink, "enable_cov", False))
-            if enable_cov and hasattr(cov_ctrl, "cov_hits"):
-                saved_cov = (
-                    cov_ctrl.cov_hits,
-                    cov_ctrl.branch_arcs,
-                    cov_ctrl._code_hit_sets,
-                    cov_ctrl._code_arc_sets,
-                    cov_ctrl._bound_code_ids,
-                    getattr(cov_ctrl, "_legacy_first_dst", None),
-                )
-                cov_ctrl.cov_hits = frame.cov_lines
-                cov_ctrl.branch_arcs = frame.branch_arcs
-                cov_ctrl._code_hit_sets = {}
-                cov_ctrl._code_arc_sets = {}
-                cov_ctrl._bound_code_ids = set()
-                if saved_cov[5] is not None:
-                    cov_ctrl._legacy_first_dst = {}
-                swapped_cov = True
-            mon = getattr(cov_ctrl, "_mon", None)
-            if mon is not None:
-                try:
-                    mon.restart_events()
-                except Exception:
-                    pass
+        swapped_cov, cov_ctrl, saved_cov = _wrap_cov_ctrl_swap(sink, frame)
         try:
             res = user_fn(*args, **kwargs)
         finally:
             stack.pop()
-            if swapped_cov and cov_ctrl is not None and saved_cov is not None:
-                prev_hits, prev_br, prev_ch, prev_ca, prev_ids, prev_leg = saved_cov
-                for k, lines in frame.cov_lines.items():
-                    prev_hits.setdefault(k, set()).update(lines)
-                for k, arcs in frame.branch_arcs.items():
-                    prev_br.setdefault(k, set()).update(arcs)
-                cov_ctrl.cov_hits = prev_hits
-                cov_ctrl.branch_arcs = prev_br
-                cov_ctrl._code_hit_sets = prev_ch
-                cov_ctrl._code_arc_sets = prev_ca
-                cov_ctrl._bound_code_ids = prev_ids
-                if prev_leg is not None:
-                    cov_ctrl._legacy_first_dst = prev_leg
-                mon = getattr(cov_ctrl, "_mon", None)
-                if mon is not None:
-                    try:
-                        mon.restart_events()
-                    except Exception:
-                        pass
+            _restore_cov_ctrl_swap(swapped_cov, cov_ctrl, saved_cov, frame)
         dep_slice = frame.to_slice()
         if stack:
             stack[-1].absorb_slice(dep_slice)
@@ -1116,15 +1071,31 @@ def _maybe_wrap_existing_lru_obj(obj: Any) -> Any:
     return _wrap_workspace_lru_fn(user_fn, maxsize, typed, fn_rel, _norm_qualname(code))
 
 
+_COV_SWAP_LOCK = threading.Lock()
+_COV_SWAP_OWNER: list[int | None] = [None]
+_COV_SWAP_DEPTH: list[int] = [0]
+
+
 def _wrap_cov_ctrl_swap(sink: Any, frame: _LruMissFrame) -> tuple[bool, Any, tuple[Any, ...] | None]:
     cov_ctrl = getattr(sink, "cov_ctrl", None) if sink is not None else None
     if cov_ctrl is None:
         return False, None, None
-    swapped_cov = False
-    saved_cov: tuple[Any, ...] | None = None
     enable_cov = bool(getattr(sink, "enable_cov", False))
-    if enable_cov and hasattr(cov_ctrl, "cov_hits"):
-        saved_cov = (
+    if not (enable_cov and hasattr(cov_ctrl, "cov_hits")):
+        mon = getattr(cov_ctrl, "_mon", None)
+        if mon is not None:
+            try:
+                mon.restart_events()
+            except Exception:
+                pass
+        return False, None, None
+    tid = threading.get_ident()
+    with _COV_SWAP_LOCK:
+        if _COV_SWAP_OWNER[0] is not None and _COV_SWAP_OWNER[0] != tid:
+            return False, None, None
+        _COV_SWAP_OWNER[0] = tid
+        _COV_SWAP_DEPTH[0] += 1
+        saved_cov: tuple[Any, ...] = (
             cov_ctrl.cov_hits,
             cov_ctrl.branch_arcs,
             cov_ctrl._code_hit_sets,
@@ -1139,45 +1110,58 @@ def _wrap_cov_ctrl_swap(sink: Any, frame: _LruMissFrame) -> tuple[bool, Any, tup
         cov_ctrl._bound_code_ids = set()
         if saved_cov[5] is not None:
             cov_ctrl._legacy_first_dst = {}
-        swapped_cov = True
-    mon = getattr(cov_ctrl, "_mon", None)
-    if mon is not None:
-        try:
-            mon.restart_events()
-        except Exception:
-            pass
-    return swapped_cov, cov_ctrl, saved_cov
+        mon = getattr(cov_ctrl, "_mon", None)
+        if mon is not None:
+            try:
+                mon.restart_events()
+            except Exception:
+                pass
+    return True, cov_ctrl, saved_cov
 
 
 def _restore_cov_ctrl_swap(swapped_cov: bool, cov_ctrl: Any, saved_cov: tuple[Any, ...] | None, frame: _LruMissFrame) -> None:
     if not swapped_cov or cov_ctrl is None or saved_cov is None:
         return
-    prev_hits, prev_br, prev_ch, prev_ca, prev_ids, prev_leg = saved_cov
-    for k, lines in frame.cov_lines.items():
-        prev_hits.setdefault(k, set()).update(lines)
-    for k, arcs in frame.branch_arcs.items():
-        prev_br.setdefault(k, set()).update(arcs)
-    cov_ctrl.cov_hits = prev_hits
-    cov_ctrl.branch_arcs = prev_br
-    cov_ctrl._code_hit_sets = prev_ch
-    cov_ctrl._code_arc_sets = prev_ca
-    cov_ctrl._bound_code_ids = prev_ids
-    if prev_leg is not None:
-        cov_ctrl._legacy_first_dst = prev_leg
-    mon = getattr(cov_ctrl, "_mon", None)
-    if mon is not None:
-        try:
-            mon.restart_events()
-        except Exception:
-            pass
+    with _COV_SWAP_LOCK:
+        prev_hits, prev_br, prev_ch, prev_ca, prev_ids, prev_leg = saved_cov
+        for k, lines in frame.cov_lines.items():
+            prev_hits.setdefault(k, set()).update(lines)
+        for k, arcs in frame.branch_arcs.items():
+            prev_br.setdefault(k, set()).update(arcs)
+        cov_ctrl.cov_hits = prev_hits
+        cov_ctrl.branch_arcs = prev_br
+        cov_ctrl._code_hit_sets = prev_ch
+        cov_ctrl._code_arc_sets = prev_ca
+        cov_ctrl._bound_code_ids = prev_ids
+        if prev_leg is not None:
+            cov_ctrl._legacy_first_dst = prev_leg
+        mon = getattr(cov_ctrl, "_mon", None)
+        if mon is not None:
+            try:
+                mon.restart_events()
+            except Exception:
+                pass
+        _COV_SWAP_DEPTH[0] = max(0, _COV_SWAP_DEPTH[0] - 1)
+        if _COV_SWAP_DEPTH[0] == 0:
+            _COV_SWAP_OWNER[0] = None
 
 
 class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[misc]
     """Data-descriptor wrapper for `functools.cached_property` that replays first-hit deps."""
 
+    @staticmethod
+    def _cleanup_inst(
+        dep_slices: dict[int, _LruDepSlice],
+        finalizers: dict[int, weakref.finalize],
+        inst_id: int,
+    ) -> None:
+        dep_slices.pop(inst_id, None)
+        finalizers.pop(inst_id, None)
+
     def __init__(self, func: Callable[..., Any]) -> None:
         super().__init__(func)
         self._ryjin_dep_slices: dict[int, _LruDepSlice] = {}
+        self._ryjin_finalizers: dict[int, weakref.finalize] = {}
         self._ryjin_cp_wrapped = True
         code = getattr(func, "__code__", None)
         self._ryjin_rel = _match_workspace_rel(code.co_filename) if code is not None else None
@@ -1210,10 +1194,17 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
             _restore_cov_ctrl_swap(swapped_cov, cov_ctrl, saved_cov, frame)
         dep_slice = frame.to_slice()
         self._ryjin_dep_slices[inst_id] = dep_slice
-        try:
-            weakref.finalize(instance, self._ryjin_dep_slices.pop, inst_id, None)
-        except TypeError:
-            pass
+        if inst_id not in self._ryjin_finalizers:
+            try:
+                self._ryjin_finalizers[inst_id] = weakref.finalize(
+                    instance,
+                    _ReplayCachedProperty._cleanup_inst,
+                    self._ryjin_dep_slices,
+                    self._ryjin_finalizers,
+                    inst_id,
+                )
+            except TypeError:
+                pass
         cache[self.attrname] = val
         if stack:
             stack[-1].absorb_slice(dep_slice)
@@ -1250,13 +1241,21 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
         if self.attrname is None:
             raise TypeError("Cannot assign cached_property without attribute name.")
         instance.__dict__[self.attrname] = value
-        self._ryjin_dep_slices.pop(id(instance), None)
+        inst_id = id(instance)
+        self._ryjin_dep_slices.pop(inst_id, None)
+        fin = self._ryjin_finalizers.pop(inst_id, None)
+        if fin is not None:
+            fin.detach()
 
     def __delete__(self, instance: Any) -> None:
         if self.attrname is None:
             raise TypeError("Cannot delete cached_property without attribute name.")
         instance.__dict__.pop(self.attrname, None)
-        self._ryjin_dep_slices.pop(id(instance), None)
+        inst_id = id(instance)
+        self._ryjin_dep_slices.pop(inst_id, None)
+        fin = self._ryjin_finalizers.pop(inst_id, None)
+        if fin is not None:
+            fin.detach()
 
 
 def _install_exec_module_hooks() -> None:
@@ -2337,6 +2336,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self._owner_file_cache: dict[str, tuple[bool, bool, str | None]] = {}
         self._absorbed_lru_slices: set[_LruDepSlice] = set()
         self._absorbed_sym_io_keys: set[tuple[str, str]] = set()
+        self._inherited_data_read_rels: set[str] = set()
         self.module_import_symbols: dict[str, set[tuple[str, str]]] = {}
 
     def set_active_node(self, nodeid: str | None, *, attributable: bool = False) -> None:
@@ -2783,7 +2783,11 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             return
         if self._is_inside_writable_temp(real) or self._is_inside_venv_or_pkg_metadata(rel):
             return
-        existing = None if paused_here else self.data_reads.get(rel)
+        existing = (
+            None
+            if (paused_here or rel in self._inherited_data_read_rels)
+            else self.data_reads.get(rel)
+        )
         if existing is not None and not str(existing["blake3"]).startswith("stat:"):
             if lru_stack:
                 self._record_capsule_data_read(existing, to_capsule=False, lru_stack=lru_stack)
@@ -2795,11 +2799,15 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             if entry is None:
                 return
             self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
+            if not paused_here:
+                self._inherited_data_read_rels.discard(rel)
             if not lru_stack:
                 self._record_symbol_io(data_entry=entry)
         except FileNotFoundError:
             entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
             self._record_capsule_data_read(entry, to_capsule=not paused_here, lru_stack=lru_stack)
+            if not paused_here:
+                self._inherited_data_read_rels.discard(rel)
             if not lru_stack:
                 self._record_symbol_io(data_entry=entry)
         except OSError:
@@ -2926,7 +2934,11 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self._mark_non_hermetic("os.open (relative dir_fd)")
 
     def absorb_lru_slice(self, dep: _LruDepSlice) -> None:
-        if self._paused_for_this_thread() or dep in self._absorbed_lru_slices:
+        if self._paused_for_this_thread():
+            return
+        for r in dep.non_hermetic_reasons:
+            self._mark_non_hermetic(r)
+        if dep in self._absorbed_lru_slices:
             return
         self._absorbed_lru_slices.add(dep)
         self.touched_symbols.update(dep.touched_symbols)
@@ -2940,8 +2952,6 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self.runtime_env_keys.update(dep.runtime_env_keys)
         if dep.runtime_env_all:
             self.runtime_env_all = True
-        for r in dep.non_hermetic_reasons:
-            self._mark_non_hermetic(r)
         if self.enable_cov:
             for k, lines in dep.cov_lines:
                 self.cap_cov.setdefault(k, set()).update(lines)
@@ -2969,7 +2979,11 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                     self._absorbed_sym_io_keys.add(sym_key)
                     bucket = _WORKER_SYMBOL_IO[sym_key]
                     for dr in bucket["data"].values():
+                        rel_p = dr["rel_path"]
+                        was_present = rel_p in self.data_reads
                         self._record_capsule_data_read(dr, to_capsule=True, lru_stack=[])
+                        if not was_present and rel_p in self.data_reads:
+                            self._inherited_data_read_rels.add(rel_p)
                     for dd in bucket["dirs"].values():
                         self.dir_reads[dd["rel_path"]] = dd
                     if bucket["env_keys"]:

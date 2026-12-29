@@ -1291,6 +1291,7 @@ class _SettraceHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._subscribers: list[Any] = []
+        self._subs_snapshot: tuple[Any, ...] = ()
         self._prev_trace: Any = None
         self._prev_thread_trace: Any = None
         self._active_dispatcher: Any = None
@@ -1306,6 +1307,7 @@ class _SettraceHub:
                 prev_t = getattr(threading, "gettrace", lambda: getattr(threading, "_trace_hook", None))()
                 self._prev_thread_trace = prev_t if (prev_t is None or callable(prev_t)) else None
             self._subscribers.append(fn)
+            self._subs_snapshot = tuple(self._subscribers)
             self._install_locked()
 
     def unregister(self, fn: Any) -> None:
@@ -1313,6 +1315,7 @@ class _SettraceHub:
             if fn not in self._subscribers:
                 return
             self._subscribers.remove(fn)
+            self._subs_snapshot = tuple(self._subscribers)
             if not self._subscribers:
                 if sys.gettrace() is self._active_dispatcher:
                     sys.settrace(self._prev_trace)
@@ -1326,36 +1329,36 @@ class _SettraceHub:
             else:
                 self._install_locked()
 
-    @staticmethod
-    def _build_dispatcher(subs: tuple[Any, ...], prev: Any) -> Any:
-        if len(subs) == 1 and prev is None:
-            return subs[0]
+    def _build_dispatcher(self, prev: Any) -> Any:
+        hub = self
 
         def _dispatch(frame: Any, event: str, arg: Any) -> Any:
-            locals_fns: list[Any] = []
+            subs = hub._subs_snapshot
+            locals_entries: list[tuple[Any | None, Any]] = []
             for sub in subs:
                 ret = sub(frame, event, arg)
                 if ret is not None:
-                    locals_fns.append(ret)
+                    locals_entries.append((sub, ret))
             if prev is not None:
                 pret = prev(frame, event, arg)
                 if pret is not None:
-                    locals_fns.append(pret)
-            if not locals_fns:
+                    locals_entries.append((None, pret))
+            if not locals_entries:
                 return None
-            if len(locals_fns) == 1:
-                return locals_fns[0]
-            active_locals = list(locals_fns)
+            active_locals = list(locals_entries)
 
             def _local_mux(fr: Any, ev: str, a: Any) -> Any:
-                nxt_fns: list[Any] = []
-                for lf in active_locals:
+                live = hub._subs_snapshot
+                nxt_entries: list[tuple[Any | None, Any]] = []
+                for owner_sub, lf in active_locals:
+                    if owner_sub is not None and owner_sub not in live:
+                        continue
                     r = lf(fr, ev, a)
                     if r is not None:
-                        nxt_fns.append(r)
-                if not nxt_fns:
+                        nxt_entries.append((owner_sub, r))
+                if not nxt_entries:
                     return None
-                active_locals[:] = nxt_fns
+                active_locals[:] = nxt_entries
                 return _local_mux
 
             return _local_mux
@@ -1363,17 +1366,17 @@ class _SettraceHub:
         return _dispatch
 
     def _install_locked(self) -> None:
-        subs = tuple(self._subscribers)
-        disp = self._build_dispatcher(subs, self._prev_trace)
-        t_disp = (
-            disp
-            if self._prev_thread_trace is self._prev_trace
-            else self._build_dispatcher(subs, self._prev_thread_trace)
-        )
-        self._active_dispatcher = disp
-        self._active_thread_dispatcher = t_disp
-        sys.settrace(disp)
-        threading.settrace(t_disp)
+        if self._active_dispatcher is None:
+            disp = self._build_dispatcher(self._prev_trace)
+            t_disp = (
+                disp
+                if self._prev_thread_trace is self._prev_trace
+                else self._build_dispatcher(self._prev_thread_trace)
+            )
+            self._active_dispatcher = disp
+            self._active_thread_dispatcher = t_disp
+        sys.settrace(self._active_dispatcher)
+        threading.settrace(self._active_thread_dispatcher)
 
 
 _SETTRACE_HUB = _SettraceHub()
