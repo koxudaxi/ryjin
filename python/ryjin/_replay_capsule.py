@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import dis
 import functools
 import hashlib
 import importlib.machinery
@@ -86,7 +87,11 @@ _PROCESS_SPAWN_EVENTS = frozenset({
 _MATCH_WORKSPACE_REL_CACHE: dict[tuple[str, int], str | None] = {}
 _SHARED_FIXTURE_DEPS: dict[int, Any] = {}
 _MODULE_IMPORT_DEPS: dict[str, Any] = {}
-_WORKER_SYMBOL_IO: dict[tuple[str, str], dict[str, Any]] = {}
+_WORKER_SYMBOL_IO: dict[tuple[Any, ...], dict[str, Any]] = {}
+_WORKER_STATEFUL_QNS: set[tuple[str, str]] = set()
+_WORKER_RECV_FINALIZERS: dict[tuple[Any, ...], weakref.finalize] = {}
+_CODE_REPLAY_META: dict[tuple[int, int, str], tuple[str, int, tuple[str, ...]]] = {}
+_STATEFUL_OPNAMES = frozenset({"STORE_ATTR", "STORE_SUBSCR", "STORE_GLOBAL"})
 _EXEC_MODULE_HOOK_INSTALLED: list[bool] = [False]
 
 _DIR_LISTING_SKIP_NAMES = frozenset({
@@ -645,7 +650,8 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
         orig_gi = env_cls.__getitem__
         orig_it = env_cls.__iter__
         orig_ln = env_cls.__len__
-        env_cls_hooks.append((env_cls, orig_gi, orig_it, orig_ln))
+        orig_rp = env_cls.__repr__
+        env_cls_hooks.append((env_cls, orig_gi, orig_it, orig_ln, orig_rp))
 
         def _make_env_gi(orig_fn: Any) -> Any:
             def _wrap_env_gi(env_self: Any, key: Any) -> Any:
@@ -690,6 +696,7 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
         env_cls.__getitem__ = _make_env_gi(orig_gi)
         env_cls.__iter__ = _make_env_all(orig_it)
         env_cls.__len__ = _make_env_all(orig_ln)
+        env_cls.__repr__ = _make_env_all(orig_rp)
     saved["env_cls_hooks"] = env_cls_hooks
 
     def _wrap_access(path: Any, mode: int, *args: Any, **kwargs: Any) -> bool:
@@ -803,10 +810,11 @@ def _restore_fs_hooks(saved: dict[str, Any] | None) -> None:
             os.path.isdir,
             os.path.islink,
         ) = osp_hooks
-    for env_cls, orig_gi, orig_it, orig_ln in saved.get("env_cls_hooks") or ():
+    for env_cls, orig_gi, orig_it, orig_ln, orig_rp in saved.get("env_cls_hooks") or ():
         env_cls.__getitem__ = orig_gi
         env_cls.__iter__ = orig_it
         env_cls.__len__ = orig_ln
+        env_cls.__repr__ = orig_rp
 
 
 def _merge_data_read_into(dst: dict[str, dict[str, Any]], entry: dict[str, Any]) -> bool:
@@ -1082,12 +1090,6 @@ def _wrap_cov_ctrl_swap(sink: Any, frame: _LruMissFrame) -> tuple[bool, Any, tup
         return False, None, None
     enable_cov = bool(getattr(sink, "enable_cov", False))
     if not (enable_cov and hasattr(cov_ctrl, "cov_hits")):
-        mon = getattr(cov_ctrl, "_mon", None)
-        if mon is not None:
-            try:
-                mon.restart_events()
-            except Exception:
-                pass
         return False, None, None
     tid = threading.get_ident()
     with _COV_SWAP_LOCK:
@@ -1258,6 +1260,287 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
             fin.detach()
 
 
+def _collect_rebound_deref_names(code: types.CodeType, out: set[str]) -> None:
+    try:
+        for ins in dis.get_instructions(code):
+            if ins.opname in ("STORE_DEREF", "DELETE_DEREF") and isinstance(ins.argval, str):
+                out.add(ins.argval)
+    except Exception:
+        pass
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            _collect_rebound_deref_names(const, out)
+
+
+def _get_code_replay_meta(code: types.CodeType) -> tuple[str, int, tuple[str, ...]]:
+    """Return `(norm_qualname, cache_kind, stable_freevars)` where kind is 0=stateless, 1=closure, 2=method, 3=global."""
+    ckey = (id(code), code.co_firstlineno, code.co_name)
+    cached = _CODE_REPLAY_META.get(ckey)
+    if cached is not None:
+        return cached
+    qn = _norm_qualname(code)
+    kind = 0
+    stable_fvs: tuple[str, ...] = ()
+    if qn and not qn.endswith(".__init__"):
+        if code.co_freevars:
+            kind = 1
+            rebound: set[str] = set()
+            _collect_rebound_deref_names(code, rebound)
+            stable_fvs = tuple(fv for fv in code.co_freevars if fv not in rebound)
+        else:
+            has_global = False
+            has_attr_or_subscr = False
+            has_mut_name = bool(_MUTATING_METHODS.intersection(code.co_names))
+            try:
+                for ins in dis.get_instructions(code):
+                    op = ins.opname
+                    if op == "STORE_GLOBAL":
+                        has_global = True
+                        break
+                    if op in _STATEFUL_OPNAMES:
+                        has_attr_or_subscr = True
+            except Exception:
+                pass
+            if has_global:
+                kind = 3
+            elif "." in qn and code.co_argcount >= 1 and (has_attr_or_subscr or has_mut_name):
+                kind = 2
+            elif has_attr_or_subscr or has_mut_name:
+                kind = 3
+    res = (qn, kind, stable_fvs)
+    _CODE_REPLAY_META[ckey] = res
+    return res
+
+
+def _cleanup_recv_bucket(key: tuple[Any, ...]) -> None:
+    _WORKER_SYMBOL_IO.pop(key, None)
+    _WORKER_RECV_FINALIZERS.pop(key, None)
+
+
+def _frame_state_key(
+    fr: Any,
+    code: types.CodeType,
+    rel: str,
+    qn: str,
+    kind: int,
+    stable_fvs: tuple[str, ...] = (),
+) -> tuple[Any, ...] | None:
+    if kind == 3:
+        return (rel, qn, 0)
+    if kind == 1:
+        f_locals = fr.f_locals
+        raw_qn = getattr(code, "co_qualname", None) or code.co_name
+        return (rel, raw_qn, id(code), tuple(id(f_locals.get(fv)) for fv in stable_fvs))
+    if kind == 2:
+        if not code.co_varnames:
+            return None
+        recv = fr.f_locals.get(code.co_varnames[0])
+        if recv is None:
+            return None
+        key = (rel, qn, id(recv))
+        if key not in _WORKER_RECV_FINALIZERS:
+            try:
+                _WORKER_RECV_FINALIZERS[key] = weakref.finalize(recv, _cleanup_recv_bucket, key)
+            except TypeError:
+                return None
+        return key
+    return None
+
+
+def _find_frame_for_code(code: types.CodeType) -> Any:
+    try:
+        fr: Any = sys._getframe(2)
+    except ValueError:
+        return None
+    for _ in range(6):
+        if fr is None:
+            return None
+        if fr.f_code is code:
+            return fr
+        fr = fr.f_back
+    return None
+
+
+def _get_or_create_io_bucket(key: tuple[Any, ...]) -> dict[str, Any]:
+    bucket = _WORKER_SYMBOL_IO.get(key)
+    if bucket is None:
+        bucket = {
+            "data": {},
+            "dirs": {},
+            "env_keys": set(),
+            "env_all": False,
+            "symbols": set(),
+            "modules": set(),
+        }
+        _WORKER_SYMBOL_IO[key] = bucket
+    return bucket
+
+
+class _ReplayCustomDescriptor:
+    """Wraps workspace non-data descriptors that cache into `instance.__dict__`."""
+
+    @staticmethod
+    def _cleanup_inst(
+        dep_slices: dict[int, _LruDepSlice],
+        finalizers: dict[int, weakref.finalize],
+        inst_id: int,
+    ) -> None:
+        dep_slices.pop(inst_id, None)
+        finalizers.pop(inst_id, None)
+
+    def __init__(self, inner: Any, attrname: str, rel: str, qn: str) -> None:
+        self._inner = inner
+        self._attrname = attrname
+        self._rel = rel
+        self._qn = qn
+        self._dep_slices: dict[int, _LruDepSlice] = {}
+        self._finalizers: dict[int, weakref.finalize] = {}
+        self._ryjin_desc_wrapped = True
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
+        if instance is None:
+            return self._inner.__get__(None, owner)
+        d = getattr(instance, "__dict__", None)
+        inst_id = id(instance)
+        if isinstance(d, dict) and self._attrname in d:
+            dep = self._dep_slices.get(inst_id)
+            if dep is not None:
+                stack = _get_lru_stack()
+                if stack:
+                    stack[-1].absorb_slice(dep)
+                sink = _ACTIVE_FS_SINK[0]
+                if sink is not None:
+                    sink.absorb_lru_slice(dep)
+            return d[self._attrname]
+        frame = _LruMissFrame(self._rel, self._qn)
+        stack = _get_lru_stack()
+        stack.append(frame)
+        sink = _ACTIVE_FS_SINK[0]
+        swapped_cov, cov_ctrl, saved_cov = _wrap_cov_ctrl_swap(sink, frame)
+        try:
+            val = self._inner.__get__(instance, owner)
+        finally:
+            stack.pop()
+            _restore_cov_ctrl_swap(swapped_cov, cov_ctrl, saved_cov, frame)
+        dep_slice = frame.to_slice()
+        if isinstance(d, dict) and self._attrname in d:
+            self._dep_slices[inst_id] = dep_slice
+            if inst_id not in self._finalizers:
+                try:
+                    self._finalizers[inst_id] = weakref.finalize(
+                        instance,
+                        _ReplayCustomDescriptor._cleanup_inst,
+                        self._dep_slices,
+                        self._finalizers,
+                        inst_id,
+                    )
+                except TypeError:
+                    pass
+        if stack:
+            stack[-1].absorb_slice(dep_slice)
+        if sink is not None:
+            sink.absorb_lru_slice(dep_slice)
+        return val
+
+    def __set__(self, instance: Any, value: Any) -> None:
+        instance.__dict__[self._attrname] = value
+        inst_id = id(instance)
+        self._dep_slices.pop(inst_id, None)
+        fin = self._finalizers.pop(inst_id, None)
+        if fin is not None:
+            fin.detach()
+
+    def __delete__(self, instance: Any) -> None:
+        d = instance.__dict__
+        if self._attrname not in d:
+            raise AttributeError(self._attrname)
+        del d[self._attrname]
+        inst_id = id(instance)
+        self._dep_slices.pop(inst_id, None)
+        fin = self._finalizers.pop(inst_id, None)
+        if fin is not None:
+            fin.detach()
+
+
+def _maybe_wrap_custom_descriptor(attr_val: Any, cname: str) -> Any:
+    if isinstance(
+        attr_val,
+        (
+            types.FunctionType,
+            types.MethodType,
+            classmethod,
+            staticmethod,
+            property,
+            _ORIG_FUNCTOOLS_CACHED_PROPERTY,
+            _ReplayCustomDescriptor,
+            _ReplayCachedProperty,
+        ),
+    ):
+        return attr_val
+    desc_cls = type(attr_val)
+    if getattr(desc_cls, "__module__", "") == "builtins":
+        return attr_val
+    if hasattr(desc_cls, "__set__") or hasattr(desc_cls, "__delete__"):
+        return attr_val
+    get_fn = getattr(desc_cls, "__get__", None)
+    code = getattr(get_fn, "__code__", None)
+    if code is None:
+        return attr_val
+    rel = _match_workspace_rel(code.co_filename)
+    if rel is None:
+        return attr_val
+    return _ReplayCustomDescriptor(attr_val, cname, rel, _norm_qualname(code))
+
+
+def _wrap_module_lru_and_descriptors(mod: types.ModuleType) -> None:
+    mod_file = getattr(mod, "__file__", None)
+    if not isinstance(mod_file, str) or _match_workspace_rel(mod_file) is None:
+        return
+    mod_dict = getattr(mod, "__dict__", None)
+    if not isinstance(mod_dict, dict):
+        return
+    for attr_name, attr_val in list(mod_dict.items()):
+        wrapped = _maybe_wrap_existing_lru_obj(attr_val)
+        if wrapped is not attr_val:
+            try:
+                setattr(mod, attr_name, wrapped)
+            except Exception:
+                pass
+        elif isinstance(attr_val, type) and getattr(attr_val, "__module__", None) == getattr(mod, "__name__", None):
+            for cname, cval in list(vars(attr_val).items()):
+                if isinstance(cval, (staticmethod, classmethod)):
+                    inner_w = _maybe_wrap_existing_lru_obj(cval.__func__)
+                    if inner_w is not cval.__func__:
+                        try:
+                            setattr(attr_val, cname, type(cval)(inner_w))
+                        except Exception:
+                            pass
+                elif (
+                    isinstance(cval, _ORIG_FUNCTOOLS_CACHED_PROPERTY)
+                    and not getattr(cval, "_ryjin_cp_wrapped", False)
+                ):
+                    try:
+                        rcp = _ReplayCachedProperty(cval.func)
+                        rcp.attrname = getattr(cval, "attrname", None) or cname
+                        setattr(attr_val, cname, rcp)
+                    except Exception:
+                        pass
+                else:
+                    cw = _maybe_wrap_existing_lru_obj(cval)
+                    if cw is not cval:
+                        try:
+                            setattr(attr_val, cname, cw)
+                        except Exception:
+                            pass
+                    else:
+                        dw = _maybe_wrap_custom_descriptor(cval, cname)
+                        if dw is not cval:
+                            try:
+                                setattr(attr_val, cname, dw)
+                            except Exception:
+                                pass
+
+
 def _install_exec_module_hooks() -> None:
     if _EXEC_MODULE_HOOK_INSTALLED[0]:
         return
@@ -1282,7 +1565,9 @@ def _install_exec_module_hooks() -> None:
             stack = _get_lru_stack()
             stack.append(frame)
             try:
-                return orig_exec(loader_self, module)
+                res = orig_exec(loader_self, module)
+                _wrap_module_lru_and_descriptors(module)
+                return res
             finally:
                 stack.pop()
                 dep_slice = frame.to_slice()
@@ -1386,45 +1671,7 @@ def install_replay_lru_cache_hook(root_real: str) -> None:
         _LRU_HOOK_STATE["installed"] = True
 
     for mod in list(sys.modules.values()):
-        mod_file = getattr(mod, "__file__", None)
-        if not isinstance(mod_file, str) or _match_workspace_rel(mod_file) is None:
-            continue
-        mod_dict = getattr(mod, "__dict__", None)
-        if not isinstance(mod_dict, dict):
-            continue
-        for attr_name, attr_val in list(mod_dict.items()):
-            wrapped = _maybe_wrap_existing_lru_obj(attr_val)
-            if wrapped is not attr_val:
-                try:
-                    setattr(mod, attr_name, wrapped)
-                except Exception:
-                    pass
-            elif isinstance(attr_val, type) and getattr(attr_val, "__module__", None) == getattr(mod, "__name__", None):
-                for cname, cval in list(vars(attr_val).items()):
-                    if isinstance(cval, (staticmethod, classmethod)):
-                        inner_w = _maybe_wrap_existing_lru_obj(cval.__func__)
-                        if inner_w is not cval.__func__:
-                            try:
-                                setattr(attr_val, cname, type(cval)(inner_w))
-                            except Exception:
-                                pass
-                    elif (
-                        isinstance(cval, _ORIG_FUNCTOOLS_CACHED_PROPERTY)
-                        and not getattr(cval, "_ryjin_cp_wrapped", False)
-                    ):
-                        try:
-                            rcp = _ReplayCachedProperty(cval.func)
-                            rcp.attrname = getattr(cval, "attrname", None) or cname
-                            setattr(attr_val, cname, rcp)
-                        except Exception:
-                            pass
-                    else:
-                        cw = _maybe_wrap_existing_lru_obj(cval)
-                        if cw is not cval:
-                            try:
-                                setattr(attr_val, cname, cw)
-                            except Exception:
-                                pass
+        _wrap_module_lru_and_descriptors(mod)
 
 
 _BINARY_HASH_CACHE: dict[tuple[str, int, int], str] = {}
@@ -1968,6 +2215,27 @@ class _WorkspaceFsMixin:
         parts = rel.split("/")
         return any(p in (".ryjin_cache", ".pytest_cache", "__pycache__") for p in parts)
 
+    def _is_imported_module_file(self, real: str, rel: str) -> bool:
+        tf = getattr(self, "test_file", None)
+        if (tf and rel == tf) or rel == "conftest.py" or rel.endswith("/conftest.py"):
+            return True
+        mod_sig = (len(sys.modules), next(reversed(sys.modules), None))
+        cached = getattr(self, "_imported_mod_files_cache", None)
+        if cached is None or cached[0] != mod_sig:
+            files: set[str] = set()
+            prev = _in_hook()
+            _REPLAY_TLS.in_hook = True
+            try:
+                for mod in list(sys.modules.values()):
+                    mf = getattr(mod, "__file__", None)
+                    if isinstance(mf, str) and mf and not mf.startswith("<"):
+                        files.add(_path_cmp_key(_resolve_real_with_tail(mf)))
+            finally:
+                _REPLAY_TLS.in_hook = prev
+            cached = (mod_sig, files)
+            self._imported_mod_files_cache = cached
+        return _path_cmp_key(real) in cached[1]
+
     def _rel_if_workspace(self, file_arg: Any) -> tuple[str, str] | None:
         if not isinstance(file_arg, (str, bytes, os.PathLike)):
             return None
@@ -2082,9 +2350,7 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         is_global, owner_mod = self._find_owner()
         for sym_entry in self._symlink_chain_entries(file_arg):
             self._record_data_entry(sym_entry, is_global, owner_mod)
-        if is_global and owner_mod is None and rel.endswith(".py") and not (
-            rel == "tests/data" or rel.startswith("tests/data/")
-        ):
+        if is_global and owner_mod is None and rel.endswith(".py") and self._is_imported_module_file(real, rel):
             return
         try:
             entry = self._read_data_entry(real, rel)
@@ -2131,9 +2397,9 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         elif stat.S_ISDIR(st_res.st_mode):
             digest = "stat:dir"
             size = 0
-            mtime_ns = int(st_res.st_mtime_ns)
+            mtime_ns = 0
         elif stat.S_ISREG(st_res.st_mode):
-            if rel.endswith(".py") and not (rel == "tests/data" or rel.startswith("tests/data/")):
+            if rel.endswith(".py") and self._is_imported_module_file(_real, rel):
                 return
             digest = f"stat:file:{int(st_res.st_size)}"
             size = int(st_res.st_size)
@@ -2191,7 +2457,7 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         else:
             mode_bits = int(st_res.st_mode) & 0o7777
             if stat.S_ISDIR(st_res.st_mode):
-                entry = {"rel_path": rel, "size": 0, "mtime_ns": int(st_res.st_mtime_ns), "blake3": "stat:dir", "mode": mode_bits}
+                entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "stat:dir", "mode": mode_bits}
             elif stat.S_ISREG(st_res.st_mode):
                 entry = {"rel_path": rel, "size": int(st_res.st_size), "mtime_ns": int(st_res.st_mtime_ns), "blake3": f"stat:file:{int(st_res.st_size)}", "mode": mode_bits}
             else:
@@ -2335,8 +2601,10 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self._runner_call_cache: dict[tuple[str, str], int] = {}
         self._owner_file_cache: dict[str, tuple[bool, bool, str | None]] = {}
         self._absorbed_lru_slices: set[_LruDepSlice] = set()
-        self._absorbed_sym_io_keys: set[tuple[str, str]] = set()
+        self._absorbed_sym_io_keys: set[tuple[Any, ...]] = set()
         self._inherited_data_read_rels: set[str] = set()
+        self._saw_stateful_in_capsule = False
+        self._seen_call_edges: set[tuple[int, int, int]] = set()
         self.module_import_symbols: dict[str, set[tuple[str, str]]] = {}
 
     def set_active_node(self, nodeid: str | None, *, attributable: bool = False) -> None:
@@ -2742,21 +3010,20 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             if is_ws and rel is not None:
                 if rel == self.test_file:
                     break
-                qn = _norm_qualname(fr.f_code)
-                if qn:
-                    key = (rel, qn)
-                    bucket = _WORKER_SYMBOL_IO.get(key)
-                    if bucket is None:
-                        bucket = {"data": {}, "dirs": {}, "env_keys": set(), "env_all": False}
-                        _WORKER_SYMBOL_IO[key] = bucket
-                    if data_entry is not None:
-                        _merge_data_read_into(bucket["data"], data_entry)
-                    if dir_entry is not None:
-                        bucket["dirs"][dir_entry["rel_path"]] = dir_entry
-                    if env_key is not None:
-                        bucket["env_keys"].add(env_key)
-                    if env_all:
-                        bucket["env_all"] = True
+                qn, kind, stable_fvs = _get_code_replay_meta(fr.f_code)
+                if qn and kind != 0:
+                    key = _frame_state_key(fr, fr.f_code, rel, qn, kind, stable_fvs)
+                    if key is not None:
+                        _WORKER_STATEFUL_QNS.add((rel, qn))
+                        bucket = _get_or_create_io_bucket(key)
+                        if data_entry is not None:
+                            _merge_data_read_into(bucket["data"], data_entry)
+                        if dir_entry is not None:
+                            bucket["dirs"][dir_entry["rel_path"]] = dir_entry
+                        if env_key is not None:
+                            bucket["env_keys"].add(env_key)
+                        if env_all:
+                            bucket["env_all"] = True
             fr = fr.f_back
             depth += 1
 
@@ -2857,9 +3124,9 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if st_res is None:
             entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "missing"}
         elif stat.S_ISDIR(st_res.st_mode):
-            entry = {"rel_path": rel, "size": 0, "mtime_ns": int(st_res.st_mtime_ns), "blake3": "stat:dir"}
+            entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "stat:dir"}
         elif stat.S_ISREG(st_res.st_mode):
-            if rel.endswith(".py") and not (rel == "tests/data" or rel.startswith("tests/data/")):
+            if rel.endswith(".py") and self._is_imported_module_file(real, rel):
                 return
             entry = {
                 "rel_path": rel,
@@ -2893,7 +3160,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         else:
             mode_bits = int(st_res.st_mode) & 0o7777
             if stat.S_ISDIR(st_res.st_mode):
-                entry = {"rel_path": rel, "size": 0, "mtime_ns": int(st_res.st_mtime_ns), "blake3": "stat:dir", "mode": mode_bits}
+                entry = {"rel_path": rel, "size": 0, "mtime_ns": 0, "blake3": "stat:dir", "mode": mode_bits}
             elif stat.S_ISREG(st_res.st_mode):
                 entry = {"rel_path": rel, "size": int(st_res.st_size), "mtime_ns": int(st_res.st_mtime_ns), "blake3": f"stat:file:{int(st_res.st_size)}", "mode": mode_bits}
             else:
@@ -2959,6 +3226,38 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                 for k, arcs in dep.branch_arcs:
                     self.cap_branches.setdefault(k, set()).update(arcs)
 
+    def _absorb_state_bucket(self, key: tuple[Any, ...], lru_stack: list[_LruMissFrame]) -> None:
+        if key not in _WORKER_SYMBOL_IO or key in self._absorbed_sym_io_keys:
+            return
+        self._absorbed_sym_io_keys.add(key)
+        bucket = _WORKER_SYMBOL_IO[key]
+        for dr in bucket["data"].values():
+            rel_p = dr["rel_path"]
+            was_present = rel_p in self.data_reads
+            self._record_capsule_data_read(dr, to_capsule=True, lru_stack=lru_stack)
+            if not was_present and rel_p in self.data_reads:
+                self._inherited_data_read_rels.add(rel_p)
+        for dd in bucket["dirs"].values():
+            self.dir_reads[dd["rel_path"]] = dd
+            if lru_stack:
+                lru_stack[-1].dir_reads[dd["rel_path"]] = dd
+        if bucket["env_keys"]:
+            self.runtime_env_keys.update(bucket["env_keys"])
+            if lru_stack:
+                lru_stack[-1].runtime_env_keys.update(bucket["env_keys"])
+        if bucket["env_all"]:
+            self.runtime_env_all = True
+            if lru_stack:
+                lru_stack[-1].runtime_env_all = True
+        if bucket["modules"]:
+            self.touched_modules.update(bucket["modules"])
+            if lru_stack:
+                lru_stack[-1].touched_modules.update(bucket["modules"])
+        if bucket["symbols"]:
+            self.touched_symbols.update(bucket["symbols"])
+            if lru_stack:
+                lru_stack[-1].touched_symbols.update(bucket["symbols"])
+
     def _on_code_start(self, code: types.CodeType, rel: str) -> None:
         if not rel:
             return
@@ -2969,27 +3268,50 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
             self.on_open(os.path.join(self.root_real, rel), "r", from_audit=False)
             return
-        qn = _norm_qualname(code)
+        qn, kind, stable_fvs = _get_code_replay_meta(code)
         if not paused_here:
             self.touched_modules.add(rel)
             if qn:
-                sym_key = (rel, qn)
-                self.touched_symbols.add(sym_key)
-                if sym_key in _WORKER_SYMBOL_IO and sym_key not in self._absorbed_sym_io_keys:
-                    self._absorbed_sym_io_keys.add(sym_key)
-                    bucket = _WORKER_SYMBOL_IO[sym_key]
-                    for dr in bucket["data"].values():
-                        rel_p = dr["rel_path"]
-                        was_present = rel_p in self.data_reads
-                        self._record_capsule_data_read(dr, to_capsule=True, lru_stack=[])
-                        if not was_present and rel_p in self.data_reads:
-                            self._inherited_data_read_rels.add(rel_p)
-                    for dd in bucket["dirs"].values():
-                        self.dir_reads[dd["rel_path"]] = dd
-                    if bucket["env_keys"]:
-                        self.runtime_env_keys.update(bucket["env_keys"])
-                    if bucket["env_all"]:
-                        self.runtime_env_all = True
+                self.touched_symbols.add((rel, qn))
+            if kind != 0:
+                self._saw_stateful_in_capsule = True
+                if kind == 3:
+                    self._absorb_state_bucket((rel, qn, 0), lru_stack)
+                elif (rel, qn) in _WORKER_STATEFUL_QNS:
+                    cur_fr = _find_frame_for_code(code)
+                    if cur_fr is not None:
+                        skey = _frame_state_key(cur_fr, code, rel, qn, kind, stable_fvs)
+                        if skey is not None:
+                            self._absorb_state_bucket(skey, lru_stack)
+            if self._saw_stateful_in_capsule and qn:
+                cur_fr = _find_frame_for_code(code)
+                caller_fr = cur_fr.f_back if cur_fr is not None else None
+                c_code = caller_fr.f_code if caller_fr is not None else None
+                c_first = (
+                    id(caller_fr.f_locals.get(c_code.co_varnames[0]))
+                    if (caller_fr is not None and c_code is not None and c_code.co_varnames)
+                    else 0
+                )
+                edge = (id(code), id(c_code) if c_code is not None else 0, c_first)
+                if caller_fr is not None and edge not in self._seen_call_edges:
+                    self._seen_call_edges.add(edge)
+                    fr: Any = caller_fr
+                    depth = 0
+                    while fr is not None and depth < 16:
+                        is_ws, _is_cf, anc_rel = self._classify_owner_file(fr.f_code.co_filename or "")
+                        if is_ws and anc_rel is not None:
+                            if anc_rel == self.test_file:
+                                break
+                            anc_qn, anc_kind, anc_stable_fvs = _get_code_replay_meta(fr.f_code)
+                            if anc_qn and anc_kind != 0:
+                                skey = _frame_state_key(fr, fr.f_code, anc_rel, anc_qn, anc_kind, anc_stable_fvs)
+                                if skey is not None:
+                                    _WORKER_STATEFUL_QNS.add((anc_rel, anc_qn))
+                                    b = _get_or_create_io_bucket(skey)
+                                    b["modules"].add(rel)
+                                    b["symbols"].add((rel, qn))
+                        fr = fr.f_back
+                        depth += 1
         if lru_stack:
             top = lru_stack[-1]
             top.touched_modules.add(rel)

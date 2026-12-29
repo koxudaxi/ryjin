@@ -4,7 +4,37 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.10] - Unreleased
+## [0.5.11] - Unreleased
+
+### Changed
+
+- Separated replay introspection tracking into symbol-scoped, orthogonal categories (`RAW_SOURCE`,
+  `DOC_OR_ATTR_META`, `CODE_INTERNALS`, `LINE_NUMBERS`) in `replay_introspect.rs`, keeping `exec` /
+  `eval` from escalating unrelated modules and avoiding full-suite invalidation on unused helpers
+  referencing `__doc__`, `f_lineno`, or `co_positions`.
+- Added deterministic AST anchors (`top_anchors` and `inner_anchors`) for `build_line_remap` so
+  `--cov --cov-branch` comment-line shifts inside classes with docstrings, multi-line constants,
+  multi-line lambdas, and `if TYPE_CHECKING:` blocks replay cleanly with exact coverage parity.
+- Trusted exact runtime environment observations (`runtime_env_keys`, `runtime_env_all`,
+  `env_deps`) whenever `has_recorded_env` / `has_scope_env` is true (also wrapping
+  `os._Environ.__repr__`), eliminating false `EnvAccess::All` invalidations on `os.environ.get(KEY)`
+  and `os.environ.setdefault(...)`.
+- Kept `PY_START` active on workspace modules during replay recording instead of issuing global
+  `sys.monitoring.restart_events()` on every `lru_cache` / `cached_property` miss.
+- Propagated runtime dependencies across stateful closures, receiver methods, module-global
+  caches, multi-hop callees, and custom workspace non-data descriptors.
+
+### Fixed
+
+- Recorded `mtime_ns = 0` for `stat:dir` entries so `__pycache__` creation inside inspected
+  directories during a fresh checkout does not invalidate the first replay record.
+- Replaced hardcoded `tests/data` skips in `on_stat` and `CollectionReplayTracker.on_open` with
+  imported-module detection so `exists()` and `stat().st_size` probes on non-imported `.py` files
+  outside `tests/data` invalidate soundly.
+- Checked `old_m.top_level_fp != new_m.top_level_fp` during branch-arc remapping and required
+  `attr_meta_fp` equality in `conftest_semantically_equal`.
+
+## [0.5.10] - 2026-12-29
 
 ### Changed
 
@@ -544,6 +574,7 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.5.10]: https://github.com/koxudaxi/ryjin/compare/v0.5.9...v0.5.10
 [0.5.9]: https://github.com/koxudaxi/ryjin/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/koxudaxi/ryjin/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/koxudaxi/ryjin/compare/v0.5.6...v0.5.7

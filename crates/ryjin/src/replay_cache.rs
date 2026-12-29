@@ -31,7 +31,7 @@ use partial::{
 };
 
 const CACHE_FILE: &str = "replay_v1.json";
-const STORE_VERSION: u32 = 8;
+const STORE_VERSION: u32 = 9;
 
 pub fn env_replay_enabled() -> bool {
     std::env::var("RYJIN_REPLAY_CACHE").ok().is_some_and(|v| {
@@ -373,25 +373,19 @@ fn try_remap_capsule(
     {
         return None;
     }
-    let capsule_introspects = eff_mods.iter().any(|m| {
-        old_fps.get(m).is_some_and(|fp| fp.unsafe_ast_shift)
-            || new_fps.get(m).is_some_and(|fp| fp.unsafe_ast_shift)
-    });
-    let capsule_dynamic_attr = eff_mods.iter().any(|m| {
-        old_fps.get(m).is_some_and(|fp| fp.has_dynamic_attr)
-            || new_fps.get(m).is_some_and(|fp| fp.has_dynamic_attr)
-    });
+    if !fingerprint::capsule_introspection_fresh(
+        cap,
+        &eff_mods,
+        &ancestors,
+        old_fps,
+        new_fps,
+        &collection_env_deps.module_import_symbols,
+    ) {
+        return None;
+    }
     for mrel in &eff_mods {
         let (old_m, new_m) = (old_fps.get(mrel)?, new_fps.get(mrel)?);
         if old_m.top_level_fp != new_m.top_level_fp || old_m.direct_imports != new_m.direct_imports
-        {
-            return None;
-        }
-        if capsule_dynamic_attr && old_m.attr_meta_fp != new_m.attr_meta_fp {
-            return None;
-        }
-        if old_m.file_hash != new_m.file_hash
-            && (capsule_introspects || old_m.unsafe_ast_shift || new_m.unsafe_ast_shift)
         {
             return None;
         }
@@ -555,12 +549,14 @@ fn prepare_replay_plan_with_fps(
             &scope.collection_symbols,
             &scope.module_fps,
             &scope.collection_env_deps,
+            scope.has_scope_env,
         );
         scope_env_access.merge(&fingerprint::compute_scope_env_access(
             &conftest_hashes,
             &scope.collection_symbols,
             &current_fps,
             &scope.collection_env_deps,
+            scope.has_scope_env,
         ));
         scope.config_hashes == config_hashes
             && fingerprint::conftest_semantically_equal(
@@ -588,8 +584,8 @@ fn prepare_replay_plan_with_fps(
                 if old_m.file_hash == new_m.file_hash {
                     return false;
                 }
-                if old_m.unsafe_ast_shift
-                    || new_m.unsafe_ast_shift
+                if fingerprint::module_raw_source_active(old_m, qn)
+                    || fingerprint::module_raw_source_active(new_m, qn)
                     || old_m.top_level_fp != new_m.top_level_fp
                 {
                     return true;
@@ -926,6 +922,7 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
                     }
                 }
             }
+            cap.has_recorded_env = true;
             let cap_env_access = fingerprint::compute_capsule_env_access(
                 &cap,
                 &eff_mods,
@@ -936,7 +933,6 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
                 &col_env_deps,
             );
             cap.all_env_hash = current_all_env_hash.clone();
-            cap.has_recorded_env = true;
             cap.tracked_env_values =
                 fingerprint::snapshot_env_values(&cap_env_access, &current_user_env);
             col_env_deps.absorb_import_symbols(&cap.module_import_symbols);
@@ -977,6 +973,7 @@ pub fn merge_and_persist_replay_response(root: &Path, plan: ReplayPlan, resp: &m
         &col_syms_vec,
         &plan.current_fps,
         &col_env_deps,
+        true,
     );
     let scope_env_values = fingerprint::snapshot_env_values(&scope_env_access, &current_user_env);
     let pruned_fps = fingerprint::prune_unused_module_fps(
