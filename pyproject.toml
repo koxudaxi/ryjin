@@ -85,7 +85,7 @@ tests = ["pytest>=9.0"]
 docs = ["zensical>=0.0.40"]
 release = ["twine", "packaging>=24.0"]
 lint-workflows = ["zizmor"]
-heki = ["heki==0.43.0"]
+heki = ["heki==0.43.2"]
 
 [tool.uv]
 exclude-newer = "3d"
