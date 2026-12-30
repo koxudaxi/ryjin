@@ -727,3 +727,192 @@ fn replay_codex_regressions_co_consts_doc_session_fixture_and_sessionfinish() {
         "pytest_unconfigure must observe plugin state"
     );
 }
+
+#[test]
+fn replay_bytecode_frameinfo_dyn_positions_repr_line_and_tmp_retention() {
+    // co_code layout edit invalidation
+    let repo_cc = TempRepo::new("co_code_layout");
+    repo_cc.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_cc.write("src/helper.py", "def f():\n    if True: return 1\n");
+    repo_cc.write(
+        "tests/test_cc.py",
+        "import helper\ndef test_cc():\n    code = helper.f.__code__.co_code\n    assert len(code) > 0\n    assert helper.f() == 1\n",
+    );
+    let rec = parse_llm(&repo_cc.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(rec["passed"], 1, "{rec}");
+    repo_cc.write(
+        "src/helper.py",
+        "def f():\n    if True:\n        return 1\n",
+    );
+    let miss = parse_llm(&repo_cc.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        (miss["replay_hits"].as_u64(), miss["replay_misses"].as_u64()),
+        (Some(0), Some(1)),
+        "co_code layout change must invalidate capsule: {miss}"
+    );
+
+    // inspect.getframeinfo line shift invalidation
+    let repo_fi = TempRepo::new("getframeinfo_line");
+    repo_fi.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_fi.write(
+        "src/helper.py",
+        "import inspect, sys\ndef f():\n    return inspect.getframeinfo(sys._getframe(), context=0).lineno == 3\n",
+    );
+    repo_fi.write(
+        "tests/test_fi.py",
+        "import helper\ndef test_fi():\n    assert helper.f()\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_fi.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_fi.write(
+        "src/helper.py",
+        "import inspect, sys\ndef f():\n    # shifted\n    return inspect.getframeinfo(sys._getframe(), context=0).lineno == 3\n",
+    );
+    let fi_fail = parse_llm(&repo_fi.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        fi_fail["failed"], 1,
+        "getframeinfo line shift must fail: {fi_fail}"
+    );
+
+    // dynamic getattr(f.__code__, name) column shift invalidation
+    let repo_dp = TempRepo::new("dyn_co_positions");
+    repo_dp.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_dp.write("src/helper.py", "def f():\n    return 1\n");
+    repo_dp.write(
+        "tests/test_dp.py",
+        "import helper\ndef test_dp():\n    name = 'co_positions'\n    assert list(getattr(helper.f.__code__, name)())[1][2] == 11\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_dp.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_dp.write("src/helper.py", "def f():\n    return  1\n");
+    let dp_fail = parse_llm(&repo_dp.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        dp_fail["failed"], 1,
+        "dynamic co_positions column shift must fail: {dp_fail}"
+    );
+
+    // repr(f.__code__) line shift invalidation
+    let repo_rp = TempRepo::new("repr_code_line");
+    repo_rp.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_rp.write("src/helper.py", "def f():\n    return 1\n");
+    repo_rp.write(
+        "tests/test_rp.py",
+        "import helper\ndef test_rp():\n    assert 'line 1' in repr(helper.f.__code__)\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_rp.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_rp.write("src/helper.py", "\n\ndef f():\n    return 1\n");
+    let rp_fail = parse_llm(&repo_rp.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        rp_fail["failed"], 1,
+        "repr(f.__code__) line shift must fail: {rp_fail}"
+    );
+
+    // tmp_path_retention_policy = "all" keeps temp dir under --replay-cache
+    let repo_ret = TempRepo::new("tmp_retention_all");
+    repo_ret.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\ntmp_path_retention_policy = \"all\"\n",
+    );
+    repo_ret.write(
+        "tests/test_ret.py",
+        "import pathlib\ndef test_ret(tmp_path):\n    marker = tmp_path / 'keep.txt'\n    marker.write_text('ok')\n    pathlib.Path('saved_path.txt').write_text(str(marker))\n",
+    );
+    let ret_res = parse_llm(&repo_ret.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(ret_res["passed"], 1, "{ret_res}");
+    let saved = fs::read_to_string(repo_ret.path.join("saved_path.txt")).unwrap();
+    assert!(
+        Path::new(saved.trim()).is_file(),
+        "tmp_path_retention_policy=all must retain tmp_path file: {saved}"
+    );
+}

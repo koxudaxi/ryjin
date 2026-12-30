@@ -6252,6 +6252,7 @@ class _HostRuntimeContext:
         self.daemon_cleanup_fn: Any = None
         self.active_status_paths: dict[int, str] = {}
         self.active_worker_pids: dict[int, int] = {}
+        self.active_grandchild_shm: tuple[Any, int] | None = None
         self.active_worker_procs: dict[int, Any] = {}
         self.active_worker_threads: dict[int, Any] = {}
         self.active_tmp_dirs: set[str] = set()
@@ -6271,6 +6272,7 @@ class _HostRuntimeContext:
         self.daemon_cleanup_fn = None
         self.active_status_paths.clear()
         self.active_worker_pids.clear()
+        self.active_grandchild_shm = None
         self.active_worker_procs.clear()
         self.active_worker_threads.clear()
         self.active_tmp_dirs.clear()
@@ -6417,6 +6419,20 @@ def _wait_poll_slice(dt: float) -> None:
     time.sleep(dt)
 
 
+def _kill_active_replay_grandchildren(shm_obj: Any, n_workers: int) -> None:
+    for w_idx in range(n_workers):
+        off = 32 + 8 * w_idx
+        try:
+            gpid = struct.unpack("q", shm_obj[off : off + 8])[0]
+        except Exception:
+            continue
+        if gpid > 0:
+            try:
+                os.kill(int(gpid), signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def _terminate_and_cleanup_host(signum: int, reason: str, exit_code: int | None = None) -> None:
     if _HOST_CTX.in_cleanup or os.getpid() != _HOST_CTX.owner_pid:
         return
@@ -6430,6 +6446,9 @@ def _terminate_and_cleanup_host(signum: int, reason: str, exit_code: int | None 
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
+    if _HOST_CTX.active_grandchild_shm is not None:
+        _kill_active_replay_grandchildren(*_HOST_CTX.active_grandchild_shm)
+        _HOST_CTX.active_grandchild_shm = None
     for pid in list(_HOST_CTX.active_worker_pids.values()):
         try:
             os.waitpid(pid, 0)
@@ -17627,7 +17646,10 @@ else:
                 "eff_maxfail": int(_RYJIN_PLAN.get("eff_maxfail", 0)),
                 "n_units": len(_RYJIN_PLAN["units"]),
                 "has_pinned_w0": bool(_RYJIN_PLAN["pinned_w0"]),
-                "has_custom_sessionfinish": bool(_RYJIN_PLAN["has_custom_sessionfinish"]),
+                "has_custom_sessionfinish": bool(
+                    _RYJIN_PLAN["has_custom_sessionfinish"]
+                    or _RYJIN_PLAN.get("has_custom_unconfigure", False)
+                ),
                 "has_conftest_report_header": bool(_RYJIN_PLAN.get("has_conftest_report_header", False)),
                 "has_conftest_terminal_summary": bool(_RYJIN_PLAN.get("has_conftest_terminal_summary", False)),
                 "report_header_lines": list(_RYJIN_PLAN.get("report_header_lines") or ()),
@@ -20727,12 +20749,14 @@ def _execute_plan_forked(
             "plan_hit": plan_hit,
         },
     )
-    shm = mmap.mmap(-1, 64)
-    # Layout: 0..4 next cpu unit, 4..8 shared failure count, 8 maxfail byte, 9 exit byte, 16..20 next io unit.
-    shm.write(b"\x00" * 20)
+    shm_size = max(64, 32 + 8 * total_workers)
+    shm = mmap.mmap(-1, shm_size)
+    # Layout: 0..4 next cpu unit, 4..8 shared failure count, 8 maxfail byte, 9 exit byte, 16..20 next io unit, 32.. active replay grandchild PIDs (int64 per worker).
+    shm.write(b"\x00" * shm_size)
     shm.seek(16)
     shm.write(struct.pack("i", io_unit_start))
     shm.seek(0)
+    _HOST_CTX.active_grandchild_shm = (shm, total_workers)
 
     tmp_dir = tempfile.mkdtemp(prefix=f"ryjin_run_{os.getpid()}_")
     _HOST_CTX.active_tmp_dirs.add(tmp_dir)
@@ -21593,7 +21617,7 @@ def _execute_plan_forked(
                         ) -> None:
                             nonlocal reruns_total, flaky_total, test_cases, tc_sink, tc_stream
                             nonlocal prog_batcher, phase_durations, child_exit_code, child_exit_reason
-                            nonlocal lf, slot_lf
+                            nonlocal lf, lock_fd, slot_lf
                             seq = fork_seq[0]
                             fork_seq[0] = seq + 1
                             gc_res_path = os.path.join(tmp_dir, f"gc_{w}_{seq}.pkl")
@@ -21612,6 +21636,8 @@ def _execute_plan_forked(
                                     except OSError:
                                         pass
                                     lf = None
+                                lf = open(lock_path, "r+")
+                                lock_fd = lf.fileno()
                                 if slot_lf is not None:
                                     try:
                                         slot_lf.close()
@@ -21762,13 +21788,26 @@ def _execute_plan_forked(
                                         os.replace(gc_res_tmp, gc_res_path)
                                     except BaseException:
                                         pass
-                                    if gc_base is not None and not failures and gc_base.is_dir():
+                                    if lf is not None:
+                                        try:
+                                            lf.close()
+                                        except OSError:
+                                            pass
+                                        lf = None
+                                    _gc_ret = getattr(getattr(cfg, "_tmp_path_factory", None), "_retention_policy", "all")
+                                    if (
+                                        gc_base is not None
+                                        and (_gc_ret == "none" or (_gc_ret == "failed" and not failures))
+                                        and gc_base.is_dir()
+                                    ):
                                         shutil.rmtree(gc_base, ignore_errors=True)
                                 os._exit(0)
                             active_grandchild_pid[0] = gpid
+                            shm[32 + 8 * w : 40 + 8 * w] = struct.pack("q", int(gpid))
                             try:
                                 _, wst = os.waitpid(gpid, 0)
                             finally:
+                                shm[32 + 8 * w : 40 + 8 * w] = struct.pack("q", 0)
                                 active_grandchild_pid[0] = 0
                             try:
                                 if not (os.WIFEXITED(wst) and os.WEXITSTATUS(wst) == 0) or not os.path.exists(gc_res_path):
@@ -22353,6 +22392,7 @@ def _execute_plan_forked(
                                 os.kill(pid, signal.SIGKILL)
                             except OSError:
                                 pass
+                        _kill_active_replay_grandchildren(shm, total_workers)
                         for pid in list(remaining):
                             try:
                                 os.waitpid(pid, 0)
@@ -22757,6 +22797,7 @@ def _execute_plan_forked(
 
                 spool_env.merge_into(merged_cov, merged_dyn_reach, merged_branches if cov_branch else None)
     finally:
+        _HOST_CTX.active_grandchild_shm = None
         _HOST_CTX.active_worker_pids.clear()
         for w in active_status_paths:
             _HOST_CTX.active_status_paths.pop(w, None)

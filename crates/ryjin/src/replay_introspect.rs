@@ -32,12 +32,14 @@ fn introspect_bits_for_attr(attr: &str) -> u8 {
         }
         "__doc__" | "__annotations__" | "__defaults__" | "__kwdefaults__" | "getdoc"
         | "cleandoc" => introspect_bits::DOC_OR_ATTR_META,
-        "__code__" | "co_code" | "co_consts" | "co_names" | "co_varnames" | "co_freevars"
-        | "co_cellvars" => introspect_bits::CODE_INTERNALS,
-        "co_positions" | "co_lines" | "co_lnotab" | "co_linetable" | "findlinestarts"
-        | "starts_line" | "positions" => introspect_bits::CODE_POSITIONS,
+        "__code__" | "co_consts" | "co_names" | "co_varnames" | "co_freevars" | "co_cellvars" => {
+            introspect_bits::CODE_INTERNALS
+        }
+        "co_code" | "co_positions" | "co_lines" | "co_lnotab" | "co_linetable"
+        | "findlinestarts" | "starts_line" | "positions" => introspect_bits::CODE_POSITIONS,
         "co_firstlineno" | "f_lineno" | "tb_lineno" | "format_exc" | "print_exc" | "extract_tb"
-        | "format_tb" | "extract_stack" | "format_stack" => introspect_bits::LINE_NUMBERS,
+        | "format_tb" | "extract_stack" | "format_stack" | "getframeinfo" | "getouterframes"
+        | "getinnerframes" => introspect_bits::LINE_NUMBERS,
         _ => 0,
     }
 }
@@ -64,6 +66,9 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
         "inspect.getsource" | "inspect.getsourcelines" | "inspect.findsource" => ib::RAW_SOURCE,
         "inspect.stack"
         | "inspect.trace"
+        | "inspect.getframeinfo"
+        | "inspect.getouterframes"
+        | "inspect.getinnerframes"
         | "traceback.format_exc"
         | "traceback.print_exc"
         | "traceback.extract_tb"
@@ -584,13 +589,13 @@ pub fn capsule_introspection_fresh(
     if check_code && !no_code_syms {
         for (mrel, _) in &cap.code_inspected_symbols {
             if let (Some(o), Some(n)) = (old_fps.get(mrel), new_fps.get(mrel))
-                && o.attr_meta_fp != n.attr_meta_fp
+                && (o.attr_meta_fp != n.attr_meta_fp || (dyn_code && o.file_hash != n.file_hash))
             {
                 return false;
             }
         }
     }
-    if check_lines || dyn_code {
+    if check_lines || check_code {
         let syms: Box<dyn Iterator<Item = &(String, String)>> = if check_lines {
             Box::new(active_syms.iter())
         } else {
