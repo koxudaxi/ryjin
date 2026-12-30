@@ -534,6 +534,10 @@ pub(super) fn capsule_symbols_fresh(
         }
     }
     while let Some((mrel, qn)) = work.pop() {
+        let qn = qn.strip_prefix("__code__:").unwrap_or(&qn).to_string();
+        if qn.is_empty() {
+            continue;
+        }
         if !visited.insert((mrel.clone(), qn.clone())) {
             continue;
         }
@@ -735,6 +739,10 @@ pub fn merge_capsule_chunks(a: CapsuleRecord, b: CapsuleRecord) -> CapsuleRecord
         file_poisoned,
         non_hermetic_reasons: reasons,
         touched_symbols: merge_sorted_vec(a.touched_symbols, b.touched_symbols),
+        code_inspected_symbols: merge_sorted_vec(
+            a.code_inspected_symbols,
+            b.code_inspected_symbols,
+        ),
         touched_modules: merge_sorted_vec(a.touched_modules, b.touched_modules),
         data_reads: reads_map.into_values().collect(),
         dir_reads: dirs_map.into_values().collect(),

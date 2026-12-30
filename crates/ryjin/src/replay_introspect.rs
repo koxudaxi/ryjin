@@ -5,16 +5,13 @@ use super::{FunctionSpanFp, ModuleFp};
 use heki_ast::raw_ast::visitor::{self, Visitor};
 use heki_ast::raw_ast::{Expr, Stmt};
 use heki_ast::{LineIndex, Ranged};
-use heki_semantic::SemanticModel;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub mod introspect_bits {
-    pub const RAW_SOURCE: u8 = 1 << 0;
-    pub const DOC_OR_ATTR_META: u8 = 1 << 1;
-    pub const CODE_INTERNALS: u8 = 1 << 2;
-    pub const LINE_NUMBERS: u8 = 1 << 3;
-}
+#[path = "replay_introspect_scan.rs"]
+mod scan;
+pub(super) use scan::collect_module_introspection;
+pub use scan::introspect_bits;
 
 const TAG_STMT: u8 = 1;
 const TAG_IF_HDR: u8 = 2;
@@ -23,358 +20,6 @@ const TAG_LAMBDA: u8 = 4;
 const TAG_COMP: u8 = 5;
 const TAG_EXPR: u8 = 6;
 const TAG_CLAUSE_HDR: u8 = 7;
-
-fn introspect_bits_for_attr(attr: &str) -> u8 {
-    match attr {
-        "getsource" | "getsourcelines" | "findsource" | "linecache" | "doctest" => {
-            introspect_bits::RAW_SOURCE
-        }
-        "__doc__" | "__annotations__" | "__defaults__" | "__kwdefaults__" => {
-            introspect_bits::DOC_OR_ATTR_META
-        }
-        "__code__" | "co_code" | "co_consts" | "co_names" | "co_varnames" | "co_freevars"
-        | "co_cellvars" | "co_positions" | "co_lines" | "co_lnotab" | "co_linetable"
-        | "co_firstlineno" => introspect_bits::CODE_INTERNALS,
-        "f_lineno" | "tb_lineno" | "lineno" | "format_exc" | "print_exc" | "extract_tb"
-        | "format_tb" | "extract_stack" | "format_stack" | "_getframe" | "currentframe" => {
-            introspect_bits::LINE_NUMBERS
-        }
-        _ => 0,
-    }
-}
-
-fn introspect_bits_for_dotted(dotted: &str) -> u8 {
-    let mut bits = 0u8;
-    if let Some(last) = dotted.rsplit('.').next() {
-        bits |= introspect_bits_for_attr(last);
-    }
-    if dotted == "dis" || dotted.starts_with("dis.") {
-        bits |= introspect_bits::CODE_INTERNALS;
-    }
-    if dotted == "doctest"
-        || dotted.starts_with("doctest.")
-        || dotted == "linecache"
-        || dotted.starts_with("linecache.")
-    {
-        bits |= introspect_bits::RAW_SOURCE;
-    }
-    if dotted == "inspect.signature" {
-        bits |= introspect_bits::DOC_OR_ATTR_META;
-    }
-    if matches!(dotted, "inspect.stack" | "inspect.trace") {
-        bits |= introspect_bits::LINE_NUMBERS;
-    }
-    if matches!(
-        dotted,
-        "inspect.getsource" | "inspect.getsourcelines" | "inspect.findsource"
-    ) {
-        bits |= introspect_bits::RAW_SOURCE;
-    }
-    if matches!(
-        dotted,
-        "sys._getframe"
-            | "inspect.currentframe"
-            | "traceback.format_exc"
-            | "traceback.print_exc"
-            | "traceback.extract_tb"
-            | "traceback.format_tb"
-            | "traceback.extract_stack"
-            | "traceback.format_stack"
-    ) {
-        bits |= introspect_bits::LINE_NUMBERS;
-    }
-    bits
-}
-
-struct IntrospectScanner<'m> {
-    sem: &'m SemanticModel,
-    aliases: FxHashMap<String, String>,
-    top_bits: u8,
-    sym_bits: BTreeMap<String, u8>,
-    current_qn: Option<String>,
-}
-
-impl<'m> IntrospectScanner<'m> {
-    fn new(sem: &'m SemanticModel) -> Self {
-        let mut aliases = FxHashMap::default();
-        let mut top_bits = 0u8;
-        for imp in &sem.imports {
-            if imp.in_type_checking || imp.level > 0 {
-                continue;
-            }
-            let full = if imp.is_from {
-                match &imp.module {
-                    Some(m) => format!("{m}.{}", imp.imported_name),
-                    None => imp.imported_name.clone(),
-                }
-            } else {
-                imp.module
-                    .clone()
-                    .unwrap_or_else(|| imp.imported_name.clone())
-            };
-            if imp.scope.0 == 0 {
-                aliases.insert(imp.bound_name.clone(), full.clone());
-                top_bits |= introspect_bits_for_dotted(&full);
-            }
-        }
-        Self {
-            sem,
-            aliases,
-            top_bits,
-            sym_bits: BTreeMap::new(),
-            current_qn: None,
-        }
-    }
-
-    fn record(&mut self, bits: u8) {
-        if bits == 0 {
-            return;
-        }
-        if let Some(ref qn) = self.current_qn {
-            *self.sym_bits.entry(qn.clone()).or_insert(0) |= bits;
-        } else {
-            self.top_bits |= bits;
-        }
-    }
-
-    fn resolve_dotted(&self, expr: &Expr) -> Option<String> {
-        match expr {
-            Expr::Name(n) => Some(
-                self.aliases
-                    .get(n.id.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| n.id.to_string()),
-            ),
-            Expr::Attribute(a) => Some(format!("{}.{}", self.resolve_dotted(&a.value)?, a.attr)),
-            _ => None,
-        }
-    }
-
-    fn visit_with_qn(&mut self, qn: Option<String>, stmts: &[Stmt]) {
-        let prev = std::mem::replace(&mut self.current_qn, qn);
-        for s in stmts {
-            self.visit_stmt(s);
-        }
-        self.current_qn = prev;
-    }
-
-    fn visit_class_body(&mut self, class_qn: &str, body: &[Stmt]) {
-        for s in body {
-            if self.sem.in_type_checking(s.range().start().to_u32()) {
-                continue;
-            }
-            match s {
-                Stmt::FunctionDef(f) => self.visit_function(Some(class_qn), f),
-                Stmt::ClassDef(c) => {
-                    for d in &c.decorator_list {
-                        self.visit_expr(&d.expression);
-                    }
-                    if let Some(ref args) = c.arguments {
-                        for a in &args.args {
-                            self.visit_expr(a);
-                        }
-                        for kw in &args.keywords {
-                            self.visit_expr(&kw.value);
-                        }
-                    }
-                    let nested_qn = format!("{class_qn}.{}", c.name.as_str());
-                    let prev = self.current_qn.take();
-                    self.visit_class_body(&nested_qn, &c.body);
-                    self.current_qn = prev;
-                }
-                Stmt::If(i) => {
-                    self.visit_expr(&i.test);
-                    self.visit_class_body(class_qn, &i.body);
-                    for cl in &i.elif_else_clauses {
-                        if let Some(ref t) = cl.test {
-                            self.visit_expr(t);
-                        }
-                        self.visit_class_body(class_qn, &cl.body);
-                    }
-                }
-                Stmt::Try(t) => {
-                    self.visit_class_body(class_qn, &t.body);
-                    for heki_ast::raw_ast::ExceptHandler::ExceptHandler(hnd) in &t.handlers {
-                        if let Some(ref ty) = hnd.type_ {
-                            self.visit_expr(ty);
-                        }
-                        self.visit_class_body(class_qn, &hnd.body);
-                    }
-                    self.visit_class_body(class_qn, &t.orelse);
-                    self.visit_class_body(class_qn, &t.finalbody);
-                }
-                Stmt::With(w) => {
-                    for item in &w.items {
-                        self.visit_expr(&item.context_expr);
-                        if let Some(ref opt) = item.optional_vars {
-                            self.visit_expr(opt);
-                        }
-                    }
-                    self.visit_class_body(class_qn, &w.body);
-                }
-                Stmt::For(f) => {
-                    self.visit_expr(&f.target);
-                    self.visit_expr(&f.iter);
-                    self.visit_class_body(class_qn, &f.body);
-                    self.visit_class_body(class_qn, &f.orelse);
-                }
-                Stmt::While(w) => {
-                    self.visit_expr(&w.test);
-                    self.visit_class_body(class_qn, &w.body);
-                    self.visit_class_body(class_qn, &w.orelse);
-                }
-                Stmt::Match(m) => {
-                    self.visit_expr(&m.subject);
-                    for case in &m.cases {
-                        if let Some(ref guard) = case.guard {
-                            self.visit_expr(guard);
-                        }
-                        self.visit_class_body(class_qn, &case.body);
-                    }
-                }
-                other => self.visit_stmt(other),
-            }
-        }
-    }
-
-    fn visit_function(
-        &mut self,
-        class_prefix: Option<&str>,
-        f: &heki_ast::raw_ast::StmtFunctionDef,
-    ) {
-        for d in &f.decorator_list {
-            self.visit_expr(&d.expression);
-        }
-        let ps = &f.parameters;
-        for p in ps.posonlyargs.iter().chain(&ps.args).chain(&ps.kwonlyargs) {
-            if let Some(ref def) = p.default {
-                self.visit_expr(def);
-            }
-            if let Some(ref ann) = p.parameter.annotation {
-                self.visit_expr(ann);
-            }
-        }
-        if let Some(ref va) = ps.vararg
-            && let Some(ref ann) = va.annotation
-        {
-            self.visit_expr(ann);
-        }
-        if let Some(ref kw) = ps.kwarg
-            && let Some(ref ann) = kw.annotation
-        {
-            self.visit_expr(ann);
-        }
-        if let Some(ref ret) = f.returns {
-            self.visit_expr(ret);
-        }
-        let qn = match class_prefix {
-            Some(p) => format!("{p}.{}", f.name.as_str()),
-            None => f.name.as_str().to_string(),
-        };
-        let target_qn = self.current_qn.clone().unwrap_or(qn);
-        self.visit_with_qn(Some(target_qn), &f.body);
-    }
-}
-
-impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
-    fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        let start = stmt.range().start().to_u32();
-        if self.sem.in_type_checking(start) {
-            return;
-        }
-        match stmt {
-            Stmt::Import(im) => {
-                for a in &im.names {
-                    self.record(introspect_bits_for_dotted(a.name.as_str()));
-                }
-            }
-            Stmt::ImportFrom(im) if im.level == 0 => {
-                let m = im.module.as_deref().unwrap_or("");
-                for a in &im.names {
-                    let full = if m.is_empty() {
-                        a.name.to_string()
-                    } else {
-                        format!("{m}.{}", a.name)
-                    };
-                    self.record(introspect_bits_for_dotted(&full));
-                }
-            }
-            Stmt::FunctionDef(f) if self.current_qn.is_none() => {
-                self.visit_function(None, f);
-            }
-            Stmt::FunctionDef(f) => {
-                let enclosing = self.current_qn.clone();
-                self.visit_function(None, f);
-                self.current_qn = enclosing;
-            }
-            Stmt::ClassDef(c) if self.current_qn.is_none() => {
-                for d in &c.decorator_list {
-                    self.visit_expr(&d.expression);
-                }
-                if let Some(ref args) = c.arguments {
-                    for a in &args.args {
-                        self.visit_expr(a);
-                    }
-                    for kw in &args.keywords {
-                        self.visit_expr(&kw.value);
-                    }
-                }
-                self.visit_class_body(c.name.as_str(), &c.body);
-            }
-            _ => visitor::walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        let start = expr.range().start().to_u32();
-        if self.sem.in_type_checking(start) {
-            return;
-        }
-        match expr {
-            Expr::Name(n) => {
-                let bits = introspect_bits_for_attr(n.id.as_str())
-                    | self
-                        .aliases
-                        .get(n.id.as_str())
-                        .map(|d| introspect_bits_for_dotted(d))
-                        .unwrap_or(0);
-                self.record(bits);
-            }
-            Expr::Attribute(a) => {
-                self.record(introspect_bits_for_attr(a.attr.as_str()));
-                if let Some(dotted) = self.resolve_dotted(expr) {
-                    self.record(introspect_bits_for_dotted(&dotted));
-                }
-                visitor::walk_expr(self, expr);
-            }
-            Expr::Call(call) => {
-                if let Some(dotted) = self.resolve_dotted(&call.func) {
-                    self.record(introspect_bits_for_dotted(&dotted));
-                    if matches!(dotted.as_str(), "getattr" | "hasattr") {
-                        if let Some(Expr::StringLiteral(sl)) = call.arguments.args.get(1) {
-                            self.record(introspect_bits_for_attr(sl.value.to_str()));
-                        } else {
-                            self.record(introspect_bits::DOC_OR_ATTR_META);
-                        }
-                    }
-                }
-                visitor::walk_expr(self, expr);
-            }
-            _ => visitor::walk_expr(self, expr),
-        }
-    }
-}
-
-pub(super) fn collect_module_introspection(
-    stmts: &[Stmt],
-    sem: &SemanticModel,
-) -> (u8, BTreeMap<String, u8>) {
-    let mut scanner = IntrospectScanner::new(sem);
-    for s in stmts {
-        scanner.visit_stmt(s);
-    }
-    (scanner.top_bits, scanner.sym_bits)
-}
 
 fn leading_docstring(body: &[Stmt]) -> Option<&str> {
     if let Some(Stmt::Expr(es)) = body.first()
@@ -492,7 +137,12 @@ pub fn capsule_introspection_fresh(
     let mut active_bits = 0u8;
     let mut active_syms: BTreeSet<(String, String)> = cap.touched_symbols.iter().cloned().collect();
     for syms in cap.module_import_symbols.values() {
-        active_syms.extend(syms.iter().cloned());
+        for (t_rel, q) in syms {
+            let real_q = q.strip_prefix("__code__:").unwrap_or(q);
+            if !real_q.is_empty() {
+                active_syms.insert((t_rel.clone(), real_q.to_string()));
+            }
+        }
     }
     for mrel in eff_mods {
         if let Some(m) = old_fps.get(mrel) {
@@ -502,7 +152,12 @@ pub fn capsule_introspection_fresh(
             active_bits |= m.top_level_introspect;
         }
         if let Some(syms) = col_import_symbols.get(mrel) {
-            active_syms.extend(syms.iter().cloned());
+            for (t_rel, q) in syms {
+                let real_q = q.strip_prefix("__code__:").unwrap_or(q);
+                if !real_q.is_empty() {
+                    active_syms.insert((t_rel.clone(), real_q.to_string()));
+                }
+            }
         }
     }
     for cf in ancestors {
@@ -534,42 +189,88 @@ pub fn capsule_introspection_fresh(
         }
     }
 
+    use introspect_bits as ib;
+    if (active_bits & (ib::CAPTURE_CTX | ib::ATTR_LINENO)) == (ib::CAPTURE_CTX | ib::ATTR_LINENO) {
+        active_bits |= ib::LINE_NUMBERS;
+    }
+    let check_code = (active_bits & ib::CODE_INTERNALS) != 0;
+    let check_doc = (active_bits & ib::DOC_OR_ATTR_META) != 0;
+    let dyn_code = check_code && check_doc;
+    let check_raw = (active_bits & (ib::RAW_SOURCE | ib::CODE_POSITIONS)) != 0;
+    let check_lines = (active_bits & ib::LINE_NUMBERS) != 0;
+    let mut code_syms: BTreeSet<(String, String)> =
+        cap.code_inspected_symbols.iter().cloned().collect();
+    for mrel in eff_mods {
+        for syms in [
+            cap.module_import_symbols.get(mrel),
+            col_import_symbols.get(mrel),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (t_rel, q) in syms {
+                if let Some(real_q) = q.strip_prefix("__code__:") {
+                    code_syms.insert((t_rel.clone(), real_q.to_string()));
+                }
+            }
+        }
+    }
+    let no_code_syms = code_syms.is_empty();
     for mrel in eff_mods {
         let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
             return false;
         };
-        if (active_bits & introspect_bits::RAW_SOURCE) != 0 && old_m.file_hash != new_m.file_hash {
-            return false;
-        }
-        if (active_bits & introspect_bits::DOC_OR_ATTR_META) != 0
-            && old_m.attr_meta_fp != new_m.attr_meta_fp
-        {
-            return false;
-        }
-        if (active_bits & introspect_bits::CODE_INTERNALS) != 0
-            && old_m.file_hash != new_m.file_hash
-        {
-            return false;
-        }
-        if (active_bits & introspect_bits::LINE_NUMBERS) != 0
-            && old_m.top_level_lines != new_m.top_level_lines
+        if ((check_raw || (check_code && no_code_syms)) && old_m.file_hash != new_m.file_hash)
+            || ((check_doc || (check_code && no_code_syms))
+                && old_m.attr_meta_fp != new_m.attr_meta_fp)
+            || (check_lines && old_m.top_level_lines != new_m.top_level_lines)
         {
             return false;
         }
     }
-    if (active_bits & introspect_bits::LINE_NUMBERS) != 0 {
-        for (mrel, qn) in &active_syms {
-            let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
-                continue;
+    if check_code && !no_code_syms {
+        for (mrel, qn) in &code_syms {
+            let (Some(o), Some(n)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
+                return false;
             };
-            if old_m.is_top_level_covered_qualname(qn) && new_m.is_top_level_covered_qualname(qn) {
-                continue;
-            }
-            if let (Some(o), Some(n)) = (old_m.symbols.get(qn), new_m.symbols.get(qn))
-                && (o.first_lineno != n.first_lineno || o.live_stmt_lines != n.live_stmt_lines)
+            if o.attr_meta_fp != n.attr_meta_fp
+                || ((dyn_code || qn.is_empty()) && o.file_hash != n.file_hash)
             {
                 return false;
             }
+        }
+    }
+    if check_lines || check_code {
+        let syms: Box<dyn Iterator<Item = &(String, String)>> = if check_lines {
+            Box::new(active_syms.iter())
+        } else {
+            Box::new(code_syms.iter())
+        };
+        for (mrel, qn) in syms {
+            if qn.is_empty() {
+                continue;
+            }
+            let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
+                return false;
+            };
+            if old_m.file_hash == new_m.file_hash {
+                continue;
+            }
+            let lookup_qn = qn.strip_suffix(".__annotate__").unwrap_or(qn.as_str());
+            if let (Some(o), Some(n)) = (old_m.symbols.get(lookup_qn), new_m.symbols.get(lookup_qn))
+            {
+                if o.first_lineno != n.first_lineno || o.live_stmt_lines != n.live_stmt_lines {
+                    return false;
+                }
+                continue;
+            }
+            if old_m.is_top_level_covered_qualname(qn) && new_m.is_top_level_covered_qualname(qn) {
+                if old_m.top_level_lines != new_m.top_level_lines {
+                    return false;
+                }
+                continue;
+            }
+            return false;
         }
     }
     true

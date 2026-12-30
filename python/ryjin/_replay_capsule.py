@@ -454,6 +454,16 @@ def _ensure_audit_hook() -> None:
             finally:
                 _REPLAY_TLS.in_hook = False
             return
+        if event == "object.__getattr__":
+            if len(args) >= 2 and args[1] == "__code__":
+                on_code_attr = getattr(sink, "on_code_attr_read", None)
+                if on_code_attr is not None:
+                    _REPLAY_TLS.in_hook = True
+                    try:
+                        on_code_attr(args[0])
+                    finally:
+                        _REPLAY_TLS.in_hook = False
+            return
         if event not in ("open", "os.scandir", "os.listdir", "sqlite3.connect"):
             return
         if _caller_is_importlib(2):
@@ -931,6 +941,7 @@ def _append_reason(reasons: list[str], reason: str) -> None:
 class _LruDepSlice:
     __slots__ = (
         "touched_symbols",
+        "code_inspected_symbols",
         "touched_modules",
         "data_reads",
         "dir_reads",
@@ -954,8 +965,10 @@ class _LruDepSlice:
         non_hermetic_reasons: tuple[str, ...],
         cov_lines: tuple[tuple[str, tuple[int, ...]], ...],
         branch_arcs: tuple[tuple[str, tuple[tuple[int, int], ...]], ...],
+        code_inspected_symbols: tuple[tuple[str, str], ...] = (),
     ) -> None:
         self.touched_symbols = touched_symbols
+        self.code_inspected_symbols = code_inspected_symbols
         self.touched_modules = touched_modules
         self.data_reads = data_reads
         self.dir_reads = dir_reads
@@ -970,6 +983,7 @@ class _LruDepSlice:
 class _LruMissFrame:
     __slots__ = (
         "touched_symbols",
+        "code_inspected_symbols",
         "touched_modules",
         "data_reads",
         "dir_reads",
@@ -983,6 +997,7 @@ class _LruMissFrame:
 
     def __init__(self, fn_rel: str, fn_qn: str) -> None:
         self.touched_symbols: set[tuple[str, str]] = {(fn_rel, fn_qn)} if (fn_rel and fn_qn) else set()
+        self.code_inspected_symbols: set[tuple[str, str]] = set()
         self.touched_modules: set[str] = {fn_rel} if fn_rel else set()
         self.data_reads: dict[str, dict[str, Any]] = {}
         self.dir_reads: dict[str, dict[str, Any]] = {}
@@ -1005,10 +1020,12 @@ class _LruMissFrame:
             non_hermetic_reasons=tuple(self.non_hermetic_reasons),
             cov_lines=tuple((k, tuple(sorted(v))) for k, v in sorted(self.cov_lines.items()) if v),
             branch_arcs=tuple((k, tuple(sorted(v))) for k, v in sorted(self.branch_arcs.items()) if v),
+            code_inspected_symbols=tuple(sorted(self.code_inspected_symbols)),
         )
 
     def absorb_slice(self, dep: _LruDepSlice) -> None:
         self.touched_symbols.update(dep.touched_symbols)
+        self.code_inspected_symbols.update(dep.code_inspected_symbols)
         self.touched_modules.update(dep.touched_modules)
         for dr in dep.data_reads:
             if not _merge_data_read_into(self.data_reads, dr):
@@ -1072,12 +1089,23 @@ def _match_workspace_rel(file_path: str) -> str | None:
     return res
 
 
+def _sink_is_isolated_fork(sink: Any) -> bool:
+    return bool(
+        sink is not None
+        and getattr(sink, "_isolated_fork_file", False)
+        and not sink._paused_for_this_thread()
+        and not _get_lru_stack()
+    )
+
+
 def _wrap_workspace_lru_fn(user_fn: Callable[..., Any], maxsize: Any, typed: bool, fn_rel: str, fn_qn: str) -> Any:
-    def _inner(*args: Any, **kwargs: Any) -> tuple[Any, _LruDepSlice]:
+    def _inner(*args: Any, **kwargs: Any) -> tuple[Any, _LruDepSlice | None]:
+        sink = _ACTIVE_FS_SINK[0]
+        if _sink_is_isolated_fork(sink):
+            return user_fn(*args, **kwargs), None
         frame = _LruMissFrame(fn_rel, fn_qn)
         stack = _get_lru_stack()
         stack.append(frame)
-        sink = _ACTIVE_FS_SINK[0]
         swapped_cov, cov_ctrl, saved_cov = _wrap_cov_ctrl_swap(sink, frame)
         try:
             res = user_fn(*args, **kwargs)
@@ -1093,12 +1121,13 @@ def _wrap_workspace_lru_fn(user_fn: Callable[..., Any], maxsize: Any, typed: boo
 
     def _outer(*args: Any, **kwargs: Any) -> Any:
         res, dep_slice = c_cached(*args, **kwargs)
-        stack = _get_lru_stack()
-        if stack:
-            stack[-1].absorb_slice(dep_slice)
-        sink = _ACTIVE_FS_SINK[0]
-        if sink is not None:
-            sink.absorb_lru_slice(dep_slice)
+        if dep_slice is not None:
+            stack = _get_lru_stack()
+            if stack:
+                stack[-1].absorb_slice(dep_slice)
+            sink = _ACTIVE_FS_SINK[0]
+            if sink is not None:
+                sink.absorb_lru_slice(dep_slice)
         return res
 
     functools.update_wrapper(_outer, user_fn)
@@ -1236,10 +1265,14 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
             val = self.func(instance)
             cache[self.attrname] = val
             return val
+        sink = _ACTIVE_FS_SINK[0]
+        if _sink_is_isolated_fork(sink):
+            val = self.func(instance)
+            cache[self.attrname] = val
+            return val
         frame = _LruMissFrame(self._ryjin_rel, self._ryjin_qn)
         stack = _get_lru_stack()
         stack.append(frame)
-        sink = _ACTIVE_FS_SINK[0]
         swapped_cov, cov_ctrl, saved_cov = _wrap_cov_ctrl_swap(sink, frame)
         try:
             val = self.func(instance)
@@ -1310,6 +1343,26 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
         fin = self._ryjin_finalizers.pop(inst_id, None)
         if fin is not None:
             fin.detach()
+
+
+_LOAD_GLOBAL_CACHE: dict[tuple[int, int, str], bool] = {}
+
+
+def _code_uses_load_global(code: types.CodeType) -> bool:
+    ckey = (id(code), code.co_firstlineno, code.co_name)
+    cached = _LOAD_GLOBAL_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    uses = False
+    try:
+        for ins in dis.get_instructions(code):
+            if ins.opname == "LOAD_GLOBAL":
+                uses = True
+                break
+    except Exception:
+        pass
+    _LOAD_GLOBAL_CACHE[ckey] = uses
+    return uses
 
 
 def _get_code_replay_meta(code: types.CodeType) -> tuple[str, int]:
@@ -1525,10 +1578,12 @@ class _ReplayCustomDescriptor:
                 if sink is not None:
                     sink.absorb_lru_slice(dep)
             return d[self._attrname]
+        sink = _ACTIVE_FS_SINK[0]
+        if _sink_is_isolated_fork(sink):
+            return self._inner.__get__(instance, owner)
         frame = _LruMissFrame(self._rel, self._qn)
         stack = _get_lru_stack()
         stack.append(frame)
-        sink = _ACTIVE_FS_SINK[0]
         swapped_cov, cov_ctrl, saved_cov = _wrap_cov_ctrl_swap(sink, frame)
         try:
             val = self._inner.__get__(instance, owner)
@@ -1681,7 +1736,12 @@ def _install_exec_module_hooks() -> None:
             stack.append(frame)
             try:
                 res = orig_exec(loader_self, module)
-                _wrap_module_lru_and_descriptors(module)
+                prev_hook = _in_hook()
+                _REPLAY_TLS.in_hook = True
+                try:
+                    _wrap_module_lru_and_descriptors(module)
+                finally:
+                    _REPLAY_TLS.in_hook = prev_hook
                 return res
             finally:
                 stack.pop()
@@ -2617,9 +2677,33 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
     def on_process_spawn(self, event: str) -> None:
         pass
 
+    def on_code_attr_read(self, obj: Any) -> None:
+        try:
+            code = getattr(obj, "__code__", None)
+        except Exception:
+            return
+        if not isinstance(code, types.CodeType):
+            return
+        pair = self._rel_if_workspace(code.co_filename or "")
+        if pair is None:
+            return
+        _real, rel = pair
+        if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
+            return
+        qn = _norm_qualname(code)
+        _is_global, owner_mod = self._find_owner()
+        self.module_import_symbols.setdefault(owner_mod or rel, set()).add((rel, f"__code__:{qn}"))
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            lru_stack[-1].code_inspected_symbols.add((rel, qn))
+
     def on_module_imported(self, mod_rel: str, dep: _LruDepSlice) -> None:
         if dep.touched_symbols:
             self.module_import_symbols.setdefault(mod_rel, set()).update(dep.touched_symbols)
+        if dep.code_inspected_symbols:
+            self.module_import_symbols.setdefault(mod_rel, set()).update(
+                (r, f"__code__:{q}") for (r, q) in dep.code_inspected_symbols
+            )
         if dep.data_reads or dep.dir_reads or dep.runtime_env_keys or dep.runtime_env_all:
             for dr in dep.data_reads:
                 self._record_data_entry(dr, False, mod_rel)
@@ -2682,6 +2766,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         is_partial_slice: bool = False,
         excluded_live_nodes: Sequence[str] = (),
         excluded_live_reasons: Sequence[str] = (),
+        isolated_fork_file: bool = False,
     ) -> None:
         self.root_real = _resolve_real_with_tail(root_real)
         self.root_prefix = self.root_real if self.root_real.endswith(os.sep) else self.root_real + os.sep
@@ -2711,7 +2796,10 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                         allowed_bins.add(base[:-4])
         self.allow_pure_binaries: frozenset[str] = frozenset(allowed_bins)
         self.touched_symbols: set[tuple[str, str]] = set()
+        self.code_inspected_symbols: set[tuple[str, str]] = set()
         self.touched_modules: set[str] = {test_file}
+        self._isolated_fork_file = bool(isolated_fork_file)
+        self._seen_code_ids: set[int] = set()
         self.cap_cov: dict[str, set[int]] = {}
         self.cap_branches: dict[str, set[tuple[int, int]]] = {}
         self.data_reads: dict[str, dict[str, Any]] = {}
@@ -3150,6 +3238,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         env_all: bool = False,
     ) -> None:
         """Attribute I/O to active non-test workspace functions so dict/global caches propagate."""
+        if self._isolated_fork_file and not self._paused_for_this_thread() and not _get_lru_stack():
+            return
         try:
             fr: Any = sys._getframe(2)
         except ValueError:
@@ -3161,8 +3251,9 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                 if rel == self.test_file:
                     break
                 qn, kind = _get_code_replay_meta(fr.f_code)
-                if qn and kind != 0:
-                    key = _frame_state_key(fr, fr.f_code, rel, qn, kind)
+                if qn and (kind != 0 or _code_uses_load_global(fr.f_code)):
+                    eff_kind = kind if kind != 0 else 3
+                    key = _frame_state_key(fr, fr.f_code, rel, qn, eff_kind)
                     if key is not None:
                         _WORKER_STATEFUL_QNS.add((rel, qn))
                         bucket = _get_or_create_io_bucket(key)
@@ -3331,9 +3422,44 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
     def on_process_spawn(self, event: str) -> None:
         self._mark_non_hermetic(f"subprocess / multiprocessing ({event})")
 
+    def on_code_attr_read(self, obj: Any) -> None:
+        paused_here = self._paused_for_this_thread()
+        lru_stack = _get_lru_stack()
+        if paused_here and not lru_stack:
+            return
+        try:
+            code = getattr(obj, "__code__", None)
+        except Exception:
+            return
+        if not isinstance(code, types.CodeType):
+            return
+        pair = self._rel_if_workspace(code.co_filename or "")
+        if pair is None:
+            return
+        _real, rel = pair
+        if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
+            return
+        qn = _norm_qualname(code)
+        sym = (rel, qn)
+        if not paused_here:
+            self.touched_modules.add(rel)
+            self.code_inspected_symbols.add(sym)
+            if qn:
+                self.touched_symbols.add(sym)
+        if lru_stack:
+            top = lru_stack[-1]
+            top.touched_modules.add(rel)
+            top.code_inspected_symbols.add(sym)
+            if qn:
+                top.touched_symbols.add(sym)
+
     def on_module_imported(self, mod_rel: str, dep: _LruDepSlice) -> None:
         if dep.touched_symbols:
             self.module_import_symbols.setdefault(mod_rel, set()).update(dep.touched_symbols)
+        if dep.code_inspected_symbols:
+            self.module_import_symbols.setdefault(mod_rel, set()).update(
+                (r, f"__code__:{q}") for (r, q) in dep.code_inspected_symbols
+            )
         self.absorb_lru_slice(dep)
 
     def on_env_key(self, key: str) -> None:
@@ -3368,6 +3494,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             return
         self._absorbed_lru_slices.add(dep)
         self.touched_symbols.update(dep.touched_symbols)
+        self.code_inspected_symbols.update(dep.code_inspected_symbols)
         self.touched_modules.update(dep.touched_modules)
         for dr in dep.data_reads:
             self._record_capsule_data_read(dr, to_capsule=True, lru_stack=[])
@@ -3417,29 +3544,40 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             if lru_stack:
                 lru_stack[-1].touched_symbols.update(bucket["symbols"])
 
-    def _on_code_start(self, code: types.CodeType, rel: str) -> None:
+    def _on_code_start(self, code: types.CodeType, rel: str) -> bool:
         if not rel:
-            return
+            return False
         paused_here = self._paused_for_this_thread()
         lru_stack = _get_lru_stack()
         if paused_here and not lru_stack:
-            return
+            return False
         if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
             self.on_open(os.path.join(self.root_real, rel), "r", from_audit=False)
-            return
+            return False
+        if self._isolated_fork_file and not paused_here and not lru_stack:
+            cid = id(code)
+            if cid in self._seen_code_ids:
+                return True
+            self._seen_code_ids.add(cid)
+            qn = _norm_qualname(code)
+            self.touched_modules.add(rel)
+            if qn:
+                self.touched_symbols.add((rel, qn))
+            return True
         qn, kind = _get_code_replay_meta(code)
         if not paused_here:
             self.touched_modules.add(rel)
             if qn:
                 self.touched_symbols.add((rel, qn))
-            if kind != 0:
+            if kind != 0 or (rel, qn) in _WORKER_STATEFUL_QNS:
+                eff_kind = kind if kind != 0 else 3
                 self._saw_stateful_in_capsule = True
-                if kind == 3:
+                if eff_kind == 3:
                     self._absorb_state_bucket((rel, qn, 0), lru_stack)
                 elif (rel, qn) in _WORKER_STATEFUL_QNS:
                     cur_fr = _find_frame_for_code(code)
                     if cur_fr is not None:
-                        skey = _frame_state_key(cur_fr, code, rel, qn, kind)
+                        skey = _frame_state_key(cur_fr, code, rel, qn, eff_kind)
                         if skey is not None:
                             self._absorb_state_bucket(skey, lru_stack)
             if self._saw_stateful_in_capsule and qn:
@@ -3476,6 +3614,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             top.touched_modules.add(rel)
             if qn:
                 top.touched_symbols.add((rel, qn))
+        return False
 
     def __enter__(self) -> CapsuleReplayRecorder:
         self._saved_hooks = _install_fs_hooks(self)
@@ -3541,9 +3680,14 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                         rec_self._attr_to_node = False
                         rec_self._in_shared_fixture = True
                         rec_self._active_shared_fixture_label = f"{scope} {argname}"
-                        if not was_cached:
+                        if not was_cached and not _sink_is_isolated_fork(rec_self):
                             fix_fn = getattr(fdef_self, "func", None)
-                            fix_code = getattr(fix_fn, "__code__", None)
+                            prev_hook = _in_hook()
+                            _REPLAY_TLS.in_hook = True
+                            try:
+                                fix_code = getattr(fix_fn, "__code__", None)
+                            finally:
+                                _REPLAY_TLS.in_hook = prev_hook
                             fix_rel = (
                                 _match_workspace_rel(fix_code.co_filename)
                                 if fix_code is not None
@@ -3721,6 +3865,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             "file_poisoned": bool(self.file_poisoned),
             "non_hermetic_reasons": list(self.non_hermetic_reasons),
             "touched_symbols": sorted([a, b] for (a, b) in self.touched_symbols),
+            "code_inspected_symbols": sorted([a, b] for (a, b) in self.code_inspected_symbols),
             "touched_modules": sorted(self.touched_modules),
             "data_reads": [self.data_reads[k] for k in sorted(self.data_reads)],
             "dir_reads": [self.dir_reads[k] for k in sorted(self.dir_reads)],

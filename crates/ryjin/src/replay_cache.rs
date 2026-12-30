@@ -31,7 +31,7 @@ use partial::{
 };
 
 const CACHE_FILE: &str = "replay_v1.json";
-const STORE_VERSION: u32 = 9;
+const STORE_VERSION: u32 = 10;
 
 pub fn env_replay_enabled() -> bool {
     std::env::var("RYJIN_REPLAY_CACHE").ok().is_some_and(|v| {
@@ -103,6 +103,8 @@ pub struct CapsuleRecord {
     #[serde(default)]
     pub non_hermetic_reasons: Vec<String>,
     pub touched_symbols: Vec<(String, String)>,
+    #[serde(default)]
+    pub code_inspected_symbols: Vec<(String, String)>,
     pub touched_modules: Vec<String>,
     pub data_reads: Vec<DataReadEntry>,
     #[serde(default)]
