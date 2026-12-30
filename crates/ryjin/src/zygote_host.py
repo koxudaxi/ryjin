@@ -21923,8 +21923,12 @@ def _execute_plan_forked(
                                 _n2f_g = getattr(_fi_g, "name2fixturedefs", None) if _fi_g is not None else None
                                 if not _n2f_g:
                                     continue
-                                _fnames_g = set(getattr(_it_g, "fixturenames", ()))
-                                _fnames_g.update(getattr(_fi_g, "names_closure", ()))
+                                _fnames_g = list(
+                                    dict.fromkeys([
+                                        *getattr(_fi_g, "names_closure", ()),
+                                        *getattr(_it_g, "fixturenames", ()),
+                                    ])
+                                )
                                 for _fn_g in _fnames_g:
                                     _fds_g = _n2f_g.get(_fn_g)
                                     if not _fds_g:

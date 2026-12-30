@@ -559,7 +559,8 @@ def _note_line_read(filename: Any, *, skip_caller_check: bool = False) -> None:
             fr = fr.f_back
         if fr is not None:
             cf = fr.f_code.co_filename or ""
-            if "_pytest" in cf or cf.endswith("zygote_host.py"):
+            mn = str(fr.f_globals.get("__name__", "") or "")
+            if mn == "_pytest" or mn.startswith("_pytest.") or cf.endswith("zygote_host.py"):
                 return
     _REPLAY_TLS.in_hook = True
     try:
@@ -612,9 +613,8 @@ def _install_line_reader_hooks(saved: dict[str, Any]) -> None:
                         cf = fr.f_code.co_filename or ""
                         mn = str(fr.f_globals.get("__name__", "") or "")
                         if (
-                            "_pytest" not in cf
-                            and not cf.endswith(("zygote_host.py", "_replay_capsule.py"))
-                            and mn not in ("logging", "warnings")
+                            not cf.endswith(("zygote_host.py", "_replay_capsule.py"))
+                            and mn not in ("logging", "warnings", "_pytest")
                             and not mn.startswith(("logging.", "_pytest."))
                         ):
                             _note_line_read(val.get(_attr), skip_caller_check=True)
