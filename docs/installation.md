@@ -58,7 +58,7 @@ passes staged Python files to `ryjin --affected`, and automatically prefers your
 ```yaml
 repos:
   - repo: https://github.com/koxudaxi/ryjin-pre-commit
-    rev: v0.5.12
+    rev: v0.5.13
     hooks:
       - id: ryjin
 ```
@@ -69,7 +69,7 @@ Use the composite GitHub Action (`./action.yml`) to install the prebuilt wheel f
 platform, cache `.ryjin_cache`, and optionally run your test suite:
 
 ```yaml
-- uses: koxudaxi/ryjin@v0.5.12
+- uses: koxudaxi/ryjin@v0.5.13
   with:
     args: --cold -n auto --cov
 ```
