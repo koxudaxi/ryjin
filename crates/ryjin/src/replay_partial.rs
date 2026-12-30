@@ -534,6 +534,10 @@ pub(super) fn capsule_symbols_fresh(
         }
     }
     while let Some((mrel, qn)) = work.pop() {
+        let qn = qn.strip_prefix("__code__:").unwrap_or(&qn).to_string();
+        if qn.is_empty() {
+            continue;
+        }
         if !visited.insert((mrel.clone(), qn.clone())) {
             continue;
         }

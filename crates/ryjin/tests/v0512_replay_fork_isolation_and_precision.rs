@@ -1129,4 +1129,80 @@ fn replay_bytecode_frameinfo_dyn_positions_repr_line_and_tmp_retention() {
         imp_fail["failed"], 1,
         "import-time f.__code__ line shift must fail: {imp_fail}"
     );
+
+    // anonymous lambda f = lambda: 1; repr(f.__code__) line shift invalidation
+    let repo_lam = TempRepo::new("lambda_code_line");
+    repo_lam.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_lam.write("src/helper.py", "f = lambda: 1\n");
+    repo_lam.write(
+        "tests/test_lam.py",
+        "import helper\ndef test_lam():\n    assert 'line 1' in repr(helper.f.__code__)\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_lam.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_lam.write("src/helper.py", "# shifted\nf = lambda: 1\n");
+    let lam_fail = parse_llm(&repo_lam.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        lam_fail["failed"], 1,
+        "lambda __code__ line shift must fail: {lam_fail}"
+    );
+
+    // import-time anonymous lambda CODE = (lambda: 1).__code__ line shift invalidation
+    let repo_ilam = TempRepo::new("import_time_lambda_code_line");
+    repo_ilam.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_ilam.write("src/helper.py", "CODE = (lambda: 1).__code__\n");
+    repo_ilam.write(
+        "tests/test_ilam.py",
+        "from helper import CODE\ndef test_ilam():\n    assert 'line 1' in repr(CODE)\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_ilam.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_ilam.write("src/helper.py", "# shifted\nCODE = (lambda: 1).__code__\n");
+    let ilam_fail = parse_llm(&repo_ilam.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        ilam_fail["failed"], 1,
+        "import-time lambda __code__ line shift must fail: {ilam_fail}"
+    );
 }

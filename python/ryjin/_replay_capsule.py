@@ -1736,7 +1736,12 @@ def _install_exec_module_hooks() -> None:
             stack.append(frame)
             try:
                 res = orig_exec(loader_self, module)
-                _wrap_module_lru_and_descriptors(module)
+                prev_hook = _in_hook()
+                _REPLAY_TLS.in_hook = True
+                try:
+                    _wrap_module_lru_and_descriptors(module)
+                finally:
+                    _REPLAY_TLS.in_hook = prev_hook
                 return res
             finally:
                 stack.pop()
@@ -2686,14 +2691,19 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
         if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
             return
         qn = _norm_qualname(code)
-        if not qn:
-            return
         _is_global, owner_mod = self._find_owner()
-        self.module_import_symbols.setdefault(owner_mod or rel, set()).add((rel, qn))
+        self.module_import_symbols.setdefault(owner_mod or rel, set()).add((rel, f"__code__:{qn}"))
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            lru_stack[-1].code_inspected_symbols.add((rel, qn))
 
     def on_module_imported(self, mod_rel: str, dep: _LruDepSlice) -> None:
         if dep.touched_symbols:
             self.module_import_symbols.setdefault(mod_rel, set()).update(dep.touched_symbols)
+        if dep.code_inspected_symbols:
+            self.module_import_symbols.setdefault(mod_rel, set()).update(
+                (r, f"__code__:{q}") for (r, q) in dep.code_inspected_symbols
+            )
         if dep.data_reads or dep.dir_reads or dep.runtime_env_keys or dep.runtime_env_all:
             for dr in dep.data_reads:
                 self._record_data_entry(dr, False, mod_rel)
@@ -3430,23 +3440,26 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
             return
         qn = _norm_qualname(code)
+        sym = (rel, qn)
         if not paused_here:
             self.touched_modules.add(rel)
+            self.code_inspected_symbols.add(sym)
             if qn:
-                sym = (rel, qn)
                 self.touched_symbols.add(sym)
-                self.code_inspected_symbols.add(sym)
         if lru_stack:
             top = lru_stack[-1]
             top.touched_modules.add(rel)
+            top.code_inspected_symbols.add(sym)
             if qn:
-                sym = (rel, qn)
                 top.touched_symbols.add(sym)
-                top.code_inspected_symbols.add(sym)
 
     def on_module_imported(self, mod_rel: str, dep: _LruDepSlice) -> None:
         if dep.touched_symbols:
             self.module_import_symbols.setdefault(mod_rel, set()).update(dep.touched_symbols)
+        if dep.code_inspected_symbols:
+            self.module_import_symbols.setdefault(mod_rel, set()).update(
+                (r, f"__code__:{q}") for (r, q) in dep.code_inspected_symbols
+            )
         self.absorb_lru_slice(dep)
 
     def on_env_key(self, key: str) -> None:
@@ -3669,7 +3682,12 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                         rec_self._active_shared_fixture_label = f"{scope} {argname}"
                         if not was_cached and not _sink_is_isolated_fork(rec_self):
                             fix_fn = getattr(fdef_self, "func", None)
-                            fix_code = getattr(fix_fn, "__code__", None)
+                            prev_hook = _in_hook()
+                            _REPLAY_TLS.in_hook = True
+                            try:
+                                fix_code = getattr(fix_fn, "__code__", None)
+                            finally:
+                                _REPLAY_TLS.in_hook = prev_hook
                             fix_rel = (
                                 _match_workspace_rel(fix_code.co_filename)
                                 if fix_code is not None

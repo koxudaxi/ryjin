@@ -405,8 +405,9 @@ def test_b():
 #[test]
 fn parallel_workers_split_mixed_file_and_replay_pure_slice() {
     let repo = TempRepo::new("parallel_split");
-    let pure_log = repo.probe_dir.join("pure.log");
+    let pure_dir = repo.probe_dir.join("pure_hits");
     let sub_log = repo.probe_dir.join("sub.log");
+    fs::create_dir_all(&pure_dir).unwrap();
     repo.write(
         "pyproject.toml",
         "[project]\nname = \"demo\"\nversion = \"0\"\n",
@@ -418,7 +419,7 @@ import sys
 import time
 from pathlib import Path
 
-PURE_LOG = Path({pure_log:?})
+PURE_DIR = Path({pure_dir:?})
 SUB_LOG = Path({sub_log:?})
 
 def test_cli_subproc():
@@ -429,7 +430,7 @@ def test_cli_subproc():
     );
     for i in 0..16 {
         body.push_str(&format!(
-            "\ndef test_pure_{i}():\n    time.sleep(0.01)\n    with PURE_LOG.open('a', encoding='utf-8') as fh:\n        fh.write('p{i}\\n')\n    assert {i} >= 0\n"
+            "\ndef test_pure_{i}():\n    time.sleep(0.01)\n    (PURE_DIR / 'p{i}.txt').write_text('1', encoding='utf-8')\n    assert {i} >= 0\n"
         ));
     }
     repo.write("tests/test_par_mixed.py", &body);
@@ -450,10 +451,11 @@ def test_cli_subproc():
         String::from_utf8_lossy(&r1.stdout),
         String::from_utf8_lossy(&r1.stderr)
     );
-    assert_eq!(read_lines(&pure_log).len(), 16);
+    assert_eq!(fs::read_dir(&pure_dir).unwrap().count(), 16);
     assert_eq!(read_lines(&sub_log).len(), 1);
 
-    let _ = fs::remove_file(&pure_log);
+    let _ = fs::remove_dir_all(&pure_dir);
+    fs::create_dir_all(&pure_dir).unwrap();
     let _ = fs::remove_file(&sub_log);
     let r2 = repo.run(&[
         "--cold",
@@ -475,10 +477,13 @@ def test_cli_subproc():
     assert!(r2_out.contains("17 passed"), "got:\n{r2_out}");
     let cache_dump = fs::read_to_string(repo.path.join(".ryjin_cache").join("replay_v1.json"))
         .unwrap_or_else(|_| "<missing>".to_string());
+    let pure_hits: Vec<_> = fs::read_dir(&pure_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     assert!(
-        read_lines(&pure_log).is_empty(),
-        "parallel pure slice should replay cleanly, got {:?}\nr1={}\nr2={}\ncache={}",
-        read_lines(&pure_log),
+        pure_hits.is_empty(),
+        "parallel pure slice should replay cleanly, got {pure_hits:?}\nr1={}\nr2={}\ncache={}",
         String::from_utf8_lossy(&r1.stdout),
         r2_out,
         cache_dump

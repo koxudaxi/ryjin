@@ -29,7 +29,9 @@ pub(super) fn introspect_bits_for_attr(attr: &str) -> u8 {
         }
         "co_code" | "co_positions" | "co_lines" | "co_lnotab" | "co_linetable"
         | "findlinestarts" | "get_instructions" | "starts_line" | "positions" | "Bytecode"
-        | "disassemble" | "disco" => introspect_bits::CODE_POSITIONS,
+        | "disassemble" | "disco" | "gi_code" | "cr_code" | "ag_code" | "f_code" => {
+            introspect_bits::CODE_POSITIONS
+        }
         "co_firstlineno" | "f_lineno" | "tb_lineno" | "_getframe" | "currentframe"
         | "format_exc" | "print_exc" | "extract_tb" | "format_tb" | "extract_stack"
         | "format_stack" | "getframeinfo" | "getouterframes" | "getinnerframes"
