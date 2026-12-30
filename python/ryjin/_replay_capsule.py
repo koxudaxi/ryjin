@@ -555,9 +555,11 @@ def _note_line_read(filename: Any, *, skip_caller_check: bool = False) -> None:
             fr: Any = sys._getframe(2)
         except ValueError:
             fr = None
+        while fr is not None and (fr.f_code.co_filename or "").endswith("_replay_capsule.py"):
+            fr = fr.f_back
         if fr is not None:
             cf = fr.f_code.co_filename or ""
-            if "_pytest" in cf or cf.endswith(("zygote_host.py", "_replay_capsule.py")):
+            if "_pytest" in cf or cf.endswith("zygote_host.py"):
                 return
     _REPLAY_TLS.in_hook = True
     try:
@@ -575,26 +577,55 @@ def _install_line_reader_hooks(saved: dict[str, Any]) -> None:
     import logging
 
     prop_saved: list[tuple[type[Any], bool, Any]] = []
+    ga_saved: list[tuple[type[Any], bool, Any]] = []
     for cls, attr in ((warnings.WarningMessage, "filename"), (logging.LogRecord, "pathname")):
         had_orig = "lineno" in cls.__dict__
         orig_desc = cls.__dict__.get("lineno")
         prop_saved.append((cls, had_orig, orig_desc))
+        had_orig_ga = "__getattribute__" in cls.__dict__
+        orig_ga = cls.__getattribute__
+        ga_saved.append((cls, had_orig_ga, orig_ga))
 
-        def _make_prop(_attr: str = attr) -> property:
+        def _make_prop(_attr: str = attr, _orig_ga: Any = orig_ga) -> property:
             def _get(self: Any) -> Any:
-                _note_line_read(self.__dict__.get(_attr))
+                d = _orig_ga(self, "__dict__")
+                _note_line_read(d.get(_attr))
                 try:
-                    return self.__dict__["lineno"]
+                    return d["lineno"]
                 except KeyError:
                     raise AttributeError("lineno") from None
 
             def _put(self: Any, value: Any) -> None:
-                self.__dict__["lineno"] = value
+                _orig_ga(self, "__dict__")["lineno"] = value
 
             return property(_get, _put)
 
-        cls.lineno = _make_prop(attr)  # type: ignore[attr-defined]
+        def _make_ga(_orig_ga: Any = orig_ga, _attr: str = attr) -> Any:
+            def _ga(self: Any, name: str) -> Any:
+                val = _orig_ga(self, name)
+                if name == "__dict__":
+                    try:
+                        fr: Any = sys._getframe(1)
+                    except ValueError:
+                        fr = None
+                    if fr is not None:
+                        cf = fr.f_code.co_filename or ""
+                        mn = str(fr.f_globals.get("__name__", "") or "")
+                        if (
+                            "_pytest" not in cf
+                            and not cf.endswith(("zygote_host.py", "_replay_capsule.py"))
+                            and mn not in ("logging", "warnings")
+                            and not mn.startswith(("logging.", "_pytest."))
+                        ):
+                            _note_line_read(val.get(_attr), skip_caller_check=True)
+                return val
+
+            return _ga
+
+        cls.lineno = _make_prop(attr, orig_ga)  # type: ignore[attr-defined]
+        cls.__getattribute__ = _make_ga(orig_ga, attr)  # type: ignore[method-assign]
     saved["line_props"] = prop_saved
+    saved["line_getattrs"] = ga_saved
 
     orig_fmt = logging.Formatter.format
     saved["logging_fmt"] = orig_fmt
@@ -659,6 +690,11 @@ def _restore_line_reader_hooks(saved: dict[str, Any]) -> None:
             cls.lineno = orig_desc  # type: ignore[attr-defined]
         elif "lineno" in cls.__dict__:
             delattr(cls, "lineno")
+    for cls, had_orig_ga, orig_ga in saved.get("line_getattrs") or ():
+        if had_orig_ga:
+            cls.__getattribute__ = orig_ga  # type: ignore[method-assign]
+        elif "__getattribute__" in cls.__dict__:
+            delattr(cls, "__getattribute__")
     if "logging_fmt" in saved:
         logging.Formatter.format = saved["logging_fmt"]  # type: ignore[method-assign]
     if "warnings_fmt" in saved:

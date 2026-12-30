@@ -21212,7 +21212,7 @@ def _execute_plan_forked(
                         item_cross_file_reason = plan.get("item_cross_file_reason") or ()
                         any_cross_file_fixture = bool(any(item_has_cross_file_fixture))
                         worker_ran_inproc: list[bool] = [False]
-                        worker_session_fd_slices: dict[int, tuple[Any, bool, list[str], bool]] = {}
+                        worker_session_fd_slices: dict[int, tuple[Any, bool, list[str], str]] = {}
                         if not replay_fork_per_file:
                             cov_ctrl.install()
                         sz_mod = _install_subproc_zygote_hook(subproc_zygote_cfg)
@@ -21847,6 +21847,7 @@ def _execute_plan_forked(
                             if reason and reason not in worker_nofork_reasons and len(worker_nofork_reasons) < 12:
                                 worker_nofork_reasons.append(reason)
 
+                        import functools as _functools_fx
                         import pathlib as _pathlib_fx
 
                         _IMMUTABLE_FX_TYPES = (
@@ -21868,6 +21869,45 @@ def _execute_plan_forked(
                                 return True
                             if type(val) in (tuple, frozenset) and depth < 6:
                                 return all(_is_deeply_immutable_fixture_value(x, depth + 1) for x in val)
+                            return False
+
+                        def _gen_has_no_post_yield_teardown(gen: Any) -> bool:
+                            fr = getattr(gen, "gi_frame", None)
+                            if fr is None:
+                                return False
+                            try:
+                                ins = [op for op in dis.get_instructions(fr.f_code) if op.offset > fr.f_lasti]
+                            except Exception:
+                                return False
+                            if len(ins) < 2 or ins[0].opname != "POP_TOP":
+                                return False
+                            if ins[1].opname == "RETURN_CONST" and ins[1].argval is None:
+                                return True
+                            return (
+                                len(ins) >= 3
+                                and ins[1].opname == "LOAD_CONST"
+                                and ins[1].argval is None
+                                and ins[2].opname == "RETURN_VALUE"
+                            )
+
+                        def _session_fd_has_user_teardown(fd_obj: Any) -> bool:
+                            fins = getattr(fd_obj, "_finalizers", None)
+                            if not fins:
+                                return False
+                            for fin in fins:
+                                fmod = getattr(fin, "__module__", "") or ""
+                                fqual = getattr(fin, "__qualname__", "") or ""
+                                if fmod.startswith("_pytest.") and fqual.startswith("FixtureDef.execute"):
+                                    continue
+                                if (
+                                    isinstance(fin, _functools_fx.partial)
+                                    and (getattr(fin.func, "__module__", "") or "").startswith("_pytest.")
+                                    and getattr(fin.func, "__name__", "") == "_teardown_yield_fixture"
+                                    and len(fin.args) >= 2
+                                    and _gen_has_no_post_yield_teardown(fin.args[1])
+                                ):
+                                    continue
+                                return True
                             return False
 
                         def _collect_group_session_fds(g_idxs: list[int]) -> list[tuple[Any, str, Any]]:
@@ -21915,9 +21955,9 @@ def _execute_plan_forked(
                             for _it_sf, _fn_sf, _fd_sf in fds_needed:
                                 _fid_sf = id(_fd_sf)
                                 if _fid_sf in worker_session_fd_slices:
-                                    _sf_slice, _sf_herm, _sf_reasons, _sf_immut = worker_session_fd_slices[_fid_sf]
-                                    if not _sf_immut:
-                                        _note_nofork_reason(f"mutable session fixture ({_fn_sf})")
+                                    _sf_slice, _sf_herm, _sf_reasons, _fork_reason = worker_session_fd_slices[_fid_sf]
+                                    if _fork_reason:
+                                        _note_nofork_reason(_fork_reason)
                                         return False, []
                                     slices_out.append((_sf_slice, _sf_herm, _sf_reasons))
                                     continue
@@ -21925,6 +21965,9 @@ def _execute_plan_forked(
                                 if _existing_res is not None:
                                     if not _is_deeply_immutable_fixture_value(_existing_res[0]):
                                         _note_nofork_reason(f"mutable session fixture ({_fn_sf})")
+                                        return False, []
+                                    if _session_fd_has_user_teardown(_fd_sf):
+                                        _note_nofork_reason(f"session fixture with teardown finalizer ({_fn_sf})")
                                         return False, []
                                     continue
                                 if plan.get("has_non_fork_safe_setup_hook", False):
@@ -21959,9 +22002,6 @@ def _execute_plan_forked(
                                     _val_sf = _it_sf._request.getfixturevalue(_fn_sf)
                                     _sf_ok = True
                                 except BaseException as _sf_exc:
-                                    _err_cached = getattr(_fd_sf, "cached_result", None)
-                                    if _err_cached is not None and len(_err_cached) >= 3 and _err_cached[2] is not None:
-                                        _fd_sf.cached_result = None
                                     _note_nofork_reason(f"session fixture {_fn_sf} setup raised {type(_sf_exc).__name__}")
                                     return False, []
                                 finally:
@@ -22002,16 +22042,20 @@ def _execute_plan_forked(
                                                 _sf_frame.branch_arcs.setdefault(_bk, set()).update(_ba)
                                     _sf_slice = _sf_frame.to_slice()
                                     _SHARED_FIXTURE_DEPS[_fid_sf] = _sf_slice
-                                    _is_immut = _is_deeply_immutable_fixture_value(_val_sf)
+                                    _fork_reason = ""
+                                    if not _is_deeply_immutable_fixture_value(_val_sf):
+                                        _fork_reason = f"mutable session fixture ({_fn_sf})"
+                                    elif _session_fd_has_user_teardown(_fd_sf):
+                                        _fork_reason = f"session fixture with teardown finalizer ({_fn_sf})"
                                     _sf_entry = (
                                         _sf_slice,
                                         bool(_rec_sf.hermetic),
                                         list(_rec_sf.non_hermetic_reasons),
-                                        _is_immut,
+                                        _fork_reason,
                                     )
                                     worker_session_fd_slices[_fid_sf] = _sf_entry
-                                    if not _is_immut:
-                                        _note_nofork_reason(f"mutable session fixture ({_fn_sf})")
+                                    if _fork_reason:
+                                        _note_nofork_reason(_fork_reason)
                                         return False, []
                                     slices_out.append((_sf_slice, _sf_entry[1], _sf_entry[2]))
                             return True, slices_out

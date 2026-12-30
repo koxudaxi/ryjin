@@ -696,8 +696,35 @@ fn replay_keeps_mutable_session_fixture_and_orders_sessionfinish_after_teardown(
         "unexpected reasons: {mut_res}"
     );
 
-    // Immutable session fixture finalizer runs before pytest_sessionfinish while still forking per file.
-    let repo_ord = TempRepo::new("sf_after_teardown");
+    // Session fixture yielding None with post-yield teardown checking module-level state runs in-worker
+    // and finalizes before pytest_sessionfinish.
+    let repo_td_ord = TempRepo::new("sf_after_teardown_module_state");
+    repo_td_ord.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    repo_td_ord.write(
+        "tests/conftest.py",
+        "import pytest\nEVENTS = []\n@pytest.fixture(scope='session')\ndef s():\n    yield\n    assert 'from_test' in EVENTS\n    EVENTS.append('finalized')\ndef pytest_sessionfinish(session, exitstatus):\n    assert EVENTS == ['from_test', 'finalized'], EVENTS\n",
+    );
+    repo_td_ord.write(
+        "tests/test_0.py",
+        "import conftest\ndef test_0(s):\n    conftest.EVENTS.append('from_test')\n",
+    );
+    let td_ord_res = parse_llm(&repo_td_ord.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(td_ord_res["passed"], 1, "{td_ord_res}");
+    assert_eq!(td_ord_res["failed"], 0, "{td_ord_res}");
+
+    // Setup-only yield session fixture with pytest_sessionfinish still forks per file.
+    let repo_ord = TempRepo::new("sf_setup_only_yield_fork");
     repo_ord.write(
         "pyproject.toml",
         "[project]\nname = \"x\"\nversion = \"0\"\n",
@@ -705,7 +732,7 @@ fn replay_keeps_mutable_session_fixture_and_orders_sessionfinish_after_teardown(
     let pids = repo_ord.path.join("pids.txt");
     repo_ord.write(
         "tests/conftest.py",
-        "import pytest\nEVENTS = []\n@pytest.fixture(scope='session')\ndef s():\n    yield\n    EVENTS.append('finalized')\ndef pytest_sessionfinish(session, exitstatus):\n    assert 'finalized' in EVENTS\n",
+        "import pytest\nEVENTS = []\n@pytest.fixture(scope='session')\ndef s():\n    EVENTS.append('setup')\n    yield\ndef pytest_sessionfinish(session, exitstatus):\n    assert EVENTS == ['setup'], EVENTS\n",
     );
     for i in 0..2 {
         repo_ord.write(
@@ -737,8 +764,34 @@ fn replay_keeps_mutable_session_fixture_and_orders_sessionfinish_after_teardown(
     assert_eq!(
         uniq.len(),
         2,
-        "immutable session fixture with sessionfinish must still fork per file: {uniq:?}"
+        "setup-only yield session fixture with sessionfinish must still fork per file: {uniq:?}"
     );
+
+    // Flaky-failing session fixture preserves its cached setup error instead of retrying on fallback.
+    let repo_flaky_sf = TempRepo::new("flaky_session_setup_err");
+    repo_flaky_sf.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    repo_flaky_sf.write(
+        "tests/conftest.py",
+        "import pytest\nCALLS = 0\n@pytest.fixture(scope='session')\ndef flaky_sf():\n    global CALLS\n    CALLS += 1\n    if CALLS == 1:\n        raise RuntimeError('setup boom')\n    return 1\n",
+    );
+    repo_flaky_sf.write(
+        "tests/test_flaky_sf.py",
+        "def test_flaky_sf(flaky_sf):\n    assert flaky_sf == 1\n",
+    );
+    let flaky_res = parse_llm(&repo_flaky_sf.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(flaky_res["failed"], 1, "{flaky_res}");
+    assert_eq!(flaky_res["passed"], 0, "{flaky_res}");
 
     // Coupled pytest_runtest_logreport + pytest_sessionfinish runs in-worker and sees all reports.
     let repo_coupled = TempRepo::new("coupled_sf_logreport");
@@ -1000,5 +1053,49 @@ fn replay_invalidates_ext_code_lineno_stored_frames_dis_star_gen_frame_and_f_lin
     assert_eq!(
         cache_after["failed"], 2,
         "f_lineno function with global cache must propagate data dep to both files: {cache_after}"
+    );
+
+    // Dictionary-based LogRecord lineno access via vars(caplog.records[0])['lineno'] invalidates on shift.
+    let repo_vars_log = TempRepo::new("vars_caplog_lineno");
+    repo_vars_log.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_vars_log.write(
+        "src/logmod.py",
+        "import logging\ndef emit():\n    logging.getLogger('v').warning('hi')\n",
+    );
+    repo_vars_log.write(
+        "tests/test_vars_log.py",
+        "import logmod\ndef test_vars_log(caplog):\n    logmod.emit()\n    assert vars(caplog.records[0])['lineno'] == 3\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_vars_log.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_vars_log.write(
+        "src/logmod.py",
+        "import logging\n# shifted\ndef emit():\n    logging.getLogger('v').warning('hi')\n",
+    );
+    let vars_log_after = parse_llm(&repo_vars_log.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        vars_log_after["failed"], 1,
+        "vars(caplog.records[0])['lineno'] must invalidate on line shift: {vars_log_after}"
     );
 }
