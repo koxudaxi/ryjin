@@ -13,8 +13,8 @@ pub mod introspect_bits {
     pub const CODE_INTERNALS: u8 = 1 << 2;
     pub const LINE_NUMBERS: u8 = 1 << 3;
     pub const CODE_POSITIONS: u8 = 1 << 4;
-    pub const CAPTURE_CTX: u8 = 1 << 5;
-    pub const ATTR_LINENO: u8 = 1 << 6;
+    pub const ATTR_F_LINENO: u8 = 1 << 5;
+    pub const HAS_GETFRAME: u8 = 1 << 6;
 }
 
 pub(super) fn introspect_bits_for_attr(attr: &str) -> u8 {
@@ -28,35 +28,15 @@ pub(super) fn introspect_bits_for_attr(attr: &str) -> u8 {
             introspect_bits::CODE_INTERNALS
         }
         "co_code" | "co_positions" | "co_lines" | "co_lnotab" | "co_linetable"
-        | "findlinestarts" | "get_instructions" | "starts_line" | "positions" | "Bytecode"
-        | "disassemble" | "disco" | "gi_code" | "cr_code" | "ag_code" | "f_code" => {
-            introspect_bits::CODE_POSITIONS
+        | "findlinestarts" | "get_instructions" | "Bytecode" | "disassemble" | "disco"
+        | "gi_code" | "cr_code" | "ag_code" | "f_lasti" => introspect_bits::CODE_POSITIONS,
+        "f_lineno" => introspect_bits::ATTR_F_LINENO,
+        "_getframe" | "currentframe" => introspect_bits::HAS_GETFRAME,
+        "co_firstlineno" | "tb_lineno" | "tb_frame" | "format_exc" | "print_exc" | "extract_tb"
+        | "format_tb" | "extract_stack" | "format_stack" | "getframeinfo" | "getouterframes"
+        | "getinnerframes" | "TracebackException" | "walk_tb" | "walk_stack" => {
+            introspect_bits::LINE_NUMBERS
         }
-        "co_firstlineno" | "f_lineno" | "tb_lineno" | "_getframe" | "currentframe"
-        | "format_exc" | "print_exc" | "extract_tb" | "format_tb" | "extract_stack"
-        | "format_stack" | "getframeinfo" | "getouterframes" | "getinnerframes"
-        | "TracebackException" | "walk_tb" | "walk_stack" => introspect_bits::LINE_NUMBERS,
-        "warns"
-        | "recwarn"
-        | "catch_warnings"
-        | "WarningMessage"
-        | "showwarning"
-        | "Handler"
-        | "StreamHandler"
-        | "FileHandler"
-        | "MemoryHandler"
-        | "BufferingHandler"
-        | "NullHandler"
-        | "QueueHandler"
-        | "LogRecord"
-        | "Filter"
-        | "addHandler"
-        | "addFilter"
-        | "makeLogRecord"
-        | "setLogRecordFactory"
-        | "dictConfig"
-        | "fileConfig" => introspect_bits::CAPTURE_CTX,
-        "lineno" => introspect_bits::ATTR_LINENO,
         _ => 0,
     }
 }
@@ -67,9 +47,6 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
         .rsplit('.')
         .next()
         .map_or(0, introspect_bits_for_attr);
-    if dotted == "dis" || dotted.starts_with("dis.") {
-        bits |= ib::CODE_POSITIONS | ib::CODE_INTERNALS;
-    }
     if matches!(dotted, "tracemalloc" | "bdb" | "pdb")
         || dotted.starts_with("tracemalloc.")
         || dotted.starts_with("bdb.")
@@ -88,14 +65,15 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
         | "dis.get_instructions"
         | "dis.dis"
         | "dis.distb"
+        | "dis.disassemble"
+        | "dis.disco"
         | "dis.code_info"
         | "dis.show_code"
         | "dis.Bytecode" => ib::CODE_POSITIONS,
         "inspect.signature" | "inspect.getdoc" | "inspect.cleandoc" => ib::DOC_OR_ATTR_META,
         "inspect.getsource" | "inspect.getsourcelines" | "inspect.findsource" => ib::RAW_SOURCE,
-        "sys._getframe"
-        | "inspect.currentframe"
-        | "inspect.stack"
+        "sys._getframe" | "inspect.currentframe" => ib::HAS_GETFRAME,
+        "inspect.stack"
         | "inspect.trace"
         | "inspect.getframeinfo"
         | "inspect.getouterframes"
@@ -106,18 +84,6 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
         | "traceback.format_tb"
         | "traceback.extract_stack"
         | "traceback.format_stack" => ib::LINE_NUMBERS,
-        "pytest.warns"
-        | "warnings.catch_warnings"
-        | "warnings.WarningMessage"
-        | "warnings.showwarning"
-        | "logging.Handler"
-        | "logging.LogRecord"
-        | "logging.Filter"
-        | "logging.makeLogRecord"
-        | "logging.setLogRecordFactory"
-        | "logging.handlers"
-        | "logging.config.dictConfig"
-        | "logging.config.fileConfig" => ib::CAPTURE_CTX,
         _ => 0,
     }
 }
@@ -128,13 +94,11 @@ struct IntrospectScanner<'m> {
     top_bits: u8,
     sym_bits: BTreeMap<String, u8>,
     current_qn: Option<String>,
-    fn_flags: u8, // bit0: caplog_param, bit1: caplog_line_attr
 }
 
 impl<'m> IntrospectScanner<'m> {
     fn new(sem: &'m SemanticModel) -> Self {
         let mut aliases = FxHashMap::default();
-        let mut top_bits = 0u8;
         for imp in &sem.imports {
             if imp.in_type_checking || imp.level > 0 {
                 continue;
@@ -150,21 +114,15 @@ impl<'m> IntrospectScanner<'m> {
                     .unwrap_or_else(|| imp.imported_name.clone())
             };
             if imp.scope.0 == 0 {
-                aliases.insert(imp.bound_name.clone(), full.clone());
-                if !matches!(full.as_str(), "sys._getframe" | "inspect.currentframe")
-                    || imp.bound_name != imp.imported_name
-                {
-                    top_bits |= introspect_bits_for_dotted(&full);
-                }
+                aliases.insert(imp.bound_name.clone(), full);
             }
         }
         Self {
             sem,
             aliases,
-            top_bits,
+            top_bits: 0,
             sym_bits: BTreeMap::new(),
             current_qn: None,
-            fn_flags: 0,
         }
     }
 
@@ -380,22 +338,34 @@ impl<'m> IntrospectScanner<'m> {
             None => f.name.as_str().to_string(),
         };
         let target_qn = self.current_qn.clone().unwrap_or(qn);
-        let prev_flags = self.fn_flags;
-        let has_caplog = ps
-            .posonlyargs
-            .iter()
-            .chain(&ps.args)
-            .chain(&ps.kwonlyargs)
-            .any(|p| p.parameter.name.as_str() == "caplog");
-        self.fn_flags = u8::from(has_caplog);
+        let prev_aliases = self.aliases.clone();
         self.visit_with_qn(Some(target_qn), &f.body);
-        if has_caplog {
-            self.record(introspect_bits::CAPTURE_CTX);
+        self.aliases = prev_aliases;
+    }
+
+    fn expr_mentions_frame_call(&self, expr: &Expr) -> bool {
+        if self.is_frame_call(expr) {
+            return true;
         }
-        if (self.fn_flags & 0b0011) == 0b0011 {
-            self.record(introspect_bits::LINE_NUMBERS);
+        match expr {
+            Expr::Call(c) => {
+                c.arguments
+                    .args
+                    .iter()
+                    .any(|a| self.expr_mentions_frame_call(a))
+                    || c.arguments
+                        .keywords
+                        .iter()
+                        .any(|kw| self.expr_mentions_frame_call(&kw.value))
+            }
+            Expr::Attribute(a) => self.expr_mentions_frame_call(&a.value),
+            Expr::Tuple(t) => t.elts.iter().any(|e| self.expr_mentions_frame_call(e)),
+            Expr::List(l) => l.elts.iter().any(|e| self.expr_mentions_frame_call(e)),
+            Expr::If(ie) => {
+                self.expr_mentions_frame_call(&ie.body) || self.expr_mentions_frame_call(&ie.orelse)
+            }
+            _ => false,
         }
-        self.fn_flags = prev_flags;
     }
 }
 
@@ -408,25 +378,34 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
         match stmt {
             Stmt::Import(im) => {
                 for a in &im.names {
-                    self.record(introspect_bits_for_dotted(a.name.as_str()));
+                    let bound = a
+                        .asname
+                        .as_deref()
+                        .unwrap_or_else(|| a.name.split('.').next().unwrap_or(a.name.as_str()));
+                    let full = if a.asname.is_some() {
+                        a.name.to_string()
+                    } else {
+                        bound.to_string()
+                    };
+                    self.aliases.insert(bound.to_string(), full);
                 }
             }
             Stmt::ImportFrom(im) if im.level == 0 => {
                 let m = im.module.as_deref().unwrap_or("");
                 for a in &im.names {
+                    if a.name.as_str() == "*" {
+                        continue;
+                    }
                     let full = if m.is_empty() {
                         a.name.to_string()
                     } else {
                         format!("{m}.{}", a.name)
                     };
-                    if matches!(full.as_str(), "sys._getframe" | "inspect.currentframe")
-                        && a.asname.is_none()
-                    {
-                        continue;
-                    }
-                    self.record(introspect_bits_for_dotted(&full));
+                    let bound = a.asname.as_deref().unwrap_or(a.name.as_str());
+                    self.aliases.insert(bound.to_string(), full);
                 }
             }
+            Stmt::ImportFrom(_) => {}
             Stmt::If(i) => {
                 self.visit_bool_test(&i.test);
                 for s in &i.body {
@@ -495,26 +474,41 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
             }
             Expr::Name(n) => {
                 let id = n.id.as_str();
-                if id == "lineno" {
-                    // Bare local variable or parameter named `lineno` is not an attribute read.
+                let own = if matches!(id, "__doc__" | "__annotations__") {
+                    introspect_bits_for_attr(id)
                 } else {
-                    let bits = introspect_bits_for_attr(id)
-                        | self
-                            .aliases
-                            .get(id)
-                            .map(|d| introspect_bits_for_dotted(d))
-                            .unwrap_or(0);
-                    self.record(bits);
-                }
+                    0
+                };
+                let bits = own
+                    | self
+                        .aliases
+                        .get(id)
+                        .map(|d| introspect_bits_for_dotted(d))
+                        .unwrap_or(0);
+                self.record(bits);
             }
             Expr::Attribute(a) => {
                 let attr = a.attr.as_str();
-                if matches!(attr, "text" | "lineno" | "records")
-                    && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "caplog")
+                if matches!(
+                    attr,
+                    "co_name"
+                        | "co_qualname"
+                        | "co_filename"
+                        | "co_argcount"
+                        | "co_posonlyargcount"
+                        | "co_kwonlyargcount"
+                        | "co_nlocals"
+                ) && let Expr::Attribute(inner) = &*a.value
+                    && inner.attr.as_str() == "f_code"
                 {
-                    self.fn_flags |= 0b0010;
+                    self.visit_expr(&inner.value);
+                    return;
                 }
-                self.record(introspect_bits_for_attr(attr));
+                if attr == "f_code" {
+                    self.record(introspect_bits::CODE_POSITIONS);
+                } else {
+                    self.record(introspect_bits_for_attr(attr));
+                }
                 if let Some(dotted) = self.resolve_dotted(expr) {
                     self.record(introspect_bits_for_dotted(&dotted));
                 }
@@ -526,9 +520,34 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
                     self.record(introspect_bits::LINE_NUMBERS);
                 }
             }
+            Expr::FString(fs) => {
+                for elem in fs.value.elements() {
+                    if let heki_ast::raw_ast::InterpolatedStringElement::Interpolation(interp) =
+                        elem
+                        && self.expr_mentions_frame_call(&interp.expression)
+                    {
+                        self.record(introspect_bits::LINE_NUMBERS);
+                    }
+                }
+                visitor::walk_expr(self, expr);
+            }
             Expr::Call(call) => {
                 if let Some(dotted) = self.resolve_dotted(&call.func) {
                     self.record(introspect_bits_for_dotted(&dotted));
+                    if matches!(dotted.as_str(), "repr" | "str" | "format" | "ascii")
+                        && (call
+                            .arguments
+                            .args
+                            .iter()
+                            .any(|a| self.expr_mentions_frame_call(a))
+                            || call
+                                .arguments
+                                .keywords
+                                .iter()
+                                .any(|kw| self.expr_mentions_frame_call(&kw.value)))
+                    {
+                        self.record(introspect_bits::LINE_NUMBERS);
+                    }
                     if matches!(dotted.as_str(), "getattr" | "hasattr") {
                         if let Some(Expr::StringLiteral(sl)) = call.arguments.args.get(1) {
                             self.record(introspect_bits_for_attr(sl.value.to_str()));

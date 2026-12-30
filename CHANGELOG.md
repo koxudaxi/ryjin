@@ -4,6 +4,42 @@ All notable changes to ryjin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.13] - Unreleased
+
+### Changed
+
+- Broadened POSIX per-file fork isolation during `--replay-cache` recording to cover suites with
+  `pytest_sessionfinish`, `pytest_unconfigure`, synchronous `scope="session"` fixtures (pre-warmed
+  once in the worker parent with their dependency slices absorbed into each forked capsule), and
+  third-party plugin `request` usage (such as `pytest-mock` and `pytest-asyncio`), and reported
+  non-fork reasons via stderr and `--llm`.
+- Kept test files whole (or capped splits at active worker count) during `--replay-cache` recording
+  even when `durations_v1.json` is populated, eliminating hundreds of single-item fork spawns.
+- Narrowed AST introspection flags by registering imported names as aliases instead of emitting
+  module-level bits on imports, restricting `Expr::Name` lookups to dunder metadata, handling
+  `f_code.<safe_attr>` contextually, removing bare `positions` / `starts_line` / `lineno` /
+  `_getframe` / `currentframe` / blanket `dis` triggers, and classifying `object.__getattr__`
+  `"__code__"` readers into signature-only (`sig:`) vs full (`code:`) checks via stack-machine
+  inspection while bumping `STORE_VERSION` to `11`.
+- Recorded collection-time shared-module function calls into `module_import_symbols` so values
+  materialized during collection of another file (`parametrize`, `lru_cache`, `cached_property`,
+  module globals, `skipif`, `pytest_generate_tests`) invalidate dependent capsules soundly.
+
+### Fixed
+
+- Excluded `.venv` and `site-packages` files in `on_code_attr_read` via `_classify_owner_file` so
+  in-project virtual environments no longer trigger `missing fingerprint` misses on
+  `inspect.signature()`.
+- Retained strong references to observed `CodeType` objects in `_seen_codes` so garbage-collected
+  dynamic modules cannot reuse `id(code)` and bypass recording.
+- Installed and restored runtime line-number observers on `warnings.WarningMessage.lineno`,
+  `logging.LogRecord.lineno`, `logging.Formatter.format`, `warnings.formatwarning`, and
+  `LogCaptureFixture.text`, and walked caller frames for `f_lineno` readers (including `%(lineno)d`
+  loaded from external data files).
+- Recovered cleanly from `os._exit()` / crashes inside forked replay grandchildren by flushing the
+  active node's failure record and continuing remaining items in a fresh child without caching the
+  crashed file.
+
 ## [0.5.12] - 2026-12-30
 
 ### Changed
@@ -30,7 +66,7 @@ All notable changes to ryjin are documented here. The format follows
   shared object mutations, `ThreadPoolExecutor` dict caches, `linecache`, and lazy data-file
   loads) and extended the non-fork fallback to attach I/O to `LOAD_GLOBAL` callers.
 
-## [0.5.11] - Unreleased
+## [0.5.11] - 2026-12-29
 
 ### Changed
 
@@ -600,8 +636,9 @@ All notable changes to ryjin are documented here. The format follows
 - Companion `ryjin.pydantic_ai.RyjinCapability` package bundled in the wheel for Pydantic AI V2
   without adding required runtime dependencies.
 
+[0.5.13]: https://github.com/koxudaxi/ryjin/compare/v0.5.12...HEAD
 [0.5.12]: https://github.com/koxudaxi/ryjin/compare/v0.5.11...v0.5.12
-[0.5.11]: https://github.com/koxudaxi/ryjin/compare/v0.5.10...HEAD
+[0.5.11]: https://github.com/koxudaxi/ryjin/compare/v0.5.10...v0.5.11
 [0.5.10]: https://github.com/koxudaxi/ryjin/compare/v0.5.9...v0.5.10
 [0.5.9]: https://github.com/koxudaxi/ryjin/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/koxudaxi/ryjin/compare/v0.5.7...v0.5.8

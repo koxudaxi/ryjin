@@ -307,6 +307,16 @@ pub(super) fn build_replay_unreplayed_diagnostics(
 }
 
 pub fn emit_replay_diagnostics_stderr(resp: &Value) {
+    #[cfg(unix)]
+    if let Some(reasons) = resp.get("replay_nofork_reasons").and_then(Value::as_array) {
+        let msgs: Vec<&str> = reasons.iter().filter_map(Value::as_str).collect();
+        if !msgs.is_empty() {
+            eprintln!(
+                "ryjin: replay-cache: recorded without per-file fork ({})",
+                msgs.join("; ")
+            );
+        }
+    }
     let Some(arr) = resp.get("replay_unreplayed").and_then(Value::as_array) else {
         return;
     };
@@ -534,7 +544,12 @@ pub(super) fn capsule_symbols_fresh(
         }
     }
     while let Some((mrel, qn)) = work.pop() {
-        let qn = qn.strip_prefix("__code__:").unwrap_or(&qn).to_string();
+        let qn = qn.strip_prefix("__code__:").unwrap_or(&qn);
+        if qn.starts_with("line:") {
+            continue;
+        }
+        let qn = qn.strip_prefix("extsig:").unwrap_or(qn);
+        let qn = qn.strip_prefix("sig:").unwrap_or(qn).to_string();
         if qn.is_empty() {
             continue;
         }
