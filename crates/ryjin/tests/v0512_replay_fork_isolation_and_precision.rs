@@ -915,4 +915,92 @@ fn replay_bytecode_frameinfo_dyn_positions_repr_line_and_tmp_retention() {
         Path::new(saved.trim()).is_file(),
         "tmp_path_retention_policy=all must retain tmp_path file: {saved}"
     );
+
+    // repr(sys._getframe()) line shift invalidation
+    let repo_fr = TempRepo::new("repr_getframe_line");
+    repo_fr.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_fr.write(
+        "src/helper.py",
+        "import sys\ndef f():\n    return 'line 3' in repr(sys._getframe())\n",
+    );
+    repo_fr.write(
+        "tests/test_fr.py",
+        "import helper\ndef test_fr():\n    assert helper.f()\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_fr.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_fr.write(
+        "src/helper.py",
+        "import sys\n# shifted\ndef f():\n    return 'line 3' in repr(sys._getframe())\n",
+    );
+    let fr_fail = parse_llm(&repo_fr.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        fr_fail["failed"], 1,
+        "repr(sys._getframe()) line shift must fail: {fr_fail}"
+    );
+
+    // pytest.warns + helper reading record.lineno invalidation
+    let repo_wh = TempRepo::new("warns_helper_lineno");
+    repo_wh.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_wh.write(
+        "src/helper.py",
+        "import warnings\ndef emit():\n    warnings.warn('x', stacklevel=1)\ndef record_line(rec):\n    return rec.lineno\n",
+    );
+    repo_wh.write(
+        "tests/test_wh.py",
+        "import pytest, helper\ndef test_wh():\n    with pytest.warns(UserWarning) as caught:\n        helper.emit()\n    assert helper.record_line(caught[0]) == 3\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_wh.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_wh.write(
+        "src/helper.py",
+        "import warnings\n# shifted\ndef emit():\n    warnings.warn('x', stacklevel=1)\ndef record_line(rec):\n    return rec.lineno\n",
+    );
+    let wh_fail = parse_llm(&repo_wh.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        wh_fail["failed"], 1,
+        "pytest.warns helper record.lineno shift must fail: {wh_fail}"
+    );
 }
