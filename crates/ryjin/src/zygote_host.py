@@ -6099,12 +6099,18 @@ class _WorkerActiveTracker:
 class _FlushingTestCaseList(list):
     """List subclass that streams completed test case dicts to a per-worker JSONL file."""
 
-    def __init__(self, initial: list[dict[str, Any]], path: str | None) -> None:
+    def __init__(
+        self,
+        initial: list[dict[str, Any]],
+        path: str | None,
+        *,
+        mode: str = "w",
+    ) -> None:
         super().__init__()
         self._fh: Any = None
         if path:
             try:
-                self._fh = open(path, "w", encoding="utf-8")
+                self._fh = open(path, mode, encoding="utf-8")
             except OSError:
                 self._fh = None
         for item in initial:
@@ -21624,6 +21630,11 @@ def _execute_plan_forked(
                             gc_res_tmp = gc_res_path + ".tmp"
                             sys.stdout.flush()
                             sys.stderr.flush()
+                            if tc_stream is not None and tc_stream._fh is not None:
+                                try:
+                                    tc_stream._fh.flush()
+                                except OSError:
+                                    pass
                             gpid = os.fork()
                             if gpid == 0:
                                 try:
@@ -21661,9 +21672,16 @@ def _execute_plan_forked(
                                 last_item_box[0] = None
                                 child_exit_code = None
                                 child_exit_reason = None
-                                test_cases = []
+                                if tc_stream is not None:
+                                    tc_stream.close()
+                                _gc_tc_path = tc_stream_paths.get(w)
+                                tc_stream = (
+                                    _FlushingTestCaseList([], _gc_tc_path, mode="a")
+                                    if (emit_test_cases and _gc_tc_path)
+                                    else None
+                                )
+                                test_cases = tc_stream if tc_stream is not None else []
                                 tc_sink = test_cases if emit_test_cases else None
-                                tc_stream = None
                                 prog_batcher = None
                                 gc_base: Path | None = None
                                 try:
@@ -21788,6 +21806,8 @@ def _execute_plan_forked(
                                             cov_ctrl.uninstall()
                                         except Exception:
                                             pass
+                                    if tc_stream is not None:
+                                        tc_stream.close()
                                     try:
                                         with open(gc_res_tmp, "wb") as _gf:
                                             pickle.dump(
@@ -21881,7 +21901,15 @@ def _execute_plan_forked(
                                     phase_durations.extend(gc_phase_durs)
                                 hidden_durations[0] += gc_hidden_durs
                                 if gc_tcs:
-                                    test_cases.extend(gc_tcs)
+                                    if isinstance(test_cases, _FlushingTestCaseList):
+                                        list.extend(test_cases, gc_tcs)
+                                        if test_cases._fh is not None:
+                                            try:
+                                                test_cases._fh.seek(0, os.SEEK_END)
+                                            except OSError:
+                                                pass
+                                    else:
+                                        test_cases.extend(gc_tcs)
                                 if gc_caps:
                                     replay_capsules.extend(gc_caps)
                                 for _ck, _cl in gc_cov.items():

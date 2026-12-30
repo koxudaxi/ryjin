@@ -201,8 +201,18 @@ pub fn capsule_introspection_fresh(
             return false;
         }
     }
+    let mut code_syms: BTreeSet<&(String, String)> = BTreeSet::new();
+    if check_code {
+        code_syms.extend(cap.code_inspected_symbols.iter());
+        code_syms.extend(cap.module_import_symbols.values().flatten());
+        for mrel in eff_mods {
+            if let Some(syms) = col_import_symbols.get(mrel) {
+                code_syms.extend(syms.iter());
+            }
+        }
+    }
     if check_code && !no_code_syms {
-        for (mrel, _) in &cap.code_inspected_symbols {
+        for (mrel, _) in &code_syms {
             if let (Some(o), Some(n)) = (old_fps.get(mrel), new_fps.get(mrel))
                 && (o.attr_meta_fp != n.attr_meta_fp || (dyn_code && o.file_hash != n.file_hash))
             {
@@ -214,7 +224,7 @@ pub fn capsule_introspection_fresh(
         let syms: Box<dyn Iterator<Item = &(String, String)>> = if check_lines {
             Box::new(active_syms.iter())
         } else {
-            Box::new(cap.code_inspected_symbols.iter())
+            Box::new(code_syms.into_iter())
         };
         for (mrel, qn) in syms {
             let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {

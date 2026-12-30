@@ -1085,4 +1085,48 @@ fn replay_bytecode_frameinfo_dyn_positions_repr_line_and_tmp_retention() {
         gi_fail["failed"], 1,
         "dis.get_instructions column shift must fail: {gi_fail}"
     );
+
+    // import-time CODE = f.__code__ line shift invalidation
+    let repo_imp = TempRepo::new("import_time_code_line");
+    repo_imp.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_imp.write(
+        "src/helper.py",
+        "def f():\n    return 1\nCODE = f.__code__\n",
+    );
+    repo_imp.write(
+        "tests/test_imp.py",
+        "from helper import CODE\ndef test_imp():\n    assert 'line 1' in repr(CODE)\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_imp.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_imp.write(
+        "src/helper.py",
+        "# shifted\ndef f():\n    return 1\nCODE = f.__code__\n",
+    );
+    let imp_fail = parse_llm(&repo_imp.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        imp_fail["failed"], 1,
+        "import-time f.__code__ line shift must fail: {imp_fail}"
+    );
 }
