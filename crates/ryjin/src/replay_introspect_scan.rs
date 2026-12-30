@@ -28,13 +28,32 @@ pub(super) fn introspect_bits_for_attr(attr: &str) -> u8 {
             introspect_bits::CODE_INTERNALS
         }
         "co_code" | "co_positions" | "co_lines" | "co_lnotab" | "co_linetable"
-        | "findlinestarts" | "starts_line" | "positions" => introspect_bits::CODE_POSITIONS,
+        | "findlinestarts" | "get_instructions" | "starts_line" | "positions" | "Bytecode"
+        | "disassemble" | "disco" => introspect_bits::CODE_POSITIONS,
         "co_firstlineno" | "f_lineno" | "tb_lineno" | "_getframe" | "currentframe"
         | "format_exc" | "print_exc" | "extract_tb" | "format_tb" | "extract_stack"
-        | "format_stack" | "getframeinfo" | "getouterframes" | "getinnerframes" => {
-            introspect_bits::LINE_NUMBERS
-        }
-        "warns" | "recwarn" | "catch_warnings" | "WarningMessage" => introspect_bits::CAPTURE_CTX,
+        | "format_stack" | "getframeinfo" | "getouterframes" | "getinnerframes"
+        | "TracebackException" | "walk_tb" | "walk_stack" => introspect_bits::LINE_NUMBERS,
+        "warns"
+        | "recwarn"
+        | "catch_warnings"
+        | "WarningMessage"
+        | "showwarning"
+        | "Handler"
+        | "StreamHandler"
+        | "FileHandler"
+        | "MemoryHandler"
+        | "BufferingHandler"
+        | "NullHandler"
+        | "QueueHandler"
+        | "LogRecord"
+        | "Filter"
+        | "addHandler"
+        | "addFilter"
+        | "makeLogRecord"
+        | "setLogRecordFactory"
+        | "dictConfig"
+        | "fileConfig" => introspect_bits::CAPTURE_CTX,
         "lineno" => introspect_bits::ATTR_LINENO,
         _ => 0,
     }
@@ -47,7 +66,14 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
         .next()
         .map_or(0, introspect_bits_for_attr);
     if dotted == "dis" || dotted.starts_with("dis.") {
-        bits |= ib::CODE_INTERNALS;
+        bits |= ib::CODE_POSITIONS | ib::CODE_INTERNALS;
+    }
+    if matches!(dotted, "tracemalloc" | "bdb" | "pdb")
+        || dotted.starts_with("tracemalloc.")
+        || dotted.starts_with("bdb.")
+        || dotted.starts_with("pdb.")
+    {
+        bits |= ib::LINE_NUMBERS;
     }
     if matches!(dotted, "doctest" | "linecache")
         || dotted.starts_with("doctest.")
@@ -56,7 +82,12 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
         bits |= ib::RAW_SOURCE;
     }
     bits | match dotted {
-        "dis.findlinestarts" | "dis.dis" | "dis.distb" | "dis.code_info" | "dis.show_code"
+        "dis.findlinestarts"
+        | "dis.get_instructions"
+        | "dis.dis"
+        | "dis.distb"
+        | "dis.code_info"
+        | "dis.show_code"
         | "dis.Bytecode" => ib::CODE_POSITIONS,
         "inspect.signature" | "inspect.getdoc" | "inspect.cleandoc" => ib::DOC_OR_ATTR_META,
         "inspect.getsource" | "inspect.getsourcelines" | "inspect.findsource" => ib::RAW_SOURCE,
@@ -73,7 +104,18 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
         | "traceback.format_tb"
         | "traceback.extract_stack"
         | "traceback.format_stack" => ib::LINE_NUMBERS,
-        "pytest.warns" | "warnings.catch_warnings" | "warnings.WarningMessage" => ib::CAPTURE_CTX,
+        "pytest.warns"
+        | "warnings.catch_warnings"
+        | "warnings.WarningMessage"
+        | "warnings.showwarning"
+        | "logging.Handler"
+        | "logging.LogRecord"
+        | "logging.Filter"
+        | "logging.makeLogRecord"
+        | "logging.setLogRecordFactory"
+        | "logging.handlers"
+        | "logging.config.dictConfig"
+        | "logging.config.fileConfig" => ib::CAPTURE_CTX,
         _ => 0,
     }
 }
@@ -475,6 +517,12 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
                     self.record(introspect_bits_for_dotted(&dotted));
                 }
                 visitor::walk_expr(self, expr);
+            }
+            Expr::StringLiteral(sl) => {
+                let s = sl.value.to_str();
+                if s.contains("%(lineno)") || s.contains("{lineno") {
+                    self.record(introspect_bits::LINE_NUMBERS);
+                }
             }
             Expr::Call(call) => {
                 if let Some(dotted) = self.resolve_dotted(&call.func) {

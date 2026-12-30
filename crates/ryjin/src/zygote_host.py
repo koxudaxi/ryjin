@@ -21736,7 +21736,31 @@ def _execute_plan_forked(
                                     _flush_active_replay_f()
                                 except BaseException as _gc_exc:
                                     _flush_active_replay_f(sys.exc_info())
-                                    if not isinstance(_gc_exc, SystemExit):
+                                    _gc_secrets = _collect_exc_secret_values(_gc_exc, root_real)
+                                    if isinstance(_gc_exc, SystemExit):
+                                        _raw_code = _gc_exc.code
+                                        child_exit_code = (
+                                            _raw_code
+                                            if isinstance(_raw_code, int)
+                                            else (1 if _raw_code else 0)
+                                        )
+                                        child_exit_reason = _scrub_secrets_in_text(
+                                            str(_raw_code if _raw_code is not None else ""),
+                                            _gc_secrets,
+                                        )
+                                        if child_exit_code != 0:
+                                            failures.append({
+                                                "node_id": f"{g_rel}::<replay_fork>",
+                                                "duration_ms": 0.0,
+                                                "stage": "call",
+                                                "exc_type": "SystemExit",
+                                                "hit_project_code": False,
+                                                "longrepr": _scrub_secrets_in_text(
+                                                    "".join(traceback.format_exception(type(_gc_exc), _gc_exc, _gc_exc.__traceback__)).strip(),
+                                                    _gc_secrets,
+                                                ),
+                                            })
+                                    else:
                                         failures.append({
                                             "node_id": f"{g_rel}::<replay_fork>",
                                             "duration_ms": 0.0,
@@ -21744,7 +21768,8 @@ def _execute_plan_forked(
                                             "exc_type": type(_gc_exc).__name__,
                                             "hit_project_code": False,
                                             "longrepr": _scrub_secrets_in_text(
-                                                "".join(traceback.format_exception(type(_gc_exc), _gc_exc, _gc_exc.__traceback__)).strip()
+                                                "".join(traceback.format_exception(type(_gc_exc), _gc_exc, _gc_exc.__traceback__)).strip(),
+                                                _gc_secrets,
                                             ),
                                         })
                                 finally:

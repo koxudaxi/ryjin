@@ -1003,4 +1003,86 @@ fn replay_bytecode_frameinfo_dyn_positions_repr_line_and_tmp_retention() {
         wh_fail["failed"], 1,
         "pytest.warns helper record.lineno shift must fail: {wh_fail}"
     );
+
+    // custom logging.Handler reading record.lineno invalidation
+    let repo_lh = TempRepo::new("logging_handler_lineno");
+    repo_lh.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_lh.write(
+        "src/helper.py",
+        "import logging\nclass H(logging.Handler):\n    def __init__(self):\n        super().__init__()\n        self.lines = []\n    def emit(self, rec):\n        self.lines.append(rec.lineno)\ndef run():\n    lg = logging.getLogger('ryjin_lh')\n    h = H()\n    lg.addHandler(h)\n    try:\n        lg.warning('hi')\n    finally:\n        lg.removeHandler(h)\n    return h.lines[0]\n",
+    );
+    repo_lh.write(
+        "tests/test_lh.py",
+        "import helper\ndef test_lh():\n    assert helper.run() == 13\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_lh.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_lh.write(
+        "src/helper.py",
+        "import logging\n# shifted\nclass H(logging.Handler):\n    def __init__(self):\n        super().__init__()\n        self.lines = []\n    def emit(self, rec):\n        self.lines.append(rec.lineno)\ndef run():\n    lg = logging.getLogger('ryjin_lh')\n    h = H()\n    lg.addHandler(h)\n    try:\n        lg.warning('hi')\n    finally:\n        lg.removeHandler(h)\n    return h.lines[0]\n",
+    );
+    let lh_fail = parse_llm(&repo_lh.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        lh_fail["failed"], 1,
+        "logging.Handler record.lineno shift must fail: {lh_fail}"
+    );
+
+    // dis.get_instructions column shift invalidation
+    let repo_gi = TempRepo::new("dis_get_instructions_col");
+    repo_gi.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_gi.write("src/helper.py", "def f():\n    return 1\n");
+    repo_gi.write(
+        "tests/test_gi.py",
+        "import dis, helper\ndef test_gi():\n    assert any(i.positions and i.positions.col_offset == 11 for i in dis.get_instructions(helper.f))\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_gi.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_gi.write("src/helper.py", "def f():\n    return  1\n");
+    let gi_fail = parse_llm(&repo_gi.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        gi_fail["failed"], 1,
+        "dis.get_instructions column shift must fail: {gi_fail}"
+    );
 }
