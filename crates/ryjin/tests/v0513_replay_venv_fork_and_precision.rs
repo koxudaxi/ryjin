@@ -657,3 +657,348 @@ fn replay_caps_splits_with_durations_and_recovers_after_os_exit() {
         "missing test_after in JUnit:\n{xml}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn replay_keeps_mutable_session_fixture_and_orders_sessionfinish_after_teardown() {
+    // Mutable yielding session fixture keeps test-side mutations across teardown.
+    let repo_mut = TempRepo::new("mutable_session_fx");
+    repo_mut.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    repo_mut.write(
+        "tests/conftest.py",
+        "import pytest\n@pytest.fixture(scope='session')\ndef data():\n    items = []\n    yield items\n    assert items == [1]\n",
+    );
+    repo_mut.write(
+        "tests/test_mut.py",
+        "def test_mut(data):\n    data.append(1)\n",
+    );
+    let mut_res = parse_llm(&repo_mut.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(mut_res["passed"], 1, "{mut_res}");
+    assert_eq!(mut_res["failed"], 0, "{mut_res}");
+    let reasons = mut_res["replay_nofork_reasons"]
+        .as_array()
+        .expect("expected replay_nofork_reasons for mutable session fixture");
+    assert!(
+        reasons.iter().any(|r| r
+            .as_str()
+            .is_some_and(|s| s.contains("mutable session fixture"))),
+        "unexpected reasons: {mut_res}"
+    );
+
+    // Immutable session fixture finalizer runs before pytest_sessionfinish while still forking per file.
+    let repo_ord = TempRepo::new("sf_after_teardown");
+    repo_ord.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    let pids = repo_ord.path.join("pids.txt");
+    repo_ord.write(
+        "tests/conftest.py",
+        "import pytest\nEVENTS = []\n@pytest.fixture(scope='session')\ndef s():\n    yield\n    EVENTS.append('finalized')\ndef pytest_sessionfinish(session, exitstatus):\n    assert 'finalized' in EVENTS\n",
+    );
+    for i in 0..2 {
+        repo_ord.write(
+            &format!("tests/test_{i}.py"),
+            &format!(
+                "import os, pathlib\ndef test_{i}(s):\n    with pathlib.Path({}).open('a') as f:\n        f.write(f'{{os.getpid()}}\\n')\n",
+                serde_json::to_string(pids.to_str().unwrap()).unwrap()
+            ),
+        );
+    }
+    let ord_res = parse_llm(&repo_ord.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(ord_res["passed"], 2, "{ord_res}");
+    assert_eq!(ord_res["failed"], 0, "{ord_res}");
+    let mut uniq: Vec<String> = fs::read_to_string(&pids)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(
+        uniq.len(),
+        2,
+        "immutable session fixture with sessionfinish must still fork per file: {uniq:?}"
+    );
+
+    // Coupled pytest_runtest_logreport + pytest_sessionfinish runs in-worker and sees all reports.
+    let repo_coupled = TempRepo::new("coupled_sf_logreport");
+    repo_coupled.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    repo_coupled.write(
+        "tests/conftest.py",
+        "REPORTS = []\ndef pytest_runtest_logreport(report):\n    if report.when == 'call':\n        REPORTS.append(report.nodeid)\ndef pytest_sessionfinish(session, exitstatus):\n    assert len(REPORTS) == 2, REPORTS\n",
+    );
+    repo_coupled.write("tests/test_a.py", "def test_a():\n    assert True\n");
+    repo_coupled.write("tests/test_b.py", "def test_b():\n    assert True\n");
+    let coupled_res = parse_llm(&repo_coupled.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(coupled_res["passed"], 2, "{coupled_res}");
+    assert_eq!(coupled_res["failed"], 0, "{coupled_res}");
+}
+
+#[test]
+fn replay_invalidates_ext_code_lineno_stored_frames_dis_star_gen_frame_and_f_lineno_cache() {
+    // External site-packages helper reading fn.__code__.co_firstlineno invalidates on line shift.
+    let repo_ext = TempRepo::new("ext_code_lineno");
+    repo_ext.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    let site_dir = repo_ext
+        .path
+        .join(".venv")
+        .join("lib")
+        .join("python3.14")
+        .join("site-packages");
+    fs::create_dir_all(&site_dir).unwrap();
+    fs::write(
+        repo_ext.path.join(".venv").join("pyvenv.cfg"),
+        "home = /usr\n",
+    )
+    .unwrap();
+    fs::write(
+        site_dir.join("exthelper.py"),
+        "def first_line(fn):\n    return fn.__code__.co_firstlineno\n",
+    )
+    .unwrap();
+    repo_ext.write("src/target.py", "def f():\n    return 1\n");
+    repo_ext.write(
+        "tests/test_ext.py",
+        &format!(
+            "import sys\nsys.path.insert(0, {})\nimport exthelper, target\ndef test_ext():\n    assert exthelper.first_line(target.f) == 1\n",
+            serde_json::to_string(site_dir.to_str().unwrap()).unwrap()
+        ),
+    );
+    assert_eq!(
+        parse_llm(&repo_ext.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_ext.write("src/target.py", "# shifted\ndef f():\n    return 1\n");
+    let ext_after = parse_llm(&repo_ext.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        ext_after["failed"], 1,
+        "external co_firstlineno reader must invalidate on line shift: {ext_after}"
+    );
+
+    // Stored frame passed to repr() and str() invalidates on comment line shift.
+    for expr in ["repr(frame)", "str(frame)"] {
+        let label = if expr.starts_with("repr") {
+            "stored_repr"
+        } else {
+            "stored_str"
+        };
+        let repo_fr = TempRepo::new(label);
+        repo_fr.write(
+            "pyproject.toml",
+            "[project]\nname = \"x\"\nversion = \"0\"\n",
+        );
+        repo_fr.write(
+            "tests/test_fr.py",
+            &format!(
+                "import sys\ndef test_fr():\n    frame = sys._getframe()\n    assert 'line 4' in {expr}\n"
+            ),
+        );
+        assert_eq!(
+            parse_llm(&repo_fr.run(&[
+                "run",
+                "--cold",
+                "-n",
+                "1",
+                "--llm",
+                "--replay-cache",
+                "tests"
+            ]))["passed"],
+            1
+        );
+        repo_fr.write(
+            "tests/test_fr.py",
+            &format!(
+                "import sys\ndef test_fr():\n    frame = sys._getframe()\n    # shift line\n    assert 'line 4' in {expr}\n"
+            ),
+        );
+        let fr_after = parse_llm(&repo_fr.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests",
+        ]));
+        assert_eq!(
+            fr_after["failed"], 1,
+            "{expr} on stored frame must invalidate on line shift: {fr_after}"
+        );
+    }
+
+    // `from dis import *` preserves position tracking for column-only edits.
+    let repo_dis = TempRepo::new("dis_star");
+    repo_dis.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_dis.write("src/target.py", "def f():\n    return 1\n");
+    repo_dis.write(
+        "tests/test_dis.py",
+        "from dis import *\nimport target\ndef test_dis():\n    ins = [i for i in get_instructions(target.f) if i.opname == 'RETURN_VALUE']\n    assert ins[0].positions.col_offset == 11\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_dis.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_dis.write("src/target.py", "def f():\n    return   1\n");
+    let dis_after = parse_llm(&repo_dis.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        dis_after["failed"], 1,
+        "from dis import * must invalidate on column-only edit: {dis_after}"
+    );
+
+    // Suspended generator gi_frame.f_lineno invalidates when lines shift inside gen().
+    let repo_gen = TempRepo::new("gen_frame_lineno");
+    repo_gen.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_gen.write("src/genmod.py", "def gen():\n    yield 1\n");
+    repo_gen.write(
+        "tests/test_gen.py",
+        "import genmod\ndef test_gen():\n    g = genmod.gen()\n    next(g)\n    assert g.gi_frame.f_lineno == 2\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_gen.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        1
+    );
+    repo_gen.write("src/genmod.py", "def gen():\n    # shifted\n    yield 1\n");
+    let gen_after = parse_llm(&repo_gen.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        gen_after["failed"], 1,
+        "gi_frame.f_lineno must invalidate when generator line shifts: {gen_after}"
+    );
+
+    // Function mentioning f_lineno with global cache still propagates value.txt read to second file.
+    let repo_cache = TempRepo::new("f_lineno_state_bucket");
+    repo_cache.write(
+        "pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+    );
+    repo_cache.write("tests/data/value.txt", "ok");
+    repo_cache.write(
+        "src/reader.py",
+        "import pathlib, sys\nCACHE = {}\ndef read_val(p):\n    _ = sys._getframe().f_lineno\n    if 'v' not in CACHE:\n        CACHE['v'] = pathlib.Path(p).read_text().strip()\n    return CACHE['v']\n",
+    );
+    repo_cache.write(
+        "tests/conftest.py",
+        "import pytest\n@pytest.fixture(scope='package')\ndef pf():\n    return 1\n",
+    );
+    repo_cache.write(
+        "tests/test_a.py",
+        "import pathlib, reader\nP = pathlib.Path(__file__).parent / 'data' / 'value.txt'\ndef test_a(pf):\n    assert reader.read_val(P) == 'ok'\n",
+    );
+    repo_cache.write(
+        "tests/test_b.py",
+        "import pathlib, reader\nP = pathlib.Path(__file__).parent / 'data' / 'value.txt'\ndef test_b(pf):\n    assert reader.read_val(P) == 'ok'\n",
+    );
+    assert_eq!(
+        parse_llm(&repo_cache.run(&[
+            "run",
+            "--cold",
+            "-n",
+            "1",
+            "--llm",
+            "--replay-cache",
+            "tests"
+        ]))["passed"],
+        2
+    );
+    repo_cache.write("tests/data/value.txt", "changed");
+    let cache_after = parse_llm(&repo_cache.run(&[
+        "run",
+        "--cold",
+        "-n",
+        "1",
+        "--llm",
+        "--replay-cache",
+        "tests",
+    ]));
+    assert_eq!(
+        cache_after["failed"], 2,
+        "f_lineno function with global cache must propagate data dep to both files: {cache_after}"
+    );
+}

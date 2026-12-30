@@ -14520,14 +14520,6 @@ def _build_session_and_plan(
     _base_setup_cls = getattr(_ut.TestCase.setUpClass, "__func__", None)
     _base_teardown_cls = getattr(_ut.TestCase.tearDownClass, "__func__", None)
 
-    _BUILTIN_SESSION_FIXTURES = frozenset({
-        "request",
-        "pytestconfig",
-        "record_testsuite_property",
-        "tmp_path_factory",
-        "tmpdir_factory",
-    })
-
     def _is_stateless_anyio_fd(fname: str, fd: Any) -> bool:
         return (
             fname == "anyio_backend"
@@ -14554,8 +14546,7 @@ def _build_session_and_plan(
             if fd.scope == "session":
                 fmod = getattr(fd.func, "__module__", "") or ""
                 if (
-                    fname not in _BUILTIN_SESSION_FIXTURES
-                    and not fmod.startswith("_pytest.")
+                    not fmod.startswith("_pytest.")
                     and not _is_builtin_xdist_fixture_func(fd.func)
                 ):
                     if getattr(fd, "_autouse", False):
@@ -14658,6 +14649,42 @@ def _build_session_and_plan(
         res = _ws_gfv_cache.get(ck)
         if res is None:
             res = "getfixturevalue" in getattr(co, "co_names", ())
+            if not res:
+                n_params = (
+                    co.co_argcount
+                    + getattr(co, "co_posonlyargcount", 0)
+                    + getattr(co, "co_kwonlyargcount", 0)
+                )
+                if "request" in co.co_varnames[:n_params]:
+                    if "request" in co.co_cellvars or "request" in co.co_freevars:
+                        res = True
+                    else:
+                        try:
+                            ins_list = list(dis.get_instructions(co))
+                            for j, op in enumerate(ins_list):
+                                av = op.argval
+                                if av == "request" or (
+                                    isinstance(av, tuple) and "request" in av
+                                ):
+                                    if op.opname in ("STORE_FAST", "DELETE_FAST"):
+                                        continue
+                                    if op.opname in (
+                                        "LOAD_FAST",
+                                        "LOAD_FAST_CHECK",
+                                        "LOAD_FAST_BORROW",
+                                        "LOAD_FAST_AND_CLEAR",
+                                    ):
+                                        nxt = ins_list[j + 1] if j + 1 < len(ins_list) else None
+                                        if (
+                                            nxt is not None
+                                            and nxt.opname == "LOAD_ATTR"
+                                            and nxt.argval != "getfixturevalue"
+                                        ):
+                                            continue
+                                    res = True
+                                    break
+                        except Exception:
+                            res = True
             _ws_gfv_cache[ck] = res
         return res
 
@@ -14744,8 +14771,7 @@ def _build_session_and_plan(
                 if sc == "session":
                     fmod = getattr(fd.func, "__module__", "") or ""
                     if (
-                        fn_name not in _BUILTIN_SESSION_FIXTURES
-                        and not fmod.startswith("_pytest.")
+                        not fmod.startswith("_pytest.")
                         and not getattr(fd, "_autouse", False)
                         and not _is_builtin_xdist_fixture_func(fd.func)
                     ):
@@ -15392,6 +15418,66 @@ def _build_session_and_plan(
         not _is_builtin_safe_hookimpl(impl)
         for impl in _get_hook_impls(cfg, "pytest_unconfigure")
     )
+
+    def _is_replay_fork_safe_hookimpl(impl: Any) -> bool:
+        if _is_builtin_safe_hookimpl(impl):
+            return True
+        fmod = getattr(impl.function, "__module__", "") or ""
+        if fmod == "pytest_codspeed.plugin" and not codspeed_active:
+            return True
+        if fmod == "logfire._internal.integrations.pytest" and not logfire_tracing_active:
+            return True
+        if fmod.startswith((
+            "pytest_asyncio",
+            "anyio",
+            "pytest_mock",
+            "pytest_timeout",
+            "_hypothesis_pytestplugin",
+            "hypothesis",
+            "time_machine",
+            "pytest_randomly",
+            "pytest_rerunfailures",
+            "flaky",
+            "dirty_equals",
+        )):
+            return True
+        if fmod.startswith("inline_snapshot") and not mutating_inline_snapshot:
+            return True
+        if fmod.startswith("syrupy") and not (
+            syrupy_loaded and (snapshot_update or snapshot_warn_unused)
+        ):
+            return True
+        return False
+
+    has_non_fork_safe_setup_hook = any(
+        not _is_replay_fork_safe_hookimpl(impl)
+        for impl in _get_hook_impls(cfg, "pytest_runtest_setup")
+    )
+    has_non_fork_safe_finish_hook = any(
+        not _is_replay_fork_safe_hookimpl(impl)
+        for hn in ("pytest_sessionfinish", "pytest_unconfigure")
+        for impl in _get_hook_impls(cfg, hn)
+    )
+    has_non_fork_safe_item_hook = any(
+        not _is_replay_fork_safe_hookimpl(impl)
+        for hn in (
+            "pytest_runtest_protocol",
+            "pytest_runtest_setup",
+            "pytest_runtest_call",
+            "pytest_runtest_teardown",
+            "pytest_pyfunc_call",
+            "pytest_runtest_makereport",
+            "pytest_runtest_logreport",
+            "pytest_runtest_logstart",
+            "pytest_runtest_logfinish",
+            "pytest_report_teststatus",
+            "pytest_fixture_setup",
+            "pytest_fixture_post_finalizer",
+            "pytest_exception_interact",
+        )
+        for impl in _get_hook_impls(cfg, hn)
+    )
+    has_coupled_finish_hooks = bool(has_non_fork_safe_finish_hook and has_non_fork_safe_item_hook)
     report_header_lines = (
         _collect_report_header_lines(cfg, root_real) if has_conftest_report_header else []
     )
@@ -15485,6 +15571,8 @@ def _build_session_and_plan(
         "has_conftest_report_header": has_conftest_report_header,
         "has_conftest_terminal_summary": has_conftest_terminal_summary,
         "has_custom_unconfigure": has_custom_unconfigure,
+        "has_coupled_finish_hooks": has_coupled_finish_hooks,
+        "has_non_fork_safe_setup_hook": has_non_fork_safe_setup_hook,
         "report_header_lines": report_header_lines,
         "mutating_inline_snapshot": mutating_inline_snapshot,
         "can_reuse_subinterp_plan": can_reuse_subinterp_plan,
@@ -21107,6 +21195,8 @@ def _execute_plan_forked(
                             and fcntl is not None
                             and not snapshot_update
                             and not probes
+                            and not plan.get("mutating_inline_snapshot", False)
+                            and not plan.get("has_coupled_finish_hooks", False)
                         )
                         worker_nofork_reasons: list[str] = []
                         if replay_record and hasattr(os, "fork") and hasattr(os, "waitpid") and fcntl is not None:
@@ -21114,12 +21204,15 @@ def _execute_plan_forked(
                                 worker_nofork_reasons.append("snapshot update active")
                             if probes:
                                 worker_nofork_reasons.append("--probe active")
+                            if plan.get("mutating_inline_snapshot", False):
+                                worker_nofork_reasons.append("inline-snapshot update active")
+                            if plan.get("has_coupled_finish_hooks", False):
+                                worker_nofork_reasons.append("coupled runtest and sessionfinish hooks")
                         item_has_cross_file_fixture = plan.get("item_has_cross_file_fixture") or ()
                         item_cross_file_reason = plan.get("item_cross_file_reason") or ()
                         any_cross_file_fixture = bool(any(item_has_cross_file_fixture))
                         worker_ran_inproc: list[bool] = [False]
-                        ran_any_forked_gc: list[bool] = [False]
-                        worker_session_fd_slices: dict[int, tuple[Any, bool, list[str]]] = {}
+                        worker_session_fd_slices: dict[int, tuple[Any, bool, list[str], bool]] = {}
                         if not replay_fork_per_file:
                             cov_ctrl.install()
                         sz_mod = _install_subproc_zygote_hook(subproc_zygote_cfg)
@@ -21754,19 +21847,38 @@ def _execute_plan_forked(
                             if reason and reason not in worker_nofork_reasons and len(worker_nofork_reasons) < 12:
                                 worker_nofork_reasons.append(reason)
 
-                        _BUILTIN_SESS_FX_FORK = frozenset({
-                            "request",
-                            "pytestconfig",
-                            "record_testsuite_property",
-                            "tmp_path_factory",
-                            "tmpdir_factory",
-                        })
+                        import pathlib as _pathlib_fx
+
+                        _IMMUTABLE_FX_TYPES = (
+                            type(None),
+                            bool,
+                            int,
+                            float,
+                            complex,
+                            str,
+                            bytes,
+                            _pathlib_fx.PosixPath,
+                            _pathlib_fx.WindowsPath,
+                            _pathlib_fx.PurePosixPath,
+                            _pathlib_fx.PureWindowsPath,
+                        )
+
+                        def _is_deeply_immutable_fixture_value(val: Any, depth: int = 0) -> bool:
+                            if type(val) in _IMMUTABLE_FX_TYPES:
+                                return True
+                            if type(val) in (tuple, frozenset) and depth < 6:
+                                return all(_is_deeply_immutable_fixture_value(x, depth + 1) for x in val)
+                            return False
 
                         def _collect_group_session_fds(g_idxs: list[int]) -> list[tuple[Any, str, Any]]:
+                            from _pytest.skipping import evaluate_skip_marks as _eval_skip_marks
+
                             found: list[tuple[Any, str, Any]] = []
                             seen_ids: set[int] = set()
                             for _idx_g in g_idxs:
                                 _it_g = all_items[_idx_g]
+                                if _eval_skip_marks(_it_g) is not None:
+                                    continue
                                 _fi_g = getattr(_it_g, "_fixtureinfo", None)
                                 _n2f_g = getattr(_fi_g, "name2fixturedefs", None) if _fi_g is not None else None
                                 if not _n2f_g:
@@ -21782,9 +21894,9 @@ def _execute_plan_forked(
                                         continue
                                     _fmod_g = getattr(_fd_g.func, "__module__", "") or ""
                                     if (
-                                        _fn_g in _BUILTIN_SESS_FX_FORK
-                                        or _fmod_g.startswith("_pytest.")
+                                        _fmod_g.startswith("_pytest.")
                                         or _is_builtin_xdist_fixture_func(_fd_g.func)
+                                        or (_fn_g == "event_loop_policy" and _fmod_g.startswith("pytest_asyncio"))
                                     ):
                                         continue
                                     _fid_g = id(_fd_g)
@@ -21803,14 +21915,29 @@ def _execute_plan_forked(
                             for _it_sf, _fn_sf, _fd_sf in fds_needed:
                                 _fid_sf = id(_fd_sf)
                                 if _fid_sf in worker_session_fd_slices:
-                                    slices_out.append(worker_session_fd_slices[_fid_sf])
+                                    _sf_slice, _sf_herm, _sf_reasons, _sf_immut = worker_session_fd_slices[_fid_sf]
+                                    if not _sf_immut:
+                                        _note_nofork_reason(f"mutable session fixture ({_fn_sf})")
+                                        return False, []
+                                    slices_out.append((_sf_slice, _sf_herm, _sf_reasons))
                                     continue
-                                if getattr(_fd_sf, "cached_result", None) is not None:
+                                _existing_res = getattr(_fd_sf, "cached_result", None)
+                                if _existing_res is not None:
+                                    if not _is_deeply_immutable_fixture_value(_existing_res[0]):
+                                        _note_nofork_reason(f"mutable session fixture ({_fn_sf})")
+                                        return False, []
                                     continue
+                                if plan.get("has_non_fork_safe_setup_hook", False):
+                                    _note_nofork_reason("custom pytest_runtest_setup with session fixture")
+                                    return False, []
                                 _was_cov_active = bool(cov_ctrl is not None and cov_ctrl._active)
                                 if cov_ctrl is not None and not _was_cov_active:
                                     cov_ctrl.install()
-                                from ryjin._replay_capsule import CapsuleReplayRecorder, _LruMissFrame
+                                from ryjin._replay_capsule import (
+                                    CapsuleReplayRecorder,
+                                    _LruMissFrame,
+                                    _SHARED_FIXTURE_DEPS,
+                                )
 
                                 _rec_sf = CapsuleReplayRecorder(
                                     root_real,
@@ -21824,13 +21951,17 @@ def _execute_plan_forked(
                                 _rec_sf._in_shared_fixture = True
                                 _rec_sf._active_shared_fixture_label = f"session {_fn_sf}"
                                 _sf_ok = False
+                                _val_sf: Any = None
                                 try:
                                     if sess not in sess._setupstate.stack:
                                         sess._setupstate.setup(sess)
                                     _rec_sf.__enter__()
-                                    _it_sf._request.getfixturevalue(_fn_sf)
+                                    _val_sf = _it_sf._request.getfixturevalue(_fn_sf)
                                     _sf_ok = True
                                 except BaseException as _sf_exc:
+                                    _err_cached = getattr(_fd_sf, "cached_result", None)
+                                    if _err_cached is not None and len(_err_cached) >= 3 and _err_cached[2] is not None:
+                                        _fd_sf.cached_result = None
                                     _note_nofork_reason(f"session fixture {_fn_sf} setup raised {type(_sf_exc).__name__}")
                                     return False, []
                                 finally:
@@ -21862,13 +21993,27 @@ def _execute_plan_forked(
                                     _sf_frame.used_binaries.update(_rec_sf.used_binaries)
                                     _sf_frame.runtime_env_keys.update(_rec_sf.runtime_env_keys)
                                     _sf_frame.runtime_env_all = bool(_rec_sf.runtime_env_all)
+                                    _sf_frame.non_hermetic_reasons.extend(_rec_sf.non_hermetic_reasons)
+                                    if enable_cov:
+                                        for _ck, _cl in _rec_sf.cap_cov.items():
+                                            _sf_frame.cov_lines.setdefault(_ck, set()).update(_cl)
+                                        if cov_branch:
+                                            for _bk, _ba in _rec_sf.cap_branches.items():
+                                                _sf_frame.branch_arcs.setdefault(_bk, set()).update(_ba)
+                                    _sf_slice = _sf_frame.to_slice()
+                                    _SHARED_FIXTURE_DEPS[_fid_sf] = _sf_slice
+                                    _is_immut = _is_deeply_immutable_fixture_value(_val_sf)
                                     _sf_entry = (
-                                        _sf_frame.to_slice(),
+                                        _sf_slice,
                                         bool(_rec_sf.hermetic),
                                         list(_rec_sf.non_hermetic_reasons),
+                                        _is_immut,
                                     )
                                     worker_session_fd_slices[_fid_sf] = _sf_entry
-                                    slices_out.append(_sf_entry)
+                                    if not _is_immut:
+                                        _note_nofork_reason(f"mutable session fixture ({_fn_sf})")
+                                        return False, []
+                                    slices_out.append((_sf_slice, _sf_entry[1], _sf_entry[2]))
                             return True, slices_out
 
                         def _run_replay_group_forked_grandchild(
@@ -22025,41 +22170,6 @@ def _execute_plan_forked(
                                         _td_acc["skipped"] += (counts[1] + counts[2]) - pre_td_s
                                         _td_acc["failed"] += len(failures) - pre_td_f
                                     _flush_active_replay_f(suppress_capsule=suppress_capsule)
-                                    if plan.get("has_custom_sessionfinish", False) or plan.get("has_custom_unconfigure", False):
-                                        sess.testsfailed = len(failures)
-                                        _gc_sf_exit = child_exit_code if child_exit_code is not None else (1 if failures else 0)
-                                        _gc_tpf = getattr(cfg, "_tmp_path_factory", None)
-                                        _gc_run_unc = bool(plan.get("has_custom_unconfigure", False))
-                                        _gc_saved_ret = getattr(_gc_tpf, "_retention_policy", None) if _gc_tpf is not None else None
-                                        if _gc_tpf is not None:
-                                            _gc_tpf._retention_policy = "all"
-                                        try:
-                                            if serialize_finish:
-                                                with open(finish_lock_path, "r+") as _gc_flf:
-                                                    fcntl.flock(_gc_flf.fileno(), fcntl.LOCK_EX)
-                                                    try:
-                                                        cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_gc_sf_exit)
-                                                        if _gc_run_unc:
-                                                            _safe_unconfigure(cfg)
-                                                    finally:
-                                                        fcntl.flock(_gc_flf.fileno(), fcntl.LOCK_UN)
-                                            else:
-                                                cfg.hook.pytest_sessionfinish(session=sess, exitstatus=_gc_sf_exit)
-                                                if _gc_run_unc:
-                                                    _safe_unconfigure(cfg)
-                                        except (KeyboardInterrupt, SystemExit):
-                                            raise
-                                        except _PytestExit as _gc_sfe:
-                                            child_exit_code = _pytest_exit_code(_gc_sfe)
-                                            child_exit_reason = _scrub_secrets_in_text(
-                                                str(getattr(_gc_sfe, "msg", None) or _gc_sfe or ""),
-                                                _collect_exc_secret_values(_gc_sfe, root_real),
-                                            )
-                                        except BaseException as _gc_sfe_err:
-                                            failures.append(_make_sessionfinish_failure(_gc_sfe_err))
-                                        finally:
-                                            if _gc_tpf is not None and _gc_saved_ret is not None:
-                                                _gc_tpf._retention_policy = _gc_saved_ret
                                 except BaseException as _gc_exc:
                                     _flush_active_replay_f(sys.exc_info(), suppress_capsule=suppress_capsule)
                                     _gc_secrets = _collect_exc_secret_values(_gc_exc, root_real)
@@ -22356,7 +22466,6 @@ def _execute_plan_forked(
                                     and all(node is sess for node in sess._setupstate.stack)
                                     and _process_threads_count() == 1
                                 ):
-                                    ran_any_forked_gc[0] = True
                                     _run_replay_group_forked_grandchild(
                                         g_rel,
                                         g_idxs,
@@ -22593,13 +22702,8 @@ def _execute_plan_forked(
                             fcntl.flock(slot_lf.fileno(), fcntl.LOCK_UN)
                             fcntl.flock(slot_lf.fileno(), fcntl.LOCK_EX)
                         try:
-                            _skip_parent_finish = bool(
-                                replay_fork_per_file and ran_any_forked_gc[0] and not worker_ran_inproc[0]
-                            )
-                            if _skip_parent_finish:
-                                if not plan.get("has_custom_unconfigure", False):
-                                    _safe_unconfigure(cfg)
-                            elif serialize_finish:
+                            sess.testsfailed = len(failures)
+                            if serialize_finish:
                                 _tpf = getattr(cfg, "_tmp_path_factory", None)
                                 _run_unconf_outside = not plan.get("has_custom_unconfigure", False)
                                 _defer_wbase_rm = (

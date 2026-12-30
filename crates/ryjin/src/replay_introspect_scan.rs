@@ -4,7 +4,7 @@ use heki_ast::Ranged;
 use heki_ast::raw_ast::visitor::{self, Visitor};
 use heki_ast::raw_ast::{CmpOp, Expr, Stmt, UnaryOp};
 use heki_semantic::SemanticModel;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 
 pub mod introspect_bits {
@@ -32,11 +32,10 @@ pub(super) fn introspect_bits_for_attr(attr: &str) -> u8 {
         | "gi_code" | "cr_code" | "ag_code" | "f_lasti" => introspect_bits::CODE_POSITIONS,
         "f_lineno" => introspect_bits::ATTR_F_LINENO,
         "_getframe" | "currentframe" => introspect_bits::HAS_GETFRAME,
-        "co_firstlineno" | "tb_lineno" | "tb_frame" | "format_exc" | "print_exc" | "extract_tb"
-        | "format_tb" | "extract_stack" | "format_stack" | "getframeinfo" | "getouterframes"
-        | "getinnerframes" | "TracebackException" | "walk_tb" | "walk_stack" => {
-            introspect_bits::LINE_NUMBERS
-        }
+        "co_firstlineno" | "tb_lineno" | "tb_frame" | "gi_frame" | "cr_frame" | "ag_frame"
+        | "format_exc" | "print_exc" | "extract_tb" | "format_tb" | "extract_stack"
+        | "format_stack" | "getframeinfo" | "getouterframes" | "getinnerframes"
+        | "TracebackException" | "walk_tb" | "walk_stack" => introspect_bits::LINE_NUMBERS,
         _ => 0,
     }
 }
@@ -91,6 +90,7 @@ fn introspect_bits_for_dotted(dotted: &str) -> u8 {
 struct IntrospectScanner<'m> {
     sem: &'m SemanticModel,
     aliases: FxHashMap<String, String>,
+    frame_vars: FxHashSet<String>,
     top_bits: u8,
     sym_bits: BTreeMap<String, u8>,
     current_qn: Option<String>,
@@ -120,6 +120,7 @@ impl<'m> IntrospectScanner<'m> {
         Self {
             sem,
             aliases,
+            frame_vars: FxHashSet::default(),
             top_bits: 0,
             sym_bits: BTreeMap::new(),
             current_qn: None,
@@ -172,32 +173,113 @@ impl<'m> IntrospectScanner<'m> {
         }
     }
 
+    fn is_frame_value_expr(&self, expr: &Expr) -> bool {
+        if self.is_frame_call(expr) {
+            return true;
+        }
+        match expr {
+            Expr::Name(n) => self.frame_vars.contains(n.id.as_str()),
+            Expr::Attribute(a) => a.attr.as_str() == "f_back" && self.is_frame_value_expr(&a.value),
+            Expr::Subscript(s) => self.is_frame_value_expr(&s.value),
+            Expr::Named(ne) => self.is_frame_value_expr(&ne.value),
+            Expr::If(ie) => {
+                self.is_frame_value_expr(&ie.body) || self.is_frame_value_expr(&ie.orelse)
+            }
+            Expr::Tuple(t) => t.elts.iter().any(|e| self.is_frame_value_expr(e)),
+            Expr::List(l) => l.elts.iter().any(|e| self.is_frame_value_expr(e)),
+            Expr::Set(s) => s.elts.iter().any(|e| self.is_frame_value_expr(e)),
+            Expr::Dict(d) => d.items.iter().any(|it| {
+                it.key.as_ref().is_some_and(|k| self.is_frame_value_expr(k))
+                    || self.is_frame_value_expr(&it.value)
+            }),
+            _ => false,
+        }
+    }
+
+    fn visit_non_escaping_frame_expr(&mut self, expr: &Expr) {
+        if self.is_frame_call(expr) {
+            self.visit_call_args_only(expr);
+        } else if let Expr::Attribute(a) = expr
+            && a.attr.as_str() == "f_back"
+        {
+            self.visit_non_escaping_frame_expr(&a.value);
+        }
+    }
+
+    fn bind_frame_target(&mut self, target: &Expr, val: &Expr) {
+        match (target, val) {
+            (Expr::Tuple(tt), Expr::Tuple(vt)) if tt.elts.len() == vt.elts.len() => {
+                for (te, ve) in tt.elts.iter().zip(&vt.elts) {
+                    self.bind_frame_target(te, ve);
+                }
+                return;
+            }
+            (Expr::List(tl), Expr::List(vl)) if tl.elts.len() == vl.elts.len() => {
+                for (te, ve) in tl.elts.iter().zip(&vl.elts) {
+                    self.bind_frame_target(te, ve);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.is_frame_value_expr(val) {
+            match target {
+                Expr::Name(n) => {
+                    self.frame_vars.insert(n.id.to_string());
+                }
+                Expr::Tuple(t) => {
+                    for e in &t.elts {
+                        if let Expr::Name(n) = e {
+                            self.frame_vars.insert(n.id.to_string());
+                        } else {
+                            self.record(introspect_bits::LINE_NUMBERS);
+                        }
+                    }
+                }
+                Expr::List(l) => {
+                    for e in &l.elts {
+                        if let Expr::Name(n) = e {
+                            self.frame_vars.insert(n.id.to_string());
+                        } else {
+                            self.record(introspect_bits::LINE_NUMBERS);
+                        }
+                    }
+                }
+                _ => {
+                    self.record(introspect_bits::LINE_NUMBERS);
+                }
+            }
+        } else if let Expr::Name(n) = target {
+            self.frame_vars.remove(n.id.as_str());
+        }
+    }
+
     fn try_visit_safe_frame_bool(&mut self, expr: &Expr) -> bool {
         match expr {
             Expr::Compare(cmp)
                 if cmp.ops.len() == 1
                     && matches!(cmp.ops[0], CmpOp::Is | CmpOp::IsNot)
                     && cmp.operands.len() == 2
-                    && ((self.is_frame_call(&cmp.operands[0])
+                    && ((self.is_frame_value_expr(&cmp.operands[0])
                         && matches!(&cmp.operands[1], Expr::NoneLiteral(_)))
-                        || (self.is_frame_call(&cmp.operands[1])
+                        || (self.is_frame_value_expr(&cmp.operands[1])
                             && matches!(&cmp.operands[0], Expr::NoneLiteral(_)))) =>
             {
-                let fc = if self.is_frame_call(&cmp.operands[0]) {
+                let fc = if self.is_frame_value_expr(&cmp.operands[0]) {
                     &cmp.operands[0]
                 } else {
                     &cmp.operands[1]
                 };
-                self.visit_call_args_only(fc);
+                self.visit_non_escaping_frame_expr(fc);
                 true
             }
             Expr::Call(c)
                 if matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "bool")
                     && c.arguments.args.len() == 1
                     && c.arguments.keywords.is_empty()
-                    && self.is_frame_call(&c.arguments.args[0]) =>
+                    && self.is_frame_value_expr(&c.arguments.args[0]) =>
             {
-                self.visit_call_args_only(&c.arguments.args[0]);
+                self.visit_non_escaping_frame_expr(&c.arguments.args[0]);
                 true
             }
             _ => false,
@@ -205,8 +287,8 @@ impl<'m> IntrospectScanner<'m> {
     }
 
     fn visit_bool_test(&mut self, expr: &Expr) {
-        if self.is_frame_call(expr) {
-            self.visit_call_args_only(expr);
+        if self.is_frame_value_expr(expr) {
+            self.visit_non_escaping_frame_expr(expr);
         } else if let Expr::UnaryOp(u) = expr
             && matches!(u.op, UnaryOp::Not)
         {
@@ -339,33 +421,10 @@ impl<'m> IntrospectScanner<'m> {
         };
         let target_qn = self.current_qn.clone().unwrap_or(qn);
         let prev_aliases = self.aliases.clone();
+        let prev_frame_vars = self.frame_vars.clone();
         self.visit_with_qn(Some(target_qn), &f.body);
         self.aliases = prev_aliases;
-    }
-
-    fn expr_mentions_frame_call(&self, expr: &Expr) -> bool {
-        if self.is_frame_call(expr) {
-            return true;
-        }
-        match expr {
-            Expr::Call(c) => {
-                c.arguments
-                    .args
-                    .iter()
-                    .any(|a| self.expr_mentions_frame_call(a))
-                    || c.arguments
-                        .keywords
-                        .iter()
-                        .any(|kw| self.expr_mentions_frame_call(&kw.value))
-            }
-            Expr::Attribute(a) => self.expr_mentions_frame_call(&a.value),
-            Expr::Tuple(t) => t.elts.iter().any(|e| self.expr_mentions_frame_call(e)),
-            Expr::List(l) => l.elts.iter().any(|e| self.expr_mentions_frame_call(e)),
-            Expr::If(ie) => {
-                self.expr_mentions_frame_call(&ie.body) || self.expr_mentions_frame_call(&ie.orelse)
-            }
-            _ => false,
-        }
+        self.frame_vars = prev_frame_vars;
     }
 }
 
@@ -394,6 +453,18 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
                 let m = im.module.as_deref().unwrap_or("");
                 for a in &im.names {
                     if a.name.as_str() == "*" {
+                        let bits = if m == "dis" || m.starts_with("dis.") {
+                            introspect_bits::CODE_POSITIONS
+                        } else if m == "inspect" || m.starts_with("inspect.") {
+                            introspect_bits::RAW_SOURCE
+                                | introspect_bits::LINE_NUMBERS
+                                | introspect_bits::DOC_OR_ATTR_META
+                        } else if m == "traceback" || m.starts_with("traceback.") {
+                            introspect_bits::LINE_NUMBERS
+                        } else {
+                            introspect_bits_for_dotted(m)
+                        };
+                        self.record(bits);
                         continue;
                     }
                     let full = if m.is_empty() {
@@ -450,6 +521,30 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
                     }
                 }
                 self.visit_class_body(c.name.as_str(), &c.body);
+            }
+            Stmt::Assign(a) => {
+                self.visit_expr(&a.value);
+                for t in &a.targets {
+                    self.bind_frame_target(t, &a.value);
+                    self.visit_expr(t);
+                }
+            }
+            Stmt::AnnAssign(aa) => {
+                self.visit_expr(&aa.annotation);
+                if let Some(ref val) = aa.value {
+                    self.visit_expr(val);
+                    self.bind_frame_target(&aa.target, val);
+                }
+                self.visit_expr(&aa.target);
+            }
+            Stmt::Return(r) => {
+                if r.value
+                    .as_deref()
+                    .is_some_and(|v| self.is_frame_value_expr(v))
+                {
+                    self.record(introspect_bits::LINE_NUMBERS);
+                }
+                visitor::walk_stmt(self, stmt);
             }
             _ => visitor::walk_stmt(self, stmt),
         }
@@ -520,11 +615,39 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
                     self.record(introspect_bits::LINE_NUMBERS);
                 }
             }
+            Expr::Named(ne) => {
+                self.visit_expr(&ne.value);
+                self.bind_frame_target(&ne.target, &ne.value);
+                self.visit_expr(&ne.target);
+            }
+            Expr::Yield(y) => {
+                if y.value
+                    .as_deref()
+                    .is_some_and(|v| self.is_frame_value_expr(v))
+                {
+                    self.record(introspect_bits::LINE_NUMBERS);
+                }
+                visitor::walk_expr(self, expr);
+            }
+            Expr::YieldFrom(yf) => {
+                if self.is_frame_value_expr(&yf.value) {
+                    self.record(introspect_bits::LINE_NUMBERS);
+                }
+                visitor::walk_expr(self, expr);
+            }
+            Expr::BinOp(b) => {
+                if matches!(b.op, heki_ast::raw_ast::Operator::Mod)
+                    && self.is_frame_value_expr(&b.right)
+                {
+                    self.record(introspect_bits::LINE_NUMBERS);
+                }
+                visitor::walk_expr(self, expr);
+            }
             Expr::FString(fs) => {
                 for elem in fs.value.elements() {
                     if let heki_ast::raw_ast::InterpolatedStringElement::Interpolation(interp) =
                         elem
-                        && self.expr_mentions_frame_call(&interp.expression)
+                        && self.is_frame_value_expr(&interp.expression)
                     {
                         self.record(introspect_bits::LINE_NUMBERS);
                     }
@@ -532,29 +655,36 @@ impl<'a, 'm> Visitor<'a> for IntrospectScanner<'m> {
                 visitor::walk_expr(self, expr);
             }
             Expr::Call(call) => {
-                if let Some(dotted) = self.resolve_dotted(&call.func) {
-                    self.record(introspect_bits_for_dotted(&dotted));
-                    if matches!(dotted.as_str(), "repr" | "str" | "format" | "ascii")
-                        && (call
-                            .arguments
-                            .args
-                            .iter()
-                            .any(|a| self.expr_mentions_frame_call(a))
-                            || call
-                                .arguments
-                                .keywords
-                                .iter()
-                                .any(|kw| self.expr_mentions_frame_call(&kw.value)))
-                    {
-                        self.record(introspect_bits::LINE_NUMBERS);
-                    }
-                    if matches!(dotted.as_str(), "getattr" | "hasattr") {
+                let dotted = self.resolve_dotted(&call.func);
+                if let Some(ref d) = dotted {
+                    self.record(introspect_bits_for_dotted(d));
+                    if matches!(d.as_str(), "getattr" | "hasattr") {
                         if let Some(Expr::StringLiteral(sl)) = call.arguments.args.get(1) {
                             self.record(introspect_bits_for_attr(sl.value.to_str()));
                         } else {
                             self.record(introspect_bits::DOC_OR_ATTR_META);
                         }
                     }
+                }
+                let frame_arg_safe =
+                    matches!(
+                        dotted.as_deref(),
+                        Some("bool" | "id" | "type" | "isinstance")
+                    ) || (matches!(dotted.as_deref(), Some("getattr" | "hasattr"))
+                        && matches!(call.arguments.args.get(1), Some(Expr::StringLiteral(_))));
+                if !frame_arg_safe
+                    && (call
+                        .arguments
+                        .args
+                        .iter()
+                        .any(|a| self.is_frame_value_expr(a))
+                        || call
+                            .arguments
+                            .keywords
+                            .iter()
+                            .any(|kw| self.is_frame_value_expr(&kw.value)))
+                {
+                    self.record(introspect_bits::LINE_NUMBERS);
                 }
                 visitor::walk_expr(self, expr);
             }

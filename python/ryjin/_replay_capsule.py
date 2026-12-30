@@ -448,7 +448,76 @@ _SAFE_SIG_CO_ATTRS = frozenset({
     "co_name",
     "co_qualname",
 })
-_CODE_READER_CLASS_CACHE: dict[tuple[str, int, str, bytes], str] = {}
+_CODE_READER_CLASS_CACHE: dict[tuple[str, int, str, bytes, bool], str] = {}
+
+
+def _code_only_reads_safe_sig_attrs(code: types.CodeType) -> bool:
+    if "repr" in code.co_names:
+        return False
+    if any(
+        c == "__code__" or (isinstance(c, (tuple, frozenset)) and "__code__" in c)
+        for c in code.co_consts
+    ):
+        return False
+    try:
+        ins_list = list(dis.get_instructions(code))
+        saw_code_load = False
+        code_vars: set[str] = set()
+        for i, ins in enumerate(ins_list):
+            if ins.opname == "LOAD_ATTR" and ins.argval == "__code__":
+                saw_code_load = True
+                nxt = ins_list[i + 1] if i + 1 < len(ins_list) else None
+                if nxt is None:
+                    return False
+                if nxt.opname == "LOAD_ATTR" and nxt.argval in _SAFE_SIG_CO_ATTRS:
+                    continue
+                if nxt.opname == "STORE_FAST" and isinstance(nxt.argval, str):
+                    code_vars.add(nxt.argval)
+                    continue
+                return False
+        if not saw_code_load:
+            return False
+        if code_vars:
+            if any(v in code.co_cellvars or v in code.co_freevars for v in code_vars):
+                return False
+            for j, op in enumerate(ins_list):
+                av = op.argval
+                if isinstance(av, str) and av in code_vars:
+                    if op.opname in ("STORE_FAST", "DELETE_FAST"):
+                        continue
+                    if op.opname in (
+                        "LOAD_FAST",
+                        "LOAD_FAST_CHECK",
+                        "LOAD_FAST_BORROW",
+                        "LOAD_FAST_AND_CLEAR",
+                    ):
+                        nxt = ins_list[j + 1] if j + 1 < len(ins_list) else None
+                        if (
+                            nxt is not None
+                            and nxt.opname == "LOAD_ATTR"
+                            and nxt.argval in _SAFE_SIG_CO_ATTRS
+                        ):
+                            continue
+                    return False
+                if isinstance(av, tuple) and any(v in code_vars for v in av):
+                    if (
+                        op.opname == "STORE_FAST_LOAD_FAST"
+                        and len(av) == 2
+                        and av[0] in code_vars
+                    ):
+                        if av[1] not in code_vars:
+                            continue
+                        nxt = ins_list[j + 1] if j + 1 < len(ins_list) else None
+                        if (
+                            nxt is not None
+                            and nxt.opname == "LOAD_ATTR"
+                            and nxt.argval in _SAFE_SIG_CO_ATTRS
+                        ):
+                            continue
+                    return False
+        return True
+    except Exception:
+        return False
 
 
 def _classify_code_attr_reader() -> str | None:
@@ -460,35 +529,15 @@ def _classify_code_attr_reader() -> str | None:
     if fname.endswith(("_replay_capsule.py", "zygote_host.py")):
         return None
     rel = _match_workspace_rel(fname)
-    if rel is None or "site-packages" in rel or rel.startswith((".venv/", "venv/")):
-        mod_name = str(fr.f_globals.get("__name__", "") or "")
-        return "full" if mod_name == "dis" else "extsig"
+    is_ext = rel is None or "site-packages" in rel or rel.startswith((".venv/", "venv/"))
+    if is_ext and str(fr.f_globals.get("__name__", "") or "") == "dis":
+        return "full"
     code = fr.f_code
-    ckey = (code.co_filename, code.co_firstlineno, code.co_name, code.co_code)
+    ckey = (code.co_filename, code.co_firstlineno, code.co_name, code.co_code, is_ext)
     cached = _CODE_READER_CLASS_CACHE.get(ckey)
     if cached is not None:
         return cached
-    mode = "full"
-    if "repr" not in code.co_names:
-        try:
-            ins_list = list(dis.get_instructions(code))
-            saw_code_load = False
-            all_safe = True
-            for i, ins in enumerate(ins_list):
-                if ins.opname == "LOAD_ATTR" and ins.argval == "__code__":
-                    saw_code_load = True
-                    nxt = ins_list[i + 1] if i + 1 < len(ins_list) else None
-                    if (
-                        nxt is None
-                        or nxt.opname != "LOAD_ATTR"
-                        or nxt.argval not in _SAFE_SIG_CO_ATTRS
-                    ):
-                        all_safe = False
-                        break
-            if saw_code_load and all_safe:
-                mode = "sig"
-        except Exception:
-            mode = "full"
+    mode = ("extsig" if is_ext else "sig") if _code_only_reads_safe_sig_attrs(code) else "full"
     if len(_CODE_READER_CLASS_CACHE) > 2048:
         _CODE_READER_CLASS_CACHE.clear()
     _CODE_READER_CLASS_CACHE[ckey] = mode
@@ -3784,7 +3833,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
             self.on_open(os.path.join(self.root_real, rel), "r", from_audit=False)
             return False
-        if "f_lineno" in code.co_names or "f_lineno" in code.co_consts:
+        has_f_lineno = "f_lineno" in code.co_names or "f_lineno" in code.co_consts
+        if has_f_lineno:
             fr_l: Any = _find_frame_for_code(code)
             seen_fr_ids: set[int] = set()
             pending_frames: list[Any] = []
@@ -3794,6 +3844,14 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                     for val_l in list(fr_l.f_locals.values()):
                         if isinstance(val_l, types.FrameType):
                             pending_frames.append(val_l)
+                        else:
+                            for _fa in ("gi_frame", "cr_frame", "ag_frame", "tb_frame"):
+                                try:
+                                    _sub_fr = getattr(val_l, _fa, None)
+                                except Exception:
+                                    _sub_fr = None
+                                if isinstance(_sub_fr, types.FrameType):
+                                    pending_frames.append(_sub_fr)
                 except Exception:
                     pass
             while pending_frames:
@@ -3809,17 +3867,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                         self.note_line(r2, _norm_qualname(cur_fl.f_code) or "<module>")
                     cur_fl = cur_fl.f_back
                     depth_l += 1
-            qn_l = _norm_qualname(code)
-            if not paused_here:
-                self.touched_modules.add(rel)
-                if qn_l:
-                    self.touched_symbols.add((rel, qn_l))
-            if lru_stack:
-                lru_stack[-1].touched_modules.add(rel)
-                if qn_l:
-                    lru_stack[-1].touched_symbols.add((rel, qn_l))
-            return False
-        if self._isolated_fork_file and not paused_here and not lru_stack:
+        if not has_f_lineno and self._isolated_fork_file and not paused_here and not lru_stack:
             cid = id(code)
             if cid in self._seen_code_ids:
                 return True
