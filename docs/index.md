@@ -4,7 +4,7 @@
   <img src="assets/ryjin-banner.png" alt="The ryjin banner, a snake encircled by thunder drums and lightning bolts" width="480">
 </p>
 
-⚡️ **ryjin** is an extremely fast drop-in `pytest` and `unittest` test runner with built-in parallel execution and coverage, written in Rust.
+⚡️ **ryjin** (from Raijin, 雷神, the Japanese god of thunder and lightning, with **R**ust + P**y**thon) is an extremely fast drop-in `pytest` and `unittest` test runner with built-in parallel execution and coverage.
 
 <p><a class="md-button md-button--primary" href="getting-started/">Getting Started</a> <a class="md-button" href="debugging/">Debugging</a> <a class="md-button" href="coding-agents/">Coding Agents</a> <a class="md-button" href="cli-reference/">CLI Reference</a></p>
 
@@ -164,7 +164,7 @@ Full documentation lives at [ryjin.koxudaxi.dev](https://ryjin.koxudaxi.dev/) (L
 - [Debugging & live probing](debugging.md) — `--locals`, `--probe`, `watch --dap`, `dev`, and `attach`.
 - [Coding agents](coding-agents.md) — `--llm` JSONL, `--expect-red`, secret redaction, and `RyjinCapability`.
 - [CLI reference](cli-reference.md) — every subcommand, option, and exit code.
-- [Architecture](architecture.md) — crate map, execution backends, and `sys.monitoring` isolation.
+- [Architecture](architecture.md) — crate map, execution backends, `sys.monitoring` isolation, and where the name comes from.
 
 See the [Changelog](https://github.com/koxudaxi/ryjin/blob/main/CHANGELOG.md) for releases.
 ryjin is licensed under the [MIT license](https://github.com/koxudaxi/ryjin/blob/main/LICENSE).
