@@ -23,6 +23,7 @@ import sys
 import threading
 import types
 import urllib.parse
+import warnings
 import weakref
 from collections.abc import Sequence
 from typing import Any, Callable
@@ -434,6 +435,275 @@ def _sqlite_uri_to_path(raw_str: str) -> str | None:
     return db_path
 
 
+_SAFE_SIG_CO_ATTRS = frozenset({
+    "co_names",
+    "co_freevars",
+    "co_cellvars",
+    "co_varnames",
+    "co_argcount",
+    "co_posonlyargcount",
+    "co_kwonlyargcount",
+    "co_nlocals",
+    "co_flags",
+    "co_name",
+    "co_qualname",
+})
+_CODE_READER_CLASS_CACHE: dict[tuple[str, int, str, bytes, bool], str] = {}
+
+
+def _code_only_reads_safe_sig_attrs(code: types.CodeType) -> bool:
+    if "repr" in code.co_names:
+        return False
+    if any(
+        c == "__code__" or (isinstance(c, (tuple, frozenset)) and "__code__" in c)
+        for c in code.co_consts
+    ):
+        return False
+    try:
+        ins_list = list(dis.get_instructions(code))
+        saw_code_load = False
+        code_vars: set[str] = set()
+        for i, ins in enumerate(ins_list):
+            if ins.opname == "LOAD_ATTR" and ins.argval == "__code__":
+                saw_code_load = True
+                nxt = ins_list[i + 1] if i + 1 < len(ins_list) else None
+                if nxt is None:
+                    return False
+                if nxt.opname == "LOAD_ATTR" and nxt.argval in _SAFE_SIG_CO_ATTRS:
+                    continue
+                if nxt.opname == "STORE_FAST" and isinstance(nxt.argval, str):
+                    code_vars.add(nxt.argval)
+                    continue
+                return False
+        if not saw_code_load:
+            return False
+        if code_vars:
+            if any(v in code.co_cellvars or v in code.co_freevars for v in code_vars):
+                return False
+            for j, op in enumerate(ins_list):
+                av = op.argval
+                if isinstance(av, str) and av in code_vars:
+                    if op.opname in ("STORE_FAST", "DELETE_FAST"):
+                        continue
+                    if op.opname in (
+                        "LOAD_FAST",
+                        "LOAD_FAST_CHECK",
+                        "LOAD_FAST_BORROW",
+                        "LOAD_FAST_AND_CLEAR",
+                    ):
+                        nxt = ins_list[j + 1] if j + 1 < len(ins_list) else None
+                        if (
+                            nxt is not None
+                            and nxt.opname == "LOAD_ATTR"
+                            and nxt.argval in _SAFE_SIG_CO_ATTRS
+                        ):
+                            continue
+                    return False
+                if isinstance(av, tuple) and any(v in code_vars for v in av):
+                    if (
+                        op.opname == "STORE_FAST_LOAD_FAST"
+                        and len(av) == 2
+                        and av[0] in code_vars
+                    ):
+                        if av[1] not in code_vars:
+                            continue
+                        nxt = ins_list[j + 1] if j + 1 < len(ins_list) else None
+                        if (
+                            nxt is not None
+                            and nxt.opname == "LOAD_ATTR"
+                            and nxt.argval in _SAFE_SIG_CO_ATTRS
+                        ):
+                            continue
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _classify_code_attr_reader() -> str | None:
+    try:
+        fr: Any = sys._getframe(2)
+    except ValueError:
+        return "full"
+    fname = fr.f_code.co_filename or ""
+    if fname.endswith(("_replay_capsule.py", "zygote_host.py")):
+        return None
+    rel = _match_workspace_rel(fname)
+    is_ext = rel is None or "site-packages" in rel or rel.startswith((".venv/", "venv/"))
+    if is_ext and str(fr.f_globals.get("__name__", "") or "") == "dis":
+        return "full"
+    code = fr.f_code
+    ckey = (code.co_filename, code.co_firstlineno, code.co_name, code.co_code, is_ext)
+    cached = _CODE_READER_CLASS_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    mode = ("extsig" if is_ext else "sig") if _code_only_reads_safe_sig_attrs(code) else "full"
+    if len(_CODE_READER_CLASS_CACHE) > 2048:
+        _CODE_READER_CLASS_CACHE.clear()
+    _CODE_READER_CLASS_CACHE[ckey] = mode
+    return mode
+
+
+def _note_line_read(filename: Any, *, skip_caller_check: bool = False) -> None:
+    if not filename or _in_hook():
+        return
+    sink = _ACTIVE_FS_SINK[0]
+    if sink is None or not hasattr(sink, "note_line"):
+        return
+    if not skip_caller_check:
+        try:
+            fr: Any = sys._getframe(2)
+        except ValueError:
+            fr = None
+        while fr is not None and (fr.f_code.co_filename or "").endswith("_replay_capsule.py"):
+            fr = fr.f_back
+        if fr is not None:
+            cf = fr.f_code.co_filename or ""
+            mn = str(fr.f_globals.get("__name__", "") or "")
+            if mn == "_pytest" or mn.startswith("_pytest.") or cf.endswith("zygote_host.py"):
+                return
+    _REPLAY_TLS.in_hook = True
+    try:
+        fn_str = os.fsdecode(filename) if isinstance(filename, (str, bytes, os.PathLike)) else str(filename)
+        is_ws, _is_cf, rel = sink._classify_owner_file(fn_str)
+        if is_ws and rel is not None and rel.endswith(".py"):
+            sink.note_line(rel, "*")
+    except Exception:
+        pass
+    finally:
+        _REPLAY_TLS.in_hook = False
+
+
+def _install_line_reader_hooks(saved: dict[str, Any]) -> None:
+    import logging
+
+    prop_saved: list[tuple[type[Any], bool, Any]] = []
+    ga_saved: list[tuple[type[Any], bool, Any]] = []
+    for cls, attr in ((warnings.WarningMessage, "filename"), (logging.LogRecord, "pathname")):
+        had_orig = "lineno" in cls.__dict__
+        orig_desc = cls.__dict__.get("lineno")
+        prop_saved.append((cls, had_orig, orig_desc))
+        had_orig_ga = "__getattribute__" in cls.__dict__
+        orig_ga = cls.__getattribute__
+        ga_saved.append((cls, had_orig_ga, orig_ga))
+
+        def _make_prop(_attr: str = attr, _orig_ga: Any = orig_ga) -> property:
+            def _get(self: Any) -> Any:
+                d = _orig_ga(self, "__dict__")
+                _note_line_read(d.get(_attr))
+                try:
+                    return d["lineno"]
+                except KeyError:
+                    raise AttributeError("lineno") from None
+
+            def _put(self: Any, value: Any) -> None:
+                _orig_ga(self, "__dict__")["lineno"] = value
+
+            return property(_get, _put)
+
+        def _make_ga(_orig_ga: Any = orig_ga, _attr: str = attr) -> Any:
+            def _ga(self: Any, name: str) -> Any:
+                val = _orig_ga(self, name)
+                if name == "__dict__":
+                    try:
+                        fr: Any = sys._getframe(1)
+                    except ValueError:
+                        fr = None
+                    if fr is not None:
+                        cf = fr.f_code.co_filename or ""
+                        mn = str(fr.f_globals.get("__name__", "") or "")
+                        if (
+                            not cf.endswith(("zygote_host.py", "_replay_capsule.py"))
+                            and mn not in ("logging", "warnings", "_pytest")
+                            and not mn.startswith(("logging.", "_pytest."))
+                        ):
+                            _note_line_read(val.get(_attr), skip_caller_check=True)
+                return val
+
+            return _ga
+
+        cls.lineno = _make_prop(attr, orig_ga)  # type: ignore[attr-defined]
+        cls.__getattribute__ = _make_ga(orig_ga, attr)  # type: ignore[method-assign]
+    saved["line_props"] = prop_saved
+    saved["line_getattrs"] = ga_saved
+
+    orig_fmt = logging.Formatter.format
+    saved["logging_fmt"] = orig_fmt
+
+    def _wrapped_fmt(self: Any, record: Any) -> str:
+        style = getattr(self, "_style", None)
+        fmt_str = f"{getattr(self, '_fmt', '')}{getattr(style, '_fmt', '')}"
+        if (
+            "lineno" in fmt_str
+            and not type(self).__module__.startswith("_pytest")
+            and not type(style).__module__.startswith("_pytest")
+        ):
+            _note_line_read(getattr(record, "pathname", None))
+        return orig_fmt(self, record)
+
+    logging.Formatter.format = _wrapped_fmt  # type: ignore[method-assign]
+
+    orig_warn_fmt = warnings.formatwarning
+    saved["warnings_fmt"] = orig_warn_fmt
+
+    def _wrapped_warn_fmt(
+        message: Any,
+        category: Any,
+        filename: str,
+        lineno: int,
+        line: str | None = None,
+    ) -> str:
+        _note_line_read(filename)
+        return orig_warn_fmt(message, category, filename, lineno, line)
+
+    warnings.formatwarning = _wrapped_warn_fmt
+
+    pt_log = sys.modules.get("_pytest.logging")
+    if pt_log is None:
+        try:
+            import _pytest.logging as pt_log  # type: ignore[import-not-found]
+        except Exception:
+            pt_log = None
+    cap_cls = getattr(pt_log, "LogCaptureFixture", None) if pt_log is not None else None
+    if cap_cls is not None and isinstance(cap_cls.__dict__.get("text"), property):
+        orig_text_prop = cap_cls.__dict__["text"]
+        orig_fget = orig_text_prop.fget
+        if orig_fget is not None:
+            saved["caplog_text_prop"] = (cap_cls, orig_text_prop)
+
+            def _wrapped_caplog_text(self: Any) -> str:
+                try:
+                    for rec in getattr(self, "records", ()):
+                        _note_line_read(getattr(rec, "pathname", None), skip_caller_check=True)
+                except Exception:
+                    pass
+                return orig_fget(self)
+
+            cap_cls.text = property(_wrapped_caplog_text, orig_text_prop.fset, orig_text_prop.fdel, orig_text_prop.__doc__)
+
+
+def _restore_line_reader_hooks(saved: dict[str, Any]) -> None:
+    import logging
+
+    for cls, had_orig, orig_desc in saved.get("line_props") or ():
+        if had_orig:
+            cls.lineno = orig_desc  # type: ignore[attr-defined]
+        elif "lineno" in cls.__dict__:
+            delattr(cls, "lineno")
+    for cls, had_orig_ga, orig_ga in saved.get("line_getattrs") or ():
+        if had_orig_ga:
+            cls.__getattribute__ = orig_ga  # type: ignore[method-assign]
+        elif "__getattribute__" in cls.__dict__:
+            delattr(cls, "__getattribute__")
+    if "logging_fmt" in saved:
+        logging.Formatter.format = saved["logging_fmt"]  # type: ignore[method-assign]
+    if "warnings_fmt" in saved:
+        warnings.formatwarning = saved["warnings_fmt"]
+    if "caplog_text_prop" in saved:
+        cap_cls, orig_text_prop = saved["caplog_text_prop"]
+        cap_cls.text = orig_text_prop
+
+
 def _ensure_audit_hook() -> None:
     if _AUDIT_HOOK_INSTALLED[0]:
         return
@@ -460,7 +730,9 @@ def _ensure_audit_hook() -> None:
                 if on_code_attr is not None:
                     _REPLAY_TLS.in_hook = True
                     try:
-                        on_code_attr(args[0])
+                        mode = _classify_code_attr_reader()
+                        if mode is not None:
+                            on_code_attr(args[0], mode)
                     finally:
                         _REPLAY_TLS.in_hook = False
             return
@@ -834,6 +1106,7 @@ def _install_fs_hooks(sink: Any) -> dict[str, Any]:
         return spec
 
     saved["pf_find_spec"] = orig_find_spec_desc
+    _install_line_reader_hooks(saved)
 
     _ACTIVE_FS_SINK[0] = sink
     builtins.open = _wrap_bo  # type: ignore[assignment]
@@ -852,6 +1125,7 @@ def _restore_fs_hooks(saved: dict[str, Any] | None) -> None:
     if not saved:
         return
     _ACTIVE_FS_SINK[0] = saved["prev_sink"]
+    _restore_line_reader_hooks(saved)
     builtins.open = saved["bo"]
     io.open = saved["io"]
     os.open = saved["os_open"]
@@ -1144,7 +1418,12 @@ def _maybe_wrap_existing_lru_obj(obj: Any) -> Any:
     if not (hasattr(obj, "cache_parameters") and hasattr(obj, "cache_clear") and hasattr(obj, "__wrapped__")):
         return obj
     user_fn = getattr(obj, "__wrapped__", None)
-    code = getattr(user_fn, "__code__", None)
+    prev_hook = _in_hook()
+    _REPLAY_TLS.in_hook = True
+    try:
+        code = getattr(user_fn, "__code__", None)
+    finally:
+        _REPLAY_TLS.in_hook = prev_hook
     if code is None:
         return obj
     fn_rel = _match_workspace_rel(code.co_filename)
@@ -1246,7 +1525,12 @@ class _ReplayCachedProperty(_ORIG_FUNCTOOLS_CACHED_PROPERTY):  # type: ignore[mi
         self._ryjin_dep_slices: dict[int, _LruDepSlice] = {}
         self._ryjin_finalizers: dict[int, weakref.finalize] = {}
         self._ryjin_cp_wrapped = True
-        code = getattr(func, "__code__", None)
+        prev_hook = _in_hook()
+        _REPLAY_TLS.in_hook = True
+        try:
+            code = getattr(func, "__code__", None)
+        finally:
+            _REPLAY_TLS.in_hook = prev_hook
         self._ryjin_rel = _match_workspace_rel(code.co_filename) if code is not None else None
         self._ryjin_qn = _norm_qualname(code) if code is not None else ""
 
@@ -1822,14 +2106,24 @@ def install_replay_lru_cache_hook(root_real: str) -> None:
         def _hooked_lru_cache(maxsize: Any = 128, typed: bool = False) -> Any:
             if callable(maxsize) and not isinstance(maxsize, bool):
                 user_fn = maxsize
-                code = getattr(user_fn, "__code__", None)
+                prev_hook = _in_hook()
+                _REPLAY_TLS.in_hook = True
+                try:
+                    code = getattr(user_fn, "__code__", None)
+                finally:
+                    _REPLAY_TLS.in_hook = prev_hook
                 fn_rel = _match_workspace_rel(code.co_filename) if code is not None else None
                 if fn_rel is not None and code is not None:
                     return _wrap_workspace_lru_fn(user_fn, 128, bool(typed), fn_rel, _norm_qualname(code))
                 return _ORIG_FUNCTOOLS_LRU_CACHE(user_fn, typed=typed)
 
             def _decorating(user_fn: Callable[..., Any]) -> Any:
-                code = getattr(user_fn, "__code__", None)
+                prev_hook = _in_hook()
+                _REPLAY_TLS.in_hook = True
+                try:
+                    code = getattr(user_fn, "__code__", None)
+                finally:
+                    _REPLAY_TLS.in_hook = prev_hook
                 fn_rel = _match_workspace_rel(code.co_filename) if code is not None else None
                 if fn_rel is not None and code is not None:
                     return _wrap_workspace_lru_fn(user_fn, maxsize, typed, fn_rel, _norm_qualname(code))
@@ -2677,25 +2971,31 @@ class CollectionReplayTracker(_WorkspaceFsMixin):
     def on_process_spawn(self, event: str) -> None:
         pass
 
-    def on_code_attr_read(self, obj: Any) -> None:
+    def on_code_attr_read(self, obj: Any, mode: str = "full") -> None:
         try:
             code = getattr(obj, "__code__", None)
         except Exception:
             return
         if not isinstance(code, types.CodeType):
             return
-        pair = self._rel_if_workspace(code.co_filename or "")
-        if pair is None:
-            return
-        _real, rel = pair
-        if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
+        is_ws, _is_cf, rel = self._classify_owner_file(code.co_filename or "")
+        if not is_ws or rel is None or rel == "tests/data" or rel.startswith("tests/data/"):
             return
         qn = _norm_qualname(code)
+        tag = f"extsig:{qn}" if mode == "extsig" else (f"sig:{qn}" if mode == "sig" else qn)
         _is_global, owner_mod = self._find_owner()
-        self.module_import_symbols.setdefault(owner_mod or rel, set()).add((rel, f"__code__:{qn}"))
+        self.module_import_symbols.setdefault(owner_mod or rel, set()).add((rel, f"__code__:{tag}"))
         lru_stack = _get_lru_stack()
         if lru_stack:
-            lru_stack[-1].code_inspected_symbols.add((rel, qn))
+            lru_stack[-1].code_inspected_symbols.add((rel, tag))
+
+    def note_line(self, rel: str, qn: str) -> None:
+        _is_global, owner_mod = self._find_owner()
+        self.module_import_symbols.setdefault(owner_mod or rel, set()).add((rel, f"__code__:line:{qn}"))
+        lru_stack = _get_lru_stack()
+        if lru_stack:
+            lru_stack[-1].touched_modules.add(rel)
+            lru_stack[-1].code_inspected_symbols.add((rel, f"line:{qn}"))
 
     def on_module_imported(self, mod_rel: str, dep: _LruDepSlice) -> None:
         if dep.touched_symbols:
@@ -2800,6 +3100,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self.touched_modules: set[str] = {test_file}
         self._isolated_fork_file = bool(isolated_fork_file)
         self._seen_code_ids: set[int] = set()
+        self._seen_codes: list[types.CodeType] = []
         self.cap_cov: dict[str, set[int]] = {}
         self.cap_branches: dict[str, set[tuple[int, int]]] = {}
         self.data_reads: dict[str, dict[str, Any]] = {}
@@ -2938,6 +3239,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             return
         self._paused = False
         self._paused_thread_id = None
+        self._seen_codes.clear()
+        self._seen_code_ids.clear()
         if self.cov_ctrl is not None:
             if self.enable_cov and self._saved_cov_hits is not None:
                 self.cov_ctrl.cov_hits = self.cap_cov
@@ -3422,7 +3725,7 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
     def on_process_spawn(self, event: str) -> None:
         self._mark_non_hermetic(f"subprocess / multiprocessing ({event})")
 
-    def on_code_attr_read(self, obj: Any) -> None:
+    def on_code_attr_read(self, obj: Any, mode: str = "full") -> None:
         paused_here = self._paused_for_this_thread()
         lru_stack = _get_lru_stack()
         if paused_here and not lru_stack:
@@ -3433,25 +3736,37 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
             return
         if not isinstance(code, types.CodeType):
             return
-        pair = self._rel_if_workspace(code.co_filename or "")
-        if pair is None:
-            return
-        _real, rel = pair
-        if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
+        is_ws, _is_cf, rel = self._classify_owner_file(code.co_filename or "")
+        if not is_ws or rel is None or rel == "tests/data" or rel.startswith("tests/data/"):
             return
         qn = _norm_qualname(code)
         sym = (rel, qn)
+        tag = f"extsig:{qn}" if mode == "extsig" else (f"sig:{qn}" if mode == "sig" else qn)
+        tagged = (rel, tag)
         if not paused_here:
             self.touched_modules.add(rel)
-            self.code_inspected_symbols.add(sym)
+            self.code_inspected_symbols.add(tagged)
             if qn:
                 self.touched_symbols.add(sym)
         if lru_stack:
             top = lru_stack[-1]
             top.touched_modules.add(rel)
-            top.code_inspected_symbols.add(sym)
+            top.code_inspected_symbols.add(tagged)
             if qn:
                 top.touched_symbols.add(sym)
+
+    def note_line(self, rel: str, qn: str) -> None:
+        paused_here = self._paused_for_this_thread()
+        lru_stack = _get_lru_stack()
+        if paused_here and not lru_stack:
+            return
+        if not paused_here:
+            self.touched_modules.add(rel)
+            self.code_inspected_symbols.add((rel, f"line:{qn}"))
+        if lru_stack:
+            top = lru_stack[-1]
+            top.touched_modules.add(rel)
+            top.code_inspected_symbols.add((rel, f"line:{qn}"))
 
     def on_module_imported(self, mod_rel: str, dep: _LruDepSlice) -> None:
         if dep.touched_symbols:
@@ -3554,11 +3869,46 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         if not rel.endswith(".py") or rel == "tests/data" or rel.startswith("tests/data/"):
             self.on_open(os.path.join(self.root_real, rel), "r", from_audit=False)
             return False
-        if self._isolated_fork_file and not paused_here and not lru_stack:
+        has_f_lineno = "f_lineno" in code.co_names or "f_lineno" in code.co_consts
+        if has_f_lineno:
+            fr_l: Any = _find_frame_for_code(code)
+            seen_fr_ids: set[int] = set()
+            pending_frames: list[Any] = []
+            if fr_l is not None:
+                pending_frames.append(fr_l)
+                try:
+                    for val_l in list(fr_l.f_locals.values()):
+                        if isinstance(val_l, types.FrameType):
+                            pending_frames.append(val_l)
+                        else:
+                            for _fa in ("gi_frame", "cr_frame", "ag_frame", "tb_frame"):
+                                try:
+                                    _sub_fr = getattr(val_l, _fa, None)
+                                except Exception:
+                                    _sub_fr = None
+                                if isinstance(_sub_fr, types.FrameType):
+                                    pending_frames.append(_sub_fr)
+                except Exception:
+                    pass
+            while pending_frames:
+                cur_fl = pending_frames.pop()
+                depth_l = 0
+                while cur_fl is not None and depth_l < 64:
+                    fid_l = id(cur_fl)
+                    if fid_l in seen_fr_ids:
+                        break
+                    seen_fr_ids.add(fid_l)
+                    is_ws_l, _is_cf_l, r2 = self._classify_owner_file(cur_fl.f_code.co_filename or "")
+                    if is_ws_l and r2 is not None and r2.endswith(".py"):
+                        self.note_line(r2, _norm_qualname(cur_fl.f_code) or "<module>")
+                    cur_fl = cur_fl.f_back
+                    depth_l += 1
+        if not has_f_lineno and self._isolated_fork_file and not paused_here and not lru_stack:
             cid = id(code)
             if cid in self._seen_code_ids:
                 return True
             self._seen_code_ids.add(cid)
+            self._seen_codes.append(code)
             qn = _norm_qualname(code)
             self.touched_modules.add(rel)
             if qn:
@@ -3594,14 +3944,18 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
                     self._seen_call_edges.add(edge)
                     fr: Any = caller_fr
                     depth = 0
+                    saw_mut_anc = False
                     while fr is not None and depth < 16:
                         is_ws, _is_cf, anc_rel = self._classify_owner_file(fr.f_code.co_filename or "")
                         if is_ws and anc_rel is not None:
                             if anc_rel == self.test_file:
                                 break
                             anc_qn, anc_kind = _get_code_replay_meta(fr.f_code)
-                            if anc_qn and anc_kind != 0:
-                                skey = _frame_state_key(fr, fr.f_code, anc_rel, anc_qn, anc_kind)
+                            if anc_qn and (anc_kind != 0 or (saw_mut_anc and _code_uses_load_global(fr.f_code))):
+                                if anc_kind != 0:
+                                    saw_mut_anc = True
+                                eff_anc_kind = anc_kind if anc_kind != 0 else 3
+                                skey = _frame_state_key(fr, fr.f_code, anc_rel, anc_qn, eff_anc_kind)
                                 if skey is not None:
                                     _WORKER_STATEFUL_QNS.add((anc_rel, anc_qn))
                                     b = _get_or_create_io_bucket(skey)
@@ -3810,6 +4164,8 @@ class CapsuleReplayRecorder(_WorkspaceFsMixin):
         self._attr_to_node = False
         self._paused = False
         self._paused_thread_id = None
+        self._seen_codes.clear()
+        self._seen_code_ids.clear()
         if self.cov_ctrl is not None:
             self.cov_ctrl._replay_observer = self._saved_observer
             if self.enable_cov and self._saved_cov_hits is not None:

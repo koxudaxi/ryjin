@@ -5724,6 +5724,8 @@ def _partition_fine_lpt_units(
     hermetic_async_set: frozenset[str] = frozenset(),
     async_io_concurrency: int = 1,
     subproc_files: list[str] | None = None,
+    replay_record: bool = False,
+    eff_dist: str | None = None,
 ) -> tuple[list[tuple[str, Any]], int]:
     durations, dur_mtime_ns = _load_unit_durations_with_mtime(root)
     std_total = (
@@ -5852,6 +5854,17 @@ def _partition_fine_lpt_units(
 
     def _split_stateless_bucket(idxs: list[int], coalesce_params: bool = False) -> list[list[int]]:
         if w_eff <= 1 or len(idxs) <= 1 or any(item_paths_rel[i] in locked_rel_set for i in idxs):
+            return [list(idxs)]
+        if replay_record:
+            if eff_dist in ("loadfile", "no"):
+                return [list(idxs)]
+            if total_buckets < w_eff:
+                csz_r = max(1, (len(idxs) + w_eff - 1) // w_eff)
+                return [idxs[p : p + csz_r] for p in range(0, len(idxs), csz_r)]
+            est_ms_r = sum(_est_item_ms(i) for i in idxs)
+            if est_ms_r >= 10_000.0 and len(idxs) >= 2 * w_eff:
+                csz_r = max(1, (len(idxs) + w_eff - 1) // w_eff)
+                return [idxs[p : p + csz_r] for p in range(0, len(idxs), csz_r)]
             return [list(idxs)]
         solo_chunks: list[list[int]] = []
         rem: list[int] = []
@@ -6146,6 +6159,8 @@ class _FlushingTestCaseList(list):
 
 def _read_partial_worker_test_cases(
     path: str | None,
+    *,
+    start_offset: int = 0,
 ) -> tuple[int, int, list[dict[str, Any]], list[dict[str, Any]]]:
     if not path:
         return (0, 0, [], [])
@@ -6155,6 +6170,8 @@ def _read_partial_worker_test_cases(
     cases: list[dict[str, Any]] = []
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            if start_offset > 0:
+                fh.seek(start_offset)
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -13369,6 +13386,9 @@ def _build_session_and_plan(
                     if _mrel:
                         global_collection_symbols.add((_mrel, "<module>"))
 
+            _seen_col_codes: list[types.CodeType] = []
+            _seen_col_pairs: set[tuple[int, str]] = set()
+
             def _rec_col_sym(code: types.CodeType, rel: str) -> None:
                 if not rel:
                     return
@@ -13380,6 +13400,25 @@ def _build_session_and_plan(
                     per_file_collection_modules.setdefault(cur_tf, set()).add(rel)
                     if qn and qn != "<module>" and not qn.startswith("<"):
                         per_file_collection_symbols.setdefault(cur_tf, set()).add((rel, qn))
+                        if col_tracker is not None and rel != cur_tf:
+                            pair_key = (id(code), cur_tf)
+                            if pair_key not in _seen_col_pairs:
+                                _seen_col_pairs.add(pair_key)
+                                _seen_col_codes.append(code)
+                                col_tracker.module_import_symbols.setdefault(rel, set()).add((rel, qn))
+                                try:
+                                    fr_c: Any = sys._getframe(1)
+                                except ValueError:
+                                    fr_c = None
+                                depth_c = 0
+                                while fr_c is not None and depth_c < 16:
+                                    is_ws_c, _is_cf_c, anc_rel_c = col_tracker._classify_owner_file(
+                                        fr_c.f_code.co_filename or ""
+                                    )
+                                    if is_ws_c and anc_rel_c is not None and anc_rel_c != cur_tf:
+                                        col_tracker.module_import_symbols.setdefault(anc_rel_c, set()).add((rel, qn))
+                                    fr_c = fr_c.f_back
+                                    depth_c += 1
                 else:
                     global_collection_symbols.add((rel, "<module>"))
                     if qn and qn != "<module>" and not qn.startswith("<"):
@@ -14481,14 +14520,6 @@ def _build_session_and_plan(
     _base_setup_cls = getattr(_ut.TestCase.setUpClass, "__func__", None)
     _base_teardown_cls = getattr(_ut.TestCase.tearDownClass, "__func__", None)
 
-    _BUILTIN_SESSION_FIXTURES = frozenset({
-        "request",
-        "pytestconfig",
-        "record_testsuite_property",
-        "tmp_path_factory",
-        "tmpdir_factory",
-    })
-
     def _is_stateless_anyio_fd(fname: str, fd: Any) -> bool:
         return (
             fname == "anyio_backend"
@@ -14515,8 +14546,7 @@ def _build_session_and_plan(
             if fd.scope == "session":
                 fmod = getattr(fd.func, "__module__", "") or ""
                 if (
-                    fname not in _BUILTIN_SESSION_FIXTURES
-                    and not fmod.startswith("_pytest.")
+                    not fmod.startswith("_pytest.")
                     and not _is_builtin_xdist_fixture_func(fd.func)
                 ):
                     if getattr(fd, "_autouse", False):
@@ -14590,6 +14620,83 @@ def _build_session_and_plan(
     item_worksteal_unsplittable = [False] * len(all_items)
     item_has_custom_session = [False] * len(all_items)
     item_has_cross_file_fixture = [False] * len(all_items)
+    item_cross_file_reason: list[str] = [""] * len(all_items)
+    _ws_gfv_cache: dict[tuple[str, int, str, bytes], bool] = {}
+
+    def _is_ws_code(co: Any) -> bool:
+        cf = getattr(co, "co_filename", None) or ""
+        if not cf or cf.startswith("<"):
+            return False
+        if "site-packages" in cf or "dist-packages" in cf:
+            return False
+        try:
+            rf = os.path.realpath(cf)
+            if os.path.commonpath([root_real, rf]) != root_real:
+                return False
+            parts = Path(rf).relative_to(root_real).parts
+        except (OSError, ValueError):
+            return False
+        return not any(p in (".venv", "venv", "site-packages", "dist-packages") for p in parts)
+
+    def _fn_uses_ws_gfv(fn_obj: Any) -> bool:
+        co = getattr(fn_obj, "__code__", None)
+        if co is None:
+            fn_obj = getattr(fn_obj, "__wrapped__", None)
+            co = getattr(fn_obj, "__code__", None)
+        if co is None or not _is_ws_code(co):
+            return False
+        ck = (co.co_filename, co.co_firstlineno, co.co_name, co.co_code)
+        res = _ws_gfv_cache.get(ck)
+        if res is None:
+            res = "getfixturevalue" in getattr(co, "co_names", ())
+            if not res:
+                n_params = (
+                    co.co_argcount
+                    + getattr(co, "co_posonlyargcount", 0)
+                    + getattr(co, "co_kwonlyargcount", 0)
+                )
+                if "request" in co.co_varnames[:n_params]:
+                    if "request" in co.co_cellvars or "request" in co.co_freevars:
+                        res = True
+                    else:
+                        try:
+                            ins_list = list(dis.get_instructions(co))
+                            for j, op in enumerate(ins_list):
+                                av = op.argval
+                                if av == "request" or (
+                                    isinstance(av, tuple) and "request" in av
+                                ):
+                                    if op.opname in ("STORE_FAST", "DELETE_FAST"):
+                                        continue
+                                    if op.opname in (
+                                        "LOAD_FAST",
+                                        "LOAD_FAST_CHECK",
+                                        "LOAD_FAST_BORROW",
+                                        "LOAD_FAST_AND_CLEAR",
+                                    ):
+                                        nxt = ins_list[j + 1] if j + 1 < len(ins_list) else None
+                                        if (
+                                            nxt is not None
+                                            and nxt.opname == "LOAD_ATTR"
+                                            and nxt.argval != "getfixturevalue"
+                                        ):
+                                            continue
+                                    res = True
+                                    break
+                        except Exception:
+                            res = True
+            _ws_gfv_cache[ck] = res
+        return res
+
+    def _item_uses_ws_getfixturevalue(it_obj: Any, fnames_set: set[str], n2f: Any) -> bool:
+        if _fn_uses_ws_gfv(getattr(it_obj, "obj", None)):
+            return True
+        if n2f:
+            for fn_n in fnames_set:
+                fds_n = n2f.get(fn_n)
+                if fds_n and _fn_uses_ws_gfv(getattr(fds_n[-1], "func", None)):
+                    return True
+        return False
     item_xgroups: list[str | None] = [None] * len(all_items)
     sym_units: list[tuple[str, Any, int]] = []
     pinned_w0: list[int] = []
@@ -14664,8 +14771,7 @@ def _build_session_and_plan(
                 if sc == "session":
                     fmod = getattr(fd.func, "__module__", "") or ""
                     if (
-                        fn_name not in _BUILTIN_SESSION_FIXTURES
-                        and not fmod.startswith("_pytest.")
+                        not fmod.startswith("_pytest.")
                         and not getattr(fd, "_autouse", False)
                         and not _is_builtin_xdist_fixture_func(fd.func)
                     ):
@@ -14717,12 +14823,30 @@ def _build_session_and_plan(
             use_global_autouse = True
 
         item_has_custom_session[idx] = bool(item_custom_session_names)
-        item_has_cross_file_fixture[idx] = bool(
-            autouse_custom_session
-            or item_has_custom_session[idx]
-            or item_has_pkg
-            or ("request" in fnames and bool(non_autouse_session or pkg_fixtures))
-        )
+        _has_param_or_async_sess = False
+        if name2fds is not None and item_custom_session_names:
+            for _sfn in item_custom_session_names:
+                _sfds = name2fds.get(_sfn)
+                if _sfds:
+                    _sfd = _sfds[-1]
+                    if getattr(_sfd, "params", None) is not None or _has_non_function_loop_scope(
+                        getattr(_sfd, "func", None)
+                    ):
+                        _has_param_or_async_sess = True
+                        break
+        _cf_reason = ""
+        if item_has_pkg:
+            _cf_reason = "package-scoped fixture"
+        elif _has_param_or_async_sess:
+            _cf_reason = "parametrized or session-loop async session fixture"
+        elif (pkg_fixtures or non_autouse_session) and _item_uses_ws_getfixturevalue(it, fnames, name2fds):
+            _cf_reason = (
+                "dynamic getfixturevalue with package fixture"
+                if pkg_fixtures
+                else "dynamic getfixturevalue with session fixture"
+            )
+        item_has_cross_file_fixture[idx] = bool(_cf_reason)
+        item_cross_file_reason[idx] = _cf_reason
         xg_name = _xdist_group_name(it)
         item_xgroups[idx] = xg_name
         path_str = str(it.path)
@@ -15091,6 +15215,8 @@ def _build_session_and_plan(
             "hermetic_async_set": hermetic_async_set,
             "async_io_concurrency": eff_async_io_conc,
             "subproc_files": subproc_files,
+            "replay_record": bool(replay_record),
+            "eff_dist": eff_dist,
         }
         units, durations_mtime_ns = _partition_fine_lpt_units(
             root=root,
@@ -15110,6 +15236,8 @@ def _build_session_and_plan(
             hermetic_async_set=hermetic_async_set,
             async_io_concurrency=eff_async_io_conc,
             subproc_files=subproc_files,
+            replay_record=bool(replay_record),
+            eff_dist=eff_dist,
         )
     else:
         for _, idxs in stateful_buckets.items():
@@ -15121,9 +15249,16 @@ def _build_session_and_plan(
         free_by_file = {}
         for idx in free_std:
             free_by_file.setdefault(all_items[idx].path, []).append(idx)
-        if shard_n > 1 or randomly_seed is not None or eff_dist == "loadscope" or len(free_by_file) >= 2 * w_eff:
+        if shard_n > 1 or randomly_seed is not None or eff_dist in ("loadscope", "loadfile") or len(free_by_file) >= (w_eff if replay_record else 2 * w_eff):
             for _, f_idxs in free_by_file.items():
                 tagged_units.append(("std", list(f_idxs), False))
+        elif replay_record:
+            pos = 0
+            rem_total = len(free_std)
+            csize = max(1, (rem_total + w_eff - 1) // w_eff)
+            while pos < rem_total:
+                tagged_units.append(("std", free_std[pos : pos + csize], False))
+                pos += csize
         else:
             pos = 0
             rem_total = len(free_std)
@@ -15283,6 +15418,66 @@ def _build_session_and_plan(
         not _is_builtin_safe_hookimpl(impl)
         for impl in _get_hook_impls(cfg, "pytest_unconfigure")
     )
+
+    def _is_replay_fork_safe_hookimpl(impl: Any) -> bool:
+        if _is_builtin_safe_hookimpl(impl):
+            return True
+        fmod = getattr(impl.function, "__module__", "") or ""
+        if fmod == "pytest_codspeed.plugin" and not codspeed_active:
+            return True
+        if fmod == "logfire._internal.integrations.pytest" and not logfire_tracing_active:
+            return True
+        if fmod.startswith((
+            "pytest_asyncio",
+            "anyio",
+            "pytest_mock",
+            "pytest_timeout",
+            "_hypothesis_pytestplugin",
+            "hypothesis",
+            "time_machine",
+            "pytest_randomly",
+            "pytest_rerunfailures",
+            "flaky",
+            "dirty_equals",
+        )):
+            return True
+        if fmod.startswith("inline_snapshot") and not mutating_inline_snapshot:
+            return True
+        if fmod.startswith("syrupy") and not (
+            syrupy_loaded and (snapshot_update or snapshot_warn_unused)
+        ):
+            return True
+        return False
+
+    has_non_fork_safe_setup_hook = any(
+        not _is_replay_fork_safe_hookimpl(impl)
+        for impl in _get_hook_impls(cfg, "pytest_runtest_setup")
+    )
+    has_non_fork_safe_finish_hook = any(
+        not _is_replay_fork_safe_hookimpl(impl)
+        for hn in ("pytest_sessionfinish", "pytest_unconfigure")
+        for impl in _get_hook_impls(cfg, hn)
+    )
+    has_non_fork_safe_item_hook = any(
+        not _is_replay_fork_safe_hookimpl(impl)
+        for hn in (
+            "pytest_runtest_protocol",
+            "pytest_runtest_setup",
+            "pytest_runtest_call",
+            "pytest_runtest_teardown",
+            "pytest_pyfunc_call",
+            "pytest_runtest_makereport",
+            "pytest_runtest_logreport",
+            "pytest_runtest_logstart",
+            "pytest_runtest_logfinish",
+            "pytest_report_teststatus",
+            "pytest_fixture_setup",
+            "pytest_fixture_post_finalizer",
+            "pytest_exception_interact",
+        )
+        for impl in _get_hook_impls(cfg, hn)
+    )
+    has_coupled_finish_hooks = bool(has_non_fork_safe_finish_hook and has_non_fork_safe_item_hook)
     report_header_lines = (
         _collect_report_header_lines(cfg, root_real) if has_conftest_report_header else []
     )
@@ -15316,6 +15511,7 @@ def _build_session_and_plan(
     io_split_ctx: dict[str, Any] | None = None
     if (
         use_fine_lpt
+        and not replay_record
         and w_eff >= 2
         and eff_maxfail == 0
         and not has_shared_scope_units
@@ -15350,6 +15546,7 @@ def _build_session_and_plan(
         "pinned_w0": pinned_w0,
         "has_shared_scope_units": has_shared_scope_units,
         "item_has_cross_file_fixture": item_has_cross_file_fixture,
+        "item_cross_file_reason": item_cross_file_reason,
         "direct_single": direct_single,
         "direct_plans": direct_plans,
         "eff_maxfail": eff_maxfail,
@@ -15374,6 +15571,8 @@ def _build_session_and_plan(
         "has_conftest_report_header": has_conftest_report_header,
         "has_conftest_terminal_summary": has_conftest_terminal_summary,
         "has_custom_unconfigure": has_custom_unconfigure,
+        "has_coupled_finish_hooks": has_coupled_finish_hooks,
+        "has_non_fork_safe_setup_hook": has_non_fork_safe_setup_hook,
         "report_header_lines": report_header_lines,
         "mutating_inline_snapshot": mutating_inline_snapshot,
         "can_reuse_subinterp_plan": can_reuse_subinterp_plan,
@@ -16288,6 +16487,7 @@ def _flush_active_replay_recorder(
     all_items: list[Any],
     sess: Any,
     exc_info: tuple[Any, Any, Any] = (None, None, None),
+    suppress_capsule: bool = False,
 ) -> None:
     st = active_rec_state[0]
     if st is None:
@@ -16299,7 +16499,7 @@ def _flush_active_replay_recorder(
     finally:
         if rec_cap.cov_ctrl is not None:
             rec_cap.cov_ctrl.replay_one_shot = False
-        if exc_info[0] is None:
+        if exc_info[0] is None and not suppress_capsule:
             replay_capsules.append(
                 rec_cap.build_record(
                     passed=acc["passed"],
@@ -16422,6 +16622,7 @@ def _run_ordered_replay_group(
     all_items: list[Any],
     sess: Any,
     isolated_fork_file: bool = False,
+    extra_dep_slices: Sequence[Any] = (),
 ) -> None:
     """Execute `g_idxs` in exact collected order while keeping shared-fixture audits open."""
     _enter_replay_group(
@@ -16450,6 +16651,19 @@ def _run_ordered_replay_group(
         isolated_fork_file=isolated_fork_file,
     )
     rec_cap = active_rec_state[0][1]
+    for _sl_entry in extra_dep_slices:
+        if isinstance(_sl_entry, tuple) and len(_sl_entry) == 3:
+            _dep_sl, _sf_herm, _sf_reasons = _sl_entry
+            if _dep_sl is not None:
+                rec_cap.absorb_lru_slice(_dep_sl)
+            if not _sf_herm:
+                rec_cap.hermetic = False
+                rec_cap.file_poisoned = True
+                for _sfr in _sf_reasons:
+                    if _sfr not in rec_cap.non_hermetic_reasons and len(rec_cap.non_hermetic_reasons) < 8:
+                        rec_cap.non_hermetic_reasons.append(_sfr)
+        elif _sl_entry is not None:
+            rec_cap.absorb_lru_slice(_sl_entry)
     if not allow_partial:
         rec_cap.file_poisoned = True
     acc = active_rec_state[0][2]
@@ -20844,6 +21058,7 @@ def _execute_plan_forked(
     all_test_cases: list[dict[str, Any]] = []
     all_phase_durs: list[list[Any]] = []
     all_replay_capsules: list[dict[str, Any]] = []
+    all_nofork_reasons: set[str] = set()
     tot_hidden_durs = 0
     worker_errors: list[str] = []
     timed_out_resp: dict[str, Any] | None = None
@@ -20980,12 +21195,24 @@ def _execute_plan_forked(
                             and fcntl is not None
                             and not snapshot_update
                             and not probes
-                            and not plan.get("has_custom_sessionfinish", False)
-                            and not plan.get("has_custom_unconfigure", False)
+                            and not plan.get("mutating_inline_snapshot", False)
+                            and not plan.get("has_coupled_finish_hooks", False)
                         )
+                        worker_nofork_reasons: list[str] = []
+                        if replay_record and hasattr(os, "fork") and hasattr(os, "waitpid") and fcntl is not None:
+                            if snapshot_update:
+                                worker_nofork_reasons.append("snapshot update active")
+                            if probes:
+                                worker_nofork_reasons.append("--probe active")
+                            if plan.get("mutating_inline_snapshot", False):
+                                worker_nofork_reasons.append("inline-snapshot update active")
+                            if plan.get("has_coupled_finish_hooks", False):
+                                worker_nofork_reasons.append("coupled runtest and sessionfinish hooks")
                         item_has_cross_file_fixture = plan.get("item_has_cross_file_fixture") or ()
+                        item_cross_file_reason = plan.get("item_cross_file_reason") or ()
                         any_cross_file_fixture = bool(any(item_has_cross_file_fixture))
                         worker_ran_inproc: list[bool] = [False]
+                        worker_session_fd_slices: dict[int, tuple[Any, bool, list[str], str]] = {}
                         if not replay_fork_per_file:
                             cov_ctrl.install()
                         sz_mod = _install_subproc_zygote_hook(subproc_zygote_cfg)
@@ -21597,6 +21824,8 @@ def _execute_plan_forked(
 
                         def _flush_active_replay_f(
                             exc_info: tuple[Any, Any, Any] = (None, None, None),
+                            *,
+                            suppress_capsule: bool = False,
                         ) -> None:
                             _flush_active_replay_recorder(
                                 active_rec_state,
@@ -21611,7 +21840,229 @@ def _execute_plan_forked(
                                 all_items=all_items,
                                 sess=sess,
                                 exc_info=exc_info,
+                                suppress_capsule=suppress_capsule,
                             )
+
+                        def _note_nofork_reason(reason: str) -> None:
+                            if reason and reason not in worker_nofork_reasons and len(worker_nofork_reasons) < 12:
+                                worker_nofork_reasons.append(reason)
+
+                        import functools as _functools_fx
+                        import pathlib as _pathlib_fx
+
+                        _IMMUTABLE_FX_TYPES = (
+                            type(None),
+                            bool,
+                            int,
+                            float,
+                            complex,
+                            str,
+                            bytes,
+                            _pathlib_fx.PosixPath,
+                            _pathlib_fx.WindowsPath,
+                            _pathlib_fx.PurePosixPath,
+                            _pathlib_fx.PureWindowsPath,
+                        )
+
+                        def _is_deeply_immutable_fixture_value(val: Any, depth: int = 0) -> bool:
+                            if type(val) in _IMMUTABLE_FX_TYPES:
+                                return True
+                            if type(val) in (tuple, frozenset) and depth < 6:
+                                return all(_is_deeply_immutable_fixture_value(x, depth + 1) for x in val)
+                            return False
+
+                        def _gen_has_no_post_yield_teardown(gen: Any) -> bool:
+                            fr = getattr(gen, "gi_frame", None)
+                            if fr is None:
+                                return False
+                            try:
+                                ins = [op for op in dis.get_instructions(fr.f_code) if op.offset > fr.f_lasti]
+                            except Exception:
+                                return False
+                            if len(ins) < 2 or ins[0].opname != "POP_TOP":
+                                return False
+                            if ins[1].opname == "RETURN_CONST" and ins[1].argval is None:
+                                return True
+                            return (
+                                len(ins) >= 3
+                                and ins[1].opname == "LOAD_CONST"
+                                and ins[1].argval is None
+                                and ins[2].opname == "RETURN_VALUE"
+                            )
+
+                        def _session_fd_has_user_teardown(fd_obj: Any) -> bool:
+                            fins = getattr(fd_obj, "_finalizers", None)
+                            if not fins:
+                                return False
+                            for fin in fins:
+                                fmod = getattr(fin, "__module__", "") or ""
+                                fqual = getattr(fin, "__qualname__", "") or ""
+                                if fmod.startswith("_pytest.") and fqual.startswith("FixtureDef.execute"):
+                                    continue
+                                if (
+                                    isinstance(fin, _functools_fx.partial)
+                                    and (getattr(fin.func, "__module__", "") or "").startswith("_pytest.")
+                                    and getattr(fin.func, "__name__", "") == "_teardown_yield_fixture"
+                                    and len(fin.args) >= 2
+                                    and _gen_has_no_post_yield_teardown(fin.args[1])
+                                ):
+                                    continue
+                                return True
+                            return False
+
+                        def _collect_group_session_fds(g_idxs: list[int]) -> list[tuple[Any, str, Any]]:
+                            from _pytest.skipping import evaluate_skip_marks as _eval_skip_marks
+
+                            found: list[tuple[Any, str, Any]] = []
+                            seen_ids: set[int] = set()
+                            for _idx_g in g_idxs:
+                                _it_g = all_items[_idx_g]
+                                if _eval_skip_marks(_it_g) is not None:
+                                    continue
+                                _fi_g = getattr(_it_g, "_fixtureinfo", None)
+                                _n2f_g = getattr(_fi_g, "name2fixturedefs", None) if _fi_g is not None else None
+                                if not _n2f_g:
+                                    continue
+                                _fnames_g = list(
+                                    dict.fromkeys([
+                                        *getattr(_fi_g, "names_closure", ()),
+                                        *getattr(_it_g, "fixturenames", ()),
+                                    ])
+                                )
+                                for _fn_g in _fnames_g:
+                                    _fds_g = _n2f_g.get(_fn_g)
+                                    if not _fds_g:
+                                        continue
+                                    _fd_g = _fds_g[-1]
+                                    if getattr(_fd_g, "scope", None) != "session":
+                                        continue
+                                    _fmod_g = getattr(_fd_g.func, "__module__", "") or ""
+                                    if (
+                                        _fmod_g.startswith("_pytest.")
+                                        or _is_builtin_xdist_fixture_func(_fd_g.func)
+                                        or (_fn_g == "event_loop_policy" and _fmod_g.startswith("pytest_asyncio"))
+                                    ):
+                                        continue
+                                    _fid_g = id(_fd_g)
+                                    if _fid_g not in seen_ids:
+                                        seen_ids.add(_fid_g)
+                                        found.append((_it_g, _fn_g, _fd_g))
+                            return found
+
+                        def _prewarm_group_session_fixtures(
+                            g_idxs: list[int],
+                        ) -> tuple[bool, list[tuple[Any, bool, list[str]]]]:
+                            fds_needed = _collect_group_session_fds(g_idxs)
+                            if not fds_needed:
+                                return True, []
+                            slices_out: list[tuple[Any, bool, list[str]]] = []
+                            for _it_sf, _fn_sf, _fd_sf in fds_needed:
+                                _fid_sf = id(_fd_sf)
+                                if _fid_sf in worker_session_fd_slices:
+                                    _sf_slice, _sf_herm, _sf_reasons, _fork_reason = worker_session_fd_slices[_fid_sf]
+                                    if _fork_reason:
+                                        _note_nofork_reason(_fork_reason)
+                                        return False, []
+                                    slices_out.append((_sf_slice, _sf_herm, _sf_reasons))
+                                    continue
+                                _existing_res = getattr(_fd_sf, "cached_result", None)
+                                if _existing_res is not None:
+                                    if not _is_deeply_immutable_fixture_value(_existing_res[0]):
+                                        _note_nofork_reason(f"mutable session fixture ({_fn_sf})")
+                                        return False, []
+                                    if _session_fd_has_user_teardown(_fd_sf):
+                                        _note_nofork_reason(f"session fixture with teardown finalizer ({_fn_sf})")
+                                        return False, []
+                                    continue
+                                if plan.get("has_non_fork_safe_setup_hook", False):
+                                    _note_nofork_reason("custom pytest_runtest_setup with session fixture")
+                                    return False, []
+                                _was_cov_active = bool(cov_ctrl is not None and cov_ctrl._active)
+                                if cov_ctrl is not None and not _was_cov_active:
+                                    cov_ctrl.install()
+                                from ryjin._replay_capsule import (
+                                    CapsuleReplayRecorder,
+                                    _LruMissFrame,
+                                    _SHARED_FIXTURE_DEPS,
+                                )
+
+                                _rec_sf = CapsuleReplayRecorder(
+                                    root_real,
+                                    "__session_fixture__",
+                                    cov_ctrl,
+                                    enable_cov,
+                                    cov_branch,
+                                    str(parent_base) if parent_base is not None else None,
+                                    allow_pure_binaries=plan.get("replay_allow_pure_binaries") or (),
+                                )
+                                _rec_sf._in_shared_fixture = True
+                                _rec_sf._active_shared_fixture_label = f"session {_fn_sf}"
+                                _sf_ok = False
+                                _val_sf: Any = None
+                                try:
+                                    if sess not in sess._setupstate.stack:
+                                        sess._setupstate.setup(sess)
+                                    _rec_sf.__enter__()
+                                    _val_sf = _it_sf._request.getfixturevalue(_fn_sf)
+                                    _sf_ok = True
+                                except BaseException as _sf_exc:
+                                    _note_nofork_reason(f"session fixture {_fn_sf} setup raised {type(_sf_exc).__name__}")
+                                    return False, []
+                                finally:
+                                    try:
+                                        _rec_sf.__exit__(None, None, None)
+                                    except BaseException:
+                                        pass
+                                    try:
+                                        _it_sf._initrequest()
+                                    except BaseException:
+                                        pass
+                                    if cov_ctrl is not None and not _was_cov_active and cov_ctrl._active:
+                                        cov_ctrl.uninstall()
+                                if _sf_ok:
+                                    if enable_cov:
+                                        for _ck, _cl in _rec_sf.cap_cov.items():
+                                            cov_hits.setdefault(_ck, set()).update(_cl)
+                                        if cov_branch:
+                                            for _bk, _ba in _rec_sf.cap_branches.items():
+                                                branch_arcs.setdefault(_bk, set()).update(_ba)
+                                    _sf_frame = _LruMissFrame("", "")
+                                    _sf_frame.touched_modules.update(
+                                        m for m in _rec_sf.touched_modules if m != "__session_fixture__"
+                                    )
+                                    _sf_frame.touched_symbols.update(_rec_sf.touched_symbols)
+                                    _sf_frame.code_inspected_symbols.update(_rec_sf.code_inspected_symbols)
+                                    _sf_frame.data_reads.update(_rec_sf.data_reads)
+                                    _sf_frame.dir_reads.update(_rec_sf.dir_reads)
+                                    _sf_frame.used_binaries.update(_rec_sf.used_binaries)
+                                    _sf_frame.runtime_env_keys.update(_rec_sf.runtime_env_keys)
+                                    _sf_frame.runtime_env_all = bool(_rec_sf.runtime_env_all)
+                                    _sf_frame.non_hermetic_reasons.extend(_rec_sf.non_hermetic_reasons)
+                                    if enable_cov:
+                                        for _ck, _cl in _rec_sf.cap_cov.items():
+                                            _sf_frame.cov_lines.setdefault(_ck, set()).update(_cl)
+                                        if cov_branch:
+                                            for _bk, _ba in _rec_sf.cap_branches.items():
+                                                _sf_frame.branch_arcs.setdefault(_bk, set()).update(_ba)
+                                    _sf_slice = _sf_frame.to_slice()
+                                    _SHARED_FIXTURE_DEPS[_fid_sf] = _sf_slice
+                                    _fork_reason = ""
+                                    if not _is_deeply_immutable_fixture_value(_val_sf):
+                                        _fork_reason = f"mutable session fixture ({_fn_sf})"
+                                    elif _session_fd_has_user_teardown(_fd_sf):
+                                        _fork_reason = f"session fixture with teardown finalizer ({_fn_sf})"
+                                    _sf_entry = (
+                                        _sf_slice,
+                                        bool(_rec_sf.hermetic),
+                                        list(_rec_sf.non_hermetic_reasons),
+                                        _fork_reason,
+                                    )
+                                    worker_session_fd_slices[_fid_sf] = _sf_entry
+                                    if _fork_reason:
+                                        _note_nofork_reason(_fork_reason)
+                                        return False, []
+                                    slices_out.append((_sf_slice, _sf_entry[1], _sf_entry[2]))
+                            return True, slices_out
 
                         def _run_replay_group_forked_grandchild(
                             g_rel: str,
@@ -21620,6 +22071,9 @@ def _execute_plan_forked(
                             allow_partial: bool,
                             static_reasons: list[str] | tuple[str, ...],
                             isolated_whole_file: bool,
+                            *,
+                            extra_dep_slices: Sequence[Any] = (),
+                            suppress_capsule: bool = False,
                         ) -> None:
                             nonlocal reruns_total, flaky_total, test_cases, tc_sink, tc_stream
                             nonlocal prog_batcher, phase_durations, child_exit_code, child_exit_reason
@@ -21628,13 +22082,20 @@ def _execute_plan_forked(
                             fork_seq[0] = seq + 1
                             gc_res_path = os.path.join(tmp_dir, f"gc_{w}_{seq}.pkl")
                             gc_res_tmp = gc_res_path + ".tmp"
-                            sys.stdout.flush()
-                            sys.stderr.flush()
+                            _gc_tc_path_parent = tc_stream_paths.get(w)
+                            prev_tc_offset = 0
                             if tc_stream is not None and tc_stream._fh is not None:
                                 try:
                                     tc_stream._fh.flush()
                                 except OSError:
                                     pass
+                            if emit_test_cases and _gc_tc_path_parent and os.path.exists(_gc_tc_path_parent):
+                                try:
+                                    prev_tc_offset = os.path.getsize(_gc_tc_path_parent)
+                                except OSError:
+                                    prev_tc_offset = 0
+                            sys.stdout.flush()
+                            sys.stderr.flush()
                             gpid = os.fork()
                             if gpid == 0:
                                 try:
@@ -21699,7 +22160,7 @@ def _execute_plan_forked(
                                             active_rec_state,
                                             g_rel,
                                             g_idxs,
-                                            None,
+                                            sess if sess in sess._setupstate.stack else None,
                                             live_set,
                                             allow_partial=allow_partial,
                                             static_reasons=static_reasons,
@@ -21731,6 +22192,7 @@ def _execute_plan_forked(
                                             all_items=all_items,
                                             sess=sess,
                                             isolated_fork_file=isolated_whole_file,
+                                            extra_dep_slices=extra_dep_slices,
                                         )
                                     _gc_py311 = _get_py311_fresh_chunk_caller()
                                     try:
@@ -21745,15 +22207,19 @@ def _execute_plan_forked(
                                             _collect_exc_secret_values(_gc_exit, root_real),
                                         )
                                     pre_td_p, pre_td_s, pre_td_f = counts[0], counts[1] + counts[2], len(failures)
-                                    _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
+                                    if sess._setupstate.stack:
+                                        # Leave `sess` popped in the grandchild so pytest_sessionfinish's
+                                        # teardown_exact(None) does not tear down worker-owned session fixtures.
+                                        sess._setupstate.stack.pop(sess, None)
+                                        _teardown_session_safely(cfg, sess, last_item_box[0], _build_fail_entry, failures)
                                     if active_rec_state[0] is not None:
                                         _td_acc = active_rec_state[0][2]
                                         _td_acc["passed"] += counts[0] - pre_td_p
                                         _td_acc["skipped"] += (counts[1] + counts[2]) - pre_td_s
                                         _td_acc["failed"] += len(failures) - pre_td_f
-                                    _flush_active_replay_f()
+                                    _flush_active_replay_f(suppress_capsule=suppress_capsule)
                                 except BaseException as _gc_exc:
-                                    _flush_active_replay_f(sys.exc_info())
+                                    _flush_active_replay_f(sys.exc_info(), suppress_capsule=suppress_capsule)
                                     _gc_secrets = _collect_exc_secret_values(_gc_exc, root_real)
                                     if isinstance(_gc_exc, SystemExit):
                                         _raw_code = _gc_exc.code
@@ -21856,17 +22322,73 @@ def _execute_plan_forked(
                                 active_grandchild_pid[0] = 0
                             try:
                                 if not (os.WIFEXITED(wst) and os.WEXITSTATUS(wst) == 0) or not os.path.exists(gc_res_path):
-                                    sig_info = f"signal {os.WTERMSIG(wst)}" if os.WIFSIGNALED(wst) else f"status {os.WEXITSTATUS(wst) if os.WIFEXITED(wst) else wst}"
-                                    failures.append({
-                                        "node_id": f"{g_rel}::<replay_fork>",
-                                        "duration_ms": 0.0,
-                                        "stage": "call",
-                                        "exc_type": "ReplayForkError",
-                                        "hit_project_code": False,
-                                        "longrepr": f"replay recording child for {g_rel} exited unexpectedly ({sig_info})",
-                                    })
+                                    sig_v = os.WTERMSIG(wst) if os.WIFSIGNALED(wst) else None
+                                    code_v = os.WEXITSTATUS(wst) if os.WIFEXITED(wst) else None
+                                    crashed_nid, crashed_elapsed = _read_active_worker_status(
+                                        active_status_paths[w], time.time()
+                                    )
+                                    active_tracker.clear()
+                                    up_g, us_g, uf_g, utcs_g = _read_partial_worker_test_cases(
+                                        _gc_tc_path_parent, start_offset=prev_tc_offset
+                                    )
+                                    counts[0] += up_g
+                                    counts[1] += us_g
+                                    if uf_g:
+                                        failures.extend(uf_g)
+                                    if utcs_g:
+                                        if isinstance(test_cases, _FlushingTestCaseList):
+                                            list.extend(test_cases, utcs_g)
+                                            if test_cases._fh is not None:
+                                                try:
+                                                    test_cases._fh.seek(0, os.SEEK_END)
+                                                except OSError:
+                                                    pass
+                                        else:
+                                            test_cases.extend(utcs_g)
+                                    crash_label = crashed_nid or f"{g_rel}::<replay_fork>"
+                                    fe_c, tc_c = _make_worker_crash_failure_and_tc(
+                                        w,
+                                        gpid,
+                                        code_v,
+                                        sig_v,
+                                        crash_label,
+                                        crashed_elapsed,
+                                        "",
+                                        root_real,
+                                        emit_test_cases,
+                                    )
+                                    failures.append(fe_c)
+                                    _record_final_failure(1)
+                                    if tc_c is not None and not any(
+                                        tc.get("node_id") == crash_label for tc in utcs_g
+                                    ):
+                                        test_cases.append(tc_c)
                                     if prog_batcher is not None:
-                                        prog_batcher.record(failed=1, file=g_rel)
+                                        prog_batcher.record(
+                                            passed=up_g,
+                                            failed=len(uf_g) + 1,
+                                            skipped=us_g,
+                                            file=g_rel,
+                                        )
+                                    crashed_pos = (
+                                        next(
+                                            (i for i, idx_g in enumerate(g_idxs) if all_items[idx_g].nodeid == crashed_nid),
+                                            None,
+                                        )
+                                        if crashed_nid
+                                        else None
+                                    )
+                                    if crashed_pos is not None and crashed_pos + 1 < len(g_idxs) and not _check_abort():
+                                        _run_replay_group_forked_grandchild(
+                                            g_rel,
+                                            g_idxs[crashed_pos + 1 :],
+                                            live_set,
+                                            allow_partial,
+                                            static_reasons,
+                                            isolated_whole_file=False,
+                                            extra_dep_slices=extra_dep_slices,
+                                            suppress_capsule=True,
+                                        )
                                     return
                                 with open(gc_res_path, "rb") as _gf:
                                     (
@@ -21963,14 +22485,33 @@ def _execute_plan_forked(
                                     plan,
                                     replay_split_live_nodes,
                                 )
-                                group_has_cross_file = bool(item_has_cross_file_fixture) and any(
-                                    item_has_cross_file_fixture[i] for i in g_idxs
-                                )
+                                group_cf_reason = ""
+                                if item_has_cross_file_fixture:
+                                    for _i_cf in g_idxs:
+                                        if item_has_cross_file_fixture[_i_cf]:
+                                            group_cf_reason = (
+                                                item_cross_file_reason[_i_cf]
+                                                if _i_cf < len(item_cross_file_reason) and item_cross_file_reason[_i_cf]
+                                                else "cross-file fixture"
+                                            )
+                                            break
+                                group_has_cross_file = bool(group_cf_reason)
+                                _sf_slices: list[tuple[Any, bool, list[str]]] = []
+                                _sf_ready = True
                                 if (
                                     replay_fork_per_file
                                     and not group_has_cross_file
                                     and not worker_ran_inproc[0]
-                                    and not sess._setupstate.stack
+                                    and all(node is sess for node in sess._setupstate.stack)
+                                    and _process_threads_count() == 1
+                                ):
+                                    _sf_ready, _sf_slices = _prewarm_group_session_fixtures(g_idxs)
+                                if (
+                                    replay_fork_per_file
+                                    and not group_has_cross_file
+                                    and _sf_ready
+                                    and not worker_ran_inproc[0]
+                                    and all(node is sess for node in sess._setupstate.stack)
                                     and _process_threads_count() == 1
                                 ):
                                     _run_replay_group_forked_grandchild(
@@ -21980,8 +22521,16 @@ def _execute_plan_forked(
                                         allow_partial,
                                         static_reasons,
                                         isolated_whole_file=(not bool(live_set)),
+                                        extra_dep_slices=_sf_slices,
                                     )
                                     continue
+                                if replay_fork_per_file:
+                                    if group_has_cross_file:
+                                        _note_nofork_reason(group_cf_reason)
+                                    elif _process_threads_count() != 1:
+                                        _note_nofork_reason("active background threads > 1")
+                                    elif not all(node is sess for node in sess._setupstate.stack):
+                                        _note_nofork_reason("shared fixture already active on worker stack")
                                 worker_ran_inproc[0] = True
                                 if cov_ctrl is not None and not cov_ctrl._active:
                                     cov_ctrl.install()
@@ -22201,6 +22750,7 @@ def _execute_plan_forked(
                             fcntl.flock(slot_lf.fileno(), fcntl.LOCK_UN)
                             fcntl.flock(slot_lf.fileno(), fcntl.LOCK_EX)
                         try:
+                            sess.testsfailed = len(failures)
                             if serialize_finish:
                                 _tpf = getattr(cfg, "_tmp_path_factory", None)
                                 _run_unconf_outside = not plan.get("has_custom_unconfigure", False)
@@ -22311,6 +22861,7 @@ def _execute_plan_forked(
                                 replay_capsules,
                                 child_exit_code,
                                 child_exit_reason,
+                                worker_nofork_reasons,
                             ))
                         )
                         os._exit(0)
@@ -22584,6 +23135,7 @@ def _execute_plan_forked(
                         continue
                     p_w = Path(wf)
                     try:
+                        _w_tup = pickle.loads(p_w.read_bytes())
                         (
                             p_c,
                             s_c,
@@ -22605,7 +23157,8 @@ def _execute_plan_forked(
                             c_replay_caps,
                             c_exit_code,
                             c_exit_reason,
-                        ) = pickle.loads(p_w.read_bytes())
+                        ) = _w_tup[:20]
+                        c_nofork_reasons = _w_tup[20] if len(_w_tup) > 20 else ()
                     except Exception as exc:
                         worker_errors.append(
                             _scrub_secrets_in_text(f"worker {w} (pid={pid}) wrote invalid result: {exc}")
@@ -22642,6 +23195,7 @@ def _execute_plan_forked(
                     all_phase_durs.extend(c_phase_durs or ())
                     tot_hidden_durs += int(c_hidden_durs or 0)
                     all_replay_capsules.extend(c_replay_caps or ())
+                    all_nofork_reasons.update(c_nofork_reasons or ())
 
                 if crashed_fork_nids and not worker_errors:
                     if subproc_zygote_mgr is not None:
@@ -22843,6 +23397,7 @@ def _execute_plan_forked(
                             all_phase_durs.extend(part_r.get("phase_durations") or ())
                             tot_hidden_durs += int(part_r.get("hidden_durations", 0))
                             all_replay_capsules.extend(part_r.get("replay_capsules") or ())
+                            all_nofork_reasons.update(part_r.get("replay_nofork_reasons") or ())
                             break
                     finally:
                         plan["units"] = saved_plan_units
@@ -22960,6 +23515,7 @@ def _execute_plan_forked(
         "phase_durations": all_phase_durs,
         "hidden_durations": tot_hidden_durs,
         "replay_capsules": all_replay_capsules,
+        "replay_nofork_reasons": sorted(all_nofork_reasons),
         "replay_collection_symbols": list(plan.get("collection_symbols") or ()),
         "replay_collection_meta": dict(plan.get("replay_collection_meta") or {}),
         "replay_import_cov": _serialize_replay_import_cov(plan.get("import_cov"), plan.get("import_branches"), enable_cov, cov_branch)[0],

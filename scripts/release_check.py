@@ -30,6 +30,14 @@ EXPECTED_HEKI_GIT = "https://github.com/koxudaxi/heki"
 EXPECTED_HEKI_TAG = "v0.43.2"
 RUFF_CRATES = ("ruff_python_parser", "ruff_python_ast", "ruff_text_size")
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
+CJK_ALLOWED: dict[str, str] = {
+    "README.md": "\u96f7\u795e",
+    "docs/index.md": "\u96f7\u795e",
+    "docs/architecture.md": "\u96f7\u795e",
+    "docs/llms.txt": "\u96f7\u795e",
+    "docs/llms-full.txt": "\u96f7\u795e",
+    "crates/ryjin/src/main.rs": "\u96f7\u795e",
+}
 TEXT_SKIP_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2", ".pdf"})
 
 PASSING_TEST = """def add(a: int, b: int) -> int:
@@ -258,7 +266,9 @@ def check_metadata(root: Path, expected: str | None) -> None:
                 text = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
-            if CJK_RE.search(text):
+            allowed = CJK_ALLOWED.get(raw)
+            checked_text = text.replace(allowed, "") if allowed else text
+            if CJK_RE.search(checked_text):
                 errors.append(f"{raw}: contains non-English CJK characters")
             if match := jargon_re.search(text):
                 errors.append(f"{raw}: contains internal codename ({match.group(0)!r})")

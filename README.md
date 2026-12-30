@@ -4,7 +4,7 @@
   <img src="https://raw.githubusercontent.com/koxudaxi/ryjin/main/docs/assets/ryjin-banner.png" alt="The ryjin banner, a snake encircled by thunder drums and lightning bolts" width="480">
 </p>
 
-⚡️ **ryjin** is an extremely fast drop-in `pytest` and `unittest` test runner with built-in parallel execution and coverage, written in Rust.
+⚡️ **ryjin** (from Raijin, 雷神, the Japanese god of thunder and lightning, with **R**ust + P**y**thon) is an extremely fast drop-in `pytest` and `unittest` test runner with built-in parallel execution and coverage.
 
 📚 [Documentation](https://ryjin.koxudaxi.dev/) · 🚀 [Getting started](https://ryjin.koxudaxi.dev/getting-started/) · ⚖️ [Comparison](https://ryjin.koxudaxi.dev/comparison/) · ⚡️ [Debugging](https://ryjin.koxudaxi.dev/debugging/) · 🤖 [Coding agents](https://ryjin.koxudaxi.dev/coding-agents/) · ⌨️ [CLI reference](https://ryjin.koxudaxi.dev/cli-reference/)
 
@@ -118,7 +118,7 @@ Use the official composite GitHub Action to install the prebuilt wheel, cache `.
 run your suite in cold mode with parallel workers, coverage, and CI reports:
 
 ```yaml
-- uses: koxudaxi/ryjin@v0.5.10
+- uses: koxudaxi/ryjin@v0.5.12
   with:
     args: --cold -n auto --cov --cov-report=xml:coverage.xml --junitxml=junit.xml --ctrf=ctrf.json --reruns 1 --timeout 300
 ```
@@ -131,7 +131,7 @@ or zero affected tests):
 ```yaml
 repos:
   - repo: https://github.com/koxudaxi/ryjin-pre-commit
-    rev: v0.5.10
+    rev: v0.5.12
     hooks:
       - id: ryjin
 ```
@@ -166,7 +166,7 @@ Full documentation lives at [ryjin.koxudaxi.dev](https://ryjin.koxudaxi.dev/) (L
 - [Debugging & live probing](https://ryjin.koxudaxi.dev/debugging/) — `--locals`, `--probe`, `watch --dap`, `dev`, and `attach`.
 - [Coding agents](https://ryjin.koxudaxi.dev/coding-agents/) — `--llm` JSONL, `--expect-red`, secret redaction, and `RyjinCapability`.
 - [CLI reference](https://ryjin.koxudaxi.dev/cli-reference/) — every subcommand, option, and exit code.
-- [Architecture](https://ryjin.koxudaxi.dev/architecture/) — crate map, execution backends, and `sys.monitoring` isolation.
+- [Architecture](https://ryjin.koxudaxi.dev/architecture/) — crate map, execution backends, `sys.monitoring` isolation, and where the name comes from.
 
 See the [Changelog](https://github.com/koxudaxi/ryjin/blob/main/CHANGELOG.md) for releases.
 ryjin is licensed under the [MIT license](https://github.com/koxudaxi/ryjin/blob/main/LICENSE).

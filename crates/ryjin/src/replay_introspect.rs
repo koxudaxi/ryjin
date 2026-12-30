@@ -125,6 +125,14 @@ pub fn module_raw_source_active(m: &ModuleFp, qn: &str) -> bool {
             .is_some_and(|&b| (b & introspect_bits::RAW_SOURCE) != 0)
 }
 
+fn real_symbol_name(q: &str) -> &str {
+    let q = q.strip_prefix("__code__:").unwrap_or(q);
+    let q = q.strip_prefix("extsig:").unwrap_or(q);
+    let q = q.strip_prefix("sig:").unwrap_or(q);
+    let q = q.strip_prefix("line:").unwrap_or(q);
+    if q == "*" { "" } else { q }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn capsule_introspection_fresh(
     cap: &super::super::CapsuleRecord,
@@ -138,7 +146,7 @@ pub fn capsule_introspection_fresh(
     let mut active_syms: BTreeSet<(String, String)> = cap.touched_symbols.iter().cloned().collect();
     for syms in cap.module_import_symbols.values() {
         for (t_rel, q) in syms {
-            let real_q = q.strip_prefix("__code__:").unwrap_or(q);
+            let real_q = real_symbol_name(q);
             if !real_q.is_empty() {
                 active_syms.insert((t_rel.clone(), real_q.to_string()));
             }
@@ -153,7 +161,7 @@ pub fn capsule_introspection_fresh(
         }
         if let Some(syms) = col_import_symbols.get(mrel) {
             for (t_rel, q) in syms {
-                let real_q = q.strip_prefix("__code__:").unwrap_or(q);
+                let real_q = real_symbol_name(q);
                 if !real_q.is_empty() {
                     active_syms.insert((t_rel.clone(), real_q.to_string()));
                 }
@@ -190,14 +198,10 @@ pub fn capsule_introspection_fresh(
     }
 
     use introspect_bits as ib;
-    if (active_bits & (ib::CAPTURE_CTX | ib::ATTR_LINENO)) == (ib::CAPTURE_CTX | ib::ATTR_LINENO) {
-        active_bits |= ib::LINE_NUMBERS;
-    }
     let check_code = (active_bits & ib::CODE_INTERNALS) != 0;
     let check_doc = (active_bits & ib::DOC_OR_ATTR_META) != 0;
     let dyn_code = check_code && check_doc;
     let check_raw = (active_bits & (ib::RAW_SOURCE | ib::CODE_POSITIONS)) != 0;
-    let check_lines = (active_bits & ib::LINE_NUMBERS) != 0;
     let mut code_syms: BTreeSet<(String, String)> =
         cap.code_inspected_symbols.iter().cloned().collect();
     for mrel in eff_mods {
@@ -215,7 +219,13 @@ pub fn capsule_introspection_fresh(
             }
         }
     }
-    let no_code_syms = code_syms.is_empty();
+    let has_line_notes = code_syms.iter().any(|(_, q)| q.starts_with("line:"));
+    let has_code_notes = code_syms
+        .iter()
+        .any(|(_, q)| !q.starts_with("line:") && !q.starts_with("extsig:"));
+    let check_lines = (active_bits & ib::LINE_NUMBERS) != 0
+        || ((active_bits & ib::ATTR_F_LINENO) != 0 && !has_line_notes);
+    let no_code_syms = !has_code_notes;
     for mrel in eff_mods {
         let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
             return false;
@@ -228,25 +238,45 @@ pub fn capsule_introspection_fresh(
             return false;
         }
     }
-    if check_code && !no_code_syms {
-        for (mrel, qn) in &code_syms {
-            let (Some(o), Some(n)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
-                return false;
-            };
-            if o.attr_meta_fp != n.attr_meta_fp
-                || ((dyn_code || qn.is_empty()) && o.file_hash != n.file_hash)
-            {
+    let symbol_lines_moved = |old_m: &ModuleFp, new_m: &ModuleFp, qn: &str| -> bool {
+        let lookup_qn = qn.strip_suffix(".__annotate__").unwrap_or(qn);
+        if let (Some(o), Some(n)) = (old_m.symbols.get(lookup_qn), new_m.symbols.get(lookup_qn)) {
+            return o.first_lineno != n.first_lineno || o.live_stmt_lines != n.live_stmt_lines;
+        }
+        if old_m.is_top_level_covered_qualname(qn) && new_m.is_top_level_covered_qualname(qn) {
+            return old_m.top_level_lines != new_m.top_level_lines;
+        }
+        true
+    };
+    for (mrel, qn) in &code_syms {
+        let (Some(o), Some(n)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
+            return false;
+        };
+        if o.file_hash == n.file_hash {
+            continue;
+        }
+        if let Some(target) = qn.strip_prefix("line:") {
+            if target == "*" || target.is_empty() || symbol_lines_moved(o, n, target) {
                 return false;
             }
+            continue;
+        }
+        if qn.starts_with("sig:") || qn.starts_with("extsig:") {
+            if o.attr_meta_fp != n.attr_meta_fp {
+                return false;
+            }
+            continue;
+        }
+        if o.attr_meta_fp != n.attr_meta_fp
+            || dyn_code
+            || qn.is_empty()
+            || symbol_lines_moved(o, n, qn)
+        {
+            return false;
         }
     }
-    if check_lines || check_code {
-        let syms: Box<dyn Iterator<Item = &(String, String)>> = if check_lines {
-            Box::new(active_syms.iter())
-        } else {
-            Box::new(code_syms.iter())
-        };
-        for (mrel, qn) in syms {
+    if check_lines {
+        for (mrel, qn) in &active_syms {
             if qn.is_empty() {
                 continue;
             }
@@ -256,21 +286,35 @@ pub fn capsule_introspection_fresh(
             if old_m.file_hash == new_m.file_hash {
                 continue;
             }
-            let lookup_qn = qn.strip_suffix(".__annotate__").unwrap_or(qn.as_str());
-            if let (Some(o), Some(n)) = (old_m.symbols.get(lookup_qn), new_m.symbols.get(lookup_qn))
-            {
-                if o.first_lineno != n.first_lineno || o.live_stmt_lines != n.live_stmt_lines {
-                    return false;
-                }
+            if symbol_lines_moved(old_m, new_m, qn) {
+                return false;
+            }
+        }
+    } else if (active_bits & ib::ATTR_F_LINENO) != 0 {
+        let mask = ib::HAS_GETFRAME | ib::ATTR_F_LINENO;
+        for (mrel, qn) in &active_syms {
+            if qn.is_empty() {
                 continue;
             }
-            if old_m.is_top_level_covered_qualname(qn) && new_m.is_top_level_covered_qualname(qn) {
-                if old_m.top_level_lines != new_m.top_level_lines {
-                    return false;
-                }
+            let (Some(old_m), Some(new_m)) = (old_fps.get(mrel), new_fps.get(mrel)) else {
+                return false;
+            };
+            if old_m.file_hash == new_m.file_hash {
                 continue;
             }
-            return false;
+            let flagged = (old_m.top_level_introspect & mask) != 0
+                || (new_m.top_level_introspect & mask) != 0
+                || old_m
+                    .symbol_introspect
+                    .get(qn)
+                    .is_some_and(|&b| (b & mask) != 0)
+                || new_m
+                    .symbol_introspect
+                    .get(qn)
+                    .is_some_and(|&b| (b & mask) != 0);
+            if flagged && symbol_lines_moved(old_m, new_m, qn) {
+                return false;
+            }
         }
     }
     true

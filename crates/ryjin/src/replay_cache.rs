@@ -31,7 +31,7 @@ use partial::{
 };
 
 const CACHE_FILE: &str = "replay_v1.json";
-const STORE_VERSION: u32 = 10;
+const STORE_VERSION: u32 = 12;
 
 pub fn env_replay_enabled() -> bool {
     std::env::var("RYJIN_REPLAY_CACHE").ok().is_some_and(|v| {

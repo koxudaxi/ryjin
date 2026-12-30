@@ -25,7 +25,7 @@
 
 ## Docs
 
-- [Overview](https://ryjin.koxudaxi.dev/): ⚡️ ryjin is an extremely fast drop-in pytest and unittest test runner with built-in parallel execution and coverage, written in Rust
+- [Overview](https://ryjin.koxudaxi.dev/): ⚡️ ryjin (from Raijin, 雷神, the Japanese god of thunder and lightning, with Rust + Python) is an extremely fast drop-in pytest and unittest test runner with built-in parallel execution and coverage
 
 ## Start
 

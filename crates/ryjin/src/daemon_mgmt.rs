@@ -758,6 +758,14 @@ pub fn emit_native_run_output(c: &NativeRunOutputCtx<'_>) {
             {
                 summary["replay_unreplayed"] = Value::Array(unreplayed.clone());
             }
+            if let Some(nofork) = c
+                .resp
+                .get("replay_nofork_reasons")
+                .and_then(Value::as_array)
+                && !nofork.is_empty()
+            {
+                summary["replay_nofork_reasons"] = Value::Array(nofork.clone());
+            }
         }
         if c.workspace_mode
             && let Some(ws_mems) = c.resp.get("workspace_members")

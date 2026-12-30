@@ -172,3 +172,8 @@ python3 scripts/build_llms_txt.py --check
 uv run --only-group heki heki check .
 python3 scripts/diff_oracle.py --ryjin target/release/ryjin --repo /path/to/target_repo
 ```
+
+## Name
+
+*ryjin* blends *Raijin* (雷神, the Japanese god of thunder and lightning, pictured with a ring of
+thunder drums) with **R**ust and P**y**thon (*ry*).

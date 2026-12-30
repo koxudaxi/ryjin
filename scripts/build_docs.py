@@ -40,6 +40,14 @@ SITE_PAGE_LINK = re.compile(
 )
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
+CJK_ALLOWED: dict[str, str] = {
+    "README.md": "\u96f7\u795e",
+    "docs/index.md": "\u96f7\u795e",
+    "docs/architecture.md": "\u96f7\u795e",
+    "docs/llms.txt": "\u96f7\u795e",
+    "docs/llms-full.txt": "\u96f7\u795e",
+    "crates/ryjin/src/main.rs": "\u96f7\u795e",
+}
 
 # Constructed dynamically so this checker does not match itself.
 FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -166,8 +174,10 @@ def check_tracked_text_files(root: Path) -> list[str]:
         except UnicodeDecodeError:
             continue
         rel = path.relative_to(root).as_posix()
+        allowed = CJK_ALLOWED.get(rel)
         for line_no, line in enumerate(text.splitlines(), 1):
-            if CJK_RE.search(line):
+            checked_line = line.replace(allowed, "") if allowed else line
+            if CJK_RE.search(checked_line):
                 errors.append(f"{rel}:{line_no}: contains non-English CJK characters")
                 break
         for label, pattern in FORBIDDEN_PATTERNS:
